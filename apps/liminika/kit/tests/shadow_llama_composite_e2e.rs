@@ -556,10 +556,15 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     assert!(wire_st2.contains("anchor_invariant"));
     assert!(wire_st2.contains("existing_ctx"));
     // Deny excision removed both ASCII `forbidden_secret` and Japanese secret from DynamicTail
-    // (still present once inside StablePrefix guard section, NOT duplicated in Pull section).
+    // (still present once inside StablePrefix exclusion boundary, NOT duplicated in Pull section),
+    // and fourth-lane IR lowering emits clean emergence framing without raw numeric tags.
     assert_eq!(wire_st2.matches("forbidden_secret").count(), 1);
     assert_eq!(wire_st2.matches(jp_secret).count(), 1);
-    assert!(wire_st2.contains("[MEDIATE friction_q7="));
+    assert!(wire_st2.contains("[ANCHOR - Structural Foundation]"));
+    assert!(wire_st2.contains("[EXCLUSION BOUNDARY - Strictly Off-Limits]"));
+    assert!(wire_st2.contains("[PULL - Active Domain Focus]"));
+    assert!(wire_st2.contains("[MEDIATE - Emergent Domain Synthesis"));
+    assert!(!wire_st2.contains("[MEDIATE friction_q7="));
     assert!(!wire_st2.contains("branch_d1_ctx_alpha"));
     assert!(wire_st2.contains("Answer: "));
 

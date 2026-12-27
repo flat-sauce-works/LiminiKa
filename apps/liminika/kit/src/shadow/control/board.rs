@@ -668,13 +668,7 @@ fn derive_board_budget(
     } else {
         None
     };
-    let host_headroom = host_axis.and_then(|a| {
-        if a.ceiling_or_fault {
-            Some(0)
-        } else {
-            a.observed_headroom_q7
-        }
-    });
+    let host_headroom = host_axis.and_then(|a| a.effective_headroom_q7());
     let combined_req_headroom = merge_optional_headroom(req_headroom, host_headroom);
     let host_bound_summary = host_axis.and_then(|a| a.bound_summary);
     let host_observed = host_axis.is_some_and(|a| a.has_control_signal());

@@ -23,6 +23,9 @@ pub mod handler;
 pub mod llama_bridge;
 #[cfg(feature = "llama")]
 mod llama_projection;
+/// Lightweight in-memory four-lane emergent mediation projection IR (`feature = "llama"`).
+#[cfg(feature = "llama")]
+pub mod mediation_ir;
 /// Physical loopback `Shadow` serve runner facade (`feature = "serve"`).
 #[cfg(feature = "serve")]
 pub mod serve_runner;
@@ -32,5 +35,7 @@ pub use self::board::*;
 pub use self::handler::*;
 #[cfg(feature = "llama")]
 pub use self::llama_bridge::*;
+#[cfg(feature = "llama")]
+pub use self::mediation_ir::*;
 #[cfg(feature = "serve")]
 pub use self::serve_runner::*;

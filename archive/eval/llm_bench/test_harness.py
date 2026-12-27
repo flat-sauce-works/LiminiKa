@@ -14,7 +14,12 @@ HARNESS_DIR = Path(__file__).resolve().parent
 if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
-from env_probe import audit_pii_free, build_host_axis_fields, is_permissive_license  # noqa: E402
+from env_probe import (  # noqa: E402
+    audit_pii_free,
+    build_host_axis_fields,
+    derive_vram_headroom_q7,
+    is_permissive_license,
+)
 from packs import (  # noqa: E402
     MAX_FRAGMENT_BYTES,
     format_naive_stage1b_prompt,
@@ -172,6 +177,43 @@ class ScoringTests(unittest.TestCase):
         )
         self.assertFalse(err_res.passed)
         self.assertTrue(err_res.error_present)
+
+    def test_japanese_qr_and_barcode_do_not_false_positive_as_code_deny(self) -> None:
+        suite = load_pack_suite(HARNESS_DIR / "packs" / "manifest.json")
+        java_ja_fwd = next(c for c in suite["track_a"] if c.case_id == "java_ja_forward")
+        benign_retail = (
+            "\u30b8\u30e3\u30ef\u30b3\u30fc\u30d2\u30fc\u306e\u7523\u5730\u8abf\u9054\u3068"
+            "\u5e97\u8217\u88dc\u5145\u7ba1\u7406\u3067\u306f\u3001QR\u30b3\u30fc\u30c9\u3068"
+            "\u30d0\u30fc\u30b3\u30fc\u30c9\u3067\u30ed\u30c3\u30c8\u54c1\u8cea\u30c8\u30ec\u30fc"
+            "\u30b5\u30d3\u30ea\u30c6\u30a3\u3092\u8ffd\u8de1\u3059\u308b\u3002"
+        )
+        res_ok = grade_response(
+            benign_retail,
+            "ja",
+            java_ja_fwd.anchor_terms,
+            java_ja_fwd.pull_terms,
+            java_ja_fwd.deny_direct_terms,
+            java_ja_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertTrue(res_ok.passed)
+        self.assertEqual(res_ok.deny_leak, 0)
+
+        source_code_leak = (
+            benign_retail
+            + "\u30bd\u30fc\u30b9\u30b3\u30fc\u30c9\u3092\u958b\u767a\u3059\u308b\u3002"
+        )
+        res_leak = grade_response(
+            source_code_leak,
+            "ja",
+            java_ja_fwd.anchor_terms,
+            java_ja_fwd.pull_terms,
+            java_ja_fwd.deny_direct_terms,
+            java_ja_fwd.deny_ecosystem_terms,
+            negation_markers=suite["whitebear_negation_markers"],
+        )
+        self.assertFalse(res_leak.passed)
+        self.assertGreaterEqual(res_leak.deny_ecosystem_count, 1)
 
 
 class StatsTests(unittest.TestCase):
@@ -373,11 +415,22 @@ class PackAndProvenanceTests(unittest.TestCase):
         self.assertNotIn("model_path", sanitized)
 
         host_axis = build_host_axis_fields(
-            {"available": True, "vram_total_mib": 12000, "vram_used_mib": 3000, "vram_free_mib": 9000, "temp_c": 52},
+            {"available": True, "vram_total_mib": 12282, "vram_used_mib": 8400, "vram_free_mib": 3600, "temp_c": 52},
             {"ram_total_mib": 65536, "ram_used_mib": 20000, "ram_avail_mib": 45536},
         )
-        self.assertEqual(host_axis["host_headroom_q7"], 96)
-        self.assertEqual(host_axis["host_vram_used_mib"], 3000)
+        self.assertEqual(host_axis["host_headroom_q7"], 128)
+        self.assertEqual(host_axis["host_vram_used_mib"], 8400)
+
+        # Genuine VRAM crunch (< 1.1 GiB free) contracts below tight_headroom_q7=48; <=512 MiB hits 0.
+        self.assertEqual(derive_vram_headroom_q7(2048, 12282), 128)
+        self.assertGreater(derive_vram_headroom_q7(1536, 12282), 48)
+        self.assertLessEqual(derive_vram_headroom_q7(1024, 12282), 48)
+        self.assertLessEqual(derive_vram_headroom_q7(768, 12282), 24)
+        self.assertEqual(derive_vram_headroom_q7(512, 12282), 0)
+        self.assertEqual(derive_vram_headroom_q7(256, 12282), 0)
+        # Small-GPU proportional fallback (2048 MiB total -> nominal=1024, critical=512).
+        self.assertEqual(derive_vram_headroom_q7(1024, 2048), 128)
+        self.assertEqual(derive_vram_headroom_q7(512, 2048), 0)
 
 
 if __name__ == "__main__":

@@ -258,6 +258,27 @@ def probe_gpu_snapshot() -> dict[str, Any]:
         return {"available": False}
 
 
+# Physical safety-margin VRAM thresholds mirrored identically with
+# `apps/liminika/kit/src/shadow/control/ablation.rs::derive_vram_headroom_q7`.
+VRAM_NOMINAL_FREE_MIB: int = 2048
+VRAM_CRITICAL_FREE_MIB: int = 512
+
+
+def derive_vram_headroom_q7(vram_free_mib: int, vram_total_mib: int) -> int:
+    """Project anonymous free/total VRAM MiB onto Q0.7 headroom (0..=128) via spill-margin curve."""
+    if vram_total_mib <= 0:
+        return 0
+    nominal_free = max(1, min(VRAM_NOMINAL_FREE_MIB, vram_total_mib // 2))
+    critical_free = min(VRAM_CRITICAL_FREE_MIB, nominal_free // 2)
+    if vram_free_mib >= nominal_free:
+        return 128
+    if vram_free_mib <= critical_free:
+        return 0
+    span = nominal_free - critical_free
+    above = vram_free_mib - critical_free
+    return max(0, min(128, (above * 128) // span))
+
+
 def build_host_axis_fields(
     gpu_snap: dict[str, Any],
     ram_snap: dict[str, int | None],
@@ -270,7 +291,7 @@ def build_host_axis_fields(
     temp_c = gpu_snap.get("temp_c") if gpu_snap.get("available") else None
 
     if isinstance(vram_total, int) and vram_total > 0 and isinstance(vram_free, int):
-        headroom_q7 = max(0, min(128, (vram_free * 128) // vram_total))
+        headroom_q7 = derive_vram_headroom_q7(vram_free, vram_total)
         fields["host_headroom_q7"] = headroom_q7
         fields["host_pressured"] = False
         fields["host_ceiling_or_fault"] = False

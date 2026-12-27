@@ -279,7 +279,7 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
 
     let host = input.host_axis;
     out.push_str(",\"host_headroom_q7\":");
-    push_opt_u8(&mut out, host.and_then(|h| h.observed_headroom_q7));
+    push_opt_u8(&mut out, host.and_then(|h| h.effective_headroom_q7()));
     out.push_str(",\"host_pressured\":");
     push_opt_bool(&mut out, host.map(|h| h.any_observed_pressure));
     out.push_str(",\"host_ceiling_or_fault\":");
