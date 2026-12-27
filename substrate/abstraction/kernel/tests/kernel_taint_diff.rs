@@ -777,7 +777,7 @@ fn gen_case(
             }
         }
         9 => {
-            // Guaranteed PORT_OBS_FLAG_VETOED propagation (AUD-01): blocks nominal bypass,
+            // Guaranteed PORT_OBS_FLAG_VETOED propagation: blocks nominal bypass,
             // raises PULSE_FLAG_POLICY_VETO, and revokes all clearances.
             topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
             topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);

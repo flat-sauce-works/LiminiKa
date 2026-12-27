@@ -195,12 +195,13 @@ impl PartitionPlan {
             && self.prefix_len == other.prefix_len
     }
 
-    /// Returns `true` iff both plans use [`SlotStrategy::SharedSingleSlot`] and share an identical
-    /// `StablePrefix` boundary for direct single-slot prefix reuse.
+    /// Returns `true` iff both plans use [`SlotStrategy::SharedSingleSlot`] and share a non-empty,
+    /// identical `StablePrefix` boundary for direct single-slot prefix reuse.
     #[inline(always)]
     #[must_use]
     pub const fn shared_slot_reusable(&self, other: &Self) -> bool {
-        matches!(self.slot_strategy, SlotStrategy::SharedSingleSlot)
+        self.prefix_len > 0
+            && matches!(self.slot_strategy, SlotStrategy::SharedSingleSlot)
             && matches!(other.slot_strategy, SlotStrategy::SharedSingleSlot)
             && self.prefix_matches(other)
     }
@@ -455,3 +456,51 @@ const _: () = {
     assert_send_sync::<PartitionBudget>();
     assert_send_sync::<PartitionPlan>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_slot_reusable_rejects_empty_stable_prefix_plans() {
+        let budget = PartitionBudget {
+            total_budget: 256,
+            deny_reserved: 32,
+            pull_reserved: 64,
+            mediate_reserved: 32,
+            slot_strategy: SlotStrategy::SharedSingleSlot,
+        };
+        let tail_only = [PartitionItem {
+            item_id: 1,
+            lane: EffectiveLaneKind::Pull,
+            cost: 16,
+            priority_rank: 0,
+            content_digest64: 0xABCD,
+            cache_stable: false,
+        }];
+        let plan_a = plan_partition(&tail_only, budget).expect("tail-only plan A");
+        let plan_b = plan_partition(&tail_only, budget).expect("tail-only plan B");
+        assert_eq!(plan_a.prefix_len, 0);
+        assert!(plan_a.prefix_matches(&plan_b));
+        assert!(
+            !plan_a.shared_slot_reusable(&plan_b),
+            "empty StablePrefix must never report shared_slot_reusable"
+        );
+
+        let with_anchor = [
+            PartitionItem {
+                item_id: 2,
+                lane: EffectiveLaneKind::Anchor,
+                cost: 12,
+                priority_rank: 0,
+                content_digest64: 0x1234,
+                cache_stable: true,
+            },
+            tail_only[0],
+        ];
+        let p1 = plan_partition(&with_anchor, budget).expect("anchored plan 1");
+        let p2 = plan_partition(&with_anchor, budget).expect("anchored plan 2");
+        assert_eq!(p1.prefix_len, 1);
+        assert!(p1.shared_slot_reusable(&p2));
+    }
+}

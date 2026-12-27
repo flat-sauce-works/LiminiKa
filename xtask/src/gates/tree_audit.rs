@@ -12,21 +12,19 @@ use std::path::Path;
 use crate::envelope::{
     ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES,
     ALLOWED_REPO_EXACT_FILENAMES, ALLOWED_REPO_EXTENSIONS, ALLOWED_REPO_LOCKFILES,
-    ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_TEST_UNSAFE_FILES, BoundaryRole, CI_WORKFLOW_REL_PATH,
-    COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS, EA01_ALLOWED_STD_ENV_SRC_FILES,
-    EA01_ALLOWED_STD_OS_SRC_FILES, FORBIDDEN_DEFAULT_FEATURES, FORBIDDEN_REPO_EXTENSIONS,
-    HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_MANIFEST_PATHS,
-    MAX_AGENTS_MD_BYTES, MAX_IMMEDIATE_SUBDIRS, MAX_REPO_SINGLE_FILE_BYTES,
-    MAX_REPO_TREE_TOTAL_BYTES, PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION,
-    REQUIRED_WORKSPACE_LICENSE, REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER,
-    SUB_MANIFESTS, SubManifestKind, SubManifestSpec, WORKSPACE_CRATES, classify_circular_path,
+    ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_TEST_UNSAFE_FILES, BoundaryRole, COPYLEFT_FORBIDDEN_TOKENS,
+    COPYLEFT_SCAN_EXCLUDED_PATHS, EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES,
+    FORBIDDEN_DEFAULT_FEATURES, FORBIDDEN_REPO_EXTENSIONS, HASH_HEADER_EXTRA_REL_PATHS,
+    ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_MANIFEST_PATHS, MAX_AGENTS_MD_BYTES,
+    MAX_IMMEDIATE_SUBDIRS, MAX_REPO_SINGLE_FILE_BYTES, MAX_REPO_TREE_TOTAL_BYTES,
+    PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION, REQUIRED_WORKSPACE_LICENSE,
+    REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER, SUB_MANIFESTS, SubManifestKind,
+    WORKSPACE_CRATES, classify_circular_path,
 };
 use crate::gates::purity::has_crate_top_inner_attr;
 use crate::scanner::{
-    RepoTree, gh_expr_guarantees, is_yaml_block_scalar_header, parse_ci_job_blocks,
-    parse_deny_toml_policy, parse_manifest_bin_paths, parse_manifest_deps,
-    parse_toml_section_value, parse_toml_string_array, parse_workflow_yaml, read_workspace_version,
-    split_yaml_mapping_entry, strip_hash_comments, strip_yaml_inline_comment,
+    RepoTree, parse_deny_toml_policy, parse_manifest_bin_paths, parse_manifest_deps,
+    parse_toml_section_value, parse_toml_string_array, read_workspace_version,
 };
 
 fn has_forbidden_extension(file_name: &str) -> Option<String> {
@@ -401,43 +399,6 @@ pub fn audit_deny_toml_subset_strictness(
         }
     }
 
-    violations
-}
-
-/// Verifies `.github/workflows/ci.yml` executes `cargo test`, `cargo clippy`, and `cargo deny`
-/// for every registered `SubManifestKind::IsolatedWorkspace` (ignoring commented-out YAML lines).
-pub fn audit_ci_yaml_isolated_workspaces(
-    ci_yaml: &str,
-    sub_manifests: &[SubManifestSpec],
-) -> Vec<String> {
-    let active = strip_hash_comments(ci_yaml);
-    let mut violations = Vec::new();
-    for spec in sub_manifests {
-        if spec.kind != SubManifestKind::IsolatedWorkspace {
-            continue;
-        }
-        for (label, token) in [
-            ("cargo test", spec.ci_test_token),
-            ("cargo clippy", spec.ci_clippy_token),
-            ("cargo deny", spec.ci_deny_token),
-        ] {
-            let Some(tok) = token else {
-                violations.push(format!(
-                    "Sub-manifest CI gate ({}): missing required `{label}` contract token in \
-                     SUB_MANIFESTS",
-                    spec.dir
-                ));
-                continue;
-            };
-            if !active.contains(tok) {
-                violations.push(format!(
-                    "Sub-manifest CI gate ({}): {CI_WORKFLOW_REL_PATH} is missing `{label}` \
-                     invocation `{tok}`",
-                    spec.dir
-                ));
-            }
-        }
-    }
     violations
 }
 
@@ -818,514 +779,6 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
     violations
 }
 
-fn extract_ci_flag_pkgs(active_block: &str, prefix: &str) -> BTreeSet<String> {
-    let mut pkgs = BTreeSet::new();
-    let mut rest = active_block;
-    while let Some(pos) = rest.find(prefix) {
-        let after = &rest[pos + prefix.len()..];
-        let trimmed = after.trim_start();
-        let pkg: String = trimmed
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if !pkg.is_empty() {
-            pkgs.insert(pkg);
-        }
-        rest = after;
-    }
-    pkgs
-}
-
-fn check_quoted_yaml_scalar_closed(val_part: &str, quote: u8) -> bool {
-    let bytes = val_part.as_bytes();
-    let mut i = 1usize;
-    let mut closed_at = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quote == b'"' {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                closed_at = Some(i);
-                break;
-            }
-        } else if b == b'\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 2;
-                continue;
-            }
-            closed_at = Some(i);
-            break;
-        }
-        i += 1;
-    }
-    let Some(end_idx) = closed_at else {
-        return false;
-    };
-    let tail = val_part[end_idx + 1..].trim_start();
-    tail.is_empty() || tail.starts_with('#')
-}
-
-fn check_gh_expr_balance_on_line(
-    rel_path: &str,
-    lineno: usize,
-    line: &str,
-    violations: &mut Vec<String>,
-) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i + 2 < bytes.len() {
-        if &bytes[i..i + 3] == b"${{" {
-            let mut j = i + 3;
-            let (mut in_single, mut paren_depth, mut closed) = (false, 0i32, false);
-            while j < bytes.len() {
-                let b = bytes[j];
-                if in_single {
-                    if b == b'\'' {
-                        if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-                            j += 2;
-                            continue;
-                        }
-                        in_single = false;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if j + 2 < bytes.len() && &bytes[j..j + 3] == b"${{" {
-                    violations.push(format!(
-                        "YAML syntax gate: {rel_path}:{lineno}: nested or unclosed `${{{{` \
-                         expression delimiter"
-                    ));
-                    break;
-                }
-                if j + 1 < bytes.len() && &bytes[j..j + 2] == b"}}" {
-                    if paren_depth != 0 {
-                        violations.push(format!(
-                            "YAML syntax gate: {rel_path}:{lineno}: unbalanced parentheses inside \
-                             `${{{{ ... }}}}` expression"
-                        ));
-                    }
-                    closed = true;
-                    i = j + 2;
-                    break;
-                }
-                match b {
-                    b'\'' => in_single = true,
-                    b'(' => paren_depth += 1,
-                    b')' => {
-                        paren_depth -= 1;
-                        if paren_depth < 0 {
-                            violations.push(format!(
-                                "YAML syntax gate: {rel_path}:{lineno}: unexpected `)` inside \
-                                 `${{{{ ... }}}}` expression"
-                            ));
-                            paren_depth = 0;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            if !closed {
-                violations.push(format!(
-                    "YAML syntax gate: {rel_path}:{lineno}: unclosed `${{{{` expression (missing \
-                     `}}}}`)"
-                ));
-                break;
-            }
-            continue;
-        }
-        i += 1;
-    }
-}
-
-/// Zero-dependency structural YAML syntax trap guard for `.github/workflows/*.{yml,yaml}` and
-/// `.github/dependabot.yml`. Catches lethal YAML syntax errors before pushing to GitHub Actions:
-/// - tab characters in indentation,
-/// - unclosed single/double quotes on quoted scalars,
-/// - unquoted leading `!` (parsed as a YAML tag, e.g., `if: !cancelled()`),
-/// - unquoted `: ` or trailing `:` inside a plain scalar mapping value (`mapping values are not
-///   allowed here`), and
-/// - unclosed `${{` or unbalanced parentheses inside `${{ ... }}` expressions.
-pub fn audit_yaml_syntax_traps(rel_path: &str, yaml: &str) -> Vec<String> {
-    let mut violations = Vec::new();
-    let mut block_scalar_indent: Option<usize> = None;
-
-    for (idx, raw_line) in yaml.lines().enumerate() {
-        let lineno = idx + 1;
-        if let Some(parent_indent) = block_scalar_indent {
-            if raw_line.trim().is_empty() {
-                continue;
-            }
-            let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
-            if indent > parent_indent {
-                if raw_line.contains("${{") {
-                    check_gh_expr_balance_on_line(rel_path, lineno, raw_line, &mut violations);
-                }
-                continue;
-            }
-            block_scalar_indent = None;
-        }
-
-        let leading_ws = raw_line
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        if raw_line.as_bytes()[..leading_ws].contains(&b'\t') {
-            violations.push(format!(
-                "YAML syntax gate: {rel_path}:{lineno}: tab character in indentation is invalid \
-                 in YAML"
-            ));
-        }
-
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let active_line = strip_yaml_inline_comment(trimmed);
-        if active_line.contains("${{") {
-            check_gh_expr_balance_on_line(rel_path, lineno, active_line, &mut violations);
-        }
-
-        let content = trimmed
-            .strip_prefix("- ")
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-
-        if let Some((_key, val_part)) = split_yaml_mapping_entry(content) {
-            if val_part.is_empty() || val_part.starts_with('#') {
-                continue;
-            }
-            if is_yaml_block_scalar_header(val_part) {
-                block_scalar_indent = Some(leading_ws);
-                continue;
-            }
-            let first = val_part.as_bytes()[0];
-            if first == b'"' || first == b'\'' {
-                if !check_quoted_yaml_scalar_closed(val_part, first) {
-                    violations.push(format!(
-                        "YAML syntax gate: {rel_path}:{lineno}: unclosed quoted scalar value"
-                    ));
-                }
-                continue;
-            }
-            if first == b'[' || first == b'{' {
-                continue;
-            }
-            let plain = strip_yaml_inline_comment(val_part);
-            if plain.starts_with('!') {
-                violations.push(format!(
-                    "YAML syntax gate: {rel_path}:{lineno}: unquoted leading `!` is parsed as a \
-                     YAML tag (wrap in `${{{{ ... }}}}` or quotes)"
-                ));
-            }
-            if plain.contains(": ") || plain.contains(":\t") || plain.ends_with(':') {
-                violations.push(format!(
-                    "YAML syntax gate: {rel_path}:{lineno}: unquoted `: ` or trailing `:` inside \
-                     plain scalar value is invalid YAML"
-                ));
-            }
-        } else if let Some(&first) = content.as_bytes().first()
-            && (first == b'"' || first == b'\'')
-            && !check_quoted_yaml_scalar_closed(content, first)
-        {
-            violations.push(format!(
-                "YAML syntax gate: {rel_path}:{lineno}: unclosed quoted sequence item"
-            ));
-        }
-    }
-
-    violations
-}
-
-fn expr_excludes_windows(if_expr: &str) -> bool {
-    gh_expr_guarantees(if_expr, |norm| {
-        matches!(
-            norm,
-            "runner.os=='linux'"
-                | "runner.os=='macos'"
-                | "runner.os!='windows'"
-                | "matrix.os=='ubuntu-latest'"
-                | "matrix.os=='macos-latest'"
-                | "matrix.os!='windows-latest'"
-        )
-    })
-}
-
-fn expr_requires_schedule_only(if_expr: &str) -> bool {
-    gh_expr_guarantees(if_expr, |norm| norm == "github.event_name=='schedule'")
-}
-
-/// Audits GitHub Actions workflow jobs and steps for structural misconfigurations:
-/// - duplicate step `name:` values within the same job,
-/// - Windows-reachable `run:` steps inheriting `defaults.run.shell: bash` without `shell: pwsh`
-///   (or `cmd`) or a Windows-excluding `if:` guard (preventing Git Bash `/usr/bin/link.exe` from
-///   shadowing MSVC `link.exe`), and
-/// - schedule-only step labels (e.g., `(weekly stable)` / `(schedule)`) inside non-schedule jobs
-///   lacking a `github.event_name == 'schedule'` guard.
-pub fn audit_workflow_step_hygiene(workflow_rel: &str, yaml: &str) -> Vec<String> {
-    let wf = parse_workflow_yaml(yaml);
-    let mut violations = Vec::new();
-    for job in &wf.jobs {
-        let effective_shell = job
-            .job_default_shell
-            .as_deref()
-            .or(wf.default_shell.as_deref());
-        let windows_reachable =
-            job.runs_on_has_windows || (job.runs_on_uses_matrix && job.matrix_has_windows);
-        let job_is_schedule = job
-            .if_expr
-            .as_deref()
-            .is_some_and(expr_requires_schedule_only);
-        let mut seen_names: BTreeMap<&str, usize> = BTreeMap::new();
-
-        for (idx, step) in job.steps.iter().enumerate() {
-            let label = step
-                .name
-                .as_deref()
-                .map(|n| format!("`{n}`"))
-                .unwrap_or_else(|| format!("#{}", idx + 1));
-
-            if let Some(name) = step.name.as_deref() {
-                if let Some(&first_line) = seen_names.get(name) {
-                    violations.push(format!(
-                        "CI workflow gate ({workflow_rel}:{}): job `{}` has duplicate step name \
-                         `{name}` (first defined at line {first_line})",
-                        step.line, job.id
-                    ));
-                } else {
-                    seen_names.insert(name, step.line);
-                }
-                let lower = name.to_ascii_lowercase();
-                if (lower.contains("(weekly") || lower.contains("(schedule)"))
-                    && !job_is_schedule
-                    && !step
-                        .if_expr
-                        .as_deref()
-                        .is_some_and(expr_requires_schedule_only)
-                {
-                    violations.push(format!(
-                        "CI workflow gate ({workflow_rel}:{}): job `{}` step `{name}` carries a \
-                         schedule-only label without a `github.event_name == 'schedule'` guard",
-                        step.line, job.id
-                    ));
-                }
-            }
-
-            if windows_reachable && effective_shell == Some("bash") && step.has_run {
-                let excludes_win = step.if_expr.as_deref().is_some_and(expr_excludes_windows);
-                let safe_win_shell = step
-                    .shell
-                    .as_deref()
-                    .is_some_and(|s| matches!(s, "pwsh" | "cmd"));
-                if !excludes_win && !safe_win_shell {
-                    violations.push(format!(
-                        "CI workflow gate ({workflow_rel}:{}): job `{}` step {label} is \
-                         Windows-reachable under `defaults.run.shell: bash` and must set \
-                         `shell: pwsh` (or `cmd`) or exclude Windows in `if:`",
-                        step.line, job.id
-                    ));
-                }
-            }
-        }
-    }
-    violations
-}
-
-/// Audits a single GitHub Actions workflow YAML file for:
-/// - YAML syntax traps ([`audit_yaml_syntax_traps`]),
-/// - job/step hygiene and Windows `shell: pwsh`/`cmd` safety ([`audit_workflow_step_hygiene`]),
-/// - 40-char lowercase hex SHA pinning on every non-local `uses:`,
-/// - `persist-credentials: false` on every `actions/checkout@` step (scanning until the next step
-///   boundary rather than a fixed line window, with zero exceptions), and
-/// - explicit `permissions:` declaration.
-pub fn audit_workflow_security_yaml(workflow_rel: &str, yaml: &str) -> Vec<String> {
-    let mut violations = audit_yaml_syntax_traps(workflow_rel, yaml);
-    violations.extend(audit_workflow_step_hygiene(workflow_rel, yaml));
-    let lines: Vec<&str> = yaml.lines().collect();
-    let mut saw_permissions = false;
-
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let stripped = strip_hash_comments(raw_line);
-        let trimmed = stripped.trim();
-        if trimmed.starts_with("permissions:") {
-            saw_permissions = true;
-        }
-        let Some(after_uses) = trimmed
-            .strip_prefix("uses:")
-            .or_else(|| trimmed.strip_prefix("- uses:"))
-        else {
-            continue;
-        };
-        let target = after_uses.trim();
-        if target.starts_with("./") {
-            continue;
-        }
-        let lineno = idx + 1;
-        let Some((_, sha)) = target.split_once('@') else {
-            violations.push(format!(
-                "CI pinning gate: {workflow_rel}:{lineno}: unpinned action `{target}`"
-            ));
-            continue;
-        };
-        let valid_sha = sha.len() == 40
-            && sha
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !valid_sha {
-            violations.push(format!(
-                "CI pinning gate: {workflow_rel}:{lineno}: action `{target}` is not pinned \
-                 to a 40-char lowercase hex SHA"
-            ));
-        }
-
-        if target.starts_with("actions/checkout@") {
-            let uses_indent = raw_line.len() - raw_line.trim_start().len();
-            let mut has_persist_false = false;
-            for next_line in lines.iter().skip(idx + 1) {
-                let nt = strip_hash_comments(next_line);
-                let ntrim = nt.trim();
-                if ntrim.is_empty() {
-                    continue;
-                }
-                let next_indent = next_line.len() - next_line.trim_start().len();
-                if ntrim.starts_with("- ") && next_indent <= uses_indent {
-                    break;
-                }
-                if next_indent < uses_indent {
-                    break;
-                }
-                if ntrim == "persist-credentials: false" {
-                    has_persist_false = true;
-                    break;
-                }
-            }
-            if !has_persist_false {
-                violations.push(format!(
-                    "CI security gate: {workflow_rel}:{lineno}: `actions/checkout` must \
-                     set `persist-credentials: false`"
-                ));
-            }
-        }
-    }
-
-    if !saw_permissions {
-        violations.push(format!(
-            "CI security gate: {workflow_rel}: missing explicit `permissions:` block"
-        ));
-    }
-    violations
-}
-
-/// Audits `.github/workflows/ci.yml` for SHA pinning, `persist-credentials: false`,
-/// `permissions:`, step hygiene, and **bidirectional** `no_std` / `wasm32` crate list parity with
-/// [`WORKSPACE_CRATES`].
-pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
-    let mut violations = audit_workflow_security_yaml(CI_WORKFLOW_REL_PATH, ci_yaml);
-
-    let expected_no_std: BTreeSet<String> = WORKSPACE_CRATES
-        .iter()
-        .filter(|c| c.no_std)
-        .map(|c| c.pkg_name.to_string())
-        .collect();
-    let expected_wasm: BTreeSet<String> = WORKSPACE_CRATES
-        .iter()
-        .filter(|c| c.wasm_compatible)
-        .map(|c| c.pkg_name.to_string())
-        .collect();
-
-    let jobs = parse_ci_job_blocks(ci_yaml);
-    for job_name in ["rust-check-matrix", "macos-unified-check"] {
-        if let Some(rust_block) = jobs.get(job_name) {
-            let active = strip_hash_comments(rust_block);
-            for pkg in &expected_no_std {
-                let needle = format!("cargo rustc --locked -p {pkg} --no-default-features");
-                if !active.contains(&needle) {
-                    violations.push(format!(
-                        "CI parity gate: `{job_name}` missing `#![no_std]` check `{needle}`"
-                    ));
-                }
-            }
-            let actual_no_std = extract_ci_flag_pkgs(&active, "cargo rustc --locked -p ");
-            for ghost in actual_no_std.difference(&expected_no_std) {
-                violations.push(format!(
-                    "CI parity gate: `{job_name}` has ghost `#![no_std]` crate `{ghost}` not \
-                     marked `no_std` in WORKSPACE_CRATES"
-                ));
-            }
-            let actual_wasm = extract_ci_flag_pkgs(&active, "--target wasm32-unknown-unknown -p ");
-            push_fmt_diff(
-                &actual_wasm,
-                &expected_wasm,
-                &mut violations,
-                &format!("CI parity gate: `{job_name}` has ghost `wasm32` crate "),
-                " not marked `wasm_compatible` in WORKSPACE_CRATES",
-                &format!("CI parity gate: `{job_name}` missing `wasm32` check for "),
-                "",
-            );
-            for spec in WORKSPACE_CRATES
-                .iter()
-                .filter(|c| c.wasm_compatible && c.wasm_no_default_features)
-            {
-                let needle = format!(
-                    "--target wasm32-unknown-unknown -p {} --no-default-features",
-                    spec.pkg_name
-                );
-                if !active.contains(&needle) {
-                    violations.push(format!(
-                        "CI parity gate: `{job_name}` missing minimal `wasm32` check `{needle}`"
-                    ));
-                }
-            }
-        }
-    }
-
-    if let Some(weekly_block) = jobs.get("weekly-stable-rust-check") {
-        let active = strip_hash_comments(weekly_block);
-        let actual_wasm = extract_ci_flag_pkgs(&active, "--target wasm32-unknown-unknown -p ");
-        push_fmt_diff(
-            &actual_wasm,
-            &expected_wasm,
-            &mut violations,
-            "CI parity gate: `weekly-stable-rust-check` has ghost `wasm32` crate ",
-            " not marked `wasm_compatible` in WORKSPACE_CRATES",
-            "CI parity gate: `weekly-stable-rust-check` missing `wasm32` check for ",
-            "",
-        );
-    }
-
-    if let Some(msrv_block) = jobs.get("msrv-check") {
-        let actual_msrv =
-            extract_ci_flag_pkgs(&strip_hash_comments(msrv_block), "cargo rustc --locked -p ");
-        push_fmt_diff(
-            &actual_msrv,
-            &expected_no_std,
-            &mut violations,
-            "CI parity gate: `msrv-check` has ghost `#![no_std]` crate ",
-            "",
-            "CI parity gate: `msrv-check` missing `#![no_std]` check for ",
-            "",
-        );
-    }
-
-    if let Some(lic_block) = jobs.get("license-ip-gate") {
-        let active = strip_hash_comments(lic_block);
-        if active.contains("github.event_name != 'schedule'") {
-            violations.push(
-                "CI parity gate: `license-ip-gate` must NOT skip `schedule` events (weekly \
-                 cargo-deny advisory audit must run)"
-                    .to_string(),
-            );
-        }
-    }
-
-    violations.extend(audit_ci_yaml_isolated_workspaces(ci_yaml, SUB_MANIFESTS));
-    violations
-}
-
 /// Verifies every internal `liminika-*` path dependency version in a Cargo manifest matches the
 /// canonical root `[workspace.package].version` (replaces inline CI Python version parity checks).
 pub fn audit_internal_dep_versions(
@@ -1378,9 +831,8 @@ pub fn audit_forbidden_default_features(manifest_rel: &str, text: &str) -> Vec<S
 }
 
 /// Checks multi-workspace `Cargo.toml` metadata parity (version, internal path-dep versions,
-/// edition, MSRV, license, resolver) and audits ALL `.github/workflows/*.{yml,yaml}` files for
-/// SHA pinning, `persist-credentials: false`, `permissions:`, and CI matrix parity.
-pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+/// edition, MSRV, license, resolver, and forbidden default features).
+pub fn check_workspace_metadata_parity(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let root_ver = read_workspace_version(repo_root);
     let root_toml_path = repo_root.join("Cargo.toml");
@@ -1427,41 +879,6 @@ pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path, tree: &RepoTree)
         );
         violations.extend(audit_internal_dep_versions(manifest_rel, &text, &root_ver));
         violations.extend(audit_forbidden_default_features(manifest_rel, &text));
-    }
-
-    let mut saw_ci = false;
-    let mut saw_dependabot = false;
-    for file in &tree.files {
-        let rel = file.rel.as_str();
-        if rel == ".github/dependabot.yml" {
-            saw_dependabot = true;
-            match fs::read_to_string(repo_root.join(rel)) {
-                Ok(yaml) => violations.extend(audit_yaml_syntax_traps(rel, &yaml)),
-                Err(_) => violations.push(format!("CI parity gate: failed to read `{rel}`")),
-            }
-            continue;
-        }
-        if !rel.starts_with(".github/workflows/")
-            || !(rel.ends_with(".yml") || rel.ends_with(".yaml"))
-        {
-            continue;
-        }
-        let Ok(yaml) = fs::read_to_string(repo_root.join(rel)) else {
-            violations.push(format!("CI parity gate: failed to read `{rel}`"));
-            continue;
-        };
-        if rel == CI_WORKFLOW_REL_PATH {
-            saw_ci = true;
-            violations.extend(audit_ci_yaml_pins_and_matrix(&yaml));
-        } else {
-            violations.extend(audit_workflow_security_yaml(rel, &yaml));
-        }
-    }
-    if !saw_ci {
-        violations.push(format!("CI parity gate: missing `{CI_WORKFLOW_REL_PATH}`"));
-    }
-    if !saw_dependabot {
-        violations.push("CI parity gate: missing `.github/dependabot.yml`".to_string());
     }
 
     violations
@@ -1576,81 +993,8 @@ mod tests {
     }
 
     #[test]
-    fn positive_and_negative_controls_for_bidirectional_ci_and_unclassified_manifest() {
-        let bad_ci = concat!(
-            "jobs:\n",
-            "  license-ip-gate:\n",
-            "    if: ${{ github.event_name != 'schedule' }}\n",
-            "  rust-check-matrix:\n",
-            "    steps:\n",
-            "      - uses: actions/checkout@v4\n",
-            "      - run: cargo rustc --locked -p ghost-crate --no-default-features --lib\n",
-            "      - run: cargo rustc --locked --target wasm32-unknown-unknown -p ghost-wasm\n",
-            "  msrv-check:\n",
-            "    steps:\n",
-            "      - run: cargo rustc --locked -p ghost-msrv --no-default-features --lib\n",
-        );
-        let ci_hits = audit_ci_yaml_pins_and_matrix(bad_ci);
-        assert!(
-            ci_hits
-                .iter()
-                .any(|v| v.contains("license-ip-gate") && v.contains("schedule"))
-        );
-        assert_hits_contain(
-            &ci_hits,
-            &[
-                "40-char lowercase hex SHA",
-                "persist-credentials: false",
-                "missing `wasm32`",
-                "ghost `wasm32`",
-                "ghost `#![no_std]`",
-            ],
-        );
-
+    fn positive_and_negative_controls_for_unclassified_manifest_and_lockfile_parity() {
         let root = test_root();
-        let live_ci =
-            fs::read_to_string(root.join(CI_WORKFLOW_REL_PATH)).expect("read live ci.yml");
-        assert!(
-            audit_ci_yaml_pins_and_matrix(&live_ci).is_empty(),
-            "live ci.yml must pass weekly-stable-rust-check wasm32 parity"
-        );
-        let llm_wasm_line = "          cargo rustc --locked --target wasm32-unknown-unknown \
-            -p liminika-llm --lib --crate-type rlib -- -D warnings\n";
-        let (ci_prefix, weekly_rest) = live_ci
-            .split_once("  weekly-stable-rust-check:")
-            .expect("weekly-stable-rust-check job must exist");
-        let missing_weekly_rest = weekly_rest.replacen(llm_wasm_line, "", 1);
-        assert_ne!(
-            missing_weekly_rest, weekly_rest,
-            "mutation must remove weekly-stable-rust-check liminika-llm wasm32 line"
-        );
-        let missing_weekly_wasm =
-            format!("{ci_prefix}  weekly-stable-rust-check:{missing_weekly_rest}");
-        let weekly_hits = audit_ci_yaml_pins_and_matrix(&missing_weekly_wasm);
-        assert!(
-            weekly_hits.iter().any(|v| {
-                v.contains("weekly-stable-rust-check")
-                    && v.contains("missing `wasm32`")
-                    && v.contains("liminika-llm")
-            }),
-            "missing weekly-stable-rust-check wasm32 crate must fail closed: {weekly_hits:?}"
-        );
-        let ghost_line = "          cargo rustc --locked --target wasm32-unknown-unknown \
-            -p ghost-weekly-wasm --lib --crate-type rlib -- -D warnings\n";
-        let ghost_weekly_rest =
-            weekly_rest.replacen(llm_wasm_line, &format!("{llm_wasm_line}{ghost_line}"), 1);
-        let ghost_weekly_wasm =
-            format!("{ci_prefix}  weekly-stable-rust-check:{ghost_weekly_rest}");
-        let ghost_weekly_hits = audit_ci_yaml_pins_and_matrix(&ghost_weekly_wasm);
-        assert!(
-            ghost_weekly_hits.iter().any(|v| {
-                v.contains("weekly-stable-rust-check")
-                    && v.contains("ghost `wasm32`")
-                    && v.contains("ghost-weekly-wasm")
-            }),
-            "ghost weekly-stable-rust-check wasm32 crate must fail closed: {ghost_weekly_hits:?}"
-        );
-
         let mut tree = RepoTree::scan(root).expect("scan repo");
         tree.files.extend([
             rf("substrate/rogue/Cargo.toml", 64),
@@ -1683,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn positive_and_negative_controls_for_subdir_ceiling_and_workflow_security() {
+    fn positive_and_negative_controls_for_subdir_ceiling() {
         let mut clean = make_synthetic_clean_tree();
         for sub in ["a", "b", "c", "d"] {
             clean.files.push(rf(format!("platform/{sub}/lib.rs"), 32));
@@ -1705,28 +1049,6 @@ mod tests {
             hits.iter()
                 .any(|v| v.contains("platform/") && v.contains("subdir ceiling")),
             "expected subdir ceiling violation for 5th platform dir, got: {hits:?}"
-        );
-
-        let long_with_ok = concat!(
-            "permissions:\n  contents: read\njobs:\n  j:\n    steps:\n",
-            "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
-            "        with:\n",
-            "          fetch-depth: 0\n          submodules: false\n          lfs: false\n",
-            "          clean: true\n          sparse-checkout-cone-mode: true\n",
-            "          set-safe-directory: true\n          persist-credentials: false\n",
-        );
-        assert!(
-            audit_workflow_security_yaml(".github/workflows/demo.yml", long_with_ok).is_empty(),
-            "long `with:` block ending in persist-credentials: false must pass"
-        );
-        let missing_creds = concat!(
-            "jobs:\n  j:\n    steps:\n",
-            "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
-            "      - run: echo hi\n",
-        );
-        assert_hits_contain(
-            &audit_workflow_security_yaml(".github/workflows/autofix.yml", missing_creds),
-            &["persist-credentials", "permissions:"],
         );
     }
 
@@ -1761,17 +1083,26 @@ mod tests {
             ],
         );
 
-        let live_ci =
-            fs::read_to_string(root.join(CI_WORKFLOW_REL_PATH)).expect("read live ci.yml");
-        assert!(audit_ci_yaml_isolated_workspaces(&live_ci, SUB_MANIFESTS).is_empty());
+        let live_ci = fs::read_to_string(root.join(crate::envelope::CI_WORKFLOW_REL_PATH))
+            .expect("read live ci.yml");
+        assert!(
+            crate::gates::workflow_audit::audit_ci_yaml_isolated_workspaces(
+                &live_ci,
+                SUB_MANIFESTS
+            )
+            .is_empty()
+        );
         let stripped_ci = live_ci.replace(
             "cargo test --locked --manifest-path archive/eval/candle_eval/Cargo.toml",
             "# stripped",
         );
         assert!(
-            audit_ci_yaml_isolated_workspaces(&stripped_ci, SUB_MANIFESTS)
-                .iter()
-                .any(|v| v.contains("archive/eval/candle_eval") && v.contains("cargo test"))
+            crate::gates::workflow_audit::audit_ci_yaml_isolated_workspaces(
+                &stripped_ci,
+                SUB_MANIFESTS
+            )
+            .iter()
+            .any(|v| v.contains("archive/eval/candle_eval") && v.contains("cargo test"))
         );
     }
 
@@ -1801,145 +1132,6 @@ mod tests {
         let hits = audit_circular_path_membership(&floating);
         assert_eq!(hits.len(), 2, "expected 2 floating path hits: {hits:?}");
         assert_hits_contain(&hits, &["docs/floating.md", "mystery/stray.rs"]);
-    }
-
-    #[test]
-    fn positive_and_negative_controls_for_yaml_syntax_traps() {
-        let root = test_root();
-        for rel in [
-            ".github/workflows/ci.yml",
-            ".github/workflows/autofix.yml",
-            ".github/workflows/main-source-guard.yml",
-            ".github/dependabot.yml",
-        ] {
-            let text = fs::read_to_string(root.join(rel)).expect("read live yaml");
-            assert!(
-                audit_yaml_syntax_traps(rel, &text).is_empty(),
-                "live `{rel}` failed YAML syntax guard"
-            );
-        }
-
-        let valid_yaml = concat!(
-            "name: Don't break valid YAML\npermissions:\n  contents: read\njobs:\n  demo:\n",
-            "    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'schedule') }}\n",
-            "    steps:\n      - name: \"Quoted: colon space is legal\"\n        run: |\n",
-            "          if ! command -v foo >/dev/null; then\n",
-            "            echo \"note: literal block allows colon-space\"\n          fi\n",
-            "      - name: Folded scalar ok\n        if: >-\n",
-            "          github.event_name == 'pull_request' &&\n",
-            "          github.event.label.name == 'autofix'\n        run: echo ok\n",
-        );
-        assert!(audit_yaml_syntax_traps(".github/workflows/valid.yml", valid_yaml).is_empty());
-
-        let broken_yaml = concat!(
-            "jobs:\n\tbad_indent:\n    if: !cancelled()\n    steps:\n",
-            "      - name: Run cargo-deny check (Root Workspace: Advisories)\n",
-            "      - name: Trailing colon:\n      - name: \"Unclosed double quote\n",
-            "      - name: 'Unclosed single quote\n",
-            "      - if: ${{ github.ref == 'refs/heads/main'\n        run: echo hi\n",
-            "      - if: ${{ (github.ref == 'refs/heads/main' }}\n        run: echo hi\n",
-        );
-        let bad_hits = audit_yaml_syntax_traps(".github/workflows/broken.yml", broken_yaml);
-        assert_hits_contain(
-            &bad_hits,
-            &[
-                "tab character",
-                "unquoted leading `!`",
-                "unclosed `${{`",
-                "unbalanced parentheses",
-            ],
-        );
-        for (needle, expected) in [
-            ("unquoted `: ` or trailing `:`", 2),
-            ("unclosed quoted scalar", 2),
-        ] {
-            assert_eq!(
-                bad_hits.iter().filter(|v| v.contains(needle)).count(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn positive_and_negative_controls_for_workflow_step_hygiene_and_windows_shell() {
-        let root = test_root();
-        for rel in [
-            ".github/workflows/ci.yml",
-            ".github/workflows/autofix.yml",
-            ".github/workflows/main-source-guard.yml",
-        ] {
-            let text = fs::read_to_string(root.join(rel)).expect("read live workflow");
-            let hits = audit_workflow_step_hygiene(rel, &text);
-            assert!(
-                hits.is_empty(),
-                "live `{rel}` failed step hygiene: {hits:?}"
-            );
-        }
-
-        let valid_wf = concat!(
-            "permissions:\n  contents: read\ndefaults:\n  run:\n    shell: bash\njobs:\n",
-            "  matrix-ok:\n    strategy:\n      matrix:\n",
-            "        os: [ubuntu-latest, windows-latest]\n",
-            "    runs-on: ${{ matrix.os }}\n    steps:\n",
-            "      - name: Build (Linux)\n        if: runner.os == 'Linux'\n        run: |\n",
-            "          echo \"- name: Build (Linux)\"\n",
-            "      - name: Build (Windows pwsh)\n        if: runner.os == 'Windows'\n",
-            "        shell: pwsh\n        run: echo ok\n",
-            "      - name: Build (Windows cmd)\n        if: runner.os == 'Windows'\n",
-            "        shell: cmd\n        run: echo ok\n",
-            "  win-pwsh-default:\n    runs-on: windows-latest\n",
-            "    defaults:\n      run:\n        shell: pwsh\n    steps:\n",
-            "      - name: Build (Linux)\n        run: echo ok\n",
-            "  weekly-ok:\n    if: ${{ github.event_name == 'schedule' }}\n",
-            "    runs-on: ubuntu-latest\n    steps:\n",
-            "      - name: Run focused checks (weekly stable)\n        run: echo ok\n",
-        );
-        assert!(audit_workflow_step_hygiene(".github/workflows/ok.yml", valid_wf).is_empty());
-
-        let broken_wf = concat!(
-            "permissions:\n  contents: read\ndefaults:\n  run:\n    shell: bash\njobs:\n",
-            "  rust-matrix:\n    strategy:\n      matrix:\n",
-            "        os: [ubuntu-latest, windows-latest]\n",
-            "    runs-on: ${{ matrix.os }}\n    steps:\n",
-            "      - name: Unscoped leak (weekly stable)\n",
-            "        run: cargo test --release\n",
-            "      - name: OR reaches Windows\n",
-            "        if: runner.os == 'Linux' || github.event_name == 'workflow_dispatch'\n",
-            "        run: cargo test\n",
-            "      - name: Duplicate step\n        if: runner.os == 'Linux'\n",
-            "        run: echo 1\n",
-            "      - name: Duplicate step\n        if: runner.os == 'Linux'\n",
-            "        run: echo 2\n",
-            "  win-direct:\n    runs-on: windows-latest\n    steps:\n",
-            "      - name: Direct win bash\n        if: runner.os == 'Windows'\n",
-            "        run: cargo test\n",
-            "  macos-leak:\n    runs-on: macos-latest\n    steps:\n",
-            "      - name: Run focused checks (weekly stable)\n",
-            "        run: cargo test --release\n",
-        );
-        let hits = audit_workflow_step_hygiene(".github/workflows/bad.yml", broken_wf);
-        assert_hits_contain(
-            &hits,
-            &[
-                "Unscoped leak (weekly stable)",
-                "OR reaches Windows",
-                "Direct win bash",
-                "duplicate step name `Duplicate step`",
-                "job `macos-leak` step `Run focused checks (weekly stable)`",
-            ],
-        );
-        assert_eq!(
-            hits.iter()
-                .filter(|v| v.contains("Windows-reachable"))
-                .count(),
-            3
-        );
-        assert_eq!(
-            hits.iter()
-                .filter(|v| v.contains("schedule-only label"))
-                .count(),
-            2
-        );
     }
 
     #[test]

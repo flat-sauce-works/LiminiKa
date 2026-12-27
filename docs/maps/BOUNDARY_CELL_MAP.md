@@ -81,7 +81,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 - **RuleMask**: `Every path in CircularLayer, subdirs <= 4`
 - **Boundary Duality**: Admits deterministically classified paths within <= 4 fan-out; rejects floating dirs and bloat
 - **Positive Witness**: [`positive_and_negative_controls_for_circular_path_membership`](../../xtask/src/gates/tree_audit.rs)
-- **Veto Witness**: [`positive_and_negative_controls_for_subdir_ceiling_and_workflow_security`](../../xtask/src/gates/tree_audit.rs)
+- **Veto Witness**: [`positive_and_negative_controls_for_subdir_ceiling`](../../xtask/src/gates/tree_audit.rs)
 
 ### <a id="cell-envelope-excision-guard"></a>`CELL-03` — Five-Clause ExcisionGuard (Permanent <= 8 & EA-05 Migration Expiry)
 

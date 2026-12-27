@@ -521,12 +521,64 @@ pub fn check_allowlist_and_semantic_exceptions(repo_root: &Path, tree: &RepoTree
     violations
 }
 
+/// Extracts all `pub const SHADOW_*_PATH: &str = "/v1/...";` route literals from `handler.rs`
+/// production code so `docs/guides/shadow.md` cannot drift from live HTTP endpoints.
+pub fn extract_shadow_handler_routes(handler_prod_code: &str) -> BTreeSet<String> {
+    let mut routes = BTreeSet::new();
+    for line in handler_prod_code.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("pub const SHADOW_") || !trimmed.contains("_PATH") {
+            continue;
+        }
+        if let Some((_, rhs)) = trimmed.split_once('=')
+            && let Some(first_q) = rhs.find('"')
+            && let Some(rest) = rhs.get(first_q + 1..)
+            && let Some(end_q) = rest.find('"')
+        {
+            let route = &rest[..end_q];
+            if route.starts_with("/v1/") {
+                routes.insert(route.to_string());
+            }
+        }
+    }
+    routes
+}
+
+fn extract_markdown_v1_routes(md: &str) -> BTreeSet<String> {
+    let mut routes = BTreeSet::new();
+    let bytes = md.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if &bytes[i..i + 4] == b"/v1/" {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if left_ok {
+                let mut end = i + 4;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'/' | b'-' | b'_' | b'.'))
+                {
+                    end += 1;
+                }
+                let trimmed = md[i..end].trim_end_matches('.');
+                if trimmed.len() > 4 {
+                    routes.insert(trimmed.to_string());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    routes
+}
+
 /// Pure FK-JOIN verifier coupling static `INV-NN` obligations with the dynamic conformance engine
-/// (`InvariantCheckKind`), CLI target labels (`runtime`/`shadow`/`gateway`), and
-/// `docs/guides/shadow.md` documentation.
+/// (`InvariantCheckKind`), CLI target labels (`runtime`/`shadow`/`gateway`), live `handler.rs`
+/// `/v1/*` routes, and `docs/guides/shadow.md` documentation (scanning `prod_code()` strictly).
 pub fn audit_dynamic_conformance_fk_join(
     verify_mod: &ParsedRustFile,
-    verify_cli_src: &str,
+    verify_cli_prod: &str,
+    handler_routes: &BTreeSet<String>,
     shadow_guide_md: &str,
     valid_invs: &BTreeSet<&str>,
 ) -> Vec<String> {
@@ -543,8 +595,9 @@ pub fn audit_dynamic_conformance_fk_join(
         }
     };
 
+    let verify_prod = verify_mod.prod_no_comments();
     let mut mapped_invs: BTreeSet<&str> = BTreeSet::new();
-    for line in verify_mod.source.lines() {
+    for line in verify_prod.lines() {
         for inv_id in extract_prefixed_id_tokens(line, "INV-") {
             if !valid_invs.contains(inv_id) {
                 violations.push(format!(
@@ -559,26 +612,26 @@ pub fn audit_dynamic_conformance_fk_join(
     if mapped_invs.len() < variant_count {
         violations.push(format!(
             "Dynamic conformance FK-JOIN gate: InvariantCheckKind has {variant_count} variants \
-             but only {} distinct quoted `INV-NN` mappings were found in verify/mod.rs",
+             but only {} distinct quoted `INV-NN` mappings were found in verify/mod.rs prod_code",
             mapped_invs.len()
         ));
     }
 
     for target_label in ["runtime", "shadow", "gateway"] {
         let quoted = format!("\"{target_label}\"");
-        if !verify_mod.source.contains(&quoted) {
+        if !verify_prod.contains(&quoted) {
             violations.push(format!(
                 "Dynamic conformance FK-JOIN gate: built-in target `{target_label}` missing from \
-                 verify/mod.rs"
+                 verify/mod.rs prod_code"
             ));
         }
-        if !verify_cli_src.contains(target_label) {
+        if !verify_cli_prod.contains(target_label) {
             violations.push(format!(
                 "Dynamic conformance FK-JOIN gate: built-in target `{target_label}` missing from \
-                 apps/liminika/cli/src/verify_conformance.rs"
+                 apps/liminika/cli/src/verify_conformance.rs prod_code"
             ));
         }
-        if !shadow_guide_md.contains(target_label) {
+        if !shadow_guide_md.contains(&format!("`{target_label}`")) {
             violations.push(format!(
                 "Dynamic conformance FK-JOIN gate: built-in target `{target_label}` missing from \
                  {SHADOW_GUIDE_REL_PATH}"
@@ -597,12 +650,39 @@ pub fn audit_dynamic_conformance_fk_join(
             ));
         }
     }
+
+    if handler_routes.is_empty() {
+        violations.push(
+            "Shadow guide FK-JOIN gate: zero `SHADOW_*_PATH` `/v1/*` constants extracted from \
+             handler.rs"
+                .to_string(),
+        );
+    } else {
+        let doc_routes = extract_markdown_v1_routes(shadow_guide_md);
+        for live_route in handler_routes {
+            if !doc_routes.contains(live_route) {
+                violations.push(format!(
+                    "Shadow guide FK-JOIN gate: `{SHADOW_GUIDE_REL_PATH}` is missing live \
+                     handler.rs route `{live_route}`"
+                ));
+            }
+        }
+        for doc_route in &doc_routes {
+            if !handler_routes.contains(doc_route) {
+                violations.push(format!(
+                    "Shadow guide FK-JOIN gate: `{SHADOW_GUIDE_REL_PATH}` cites unknown or stale \
+                     route `{doc_route}` (not in handler.rs `SHADOW_*_PATH`)"
+                ));
+            }
+        }
+    }
     violations
 }
 
 /// Runs read-only FK-JOIN anchor freshness checks on `docs/guides/shadow.md` (relative links,
 /// `CELL-NN`, `INV-NN`, pure LF) and cross-checks static `INV-NN` <-> dynamic
-/// `InvariantCheckKind` and target labels across `kit`, `cli`, and `docs/guides/shadow.md`.
+/// `InvariantCheckKind`, live `handler.rs` `/v1/*` routes, and target labels across `kit`, `cli`,
+/// and `docs/guides/shadow.md`.
 pub fn check_shadow_guide_and_conformance_fk_join(
     repo_root: &Path,
     tree: &RepoTree,
@@ -632,23 +712,30 @@ pub fn check_shadow_guide_and_conformance_fk_join(
 
     let verify_mod_rel = "apps/liminika/kit/src/shadow/verify/mod.rs";
     let verify_cli_rel = "apps/liminika/cli/src/verify_conformance.rs";
+    let handler_rel = "apps/liminika/kit/src/shadow/control/handler.rs";
     match (
         tree.parsed_rust(repo_root, verify_mod_rel),
         tree.parsed_rust(repo_root, verify_cli_rel),
+        tree.parsed_rust(repo_root, handler_rel),
     ) {
-        (Ok(verify_mod), Ok(verify_cli)) => {
+        (Ok(verify_mod), Ok(verify_cli), Ok(handler_rs)) => {
+            let routes = extract_shadow_handler_routes(handler_rs.prod_no_comments());
             violations.extend(audit_dynamic_conformance_fk_join(
                 &verify_mod,
-                &verify_cli.source,
+                verify_cli.prod_no_comments(),
+                &routes,
                 &raw_guide,
                 &valid_invs,
             ));
         }
-        (Err(e), _) => violations.push(format!(
+        (Err(e), _, _) => violations.push(format!(
             "Dynamic conformance FK-JOIN gate: failed to read `{verify_mod_rel}`: {e}"
         )),
-        (_, Err(e)) => violations.push(format!(
+        (_, Err(e), _) => violations.push(format!(
             "Dynamic conformance FK-JOIN gate: failed to read `{verify_cli_rel}`: {e}"
+        )),
+        (_, _, Err(e)) => violations.push(format!(
+            "Shadow guide FK-JOIN gate: failed to read `{handler_rel}`: {e}"
         )),
     }
     violations
@@ -918,11 +1005,21 @@ mod tests {
             .to_string(),
         );
         let good_cli = "expected runtime|shadow|gateway|all";
-        let good_doc = "VerifyTargetPort runtime shadow gateway ShadowLlamaBridgeTarget \
-                        verify --conformance";
+        let handler_routes = extract_shadow_handler_routes(concat!(
+            "pub const SHADOW_HEALTH_PATH: &str = \"/v1/health\";\n",
+            "pub const SHADOW_TELEMETRY_NDJSON_PATH: &str = \"/v1/telemetry/ndjson\";\n",
+        ));
+        let good_doc = "VerifyTargetPort `runtime` `shadow` `gateway` ShadowLlamaBridgeTarget \
+                        verify --conformance `/v1/health` `/v1/telemetry/ndjson`";
         assert!(
-            audit_dynamic_conformance_fk_join(&good_mod, good_cli, good_doc, &valid_invs)
-                .is_empty()
+            audit_dynamic_conformance_fk_join(
+                &good_mod,
+                good_cli,
+                &handler_routes,
+                good_doc,
+                &valid_invs,
+            )
+            .is_empty()
         );
 
         let bad_mod = ParsedRustFile::from_source(
@@ -933,8 +1030,13 @@ mod tests {
             )
             .to_string(),
         );
-        let bad_hits =
-            audit_dynamic_conformance_fk_join(&bad_mod, "runtime|shadow", "short doc", &valid_invs);
+        let bad_hits = audit_dynamic_conformance_fk_join(
+            &bad_mod,
+            "runtime|shadow",
+            &handler_routes,
+            "short doc `/v1/shadow/telemetry.ndjson`",
+            &valid_invs,
+        );
         assert!(bad_hits.iter().any(|h| h.contains("INV-99")));
         assert!(
             bad_hits
@@ -947,5 +1049,11 @@ mod tests {
                 .iter()
                 .any(|h| h.contains("ShadowLlamaBridgeTarget"))
         );
+        assert!(
+            bad_hits
+                .iter()
+                .any(|h| h.contains("/v1/shadow/telemetry.ndjson"))
+        );
+        assert!(bad_hits.iter().any(|h| h.contains("/v1/telemetry/ndjson")));
     }
 }

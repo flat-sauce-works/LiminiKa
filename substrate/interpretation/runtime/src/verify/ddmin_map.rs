@@ -168,6 +168,9 @@ where
         if reduced {
             continue;
         }
+        if start < len {
+            break;
+        }
 
         // Pass 2: try each complement (removing one chunk).
         start = 0;
@@ -189,6 +192,9 @@ where
         }
         if reduced {
             continue;
+        }
+        if start < len {
+            break;
         }
 
         if n >= len {
@@ -645,4 +651,35 @@ pub fn format_ddmin_map_mermaid(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ddmin_minimize_bounded_marks_truncated_when_max_evals_exhausts_mid_pass() {
+        // Exhausting max_evals during Pass 1 while n == len must report truncated = true.
+        let rep1 = ddmin_minimize_bounded(&[1u32, 2], 16, 1, |sub| sub.contains(&2));
+        assert_eq!(rep1.minimal_events, vec![1, 2]);
+        assert_eq!(rep1.probes_executed, 1);
+        assert!(rep1.truncated);
+
+        // Exhausting max_evals mid-Pass 2 while n == len must report truncated = true.
+        let rep2 = ddmin_minimize_bounded(&[1u32, 2], 16, 3, |sub| sub.len() == 2);
+        assert_eq!(rep2.minimal_events, vec![1, 2]);
+        assert_eq!(rep2.probes_executed, 3);
+        assert!(rep2.truncated);
+
+        // Completing both Pass 1 and Pass 2 at exact budget boundary genuinely converges.
+        let rep3 = ddmin_minimize_bounded(&[1u32, 2], 16, 4, |sub| sub.len() == 2);
+        assert_eq!(rep3.minimal_events, vec![1, 2]);
+        assert_eq!(rep3.probes_executed, 4);
+        assert!(!rep3.truncated);
+
+        // Exhausting max_evals on a 4-element slice before reaching n == len reports truncated.
+        let rep4 = ddmin_minimize_bounded(&[1u32, 2, 3, 4], 16, 2, |sub| sub.contains(&4));
+        assert!(rep4.truncated);
+        assert_eq!(rep4.probes_executed, 2);
+    }
 }

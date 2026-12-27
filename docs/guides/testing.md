@@ -32,7 +32,8 @@ Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner}`) enforces s
 
 ```bash
 cargo xtask --fast
-cargo xtask --ci-local --skip-deny
+cargo xtask --verify-shadow
+cargo xtask --ci-local --skip-deny   # runs full static + debug + standing --release --verify-shadow by default
 cargo xtask --perf-radar [--avx2] [--allow-approved-delta]
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
@@ -133,10 +134,13 @@ cargo test --locked -p liminika-runtime --test whole_view_dst
 cargo xtask --perf-radar
 cargo xtask --perf-radar --avx2
 
-# Seeded dynamic conformance (`verify --conformance`, automatic ddmin shrinking, Schema v1 report; see `docs/guides/shadow.md`)
+# Standing --release Shadow real-machine & seeded dynamic conformance suite (also run via `cargo xtask --verify-shadow` and default `--ci-local`; see `docs/guides/shadow.md`)
+cargo test --locked --release -p liminika-shadow --tests
+cargo test --locked --release -p liminika-platform-fs --lib
+cargo test --locked --release -p liminika-platform-net --lib
 cargo test --locked --release -p liminika-llm --lib json_event
-cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement
-cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_llama_composite_e2e
+cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay
+cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e
 cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
 cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 

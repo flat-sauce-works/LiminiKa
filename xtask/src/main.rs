@@ -15,6 +15,7 @@ mod gates;
 mod perf_radar;
 mod render;
 mod scanner;
+mod verify_shadow;
 
 use std::env;
 use std::fs;
@@ -40,6 +41,7 @@ struct CliArgs {
     check_toolchains: bool,
     update_stable: bool,
     ci_local: bool,
+    verify_shadow: bool,
     perf_radar: bool,
     avx2: bool,
     allow_approved_delta: bool,
@@ -95,7 +97,10 @@ fn print_help() {
                                 (MSRV read dynamically from root `Cargo.toml`; opt-in only).\n\
            --update-stable      Only with `--check-toolchains`: run `rustup update stable` first\n\
                                 (never bare `rustup update`, preserving pinned MSRV/Miri).\n\
-           --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
+           --ci-local           Run strict native local CI suite including `--release` Shadow verification\n\
+                                (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
+           --verify-shadow      Run standing 6-step `--locked --release` Shadow real-machine & 32-seed\n\
+                                dynamic conformance suite (also run unconditionally by `--ci-local`).\n\
            --perf-radar         Run 1-warmup + 5-sample Release latency radar (`--avx2`, `--allow-approved-delta`).\n\
            --avx2               Use `-C target-feature=+avx2,+fma` in `target/perf-radar-avx2`.\n\
            --allow-approved-delta\n\
@@ -159,6 +164,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--check-toolchains" => args.check_toolchains = true,
             "--update-stable" => args.update_stable = true,
             "--ci-local" => args.ci_local = true,
+            "--verify-shadow" => args.verify_shadow = true,
             "--perf-radar" => args.perf_radar = true,
             "--avx2" => args.avx2 = true,
             "--allow-approved-delta" => args.allow_approved_delta = true,
@@ -224,6 +230,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.check_unix
             || args.check_toolchains
             || args.ci_local
+            || args.verify_shadow
             || args.perf_radar
             || args.fast
             || args.sync_maps
@@ -640,6 +647,14 @@ fn main() -> ExitCode {
             &mut exit_code,
             &mut printed_any,
             false,
+        );
+    }
+    if args.verify_shadow {
+        run_fallible(
+            verify_shadow::run_verify_shadow(&root),
+            &mut exit_code,
+            &mut printed_any,
+            true,
         );
     }
     if args.verify_diff {

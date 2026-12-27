@@ -14,8 +14,8 @@
 //!   `replay_level1_skeleton` always executes on non-empty schedules.
 
 use liminika_runtime::{
-    GraphBlueprint, SpaceId, encode_level1_shadow_trace_container, find_host_path_fragment,
-    replay_level1_skeleton,
+    GraphBlueprint, Level1ShadowTraceBundle, SpaceId, encode_level1_shadow_trace_container,
+    find_host_path_fragment, replay_level1_skeleton,
 };
 use liminika_shadow::{
     ContinuationAction, ExpansionPolicy, NullContextProvider, ProbeOp, ProbeOpKind,
@@ -65,8 +65,10 @@ fn push_prebody_probe(
 }
 
 struct GatewayWorldOutput {
+    prebody_responses: Vec<String>,
     responses: Vec<String>,
     sink_lines: Vec<String>,
+    trace_bundle: Level1ShadowTraceBundle,
     trace_bytes: Vec<u8>,
     valid_commit_steps: u64,
 }
@@ -294,6 +296,7 @@ fn execute_gateway_world(
     let _ = serve_gateway_sequential(&tail_port, &policy, Http1Config::conservative(), &handler)
         .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 262))?;
 
+    let mut prebody_responses = Vec::with_capacity(prebody_checks.len());
     for (step, head_len, handle, expected_prefix) in prebody_checks {
         let resp = handle.response_text();
         if handle.client_bytes_consumed() != head_len
@@ -307,6 +310,23 @@ fn execute_gateway_world(
                 302,
             ));
         }
+        if contains_synthetic_canary(&resp) || resp.contains(VERIFY_MEM_BEARER) {
+            return Err(violation(
+                InvariantCheckKind::ZeroBitNonInterference,
+                step,
+                0,
+                101,
+            ));
+        }
+        if find_host_path_fragment(&resp).is_some() {
+            return Err(violation(
+                InvariantCheckKind::FailClosedConfinement,
+                step,
+                0,
+                303,
+            ));
+        }
+        prebody_responses.push(resp);
         hits.pre_body_zero_byte_rejects = hits.pre_body_zero_byte_rejects.saturating_add(1);
     }
 
@@ -378,31 +398,38 @@ fn execute_gateway_world(
         }
     }
 
-    let trace_bytes = handler
-        .with_board(|b| -> Result<Vec<u8>, VerifyViolation> {
-            let rt = b
-                .runtime()
-                .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 267))?;
-            let bun = rt.to_level1_shadow_trace_bundle();
-            if bun.base.ingress.is_empty() {
-                if valid_commit_steps > 0 {
-                    return Err(violation(
-                        InvariantCheckKind::MirrorReplayDeterminism,
-                        0,
-                        0,
-                        268,
-                    ));
+    let (trace_bundle, trace_bytes) = handler
+        .with_board(
+            |b| -> Result<(Level1ShadowTraceBundle, Vec<u8>), VerifyViolation> {
+                let rt = b.runtime().ok_or_else(|| {
+                    violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 267)
+                })?;
+                let bun = rt.to_level1_shadow_trace_bundle();
+                if bun.base.ingress.is_empty() {
+                    if valid_commit_steps > 0 {
+                        return Err(violation(
+                            InvariantCheckKind::MirrorReplayDeterminism,
+                            0,
+                            0,
+                            268,
+                        ));
+                    }
+                    return Ok((bun, Vec::new()));
                 }
-                return Ok(Vec::new());
-            }
-            encode_level1_shadow_trace_container(&bun, level1_cipher())
-                .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 269))
-        })
+                let bytes =
+                    encode_level1_shadow_trace_container(&bun, level1_cipher()).map_err(|_| {
+                        violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 269)
+                    })?;
+                Ok((bun, bytes))
+            },
+        )
         .map_err(|_| violation(InvariantCheckKind::MirrorReplayDeterminism, 0, 0, 263))??;
 
     Ok(GatewayWorldOutput {
+        prebody_responses,
         responses,
         sink_lines,
+        trace_bundle,
         trace_bytes,
         valid_commit_steps,
     })
@@ -480,8 +507,12 @@ impl VerifyTargetPort for GatewayMemoryTarget {
                 307,
             ));
         }
-        if world_a.responses != world_b.responses
+        if world_a.prebody_responses != world_b.prebody_responses
+            || world_a.responses != world_b.responses
             || world_a.sink_lines != world_b.sink_lines
+            || world_a.trace_bundle.base.records != world_b.trace_bundle.base.records
+            || world_a.trace_bundle.base.ingress != world_b.trace_bundle.base.ingress
+            || world_a.trace_bundle.shadow_ingress != world_b.trace_bundle.shadow_ingress
             || world_a.trace_bytes != world_b.trace_bytes
         {
             return Err(violation(
@@ -494,8 +525,12 @@ impl VerifyTargetPort for GatewayMemoryTarget {
 
         let mut replay_hits = VerifyHitCounts::default();
         let world_replay = execute_gateway_world(&self.blueprint, ops, false, &mut replay_hits)?;
-        if world_a.responses != world_replay.responses
+        if world_a.prebody_responses != world_replay.prebody_responses
+            || world_a.responses != world_replay.responses
             || world_a.sink_lines != world_replay.sink_lines
+            || world_a.trace_bundle.base.records != world_replay.trace_bundle.base.records
+            || world_a.trace_bundle.base.ingress != world_replay.trace_bundle.base.ingress
+            || world_a.trace_bundle.shadow_ingress != world_replay.trace_bundle.shadow_ingress
             || world_a.trace_bytes != world_replay.trace_bytes
         {
             return Err(violation(

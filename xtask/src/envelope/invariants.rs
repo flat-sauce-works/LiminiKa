@@ -296,6 +296,7 @@ macro_rules! inv {
 const G_DAG: &str = "xtask/src/gates/dag.rs";
 const G_PASS: &str = "xtask/src/gates/passport.rs";
 const G_TREE: &str = "xtask/src/gates/tree_audit.rs";
+const G_WF: &str = "xtask/src/gates/workflow_audit.rs";
 const G_MOD: &str = "xtask/src/gates/mod.rs";
 const G_VER: &str = "xtask/src/gates/verification.rs";
 const G_INT: &str = "xtask/src/gates/integrity_audit.rs";
@@ -467,7 +468,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(F_RT_NI, "public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only"),
             t(F_LLM_SC, "public_sketch_index_and_packer_zero_touch_0_vs_256_confined_items"),
             t(F_KIT_VC, "pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution"),
-            t(F_KIT_VC, "upward_llama_bridge_target_positive_control_hit_counts_and_suite_determinism"),
+            t(F_KIT_VC, "upward_llama_bridge_target_hit_counts_and_suite_determinism"),
             g("declassify_constitution", G_CON),
             t(G_CON, "positive_and_negative_controls_for_declassify_constitution_and_security_errors"),
         ]
@@ -628,7 +629,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             g("verification_envelope", G_VER), g("envelope_axioms", G_AX),
             t(G_AX, "adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_ea01_ea03_ea05"),
             t(G_AX, "adversarial_positive_and_negative_controls_for_axiom_ea04"),
-            g("tree_audit", G_TREE), g("boundary_coverage", G_BC), g("excisions", G_EXC),
+            g("tree_audit", G_TREE), g("workflow_audit", G_WF), g("boundary_coverage", G_BC),
+            g("excisions", G_EXC),
             g("allowlist_ratchet", G_ALW), g("design_rationale_freshness", G_ALW),
             t(G_ALW, "static_zero_use_ratchet_detects_unused_capabilities_and_deps_and_accepts_live_uses"),
             t(G_ALW, "semantic_exception_fk_join_rejects_ghost_symbol_and_cap_overflow"),
@@ -639,6 +641,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(G_DEAD, "positive_and_negative_controls_for_three_bucket_dead_audit"),
             t(G_BC, "positive_and_negative_controls_for_error_variants_and_c_err_macros"),
             t(G_TREE, "positive_and_negative_controls_for_tree_size_ext_git_and_root_audits"),
+            t(G_WF, "positive_and_negative_controls_for_workflow_step_hygiene_and_windows_shell"),
             t(F_RT_DST, "dst_shrinker_positive_control_reduces_synthetic_failure"),
             t(F_KIT_VC, "pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_reports"),
             ci("hygiene-and-arch-check"), ci("docs-check"),

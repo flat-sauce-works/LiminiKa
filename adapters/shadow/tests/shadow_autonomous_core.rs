@@ -1,7 +1,7 @@
 // name: adapters/shadow/tests/shadow_autonomous_core.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure `Lv.0..2` autonomous core integration tests for `liminika-shadow` Step 2b (`0` OS I/O,
+//! Pure `Lv.0..2` autonomous core integration tests for `liminika-shadow` (`0` OS I/O,
 //! `0 float`, runs identically under both `--no-default-features` and `--all-features`):
 //! 1. Width-4 x depth-4 `Sector` 4-Tree (`> 4` split, `<= 2` merge, depth-4 hard cap,
 //!    `OutOfExecution` vs `InExecution` view, `Confined` redacted `Debug` & `FoldRecord` rings).

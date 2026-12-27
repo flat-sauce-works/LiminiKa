@@ -20,7 +20,7 @@ use crate::envelope::{
 };
 use crate::gates::constitution::scan_disallowed_allow_or_expect_parsed;
 use crate::gates::purity::check_file_basic_hygiene;
-use crate::gates::tree_audit::audit_yaml_syntax_traps;
+use crate::gates::workflow_audit::audit_yaml_syntax_traps;
 use crate::scanner::{
     ParsedRustFile, RepoTree, collect_all_files, contains_ascii_word_or_token, iter_idents,
     line_number_at, rel_posix, scan_two_stage_forbidden_line, sha256_hex, skip_ws,
@@ -466,7 +466,9 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<St
 }
 
 /// Pure validator verifying every required `.gitignore` protection pattern in
-/// [`REQUIRED_GITIGNORE_PATTERNS`] is present as an active non-comment line.
+/// [`REQUIRED_GITIGNORE_PATTERNS`] is present as an active non-comment line and is never negated
+/// by an exact `!<pattern>` rule (while preserving legitimate unrelated negations such as
+/// `!.env.example` or `!apps/liminika/models/.gitkeep`).
 pub fn audit_gitignore_required_patterns(raw: &str) -> Vec<String> {
     let mut violations = Vec::new();
     if raw.contains('\r') {
@@ -482,6 +484,53 @@ pub fn audit_gitignore_required_patterns(raw: &str) -> Vec<String> {
             violations.push(format!(
                 "Gitignore gate: `.gitignore` is missing required ignore pattern `{pattern}`"
             ));
+        }
+        let negated = format!("!{pattern}");
+        if active_lines.contains(negated.as_str()) {
+            violations.push(format!(
+                "Gitignore gate: `.gitignore` must not negate required ignore pattern `{negated}`"
+            ));
+        }
+    }
+    violations
+}
+
+/// Scans non-frozen source files or public Markdown docs for transient internal audit labels
+/// (`AUD-<digits>` or `AUD<digits>-<digits>`) while ignoring normal English words such as
+/// `AUDIT`, `AUDIO`, or `AUDIENCE`.
+pub fn scan_transient_audit_labels(text: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i + 4 < bytes.len() {
+            if &bytes[i..i + 3] == b"AUD" {
+                let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                if left_ok {
+                    let mut j = i + 3;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j + 1 < bytes.len() && bytes[j] == b'-' && bytes[j + 1].is_ascii_digit() {
+                        let mut end = j + 1;
+                        while end < bytes.len() && bytes[end].is_ascii_digit() {
+                            end += 1;
+                        }
+                        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                        if right_ok {
+                            let label = &line[i..end];
+                            violations.push(format!(
+                                "Transient label gate: {rel_path}:{}: internal audit label \
+                                 `{label}` must not remain in source or public docs",
+                                idx + 1
+                            ));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
         }
     }
     violations
@@ -669,6 +718,7 @@ pub fn check_public_docs_terminology_and_tone(repo_root: &Path, tree: &RepoTree)
             continue;
         };
         violations.extend(scan_public_doc_prose(&raw, &file.rel));
+        violations.extend(scan_transient_audit_labels(&raw, &file.rel));
     }
     violations
 }
@@ -684,6 +734,7 @@ pub fn check_single_crate_integrity(
         let Ok(parsed) = tree.parsed_rust(repo_root, rel) else {
             continue;
         };
+        violations.extend(scan_transient_audit_labels(&parsed.source, rel));
         let is_test = rel.contains("/tests/");
         let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel);
         if spec.tier != WorkspaceTier::Tooling || !is_test {
@@ -870,6 +921,31 @@ mod tests {
         assert!(missing_hits.iter().any(|m| m.contains("__pycache__/")));
         assert!(missing_hits.iter().any(|m| m.contains("fuzz/Cargo.lock")));
         assert!(missing_hits.iter().any(|m| m.contains(".scratch/")));
+
+        let mut negated_raw = REQUIRED_GITIGNORE_PATTERNS.join("\n");
+        negated_raw.push_str("\n!.env.example\n!fuzz/Cargo.lock\n!*.ndjson\n");
+        let neg_hits = audit_gitignore_required_patterns(&negated_raw);
+        assert!(neg_hits.iter().any(|m| m.contains("!fuzz/Cargo.lock")));
+        assert!(neg_hits.iter().any(|m| m.contains("!*.ndjson")));
+        assert!(!neg_hits.iter().any(|m| m.contains(".env.example")));
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_transient_audit_label_guard() {
+        let clean = "// AUDIT log and AUDIO buffer for AUDIENCE verification.\n";
+        assert!(scan_transient_audit_labels(clean, "docs/guides/shadow.md").is_empty());
+
+        let dirty = concat!(
+            "// Fix ",
+            "AUD",
+            "-01 and ",
+            "AUD",
+            "2-14 plus ",
+            "AUD",
+            "3-07.\n"
+        );
+        let hits = scan_transient_audit_labels(dirty, "substrate/abstraction/kernel/src/step.rs");
+        assert_eq!(hits.len(), 3, "expected 3 transient label hits: {hits:?}");
     }
 
     #[test]

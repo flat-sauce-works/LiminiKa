@@ -15,6 +15,8 @@
 pub mod format;
 /// Built-in WASM `MemoryGatewayPort` conformance target (`VerifyTargetPort`).
 pub mod gateway_target;
+#[cfg(feature = "llama")]
+mod llama_matrix;
 /// Upward `feature = "llama"` `Shadow` x `LlamaSidecarClient` conformance target
 /// (`VerifyTargetPort`, `0` float, `0` OS I/O, deterministic mock `StreamTransport`).
 #[cfg(feature = "llama")]
@@ -92,7 +94,8 @@ impl VerifyTargetKind {
     }
 }
 
-/// CLI/API target selector admitting one built-in target or all three built-in targets.
+/// CLI/API target selector admitting one built-in target, all three built-in targets, or an
+/// external / upward custom target suite.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VerifyTargetSelector {
@@ -105,6 +108,8 @@ pub enum VerifyTargetSelector {
     /// Run all three built-in targets sequentially.
     #[default]
     All = 3,
+    /// Run a single non-built-in or upward custom target suite (e.g., `ShadowLlamaBridgeTarget`).
+    Custom = 4,
 }
 
 impl VerifyTargetSelector {
@@ -129,6 +134,7 @@ impl VerifyTargetSelector {
             Self::ShadowBoard => "shadow",
             Self::Gateway => "gateway",
             Self::All => "all",
+            Self::Custom => "custom",
         }
     }
 
@@ -141,6 +147,7 @@ impl VerifyTargetSelector {
             Self::ShadowBoard => &[VerifyTargetKind::ShadowBoard],
             Self::Gateway => &[VerifyTargetKind::Gateway],
             Self::All => &VerifyTargetKind::BUILTIN_ALL,
+            Self::Custom => &[],
         }
     }
 }
@@ -399,7 +406,8 @@ impl Default for VerifySuiteConfig {
     }
 }
 
-/// Complete deterministic summary produced by [`run_builtin_conformance_suite`].
+/// Complete deterministic summary produced by [`run_builtin_conformance_suite`] and custom
+/// target suites such as the `feature = "llama"` upward bridge suite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifySuiteReport {
     /// `true` iff all selected targets passed all seeds with zero invariant violations.

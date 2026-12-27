@@ -873,7 +873,8 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
                liminika hash <file>\n\
                liminika serve [--shadow] [--bind <127.x.y.z:port|[::1]:port>] \
              (--bearer-file <path> | --generate-bearer-file <path> [--force]) \
-             [--ablation <stage>] [--telemetry-log <path>] [--max-requests <N>] [--json]\n\
+             [--ablation <stage>] [--telemetry-log <path>] [--telemetry-max-bytes <N>] \
+             [--max-requests <N>] [--max-connections <N>] [--max-body-bytes <N>] [--json]\n\
                liminika --version | --help",
             env!("CARGO_PKG_VERSION")
         ),

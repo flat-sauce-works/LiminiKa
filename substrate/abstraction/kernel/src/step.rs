@@ -1940,7 +1940,7 @@ mod tests {
         assert!(!d_taint.lane.is_selected() && d_taint.action_clearance().is_none());
         assert!(d_taint.commit_clearance().is_none());
 
-        // AUD-01: PORT_OBS_FLAG_VETOED propagates PULSE_FLAG_POLICY_VETO, blocks nominal bypass,
+        // PORT_OBS_FLAG_VETOED propagates PULSE_FLAG_POLICY_VETO, blocks nominal bypass,
         // and revokes all clearances without misclassifying as stage-2 TagClause turn_taint_vetoed.
         let mut in_obs_veto = in_ok;
         in_obs_veto.observations[0].obs_flags |= PORT_OBS_FLAG_VETOED;

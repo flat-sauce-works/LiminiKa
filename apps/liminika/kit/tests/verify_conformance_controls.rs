@@ -538,39 +538,18 @@ fn pillar3_metamorphic_crlf_over_64_mount_commutativity_and_same_seed_determinis
 #[cfg(feature = "llama")]
 mod upward_llama_bridge_conformance {
     use super::*;
-    use liminika_kit::{ShadowLlamaBridgeTarget, run_llama_bridge_conformance_suite};
-
-    /// Broken upward target simulating a leaked confined canary or uninvalidated prefix across
-    /// `SyntheticConfinedIntervention` -> `PublicShadowCommit`.
-    struct BrokenUpwardLlamaBridgeTarget;
-
-    impl VerifyTargetPort for BrokenUpwardLlamaBridgeTarget {
-        fn target_kind(&self) -> VerifyTargetKind {
-            VerifyTargetKind::Custom
-        }
-
-        fn evaluate_schedule(&self, _seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
-            let mut saw_confined = false;
-            for op in ops {
-                if op.kind == ProbeOpKind::SyntheticConfinedIntervention {
-                    saw_confined = true;
-                } else if saw_confined && op.kind == ProbeOpKind::PublicShadowCommit {
-                    return Err(VerifyViolation {
-                        invariant: InvariantCheckKind::ZeroBitNonInterference,
-                        divergence: VerifyDivergenceCell::synthetic(
-                            u64::from(op.step_index),
-                            2,
-                            149,
-                        ),
-                    });
-                }
-            }
-            Ok(())
-        }
-    }
+    use liminika_kit::{
+        BridgeMockFault, ShadowLlamaBridgeTarget, run_llama_bridge_conformance_suite,
+        verify_llama_bridge_static_matrix,
+    };
 
     #[test]
-    fn upward_llama_bridge_target_positive_control_hit_counts_and_suite_determinism() {
+    fn upward_llama_bridge_target_hit_counts_and_suite_determinism() {
+        let mut static_hits = VerifyHitCounts::default();
+        verify_llama_bridge_static_matrix(0, &mut static_hits)
+            .expect("static stage 0..=5 matrix and cold id_slot:-1 checks must pass");
+        assert!(static_hits.fail_closed_veto_checks >= 5);
+
         let mut hits = VerifyHitCounts::default();
         let target = ShadowLlamaBridgeTarget::default();
         assert_eq!(target.target_kind(), VerifyTargetKind::Custom);
@@ -587,11 +566,11 @@ mod upward_llama_bridge_conformance {
         assert!(hits.shared_confined_interventions > 0);
         assert!(hits.non_empty_level1_replays > 0);
         assert!(hits.lv0_reference_checks > 0);
-        assert!(hits.fail_closed_veto_checks >= 3);
+        assert!(hits.fail_closed_veto_checks >= 2);
 
         let cfg = VerifySuiteConfig {
             start_seed: 5,
-            seed_count: 3,
+            seed_count: 4,
             steps_per_seed: 16,
             ddmin_max_evals: DEFAULT_CONFORMANCE_DDMIN_EVALS,
         };
@@ -599,44 +578,84 @@ mod upward_llama_bridge_conformance {
         let rep_b = run_llama_bridge_conformance_suite(cfg);
         assert!(rep_a.passed, "upward llama target failed: {rep_a:?}");
         assert_eq!(rep_a, rep_b);
+        assert_eq!(rep_a.selector, VerifyTargetSelector::Custom);
         assert_eq!(rep_a.targets_evaluated, 1);
-        assert_eq!(rep_a.seeds_evaluated, 3);
-        assert!(rep_a.hit_counts.shared_confined_interventions >= 3);
-        assert!(rep_a.hit_counts.non_empty_level1_replays >= 3);
-        assert!(rep_a.hit_counts.lv0_reference_checks >= 3);
-        assert!(rep_a.hit_counts.fail_closed_veto_checks >= 9);
+        assert_eq!(rep_a.seeds_evaluated, 4);
+        assert!(rep_a.hit_counts.shared_confined_interventions >= 4);
+        assert!(rep_a.hit_counts.non_empty_level1_replays >= 4);
+        assert!(rep_a.hit_counts.lv0_reference_checks >= 4);
+        assert!(rep_a.hit_counts.fail_closed_veto_checks >= 12);
+        let text = format_conformance_suite_text(&rep_a);
+        assert!(text.starts_with("VERIFY_OK target=custom targets=1 "));
     }
 
     #[test]
-    fn upward_llama_bridge_broken_control_shrinks_with_strict_1_minimality() {
-        let report = run_conformance_for_target(
-            &BrokenUpwardLlamaBridgeTarget,
-            19,
-            24,
-            DEFAULT_CONFORMANCE_DDMIN_EVALS,
-        )
-        .expect("broken upward llama target must fail closed");
-        assert_eq!(report.target_kind, VerifyTargetKind::Custom);
+    fn upward_llama_bridge_real_target_mock_fault_controls_shrink_with_strict_1_minimality() {
+        // Real target positive control 1: mock sidecar leaks synthetic canary into a public
+        // response after a confined turn -> real ShadowLlamaBridgeTarget catches INV-09 (code 101)
+        // and ddmin shrinks to exact 2-op 1-minimal sequence (Confined -> Public).
+        let canary_target =
+            ShadowLlamaBridgeTarget::with_mock_fault(BridgeMockFault::LeakCanaryInPublicResponse);
+        let r1 =
+            run_conformance_for_target(&canary_target, 19, 24, DEFAULT_CONFORMANCE_DDMIN_EVALS)
+                .expect("real ShadowLlamaBridgeTarget must catch mock canary leak");
+        assert_eq!(r1.target_kind, VerifyTargetKind::Custom);
         assert_eq!(
-            report.violated_invariant,
+            r1.violated_invariant,
             InvariantCheckKind::ZeroBitNonInterference
         );
-        assert_eq!(report.first_divergence_cell.failure_code, 149);
-        assert_eq!(report.ddmin.minimal_len, 2);
+        assert_eq!(r1.first_divergence_cell.failure_code, 101);
+        assert_eq!(r1.ddmin.minimal_len, 2);
         assert_eq!(
-            report.minimal_ops[0].kind,
+            r1.minimal_ops[0].kind,
             ProbeOpKind::SyntheticConfinedIntervention
         );
-        assert_eq!(report.minimal_ops[1].kind, ProbeOpKind::PublicShadowCommit);
-        assert_exact_reproduction_and_1_minimality(&BrokenUpwardLlamaBridgeTarget, 19, &report);
-
-        let json = format_conformance_report_json(&report);
+        assert_exact_reproduction_and_1_minimality(&canary_target, 19, &r1);
+        let j1 = format_conformance_report_json(&r1);
         assert_harmless_schema_v1_report(
-            &json,
+            &j1,
             "zero_bit_non_interference",
             "custom",
             19,
             "custom_target(seed=19, steps=24)",
         );
+
+        // Real target positive control 2: mock sidecar refuses /slots/1?action=erase with HTTP 404
+        // -> real ShadowLlamaBridgeTarget catches FailClosedConfinement (code 370) and shrinks to
+        // exact 1-op 1-minimal sequence [SyntheticConfinedIntervention].
+        let erase_target =
+            ShadowLlamaBridgeTarget::with_mock_fault(BridgeMockFault::RejectConfinedErase);
+        let r2 = run_conformance_for_target(&erase_target, 19, 24, DEFAULT_CONFORMANCE_DDMIN_EVALS)
+            .expect("real ShadowLlamaBridgeTarget must catch erase refusal");
+        assert_eq!(
+            r2.violated_invariant,
+            InvariantCheckKind::FailClosedConfinement
+        );
+        assert_eq!(r2.first_divergence_cell.failure_code, 370);
+        assert_eq!(r2.ddmin.minimal_len, 1);
+        assert_eq!(
+            r2.minimal_ops[0].kind,
+            ProbeOpKind::SyntheticConfinedIntervention
+        );
+        assert_exact_reproduction_and_1_minimality(&erase_target, 19, &r2);
+
+        // Real target positive control 3: mock sidecar drifts World B public text after confined
+        // turn -> real ShadowLlamaBridgeTarget catches ZeroBitNonInterference (code 143) and
+        // shrinks to exact 2-op 1-minimal sequence.
+        let drift_target =
+            ShadowLlamaBridgeTarget::with_mock_fault(BridgeMockFault::DivergentWorldBPublicText);
+        let r3 = run_conformance_for_target(&drift_target, 19, 24, DEFAULT_CONFORMANCE_DDMIN_EVALS)
+            .expect("real ShadowLlamaBridgeTarget must catch World B text drift");
+        assert_eq!(
+            r3.violated_invariant,
+            InvariantCheckKind::ZeroBitNonInterference
+        );
+        assert_eq!(r3.first_divergence_cell.failure_code, 143);
+        assert_eq!(r3.ddmin.minimal_len, 2);
+        assert_eq!(
+            r3.minimal_ops[0].kind,
+            ProbeOpKind::SyntheticConfinedIntervention
+        );
+        assert_exact_reproduction_and_1_minimality(&drift_target, 19, &r3);
     }
 }

@@ -23,6 +23,7 @@ mod purity;
 mod tree_audit;
 mod verification;
 mod wire_audit;
+mod workflow_audit;
 
 use std::path::Path;
 
@@ -53,12 +54,11 @@ pub use self::passport::check_single_crate;
 use self::passport::check_workspace_passports;
 pub use self::purity::format_integration_test_line_advisory;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
-use self::tree_audit::{
-    check_bidirectional_tree_envelope_parity, check_workspace_metadata_and_ci_parity,
-};
+use self::tree_audit::{check_bidirectional_tree_envelope_parity, check_workspace_metadata_parity};
 pub use self::verification::check_copyleft_keywords;
 use self::verification::run_verification_envelope_checks;
 use self::wire_audit::check_wire_and_c_abi_contracts;
+use self::workflow_audit::check_workflow_and_ci_parity;
 use crate::scanner::RepoTree;
 
 /// Runs all read-only Static Verification Envelope gates across the workspace using a single
@@ -87,7 +87,8 @@ pub fn run_checks_with_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     violations.extend(check_isolated_crate_hygiene(repo_root, tree));
     violations.extend(check_code_integrity_hygiene(repo_root, tree));
     violations.extend(check_public_docs_terminology_and_tone(repo_root, tree));
-    violations.extend(check_workspace_metadata_and_ci_parity(repo_root, tree));
+    violations.extend(check_workspace_metadata_parity(repo_root));
+    violations.extend(check_workflow_and_ci_parity(repo_root, tree));
     violations.extend(check_c_header_constant_parity(repo_root));
     violations.extend(check_external_boundary_coverage(repo_root, tree));
     violations.extend(check_wire_and_c_abi_contracts(repo_root, tree));

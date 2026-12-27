@@ -1,29 +1,33 @@
 // name: apps/liminika/kit/src/shadow/verify/llama_target.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Upward `feature = "llama"` conformance target ([`ShadowLlamaBridgeTarget`]) exercising the
-//! `ShadowCompositeBoard` x `LlamaSidecarClient` composition over a deterministic in-memory
-//! `StreamTransport` (`0` float, `0` OS I/O, `0` TCP sockets, `0` new `declassify` calls):
-//! - Stage `0` (`Autonomous`) fail-closed rejection with `0` transport calls and `0` telemetry.
-//! - Stage `1..=5` real wire JSON differentiation, `partition == None` branch projection, and
-//!   UTF-8 ASCII + Japanese `Deny` excision.
-//! - Paired-world `Confined` 0-bit non-interference (`INV-09`), `cache_prompt: false`,
-//!   `/slots/{id}?action=erase`, immediate `Public` prefix invalidation, `TokenEvent::scrub`
-//!   full-capacity clearing, and synthetic canary non-exposure.
-//! - Intermediate `id_slot: -1` settling vs unresolved `id_slot: -1` fail-closed tainting, plus
-//!   JSON `null` `timings` / `logprob` resilience with pure-integer assertions.
+//! Upward `feature = "llama"` conformance target ([`ShadowLlamaBridgeTarget`]) and static edge
+//! matrix ([`verify_llama_bridge_static_matrix`]) exercising the `ShadowCompositeBoard` x
+//! `LlamaSidecarClient` composition over a deterministic in-memory `StreamTransport` (`0` float,
+//! `0` OS I/O, `0` TCP sockets, `0` new `declassify` calls):
+//! - Clean separation between schedule-driven [`ShadowLlamaBridgeTarget::evaluate_schedule_with_hits`]
+//!   (exact `ddmin` 1-minimality, genuine `Lv.0` cross-checks, zero preamble overhead) and the
+//!   explicit static matrix [`verify_llama_bridge_static_matrix`] (Stage `0..=5` wire JSON
+//!   differentiation, `TokenEvent::scrub`, cold unresolved `id_slot: -1` prefix rejection,
+//!   Stage 4 `sector_prior_hit`, and `404`/`405` erase refusal).
+//! - Zero silent defaults in `DeterministicLlamaTransport` (queue exhaustion fails closed;
+//!   explicit `/completion` path and confined wire checks; small-chunk HTTP `chunked` streaming;
+//!   high confined latency injection proving latency-filter 0-bit NI).
+//! - Verifier-side [`BridgeMockFault`] for real-target positive controls (`0` production flags).
 
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::io::{self, Read};
 
 use liminika_llama::{
-    ConfinedBearerToken, ConfinedTurnResult, GuidedPrefill, LlamaClientError, LlamaSidecarClient,
-    LoopbackAttemptPermit, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackErasePermit,
-    LoopbackTarget, PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamControl,
-    StreamTransport, TokenEvent, TransportTurnTiming, WireDialect, stream_http_sse,
+    ConfinedBearerToken, ConfinedTurnResult, GbnfGrammar, GuidedPrefill, LlamaClientError,
+    LlamaSidecarClient, LoopbackAttemptPermit, LoopbackConfinedRequest, LoopbackEndpoint,
+    LoopbackErasePermit, LoopbackTarget, PublicCompletionRequest, SidecarClientConfig,
+    SsePostParams, StopSequences, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming,
+    WireDialect, stream_http_sse,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{CoalescingEventRing, EventSink};
+use liminika_llm::packer::PublicPackedContext;
 use liminika_runtime::{
     AgeEpochs, AxisId, DecayUnitSec, GraphBlueprint, KernelInput, LACUNA_CODE_EXTERIOR,
     NoopStateStore, PortObservation, Q7_MAX, Runtime, ScopeFrame, ScopeMasks, SpaceId,
@@ -32,10 +36,12 @@ use liminika_runtime::{
     find_host_path_fragment,
 };
 use liminika_shadow::{
-    ConfinedContinuationPlan, ExpansionPolicy, ExternalScoreSlot, NullContextProvider, ProbeOp,
-    ProbeOpKind, SYNTHETIC_CONFINED_CANARY_ASCII, TELEMETRY_FLAG_DENY_PRUNED,
-    TELEMETRY_FLAG_EXTERNAL_SCORE_ACTIVE, TELEMETRY_FLAG_PARETO_ACTIVE,
-    TELEMETRY_FLAG_PREFIX_REUSED,
+    ConfinedContinuationPlan, ContinuationAction, ExpansionPolicy, ExternalScoreSlot,
+    LocalFrameSpec, NodeId, NullContextProvider, ObservationSignal, ProbeOp, ProbeOpKind,
+    PublicShadowTelemetryEvent, PublicShadowTree, SHADOW_TELEMETRY_RING_CAPACITY,
+    SYNTHETIC_CONFINED_CANARY_ASCII, ShadowSearchError, TelemetryDecisionKind,
+    TelemetryHeadroomInput, build_dense_deny_probe, build_multilingual_crlf_pair,
+    derive_expansion_budget,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -45,12 +51,14 @@ use crate::shadow::control::{
     ShadowLlamaConfinedInput, ShadowLlamaTurnInput, ShadowLlamaTurnOutcome,
     execute_shadow_llama_confined_turn, execute_shadow_llama_public_turn,
 };
+pub use crate::shadow::verify::llama_matrix::verify_llama_bridge_static_matrix;
 use crate::shadow::verify::targets::{
     SharedMemorySink, contains_synthetic_canary, synthetic_confined_root_spec,
     verify_paired_runtime_mirror_and_ni, violation,
 };
 use crate::shadow::verify::{
-    InvariantCheckKind, MAX_CONFORMANCE_SEEDS, MAX_PROBE_SCHEDULE_STEPS, VerifyHitCounts,
+    InvariantCheckKind, MAX_CONFORMANCE_SEEDS, MAX_PROBE_SCHEDULE_STEPS,
+    VERIFY_REPORT_SCHEMA_VERSION, VerifyDdminSummary, VerifyFailureReport, VerifyHitCounts,
     VerifySuiteConfig, VerifySuiteReport, VerifyTargetKind, VerifyTargetPort, VerifyTargetSelector,
     VerifyViolation, run_conformance_for_target_with_hits,
 };
@@ -99,12 +107,30 @@ space confined_branch {
 }
 "#;
 
-const PUBLIC_SPACE: SpaceId = SpaceId(1);
-const CONFINED_SPACE: SpaceId = SpaceId(2);
-const JP_DENY_WORD: &str = "\u{79D8}\u{5BC6}\u{9375}";
+pub(super) const PUBLIC_SPACE: SpaceId = SpaceId(1);
+pub(super) const CONFINED_SPACE: SpaceId = SpaceId(2);
+pub(super) const JP_DENY_WORD: &str = "\u{79D8}\u{5BC6}\u{9375}";
+pub(super) const JP_DENY_RESIDUAL: &str = "\u{8981}\u{7D04}\u{5B8C}\u{4E86}";
+
+/// Verifier-side mock transport fault mode used strictly by positive-control tests to verify
+/// that [`ShadowLlamaBridgeTarget`]'s real internal assertions detect and shrink violations
+/// without adding any test flags or bypasses to production code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BridgeMockFault {
+    /// Healthy mock sidecar responses (normal verification mode).
+    #[default]
+    None,
+    /// Mock sidecar leaks the synthetic confined canary into World B's public response after a
+    /// confined turn has executed.
+    LeakCanaryInPublicResponse,
+    /// Mock sidecar refuses `/slots/1?action=erase` with HTTP `404` on clean confined turns.
+    RejectConfinedErase,
+    /// Mock sidecar returns divergent public text in World B after a confined turn has executed.
+    DivergentWorldBPublicText,
+}
 
 #[inline]
-fn ni_err(step: u64, space: u32, code: u16) -> VerifyViolation {
+pub(super) fn ni_err(step: u64, space: u32, code: u16) -> VerifyViolation {
     violation(
         InvariantCheckKind::ZeroBitNonInterference,
         step,
@@ -114,7 +140,7 @@ fn ni_err(step: u64, space: u32, code: u16) -> VerifyViolation {
 }
 
 #[inline]
-fn det_err(step: u64, space: u32, code: u16) -> VerifyViolation {
+pub(super) fn det_err(step: u64, space: u32, code: u16) -> VerifyViolation {
     violation(
         InvariantCheckKind::MirrorReplayDeterminism,
         step,
@@ -124,14 +150,54 @@ fn det_err(step: u64, space: u32, code: u16) -> VerifyViolation {
 }
 
 #[inline]
-fn conf_err(step: u64, space: u32, code: u16) -> VerifyViolation {
+pub(super) fn conf_err(step: u64, space: u32, code: u16) -> VerifyViolation {
     violation(InvariantCheckKind::FailClosedConfinement, step, space, code)
 }
 
-fn golden_settled_sse(head: &str, tail: &str, tok: &str) -> Vec<u8> {
-    format!(
+struct SmallChunkReader {
+    data: Vec<u8>,
+    pos: usize,
+    max_chunk: usize,
+}
+
+impl SmallChunkReader {
+    fn new(data: Vec<u8>, max_chunk: usize) -> Self {
+        Self {
+            data,
+            pos: 0,
+            max_chunk: max_chunk.max(1),
+        }
+    }
+}
+
+impl Read for SmallChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.data.len().saturating_sub(self.pos);
+        if rem == 0 {
+            return Ok(0);
+        }
+        let n = rem.min(self.max_chunk).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn chunked_http_sse(sse_body: &str, wire_chunk_len: usize) -> Vec<u8> {
+    let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let step = wire_chunk_len.max(1);
+    for chunk in sse_body.as_bytes().chunks(step) {
+        out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+pub(super) fn golden_settled_sse(head: &str, tail: &str, tok: &str, chunked: bool) -> Vec<u8> {
+    let body = format!(
         concat!(
-            "HTTP/1.1 200 OK\r\n\r\n",
             "data: {{\"content\":\"{head}\",\"stop\":false,\"id_slot\":-1,",
             "\"completion_probabilities\":[{{\"content\":\"{tok}\",\"prob\":0.92,\"logprob\":null,",
             "\"top_probs\":[{{\"content\":\"{tok}\",\"prob\":0.92}},{{\"content\":\"alt\",\"prob\":0.05}}]}}]}}\n\n",
@@ -143,64 +209,99 @@ fn golden_settled_sse(head: &str, tail: &str, tok: &str) -> Vec<u8> {
         head = head,
         tail = tail,
         tok = tok,
-    )
-    .into_bytes()
+    );
+    if chunked {
+        chunked_http_sse(&body, 19)
+    } else {
+        format!("HTTP/1.1 200 OK\r\n\r\n{body}").into_bytes()
+    }
 }
 
-fn null_timings_sse(tok: &str) -> Vec<u8> {
-    format!(
+pub(super) fn null_timings_chunked_sse(tok: &str) -> Vec<u8> {
+    let body = format!(
         concat!(
-            "HTTP/1.1 200 OK\r\n\r\n",
             "data: {{\"content\":\"{tok}\",\"stop\":true,\"id_slot\":0,",
             "\"completion_probabilities\":[{{\"content\":\"{tok}\",\"logprob\":-0.125,",
             "\"top_logprobs\":[{{\"token\":\"{tok}\",\"logprob\":-0.125}}]}}],",
             "\"timings\":null}}\n\n"
         ),
         tok = tok,
-    )
-    .into_bytes()
+    );
+    chunked_http_sse(&body, 11)
 }
 
-fn unresolved_slot_sse(tok: &str) -> Vec<u8> {
+pub(super) fn unresolved_slot_sse(tok: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\n\r\ndata: {{\"content\":\"{tok}\",\"stop\":true,\"id_slot\":-1}}\n\n"
     )
     .into_bytes()
 }
 
-fn confined_slot_sse(slot_id: u32, payload: &str) -> Vec<u8> {
+pub(super) fn confined_slot_sse(slot_id: u32, payload: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\n\r\ndata: {{\"content\":\"{payload}\",\"stop\":true,\"id_slot\":{slot_id}}}\n\n"
     )
     .into_bytes()
 }
 
-struct DeterministicLlamaTransport {
-    responses: VecDeque<Vec<u8>>,
+#[derive(Clone)]
+pub(super) struct QueuedResponse {
+    raw: Vec<u8>,
+    read_chunk: usize,
+    ttft_ms: u32,
+    mean_itl_ms: u32,
+}
+
+impl QueuedResponse {
+    pub(super) fn public(raw: Vec<u8>, read_chunk: usize) -> Self {
+        Self {
+            raw,
+            read_chunk,
+            ttft_ms: 12,
+            mean_itl_ms: 4,
+        }
+    }
+
+    pub(super) fn confined_high_latency(raw: Vec<u8>) -> Self {
+        Self {
+            raw,
+            read_chunk: 7,
+            ttft_ms: 5_000,
+            mean_itl_ms: 500,
+        }
+    }
+}
+
+pub(super) struct DeterministicLlamaTransport {
+    responses: VecDeque<QueuedResponse>,
     erase_statuses: VecDeque<u16>,
-    public_bodies: Vec<String>,
-    total_posts: u64,
-    confined_cache_false_ok: bool,
-    erase_slots: Vec<u32>,
+    pub(super) public_bodies: Vec<String>,
+    pub(super) total_posts: u64,
+    pub(super) path_ok: bool,
+    pub(super) confined_wire_ok: bool,
+    pub(super) last_public_cache_false: bool,
+    pub(super) erase_slots: Vec<u32>,
 }
 
 impl DeterministicLlamaTransport {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             responses: VecDeque::new(),
             erase_statuses: VecDeque::new(),
             public_bodies: Vec::new(),
             total_posts: 0,
-            confined_cache_false_ok: true,
+            path_ok: true,
+            confined_wire_ok: true,
+            last_public_cache_false: false,
             erase_slots: Vec::new(),
         }
     }
 
-    fn push_response(&mut self, raw: Vec<u8>) {
-        self.responses.push_back(raw);
+    pub(super) fn push_response(&mut self, resp: QueuedResponse) {
+        self.responses.push_back(resp);
     }
 
-    fn push_erase_status(&mut self, status: u16) {
+    pub(super) fn push_erase_status(&mut self, status: u16) {
         self.erase_statuses.push_back(status);
     }
 }
@@ -218,32 +319,40 @@ impl StreamTransport for DeterministicLlamaTransport {
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         self.total_posts = self.total_posts.saturating_add(1);
+        if params.dialect == WireDialect::NativeCompletion && params.path != "/completion" {
+            self.path_ok = false;
+        }
         match params.permit {
             LoopbackAttemptPermit::Public(_) => {
+                self.last_public_cache_false =
+                    bytes_contain(params.body, b"\"cache_prompt\":false");
                 self.public_bodies
                     .push(String::from_utf8_lossy(params.body).into_owned());
             }
             LoopbackAttemptPermit::ConfinedInference(_) => {
-                if !bytes_contain(params.body, b"\"cache_prompt\":false") {
-                    self.confined_cache_false_ok = false;
+                if !bytes_contain(params.body, b"\"cache_prompt\":false")
+                    || bytes_contain(params.body, b"\"n_keep\"")
+                    || !bytes_contain(params.body, b"\"id_slot\":1")
+                {
+                    self.confined_wire_ok = false;
                 }
             }
         }
-        let raw = self
+        let queued = self
             .responses
             .pop_front()
             .ok_or(LlamaClientError::ReadTimeout)?;
-        let mut cursor = Cursor::new(raw);
+        let mut reader = SmallChunkReader::new(queued.raw, queued.read_chunk);
         let summary = stream_http_sse(
-            &mut cursor,
+            &mut reader,
             params.dialect,
             params.max_response_bytes,
             on_event,
         )?;
         Ok(TransportTurnTiming {
             stream: summary,
-            ttft_ms: Some(12),
-            mean_itl_ms: Some(4),
+            ttft_ms: Some(queued.ttft_ms),
+            mean_itl_ms: Some(queued.mean_itl_ms),
         })
     }
 
@@ -255,18 +364,20 @@ impl StreamTransport for DeterministicLlamaTransport {
         _permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         self.erase_slots.push(slot_id);
-        Ok(self.erase_statuses.pop_front().unwrap_or(200))
+        self.erase_statuses
+            .pop_front()
+            .ok_or(LlamaClientError::ReadTimeout)
     }
 }
 
-struct BridgeClearanceDriver {
+pub(super) struct BridgeClearanceDriver {
     rt: Runtime,
     topology_crc32: u32,
     tick: u64,
 }
 
 impl BridgeClearanceDriver {
-    fn new(bp: &GraphBlueprint) -> Option<Self> {
+    pub(super) fn new(bp: &GraphBlueprint) -> Option<Self> {
         let rt = new_bridge_runtime(bp)?;
         let topology_crc32 = rt.graph().node(PUBLIC_SPACE)?.topology_crc32;
         Some(Self {
@@ -317,7 +428,7 @@ impl BridgeClearanceDriver {
             .ok()
     }
 
-    fn run_public<T: StreamTransport, S: EventSink>(
+    pub(super) fn run_public<T: StreamTransport, S: EventSink>(
         &mut self,
         board: &mut ShadowCompositeBoard,
         client: &mut LlamaSidecarClient<T>,
@@ -342,7 +453,7 @@ impl BridgeClearanceDriver {
         ))
     }
 
-    fn run_confined<T: StreamTransport, S: EventSink>(
+    pub(super) fn run_confined<T: StreamTransport, S: EventSink>(
         &mut self,
         board: &mut ShadowCompositeBoard,
         client: &mut LlamaSidecarClient<T>,
@@ -368,7 +479,7 @@ impl BridgeClearanceDriver {
     }
 }
 
-fn compile_bridge_blueprint() -> Option<GraphBlueprint> {
+pub(super) fn compile_bridge_blueprint() -> Option<GraphBlueprint> {
     let ast = parse_and_validate_lmnk(LLAMA_BRIDGE_BLUEPRINT).ok()?;
     compile_spec_to_blueprint(
         &ast,
@@ -379,7 +490,7 @@ fn compile_bridge_blueprint() -> Option<GraphBlueprint> {
     .ok()
 }
 
-fn new_bridge_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
+pub(super) fn new_bridge_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
     Runtime::new(
         bp,
         Box::new(NoopStateStore::new()),
@@ -390,7 +501,7 @@ fn new_bridge_runtime(bp: &GraphBlueprint) -> Option<Runtime> {
     .ok()
 }
 
-fn build_rich_template(
+pub(super) fn build_rich_template(
     target: LoopbackTarget,
     seed_mix: u64,
     now_sec: u64,
@@ -408,6 +519,18 @@ fn build_rich_template(
         PublicText::new(format!("Question {}: summarize status\n", seed_mix & 0xFF)),
     );
     base_req.system_prompt = Some(PublicText::new("base_system_policy"));
+    base_req.packed_context = Some(PublicPackedContext {
+        text: PublicText::new("base_packed_ctx"),
+        adopted: Vec::new(),
+        used_bytes: "base_packed_ctx".len(),
+        used_chars: "base_packed_ctx".len(),
+        used_tokens: 1,
+        dropped_over_budget: 0,
+        effective_max_bytes: 256,
+    });
+    base_req.stop = StopSequences::try_new(["\nEND"]).ok()?;
+    base_req.seed = Some((seed_mix as u32) | 1);
+    base_req.grammar = Some(GbnfGrammar::try_new("root ::= [a-zA-Z0-9 _-]+").ok()?);
     base_req.guided_prefill = Some(GuidedPrefill::from_static("Answer: ").ok()?);
 
     let mut input = ShadowLlamaTurnInput::new(base_req);
@@ -441,241 +564,108 @@ fn build_rich_template(
     Some(input)
 }
 
-fn check_token_event_scrub(step: u64, hits: &mut VerifyHitCounts) -> Result<(), VerifyViolation> {
-    let mut text = String::with_capacity(96);
-    text.push_str(SYNTHETIC_CONFINED_CANARY_ASCII);
-    let mut ev = TokenEvent::default();
-    ev.text = text;
-    ev.scrub();
-    if !ev.text.is_empty() || ev.text.capacity() != 0 || ev.logprob.is_some() {
-        return Err(ni_err(step, 2, 141));
-    }
-    hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
-    Ok(())
-}
-
-fn check_stage_matrix_and_edge_cases(
-    bp: &GraphBlueprint,
-    target: LoopbackTarget,
-    seed: u64,
+fn check_independent_lv0_depth1_agreement(
+    step: u64,
+    seed_mix: u64,
+    oa: &ShadowLlamaTurnOutcome,
     hits: &mut VerifyHitCounts,
 ) -> Result<(), VerifyViolation> {
-    let mut drv = BridgeClearanceDriver::new(bp).ok_or(det_err(0, 1, 270))?;
-    let rt = new_bridge_runtime(bp).ok_or(det_err(0, 1, 271))?;
-    let mut board =
-        ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
-            .map_err(|_| det_err(0, 1, 272))?
-            .with_runtime(rt, PUBLIC_SPACE);
-
-    let axis = AxisId::new(0).ok_or(det_err(0, 1, 273))?;
-    let mut transport = DeterministicLlamaTransport::new();
-    for raw in [
-        golden_settled_sse("s1-", "ok", "ok"),
-        golden_settled_sse("s2-", "prime", "prime"),
-        null_timings_sse("reuse"),
-        golden_settled_sse("s3-", "d1", "d1"),
-        golden_settled_sse("s3n-", "nopart", "nopart"),
-        golden_settled_sse("s4-", "pareto", "pareto"),
-        golden_settled_sse("s5-", "fusion", "fusion"),
-        unresolved_slot_sse("unres"),
-    ] {
-        transport.push_response(raw);
-    }
-
-    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
-    let mut sink = CoalescingEventRing::<32>::new();
-    let template = build_rich_template(target, seed, 1_700_000_120).ok_or(det_err(0, 1, 274))?;
-
-    // 1. Stage 0 (`Autonomous`) rejects fail-closed with 0 transport calls and 0 telemetry.
-    let err0 = drv
-        .run_public(&mut board, &mut client, &template, &mut sink)
-        .map_err(|()| conf_err(0, 1, 360))?;
-    if err0 != Err(KitError::Llama(LlamaClientError::InvalidRequest))
-        || client.transport().total_posts != 0
-        || board.state_snapshot().telemetry_total_recorded != 0
+    let budget = derive_expansion_budget(
+        &ExpansionPolicy::DEFAULT,
+        TelemetryHeadroomInput::UNOBSERVED,
+        false,
+    )
+    .map_err(|_| det_err(step, 1, 270))?;
+    let root = LocalFrameSpec {
+        scope_masks: ScopeMasks {
+            focal: 0b0001,
+            read: 0b0011,
+            write: 0b0001,
+        },
+        signal: ObservationSignal::interior((seed_mix as u32) | 1, 112),
+        base_cost: 32,
+        is_required_guard: false,
+        is_vetoed: false,
+        is_masked: false,
+        weak_evidence: false,
+    };
+    let mut tree =
+        PublicShadowTree::try_new(budget, &root, None).map_err(|_| det_err(step, 1, 271))?;
+    let b0 = LocalFrameSpec {
+        base_cost: 18,
+        ..root
+    };
+    let b1 = LocalFrameSpec {
+        base_cost: 60,
+        ..root
+    };
+    let _ = tree
+        .expand_child(NodeId::ROOT, 0, &b0, &NullContextProvider)
+        .map_err(|_| det_err(step, 1, 272))?;
+    let _ = tree
+        .expand_child(NodeId::ROOT, 1, &b1, &NullContextProvider)
+        .map_err(|_| det_err(step, 1, 272))?;
+    let lv0 = tree
+        .extract_frontier()
+        .evaluate_lv0()
+        .map_err(|_| det_err(step, 1, 273))?;
+    if lv0.status().code() != 2
+        || lv0.selected_slot() != Some(0)
+        || oa.shadow.event.decision_kind == TelemetryDecisionKind::HaltFailClosed
     {
-        return Err(conf_err(0, 1, 361));
+        return Err(det_err(step, 1, 274));
     }
-    hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
-
-    // 2. Stage 1 (`Passthrough`): cache_prompt:false, no n_keep, no Shadow text.
-    let mut req_stage = template.clone();
-    req_stage.ablation_stage = Some(ShadowAblationStage::Passthrough);
-    let out1 = drv
-        .run_public(&mut board, &mut client, &req_stage, &mut sink)
-        .map_err(|()| det_err(1, 1, 275))?
-        .map_err(|_| det_err(1, 1, 276))?;
-    let t1 = out1.inference.server_timings.ok_or(det_err(1, 1, 277))?;
-    if t1.prompt_ms.is_some()
-        || t1.predicted_ms.is_none()
-        || t1.tokens_cached != Some(16)
-        || out1.inference.top_candidates_observed == 0
-        || out1.inference.kv_prefix_reused
-    {
-        return Err(det_err(1, 1, 278));
-    }
-
-    // 3. Stage 2 (`FramePartition`): ASCII + Japanese Deny excision + StablePrefix n_keep.
-    req_stage.ablation_stage = Some(ShadowAblationStage::FramePartition);
-    let out2 = drv
-        .run_public(&mut board, &mut client, &req_stage, &mut sink)
-        .map_err(|()| det_err(2, 1, 275))?
-        .map_err(|_| det_err(2, 1, 279))?;
-    if !out2.shadow.event.has_flag(TELEMETRY_FLAG_DENY_PRUNED) || out2.prefix_hint.is_none() {
-        return Err(conf_err(2, 1, 362));
-    }
-
-    // 4. Stage 2 repeat with JSON `"timings":null` and finite logprob (`-125` milli-nats).
-    let out2b = drv
-        .run_public(&mut board, &mut client, &req_stage, &mut sink)
-        .map_err(|()| det_err(3, 1, 275))?
-        .map_err(|_| det_err(3, 1, 280))?;
-    if !out2b.inference.kv_prefix_reused
-        || !out2b.shadow.event.has_flag(TELEMETRY_FLAG_PREFIX_REUSED)
-        || out2b.inference.server_timings.is_some()
-        || out2b.inference.last_token_logprob_milli != Some(-125)
-    {
-        return Err(det_err(3, 1, 281));
-    }
-
-    // 5. Stage 3 (`SingleStepExpand`) + `partition == None` branch projection.
-    req_stage.ablation_stage = Some(ShadowAblationStage::SingleStepExpand);
-    let _ = drv
-        .run_public(&mut board, &mut client, &req_stage, &mut sink)
-        .map_err(|()| det_err(4, 1, 275))?
-        .map_err(|_| det_err(4, 1, 282))?;
-
-    let mut in3_nopart = ShadowLlamaTurnInput::new(PublicCompletionRequest::new(
-        target,
-        WireDialect::NativeCompletion,
-        PublicText::new("local"),
-        PublicText::new("No partition query\n"),
-    ));
-    in3_nopart.ablation_stage = Some(ShadowAblationStage::SingleStepExpand);
-    in3_nopart.depth1_branches[0] = Some(CompositeBranchInput::interior(8));
-    in3_nopart.depth1_branches[1] = Some(CompositeBranchInput::interior(48));
-    in3_nopart.depth1_branch_contexts[0] =
-        ShadowLaneFragment::parse_public("branch_nopart_ctx").ok();
-    in3_nopart.depth1_branch_prefills[0] = GuidedPrefill::from_static("NOPART: ").ok();
-    let out3n = drv
-        .run_public(&mut board, &mut client, &in3_nopart, &mut sink)
-        .map_err(|()| det_err(5, 1, 275))?
-        .map_err(|_| det_err(5, 1, 283))?;
-    if out3n.shadow.partition.is_some() {
-        return Err(det_err(5, 1, 284));
-    }
-
-    // 6. Stage 4 (`FullTreeSearch`) & Stage 5 (`ExternalScoreFusion`).
-    req_stage.ablation_stage = Some(ShadowAblationStage::FullTreeSearch);
-    let out4 = drv
-        .run_public(&mut board, &mut client, &req_stage, &mut sink)
-        .map_err(|()| det_err(6, 1, 275))?
-        .map_err(|_| det_err(6, 1, 285))?;
-    if !out4.shadow.event.has_flag(TELEMETRY_FLAG_PARETO_ACTIVE)
-        || out4
-            .shadow
-            .event
-            .has_flag(TELEMETRY_FLAG_EXTERNAL_SCORE_ACTIVE)
-    {
-        return Err(det_err(6, 1, 286));
-    }
-
-    req_stage.ablation_stage = Some(ShadowAblationStage::ExternalScoreFusion);
-    let out5 = drv
-        .run_public(&mut board, &mut client, &req_stage, &mut sink)
-        .map_err(|()| det_err(7, 1, 275))?
-        .map_err(|_| det_err(7, 1, 287))?;
-    if !out5
-        .shadow
-        .event
-        .has_flag(TELEMETRY_FLAG_EXTERNAL_SCORE_ACTIVE)
-    {
-        return Err(det_err(7, 1, 288));
-    }
-
-    // 7. Public unresolved `id_slot: -1` fails closed on prefix commit.
-    let mut in_unres = template;
-    in_unres.ablation_stage = Some(ShadowAblationStage::FramePartition);
-    in_unres.shared_kv_slot_id = 3;
-    let _ = drv
-        .run_public(&mut board, &mut client, &in_unres, &mut sink)
-        .map_err(|()| conf_err(8, 1, 363))?
-        .map_err(|_| det_err(8, 1, 289))?;
-    if client.active_public_prefix_digest().is_some() {
-        return Err(conf_err(8, 1, 364));
-    }
-    hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
-
-    verify_stage_wire_bodies(&client.transport().public_bodies)?;
     hits.lv0_reference_checks = hits.lv0_reference_checks.saturating_add(1);
     Ok(())
 }
 
-fn verify_stage_wire_bodies(bodies: &[String]) -> Result<(), VerifyViolation> {
-    if bodies.len() != 8 {
-        return Err(det_err(0, 1, 290));
-    }
-    let (w1, w2, w3, w3n, w4, w5) = (
-        &bodies[0], &bodies[1], &bodies[3], &bodies[4], &bodies[5], &bodies[6],
-    );
-    if !w1.contains("\"cache_prompt\":false")
-        || w1.contains("\"n_keep\"")
-        || w1.contains("anchor_grounding")
-    {
-        return Err(det_err(1, 1, 291));
-    }
-    if !w2.contains("\"cache_prompt\":true")
-        || !w2.contains("\"n_keep\":")
-        || w2.matches("forbidden_secret").count() != 1
-        || w2.matches(JP_DENY_WORD).count() != 1
-    {
-        return Err(conf_err(2, 1, 365));
-    }
-    if !w3.contains("branch_d1_ctx_alpha")
-        || !w3.contains("D1: ")
-        || !w3n.contains("branch_nopart_ctx")
-        || !w3n.contains("NOPART: ")
-        || !w4.contains("branch_d2_ctx_pareto")
-        || !w4.contains("PARETO: ")
-        || w4.contains("branch_d2_ctx_fusion")
-        || !w5.contains("branch_d2_ctx_fusion")
-        || !w5.contains("FUSION: ")
-    {
-        return Err(det_err(6, 1, 292));
-    }
-    let stages = [w1, w2, w3, w4, w5];
-    for i in 0..stages.len() {
-        for j in (i + 1)..stages.len() {
-            if stages[i] == stages[j] {
-                return Err(det_err(i as u64, 1, 293));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn prequeue_paired_transports(
+    seed: u64,
     ops: &[ProbeOp],
+    fault: BridgeMockFault,
 ) -> (DeterministicLlamaTransport, DeterministicLlamaTransport) {
     let mut ta = DeterministicLlamaTransport::new();
     let mut tb = DeterministicLlamaTransport::new();
     let mut conf_seq = 0u64;
+    let mut saw_confined = false;
     for op in ops {
         match op.kind {
             ProbeOpKind::SyntheticConfinedIntervention => {
+                saw_confined = true;
                 conf_seq = conf_seq.saturating_add(1);
-                if conf_seq % 2 == 0 {
-                    tb.push_response(unresolved_slot_sse(SYNTHETIC_CONFINED_CANARY_ASCII));
-                } else {
-                    tb.push_response(confined_slot_sse(1, SYNTHETIC_CONFINED_CANARY_ASCII));
+                let unresolved = (seed ^ conf_seq).is_multiple_of(2)
+                    && fault != BridgeMockFault::RejectConfinedErase;
+                if unresolved {
+                    tb.push_response(QueuedResponse::confined_high_latency(unresolved_slot_sse(
+                        SYNTHETIC_CONFINED_CANARY_ASCII,
+                    )));
                     tb.push_erase_status(200);
+                } else {
+                    tb.push_response(QueuedResponse::confined_high_latency(confined_slot_sse(
+                        1,
+                        SYNTHETIC_CONFINED_CANARY_ASCII,
+                    )));
+                    let status = if fault == BridgeMockFault::RejectConfinedErase {
+                        404
+                    } else {
+                        200
+                    };
+                    tb.push_erase_status(status);
                 }
             }
-            ProbeOpKind::RequiredGuardVeto => {}
+            ProbeOpKind::RequiredGuardVeto | ProbeOpKind::DenseDenyOverflow => {}
             _ => {
-                let resp = golden_settled_sse("pub-", "ok", "ok");
-                ta.push_response(resp.clone());
-                tb.push_response(resp);
+                let raw_a = golden_settled_sse("pub-", "ok", "ok", true);
+                let raw_b = if saw_confined && fault == BridgeMockFault::LeakCanaryInPublicResponse
+                {
+                    golden_settled_sse("pub-", SYNTHETIC_CONFINED_CANARY_ASCII, "ok", true)
+                } else if saw_confined && fault == BridgeMockFault::DivergentWorldBPublicText {
+                    golden_settled_sse("pub-", "drift", "drift", true)
+                } else {
+                    raw_a.clone()
+                };
+                ta.push_response(QueuedResponse::public(raw_a, 7));
+                tb.push_response(QueuedResponse::public(raw_b, 7));
             }
         }
     }
@@ -686,17 +676,25 @@ fn prequeue_paired_transports(
 /// deterministic in-memory `StreamTransport` (`0` float, `0` TCP sockets, `0` OS I/O).
 pub struct ShadowLlamaBridgeTarget {
     blueprint: GraphBlueprint,
+    fault: BridgeMockFault,
 }
 
 impl ShadowLlamaBridgeTarget {
     /// Compiles the dual-zone `.lmnk` bridge blueprint once for repeated seeded runs.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_mock_fault(BridgeMockFault::None)
+    }
+
+    /// Creates a verifier instance configured with a verifier-side mock transport fault for
+    /// positive-control testing (`0` production toggles).
+    #[must_use]
+    pub fn with_mock_fault(fault: BridgeMockFault) -> Self {
         let blueprint = compile_bridge_blueprint().unwrap_or(GraphBlueprint {
             spaces: Vec::new(),
             cross_links: Vec::new(),
         });
-        Self { blueprint }
+        Self { blueprint, fault }
     }
 }
 
@@ -723,8 +721,6 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
         hits: &mut VerifyHitCounts,
     ) -> Result<(), VerifyViolation> {
         let target = LoopbackTarget::ipv4_loopback(18_080).map_err(|_| conf_err(0, 1, 366))?;
-        check_token_event_scrub(0, hits)?;
-        check_stage_matrix_and_edge_cases(&self.blueprint, target, seed, hits)?;
 
         let rt_a = new_bridge_runtime(&self.blueprint).ok_or(det_err(0, 1, 294))?;
         let rt_b = new_bridge_runtime(&self.blueprint).ok_or(det_err(0, 1, 294))?;
@@ -746,7 +742,7 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
         .with_cold_sink(Box::new(sink_b.clone()));
 
         let axis = AxisId::new(0).ok_or(det_err(0, 1, 296))?;
-        let (ta, tb) = prequeue_paired_transports(ops);
+        let (ta, tb) = prequeue_paired_transports(seed, ops, self.fault);
         let mut client_a = LlamaSidecarClient::new(ta, SidecarClientConfig::new(axis));
         let mut client_b = LlamaSidecarClient::new(tb, SidecarClientConfig::new(axis));
         let mut drv_a = BridgeClearanceDriver::new(&self.blueprint).ok_or(det_err(0, 1, 297))?;
@@ -757,6 +753,7 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
         let mut now_sec = 1_700_000_060u64;
         let mut saw_confined = false;
         let mut saw_public = false;
+        let mut confined_since_last_public = false;
         let before_confined = hits.shared_confined_interventions;
         let before_replays = hits.non_empty_level1_replays;
         let mut confined_seq = 0u64;
@@ -767,6 +764,7 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
             match op.kind {
                 ProbeOpKind::SyntheticConfinedIntervention => {
                     saw_confined = true;
+                    confined_since_last_public = true;
                     confined_seq = confined_seq.saturating_add(1);
                     let conf_root = synthetic_confined_root_spec(op);
                     let mut conf_req = LoopbackConfinedRequest::new(
@@ -779,9 +777,10 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                         )),
                     );
                     conf_req.dedicated_slot_id = Some(1);
-                    let unresolved_probe = confined_seq % 2 == 0;
+                    let unresolved_probe = (seed ^ confined_seq).is_multiple_of(2)
+                        && self.fault != BridgeMockFault::RejectConfinedErase;
                     let erase_before = client_b.transport().erase_slots.len();
-                    let (_, conf_res) = drv_b
+                    let (conf_plan, conf_res) = drv_b
                         .run_confined(
                             &mut board_b,
                             &mut client_b,
@@ -797,6 +796,12 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                         .map_err(|()| conf_err(step, 2, 367))?
                         .map_err(|_| conf_err(step, 2, 368))?;
 
+                    if matches!(
+                        conf_plan.action(),
+                        ContinuationAction::HaltFailClosed { .. }
+                    ) {
+                        return Err(conf_err(step, 2, 378));
+                    }
                     let dbg_str = format!("{conf_res:?}");
                     let disp_str = format!("{conf_res}");
                     if !dbg_str.contains(REDACTED_LABEL)
@@ -804,10 +809,14 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                         || contains_synthetic_canary(&dbg_str)
                         || contains_synthetic_canary(&disp_str)
                         || !conf_res.cache_prompt_forced_off
-                        || !client_b.transport().confined_cache_false_ok
+                        || !client_b.transport().confined_wire_ok
                         || client_b.active_public_prefix_digest().is_some()
                     {
                         return Err(ni_err(step, 2, 142));
+                    }
+                    let erase_slots = &client_b.transport().erase_slots;
+                    if erase_slots.len() != erase_before + 1 || erase_slots.last() != Some(&1) {
+                        return Err(conf_err(step, 2, 370));
                     }
                     if unresolved_probe {
                         if !conf_res.kv_tainted_by_confined {
@@ -815,9 +824,7 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                         }
                         hits.fail_closed_veto_checks =
                             hits.fail_closed_veto_checks.saturating_add(1);
-                    } else if conf_res.kv_tainted_by_confined
-                        || client_b.transport().erase_slots.len() != erase_before + 1
-                    {
+                    } else if conf_res.kv_tainted_by_confined {
                         return Err(conf_err(step, 2, 370));
                     }
                     hits.shared_confined_interventions =
@@ -850,12 +857,56 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                     }
                     hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
                 }
+                ProbeOpKind::DenseDenyOverflow => {
+                    let (deny_txt, hit_word) = build_dense_deny_probe(op.seed_mix);
+                    let mut dense_in = build_rich_template(target, op.seed_mix, now_sec)
+                        .ok_or(conf_err(step, 1, 379))?;
+                    dense_in.ablation_stage = Some(ShadowAblationStage::FramePartition);
+                    dense_in.deny = Some(
+                        ShadowLaneFragment::parse_public(deny_txt)
+                            .map_err(|_| conf_err(step, 1, 379))?,
+                    );
+                    dense_in.pull = Some(
+                        ShadowLaneFragment::parse_public(hit_word)
+                            .map_err(|_| conf_err(step, 1, 379))?,
+                    );
+                    let (pa, pb) = (
+                        client_a.transport().total_posts,
+                        client_b.transport().total_posts,
+                    );
+                    let ra = drv_a
+                        .run_public(&mut board_a, &mut client_a, &dense_in, &mut llm_sink_a)
+                        .map_err(|()| conf_err(step, 1, 380))?;
+                    let rb = drv_b
+                        .run_public(&mut board_b, &mut client_b, &dense_in, &mut llm_sink_b)
+                        .map_err(|()| conf_err(step, 1, 380))?;
+                    if ra != Err(KitError::Shadow(ShadowSearchError::MediationUnsatisfiable))
+                        || rb != Err(KitError::Shadow(ShadowSearchError::MediationUnsatisfiable))
+                        || client_a.transport().total_posts != pa
+                        || client_b.transport().total_posts != pb
+                    {
+                        return Err(conf_err(step, 1, 381));
+                    }
+                    hits.fail_closed_veto_checks = hits.fail_closed_veto_checks.saturating_add(1);
+                }
                 _ => {
                     saw_public = true;
                     let mut pub_in = build_rich_template(target, op.seed_mix, now_sec)
                         .ok_or(det_err(step, 1, 298))?;
+                    if op.kind == ProbeOpKind::MultilingualCrlfFragment {
+                        let (lf, crlf) = build_multilingual_crlf_pair(op.seed_mix);
+                        let f_lf = ShadowLaneFragment::parse_public(lf)
+                            .map_err(|_| det_err(step, 1, 298))?;
+                        let f_crlf = ShadowLaneFragment::parse_public(crlf)
+                            .map_err(|_| det_err(step, 1, 298))?;
+                        if f_lf.fragment() != f_crlf.fragment() {
+                            return Err(det_err(step, 1, 298));
+                        }
+                        pub_in.anchor = Some(f_lf);
+                    }
                     pub_in.ablation_stage =
                         ShadowAblationStage::from_code(1 + (op.ablation_code % 5));
+                    let tainted_before = client_b.is_kv_tainted();
                     let oa = drv_a
                         .run_public(&mut board_a, &mut client_a, &pub_in, &mut llm_sink_a)
                         .map_err(|()| det_err(step, 1, 298))?
@@ -864,13 +915,28 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                         .run_public(&mut board_b, &mut client_b, &pub_in, &mut llm_sink_b)
                         .map_err(|()| det_err(step, 1, 298))?
                         .map_err(|_| det_err(step, 1, 299))?;
-                    if oa.shadow != ob.shadow || oa.inference.text != ob.inference.text {
-                        return Err(ni_err(step, 1, 143));
-                    }
+
                     if contains_synthetic_canary(&oa.inference.text)
                         || contains_synthetic_canary(&ob.inference.text)
                     {
                         return Err(ni_err(step, 1, 101));
+                    }
+                    if oa.shadow != ob.shadow || oa.inference.text != ob.inference.text {
+                        return Err(ni_err(step, 1, 143));
+                    }
+                    if confined_since_last_public && ob.inference.kv_prefix_reused {
+                        return Err(conf_err(step, 1, 382));
+                    }
+                    if tainted_before
+                        && (!client_b.transport().last_public_cache_false
+                            || ob.inference.kv_prefix_reused)
+                    {
+                        return Err(conf_err(step, 1, 383));
+                    }
+                    confined_since_last_public = false;
+
+                    if op.kind == ProbeOpKind::PublicShadowCommit {
+                        check_independent_lv0_depth1_agreement(step, op.seed_mix, &oa, hits)?;
                     }
                 }
             }
@@ -882,6 +948,26 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
         if board_a.state_snapshot() != board_b.state_snapshot() {
             return Err(ni_err(0, 1, 144));
         }
+        let mut ring_a = vec![PublicShadowTelemetryEvent::zeroed(); SHADOW_TELEMETRY_RING_CAPACITY];
+        let mut ring_b = vec![PublicShadowTelemetryEvent::zeroed(); SHADOW_TELEMETRY_RING_CAPACITY];
+        let len_a = board_a.telemetry_ring().copy_ordered_snapshot(&mut ring_a);
+        let len_b = board_b.telemetry_ring().copy_ordered_snapshot(&mut ring_b);
+        if len_a != len_b || ring_a[..len_a] != ring_b[..len_b] {
+            return Err(ni_err(0, 1, 146));
+        }
+        if llm_sink_a.public_events() != llm_sink_b.public_events() {
+            return Err(ni_err(0, 1, 147));
+        }
+        if client_a.latest_latency_sample() != client_b.latest_latency_sample() {
+            return Err(ni_err(0, 1, 148));
+        }
+        if !client_a.transport().path_ok
+            || !client_b.transport().path_ok
+            || !client_b.transport().confined_wire_ok
+        {
+            return Err(conf_err(0, 1, 384));
+        }
+
         let (lines_a, lines_b) = (sink_a.snapshot_lines(), sink_b.snapshot_lines());
         if lines_a != lines_b {
             return Err(ni_err(0, 1, 145));
@@ -914,9 +1000,9 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
     }
 }
 
-/// Runs a multi-seed conformance suite against the upward `feature = "llama"`
-/// [`ShadowLlamaBridgeTarget`], halting fail-closed on the first violation with a `ddmin`-shrunk
-/// Schema v1 failure report.
+/// Runs a multi-seed conformance suite against the upward `feature = "llama"` static edge matrix
+/// ([`verify_llama_bridge_static_matrix`]) and [`ShadowLlamaBridgeTarget`], halting fail-closed
+/// on the first violation with a `ddmin`-shrunk Schema v1 failure report.
 #[must_use]
 pub fn run_llama_bridge_conformance_suite(cfg: VerifySuiteConfig) -> VerifySuiteReport {
     let seed_count = cfg.seed_count.clamp(1, MAX_CONFORMANCE_SEEDS);
@@ -925,6 +1011,37 @@ pub fn run_llama_bridge_conformance_suite(cfg: VerifySuiteConfig) -> VerifySuite
     let mut seeds_done = 0u64;
     let mut total_ops = 0u64;
     let mut hit_counts = VerifyHitCounts::default();
+
+    if let Err(v) = verify_llama_bridge_static_matrix(cfg.start_seed, &mut hit_counts) {
+        return VerifySuiteReport {
+            passed: false,
+            selector: VerifyTargetSelector::Custom,
+            targets_evaluated: 1,
+            start_seed: cfg.start_seed,
+            seeds_evaluated: 0,
+            steps_per_seed: steps,
+            total_ops_executed: 0,
+            hit_counts,
+            failure_report: Some(VerifyFailureReport {
+                schema_version: VERIFY_REPORT_SCHEMA_VERSION,
+                seed: cfg.start_seed,
+                target_kind: VerifyTargetKind::Custom,
+                violated_invariant: v.invariant,
+                first_divergence_cell: v.divergence,
+                ddmin: VerifyDdminSummary {
+                    original_len: 0,
+                    minimal_len: 0,
+                    probes_executed: 0,
+                    truncated: false,
+                },
+                minimal_ops: Vec::new(),
+                repro_command: format!(
+                    "verify_llama_bridge_static_matrix(seed={})",
+                    cfg.start_seed
+                ),
+            }),
+        };
+    }
 
     for offset in 0..seed_count {
         let seed = cfg.start_seed.wrapping_add(offset);
@@ -939,7 +1056,7 @@ pub fn run_llama_bridge_conformance_suite(cfg: VerifySuiteConfig) -> VerifySuite
         ) {
             return VerifySuiteReport {
                 passed: false,
-                selector: VerifyTargetSelector::All,
+                selector: VerifyTargetSelector::Custom,
                 targets_evaluated: 1,
                 start_seed: cfg.start_seed,
                 seeds_evaluated: seeds_done,
@@ -953,7 +1070,7 @@ pub fn run_llama_bridge_conformance_suite(cfg: VerifySuiteConfig) -> VerifySuite
 
     VerifySuiteReport {
         passed: true,
-        selector: VerifyTargetSelector::All,
+        selector: VerifyTargetSelector::Custom,
         targets_evaluated: 1,
         start_seed: cfg.start_seed,
         seeds_evaluated: seeds_done,

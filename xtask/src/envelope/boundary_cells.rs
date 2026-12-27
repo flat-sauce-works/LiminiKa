@@ -306,7 +306,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         "Every path in CircularLayer, subdirs <= 4",
         "Admits deterministically classified paths within <= 4 fan-out; rejects floating dirs and bloat",
         + (F_TREE, "positive_and_negative_controls_for_circular_path_membership"),
-        - (F_TREE, "positive_and_negative_controls_for_subdir_ceiling_and_workflow_security"),
+        - (F_TREE, "positive_and_negative_controls_for_subdir_ceiling"),
     ),
     cell!(
         "CELL-03", "cell-envelope-excision-guard",

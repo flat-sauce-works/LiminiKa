@@ -16,11 +16,12 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::cpp_check::{self, CppCheckMode};
-use crate::envelope::{SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES};
+use crate::envelope::{MIRI_NIGHTLY_TOOLCHAIN, SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES};
 use crate::fix::{self, FixMode};
 use crate::gates;
 use crate::render;
 use crate::scanner::RepoTree;
+use crate::verify_shadow;
 
 /// Options controlling `cargo xtask --ci-local`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,18 +126,18 @@ impl DiffImpact {
     }
 }
 
-struct StepResult {
+pub(crate) struct StepResult {
     label: String,
     passed: bool,
     elapsed_secs: f64,
     detail: Option<String>,
 }
 
-fn cargo_bin() -> std::ffi::OsString {
+pub(crate) fn cargo_bin() -> std::ffi::OsString {
     env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
-fn run_step<F>(results: &mut Vec<StepResult>, label: &str, f: F) -> bool
+pub(crate) fn run_step<F>(results: &mut Vec<StepResult>, label: &str, f: F) -> bool
 where
     F: FnOnce() -> Result<(), String>,
 {
@@ -168,7 +169,7 @@ where
     }
 }
 
-fn run_cmd_capture_stdout(
+pub(crate) fn run_cmd_capture_stdout(
     bin: &std::ffi::OsStr,
     args: &[&str],
     cwd: &Path,
@@ -211,26 +212,6 @@ fn run_cmd_checked(
     remove_rustflags: bool,
 ) -> Result<(), String> {
     run_cmd_capture_stdout(bin, args, cwd, envs, remove_rustflags).map(|_| ())
-}
-
-fn verify_conformance_json_output(stdout: &str) -> Result<(), String> {
-    let compact: String = stdout
-        .chars()
-        .filter(|ch| !ch.is_ascii_whitespace())
-        .collect();
-    if !compact.contains("\"ok\":true") {
-        return Err(format!(
-            "conformance JSON did not report `\"ok\":true`: {}",
-            stdout.trim()
-        ));
-    }
-    if !compact.contains("\"command\":\"verify_conformance\"") {
-        return Err(format!(
-            "conformance JSON missing `\"command\":\"verify_conformance\"`: {}",
-            stdout.trim()
-        ));
-    }
-    Ok(())
 }
 
 fn run_inprocess_envelope(root: &Path, results: &mut Vec<StepResult>) {
@@ -354,6 +335,12 @@ fn run_no_std_and_wasm_checks(root: &Path) -> Result<(), String> {
         );
         let args: Vec<&str> = line.split_ascii_whitespace().collect();
         run_cmd_checked(&cargo, &args, root, &[], true)?;
+        if spec.pkg_name == "liminika-shadow" {
+            let min_line = "rustc --locked --target wasm32-unknown-unknown -p liminika-shadow \
+                            --no-default-features --lib --crate-type rlib -- -D warnings";
+            let min_args: Vec<&str> = min_line.split_ascii_whitespace().collect();
+            run_cmd_checked(&cargo, &min_args, root, &[], true)?;
+        }
     }
     Ok(())
 }
@@ -393,10 +380,13 @@ fn run_full_deep_checks(root: &Path, results: &mut Vec<StepResult>) {
                 .join("target/miri-sysroot")
                 .to_string_lossy()
                 .into_owned();
-            let args: Vec<&str> = "+nightly-2026-11-20 miri test --locked -p liminika-liminal \
-            -p liminika-kernel -p liminika-core -p liminika-ffi --lib --tests"
-                .split_ascii_whitespace()
-                .collect();
+            let tc_flag = format!("+{MIRI_NIGHTLY_TOOLCHAIN}");
+            let mut args: Vec<&str> = vec![tc_flag.as_str()];
+            args.extend(
+                "miri test --locked -p liminika-liminal -p liminika-kernel -p liminika-core \
+                 -p liminika-ffi --lib --tests"
+                    .split_ascii_whitespace(),
+            );
             run_cmd_checked(
                 &cargo,
                 &args,
@@ -455,7 +445,7 @@ fn run_full_deep_checks(root: &Path, results: &mut Vec<StepResult>) {
     });
 }
 
-fn print_summary(results: &[StepResult], wall_secs: f64) -> Result<(), String> {
+pub(crate) fn print_summary(results: &[StepResult], wall_secs: f64) -> Result<(), String> {
     println!("\n=== Local CI Summary ({wall_secs:.2}s total) ===");
     let mut failed = 0usize;
     for r in results {
@@ -510,7 +500,7 @@ fn run_cargo_cmd(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<()
     run_cmd_checked(&cargo, args, root, envs, false)
 }
 
-fn run_cargo_line(root: &Path, line: &str, envs: &[(&str, &str)]) -> Result<(), String> {
+pub(crate) fn run_cargo_line(root: &Path, line: &str, envs: &[(&str, &str)]) -> Result<(), String> {
     let args: Vec<&str> = line.split_ascii_whitespace().collect();
     run_cargo_cmd(root, &args, envs)
 }
@@ -693,36 +683,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         },
     );
 
-    run_step(
-        &mut results,
-        "dynamic Shadow conformance (liminika verify --conformance)",
-        || {
-            let cargo = cargo_bin();
-            let stdout = run_cmd_capture_stdout(
-                &cargo,
-                &[
-                    "run",
-                    "--locked",
-                    "-p",
-                    "liminika-cli",
-                    "--",
-                    "verify",
-                    "--conformance",
-                    "--target",
-                    "all",
-                    "--seeds",
-                    "8",
-                    "--steps",
-                    "16",
-                    "--json",
-                ],
-                root,
-                &[],
-                false,
-            )?;
-            verify_conformance_json_output(&stdout)
-        },
-    );
+    verify_shadow::run_verify_shadow_steps(root, &mut results);
 
     if opts.full {
         run_full_deep_checks(root, &mut results);
@@ -776,7 +737,7 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
     } else {
         if impact.runtime_platform_apps || impact.adapters {
-            plan.push("wasm32 (10)");
+            plan.push("no_std (3) + wasm32 (10)");
             plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
             plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         }
@@ -921,18 +882,5 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("--ci-local"))
         );
-    }
-
-    #[test]
-    fn conformance_json_output_validator_accepts_ok_and_rejects_failures() {
-        let good = "{\n  \"schema_version\": 1,\n  \"ok\": true,\n  \
-                    \"command\": \"verify_conformance\"\n}\n";
-        assert!(verify_conformance_json_output(good).is_ok());
-
-        let fail_json = "{\"schema_version\":1,\"ok\":false,\"command\":\"verify_conformance\"}";
-        assert!(verify_conformance_json_output(fail_json).is_err());
-
-        let wrong_cmd = "{\"schema_version\":1,\"ok\":true,\"command\":\"verify_package\"}";
-        assert!(verify_conformance_json_output(wrong_cmd).is_err());
     }
 }

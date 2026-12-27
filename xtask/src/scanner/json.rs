@@ -308,6 +308,9 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
+            if map.contains_key(&key) {
+                return Err(format!("duplicate JSON object key `{key}`"));
+            }
             map.insert(key, val);
             self.skip_ws();
             match self.bytes.get(self.pos) {
@@ -375,5 +378,6 @@ mod tests {
 
         assert!(parse_json("{\"a\": 1,} ").is_err());
         assert!(parse_json("{\"a\": 1} trailing").is_err());
+        assert!(parse_json("{\"ok\": false, \"ok\": true}").is_err());
     }
 }

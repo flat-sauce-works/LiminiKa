@@ -239,8 +239,8 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = words! {
     "dag", "passport", "boundary_roles", "default_deny_capabilities", "relative_topology",
     "sub_manifests", "copyleft", "purity", "unsafe_boundary", "clearance_confinement",
     "adapter_feature_isolation", "verification_envelope", "frozen_archive_integrity",
-    "citation_cff_schema", "integrity_and_docs", "tree_audit", "c_header_parity",
-    "boundary_coverage", "wire_audit", "excisions", "declassify_constitution",
+    "citation_cff_schema", "integrity_and_docs", "tree_audit", "workflow_audit",
+    "c_header_parity", "boundary_coverage", "wire_audit", "excisions", "declassify_constitution",
     "no_raw_string_security_error", "envelope_axioms", "allowlist_ratchet",
     "design_rationale_freshness",
 };
@@ -577,6 +577,8 @@ pub const PUBLIC_DOC_EXCLAMATION_ALLOWLIST: &[&str] = &["Doki Doki Literature Cl
 pub const REQUIRED_WORKSPACE_EDITION: &str = "2024";
 /// Canonical MSRV enforced across root, `eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_MSRV: &str = "1.100.0";
+/// Pinned nightly Rust toolchain used for Strict Provenance Miri verification (`ci.yml` + `--ci-local --full`).
+pub const MIRI_NIGHTLY_TOOLCHAIN: &str = "nightly-2026-11-20";
 /// Canonical SPDX license expression enforced across root, `eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_LICENSE: &str = "MIT OR Apache-2.0";
 /// Canonical Cargo resolver version enforced across root, `eval/candle_eval`, and `fuzz`.
@@ -617,10 +619,11 @@ pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
 /// forbidden inside the non-ignored repository tree (checked across both final and compound
 /// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`).
 pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = words! {
-    "a", "bak", "bin", "bk", "ckpt", "corrupt", "crt", "dll", "dylib", "exe", "ggml", "gguf", "gz",
-    "key", "lcov", "lib", "lmnkc", "lmnkl", "lmnkp", "log", "o", "obj", "onnx", "p12", "pdb",
-    "pem", "pfx", "profdata", "profraw", "pt", "pth", "pub", "safetensors", "so", "swo", "swp",
-    "tar", "tmp", "zip",
+    "a", "bak", "bearer", "bin", "bk", "ckpt", "corrupt", "crt", "dll", "dylib", "exe", "ggml",
+    "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkc", "lmnkl", "lmnkp", "lmr2", "log",
+    "ndjson", "o", "obj", "onnx", "p12", "pdb", "pem", "pfx", "profdata", "profraw", "pt", "pth",
+    "pub", "safetensors", "sec", "secret", "secrets", "so", "swo", "swp", "tar", "tmp", "token",
+    "zip",
 };
 
 /// Exact set of permitted top-level entries (files and directories) in the non-ignored repository

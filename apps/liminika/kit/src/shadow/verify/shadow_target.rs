@@ -13,9 +13,9 @@ use liminika_runtime::{GraphBlueprint, SpaceId, find_host_path_fragment};
 use liminika_shadow::{
     ExpansionPolicy, ExternalScoreSlot, FoldRecord, LaneMountTable, MountLaneKind,
     NullContextProvider, ObservationSignal, ProbeOp, ProbeOpKind, PublicFoldLog, PublicSectorTree,
-    SectorEntry, ShadowSearchError, TelemetryDecisionKind, TukeyClassification, UndirectedFragment,
-    build_dense_deny_probe, build_invisible_control_probe, build_multilingual_crlf_pair,
-    build_zero_iqr_spike_series, compute_tukey_summary,
+    SHADOW_TELEMETRY_RING_CAPACITY, SectorEntry, ShadowSearchError, TelemetryDecisionKind,
+    TukeyClassification, UndirectedFragment, build_dense_deny_probe, build_invisible_control_probe,
+    build_multilingual_crlf_pair, build_zero_iqr_spike_series, compute_tukey_summary,
 };
 
 use crate::error::KitError;
@@ -135,8 +135,10 @@ fn check_pure_shadow_helpers(
                     dominated_count: 0,
                 });
             }
-            let _ = stree.rebalance_out_of_execution();
-            if stree.in_execution_view().active_leaves() == 0 || flog.len() != 10 {
+            if stree.rebalance_out_of_execution().is_err()
+                || stree.in_execution_view().active_leaves() == 0
+                || flog.len() != 10
+            {
                 return Err(violation(
                     InvariantCheckKind::MirrorReplayDeterminism,
                     step,
@@ -155,8 +157,8 @@ fn build_board_request(
     now_sec: u64,
 ) -> Result<CompositeTurnRequest, VerifyViolation> {
     let step = u64::from(op.step_index);
-    let stage =
-        ShadowAblationStage::from_code(op.ablation_code).unwrap_or(ShadowAblationStage::Autonomous);
+    let stage = ShadowAblationStage::from_code(op.ablation_code)
+        .ok_or_else(|| violation(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 246))?;
     let mut b0 = CompositeBranchInput::interior(u32::from(op.cost_a));
     b0.conflict_q7 = op.conflict_q7;
     b0.external_score = ExternalScoreSlot {
@@ -396,8 +398,14 @@ impl VerifyTargetPort for ShadowBoardTarget {
             ));
         }
 
-        let mut buf_a = vec![liminika_shadow::PublicShadowTelemetryEvent::zeroed(); 64];
-        let mut buf_b = vec![liminika_shadow::PublicShadowTelemetryEvent::zeroed(); 64];
+        let mut buf_a = vec![
+            liminika_shadow::PublicShadowTelemetryEvent::zeroed();
+            SHADOW_TELEMETRY_RING_CAPACITY
+        ];
+        let mut buf_b = vec![
+            liminika_shadow::PublicShadowTelemetryEvent::zeroed();
+            SHADOW_TELEMETRY_RING_CAPACITY
+        ];
         let len_a = board_a.telemetry_ring().copy_ordered_snapshot(&mut buf_a);
         let len_b = board_b.telemetry_ring().copy_ordered_snapshot(&mut buf_b);
         if len_a != len_b || buf_a[..len_a] != buf_b[..len_b] {

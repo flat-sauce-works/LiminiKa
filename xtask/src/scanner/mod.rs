@@ -17,6 +17,7 @@ pub mod repo_tree;
 pub mod rust_ir;
 pub mod rust_lex;
 pub mod text_match;
+pub mod workflow_yaml;
 
 pub use self::c_header::{
     ParsedCStruct, collapse_ws, eval_const_expr, extract_c_define_entries, normalize_c_type,
@@ -31,12 +32,10 @@ pub use self::const_extract::{
 pub use self::crypto::sha256_hex;
 pub use self::json::{JsonValue, parse_json};
 pub use self::manifest::{
-    TomlValue, gh_expr_guarantees, is_yaml_block_scalar_header, parse_ci_job_blocks,
-    parse_deny_toml_policy, parse_manifest_bin_paths, parse_manifest_deps,
-    parse_manifest_deps_classified, parse_toml_section_value, parse_toml_string_array,
-    parse_toml_table_kv, parse_workflow_yaml, read_abi_version_hex, read_workspace_msrv,
-    read_workspace_version, split_yaml_mapping_entry, strip_hash_comments,
-    strip_yaml_inline_comment,
+    TomlValue, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
+    parse_manifest_deps, parse_manifest_deps_classified, parse_toml_section_value,
+    parse_toml_string_array, parse_toml_table_kv, read_abi_version_hex, read_workspace_msrv,
+    read_workspace_version, strip_hash_comments,
 };
 #[cfg(test)]
 pub use self::manifest::{parse_workspace_msrv, parse_workspace_version};
@@ -52,3 +51,7 @@ pub use self::rust_lex::{
     strip_comments_preserve_lines, strip_literals_preserve_lines, strip_use_statements,
 };
 pub use self::text_match::{contains_ascii_word_or_token, scan_two_stage_forbidden_line};
+pub use self::workflow_yaml::{
+    gh_expr_guarantees, is_yaml_block_scalar_header, parse_workflow_yaml, split_yaml_mapping_entry,
+    strip_yaml_inline_comment,
+};
