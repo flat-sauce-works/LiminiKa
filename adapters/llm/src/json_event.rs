@@ -101,6 +101,9 @@ fn quantize_non_negative_milli(val: Option<f64>) -> Option<u64> {
     if !v.is_finite() || v < 0.0 {
         return None;
     }
+    if v >= (u64::MAX as f64) / 1_000.0 {
+        return Some(u64::MAX);
+    }
     let scaled = (v * 1_000.0).round();
     if !scaled.is_finite() || scaled < 0.0 {
         return None;
@@ -112,21 +115,27 @@ fn quantize_non_negative_milli(val: Option<f64>) -> Option<u64> {
     }
 }
 
+#[inline]
+fn is_valid_non_negative_timing(val: Option<f64>) -> bool {
+    matches!(val, Some(v) if v.is_finite() && v >= 0.0)
+}
+
 impl ServerTimings {
-    /// Merges non-`None` members from `incoming` into `self` so split streaming chunks never
-    /// overwrite previously decoded server timing or cache counters with `None`.
+    /// Merges valid non-`None` members from `incoming` into `self` so split streaming chunks never
+    /// overwrite previously decoded server timing or cache counters with `None` or non-finite
+    /// values.
     pub fn merge_from(&mut self, incoming: Self) {
-        if incoming.prompt_ms.is_some() {
-            self.prompt_ms = incoming.prompt_ms;
+        if is_valid_non_negative_timing(incoming.prompt_ms) {
+            self.prompt_ms = incoming.prompt_ms.map(normalize_neg_zero);
         }
-        if incoming.predicted_ms.is_some() {
-            self.predicted_ms = incoming.predicted_ms;
+        if is_valid_non_negative_timing(incoming.predicted_ms) {
+            self.predicted_ms = incoming.predicted_ms.map(normalize_neg_zero);
         }
-        if incoming.predicted_per_token_ms.is_some() {
-            self.predicted_per_token_ms = incoming.predicted_per_token_ms;
+        if is_valid_non_negative_timing(incoming.predicted_per_token_ms) {
+            self.predicted_per_token_ms = incoming.predicted_per_token_ms.map(normalize_neg_zero);
         }
-        if incoming.predicted_per_second.is_some() {
-            self.predicted_per_second = incoming.predicted_per_second;
+        if is_valid_non_negative_timing(incoming.predicted_per_second) {
+            self.predicted_per_second = incoming.predicted_per_second.map(normalize_neg_zero);
         }
         if incoming.tokens_cached.is_some() {
             self.tokens_cached = incoming.tokens_cached;
@@ -204,10 +213,13 @@ impl TokenEvent {
         if !lp.is_finite() {
             return None;
         }
-        let scaled = (lp * 1_000.0).round();
-        if !scaled.is_finite() {
-            return None;
+        if lp >= f64::from(i32::MAX) / 1_000.0 {
+            return Some(i32::MAX);
         }
+        if lp <= f64::from(i32::MIN) / 1_000.0 {
+            return Some(i32::MIN);
+        }
+        let scaled = (lp * 1_000.0).round();
         Some(scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
     }
 
@@ -394,5 +406,27 @@ mod tests {
         assert_eq!(merged.predicted_per_second_milli(), Some(65_789));
         assert_eq!(FinishReason::Stop.as_ascii_label(), "stop");
         assert_eq!(FinishReason::Length.as_ascii_label(), "length");
+
+        // Extreme finite floats saturate cleanly without overflowing to None, and merge_from
+        // rejects non-finite or negative incoming floats without clobbering valid values.
+        merged.merge_from(ServerTimings {
+            prompt_ms: Some(f64::NAN),
+            predicted_ms: Some(-5.0),
+            predicted_per_token_ms: Some(f64::INFINITY),
+            predicted_per_second: Some(f64::MAX),
+            ..ServerTimings::default()
+        });
+        assert_eq!(merged.prompt_us(), Some(12_345));
+        assert_eq!(merged.predicted_us(), Some(45_600));
+        assert_eq!(merged.predicted_per_token_us(), Some(15_200));
+        assert_eq!(merged.predicted_per_second_milli(), Some(u64::MAX));
+
+        let mut extreme_ev = TokenEvent::default();
+        extreme_ev.logprob = Some(-f64::MAX);
+        assert_eq!(extreme_ev.logprob_milli_nats(), Some(i32::MIN));
+        extreme_ev.logprob = Some(f64::MAX);
+        assert_eq!(extreme_ev.logprob_milli_nats(), Some(i32::MAX));
+        extreme_ev.logprob = Some(f64::NAN);
+        assert_eq!(extreme_ev.logprob_milli_nats(), None);
     }
 }

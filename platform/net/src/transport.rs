@@ -373,12 +373,14 @@ impl<'a> LoopbackDeadlineReader<'a> {
 
 impl Read for LoopbackDeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read_start = Instant::now();
         loop {
             let now = Instant::now();
             if now >= self.deadline {
                 return Err(io::Error::other("turn deadline exceeded"));
             }
             let remaining = self.deadline.saturating_duration_since(now);
+            let clamped_by_deadline = remaining < self.per_read_timeout;
             let effective = remaining
                 .min(self.per_read_timeout)
                 .max(Duration::from_millis(1));
@@ -392,8 +394,18 @@ impl Read for LoopbackDeadlineReader<'_> {
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    if Instant::now() >= self.deadline {
+                    let after = Instant::now();
+                    if after >= self.deadline {
                         return Err(io::Error::other("turn deadline exceeded"));
+                    }
+                    // Coarse OS socket timers (`SO_RCVTIMEO`) can wake slightly before the
+                    // monotonic deadline when clamped by `remaining < per_read_timeout`; keep
+                    // waiting until either bytes arrive, the deadline expires, or a full
+                    // `per_read_timeout` elapses.
+                    if clamped_by_deadline
+                        && after.saturating_duration_since(read_start) < self.per_read_timeout
+                    {
+                        continue;
                     }
                     return Err(err);
                 }
@@ -1375,5 +1387,33 @@ mod tests {
         }
         assert!(saw_ping);
         listener.request_shutdown();
+    }
+
+    #[test]
+    fn loopback_deadline_reader_classifies_clamped_deadline_as_other_never_spurious_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            if let Ok((_sock, _)) = listener.accept() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            }
+        });
+
+        let raw = TcpStream::connect(addr).expect("connect");
+        let mut stream = TcpLoopbackStream {
+            stream: raw,
+            graceful_write_closed: false,
+        };
+        let stopwatch = MonotonicStopwatch::start_with_deadline_ms(40).expect("stopwatch");
+        let mut reader = LoopbackDeadlineReader::new(&mut stream, stopwatch, 1_500);
+        let mut buf = [0u8; 8];
+        let err = reader
+            .read(&mut buf)
+            .expect_err("clamped deadline must trigger deadline error");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(stopwatch.is_expired());
+        let _ = done_tx.send(());
+        server.join().expect("join server");
     }
 }

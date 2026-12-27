@@ -7,7 +7,8 @@
 //!   real OS filesystem ACL storage ([`FsNdjsonTelemetrySink`] in an isolated temp directory).
 //! - Verifies full `Nominal -> Moderate -> Severe -> Recovered` latency transitions measured by
 //!   real `TcpLoopbackTransport` (`platform/net` `Instant`) without `DepthLimitReached` crashes,
-//!   in `< 1 s` with calibrated small `LatencyPressureConfig` thresholds (zero prod test toggles).
+//!   using high-SNR 3-OS CI-resilient thresholds (zero prod test toggles) while tight millisecond
+//!   and EMA boundaries live in deterministic simulated-clock tests.
 //! - Verifies `reset_shadow_llama_public_session` clearing public latency & prefix carryover while
 //!   preserving confined KV taint latches, `EgressPermit`-gated `erase_shadow_llama_public_kv_slot`
 //!   (`200 OK` vs fail-closed `404`/`405`, never clearing confined taint), `OpenAiChatCompletions`
@@ -187,9 +188,6 @@ struct ScriptedLoopbackServer {
 impl ScriptedLoopbackServer {
     fn spawn(replies: Vec<ScriptedTcpReply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
-        listener
-            .set_nonblocking(true)
-            .expect("set_nonblocking(true)");
         let port = listener.local_addr().expect("local addr").port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -203,7 +201,11 @@ impl ScriptedLoopbackServer {
             while served < expected && !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
+                        if stop_bg.load(Ordering::Acquire) {
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            break;
+                        }
+                        let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
                         let req = read_http_request(&mut stream);
@@ -231,9 +233,7 @@ impl ScriptedLoopbackServer {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         served += 1;
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -259,6 +259,8 @@ impl Drop for ScriptedLoopbackServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
+            // Unblock a waiting `accept()` only when the server thread is still running.
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
             let _ = h.join();
         }
     }
@@ -494,13 +496,25 @@ fn native_sse_body(
     body.into_bytes()
 }
 
-fn fast_calibrated_client_config() -> SidecarClientConfig {
+/// High-SNR latency thresholds for real-TCP 3-OS CI verification:
+/// - Instant loopback replies stay comfortably below `ttft_nominal_ms = 150` and
+///   `itl_nominal_ms = 100` even under 15-60 ms shared macOS/Windows runner scheduling spikes,
+///   and recovery clears `exit_pressure_q15 = 4_000` up to `ttft_ms <= 168 ms` / `itl_ms <= 118 ms`.
+/// - Intentional `360 ms` scripted severe delays breach `ttft_ceiling_ms = 300` reliably while
+///   keeping total E2E wall time around `~0.8 s`.
+///
+/// Tight millisecond and multi-tick EMA boundaries are verified deterministically without
+/// wall-clock sleeps in `adapters/llm/src/diagnostics.rs` and
+/// `deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recovery`.
+const SCRIPTED_SEVERE_DELAY_MS: u64 = 360;
+
+fn ci_resilient_client_config() -> SidecarClientConfig {
     let mut cfg = SidecarClientConfig::new(AxisId::new(0).expect("axis 0"));
     cfg.latency_config = LatencyPressureConfig {
-        ttft_nominal_ms: 4,
-        ttft_ceiling_ms: 45,
-        itl_nominal_ms: 2,
-        itl_ceiling_ms: 25,
+        ttft_nominal_ms: 150,
+        ttft_ceiling_ms: 300,
+        itl_nominal_ms: 100,
+        itl_ceiling_ms: 250,
         alpha_num: 1,
         alpha_den: 1,
         enter_pressure_q15: 10_000,
@@ -552,10 +566,11 @@ impl LiveLlamaAppSandboxTarget {
                     "\"timings\":{\"prompt_ms\":3.5,\"predicted_ms\":5.2,\"cache_n\":0,\"predicted_n\":2}",
                 ),
             )),
-            // Phase 1 (Moderate): returns 70 ms delayed first chunk so real `Instant` breaches
-            // `ttft_ceiling_ms = 45` -> latches `ceiling_or_fault = true` for Phase 2 (Severe)!
+            // Phase 1 (Moderate): returns SCRIPTED_SEVERE_DELAY_MS (360 ms) delayed first chunk so
+            // real `Instant` breaches `ttft_ceiling_ms = 300` -> latches `ceiling_or_fault = true`
+            // for Phase 2 (Severe).
             ScriptedTcpReply::delayed(
-                70,
+                SCRIPTED_SEVERE_DELAY_MS,
                 0,
                 vec![openai_sse_body(
                     Some(0),
@@ -598,7 +613,7 @@ impl LiveLlamaAppSandboxTarget {
         .with_runtime(rt, PUBLIC_SPACE);
         let client = open_loopback_llama_client(
             LoopbackTransportConfig::conservative(),
-            fast_calibrated_client_config(),
+            ci_resilient_client_config(),
             None,
         );
 
@@ -727,9 +742,9 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
     fn verify_session_reset(&mut self) -> Result<bool, KitError> {
         // Confirm real client reset clears latency + prefix while preserving permanent confined taint.
         let replies = vec![
-            // Turn 1: slow (70 ms) public turn latches pressure & primes prefix.
+            // Turn 1: slow (360 ms) public turn latches ceiling pressure & primes prefix.
             ScriptedTcpReply::delayed(
-                70,
+                SCRIPTED_SEVERE_DELAY_MS,
                 0,
                 vec![openai_sse_body(Some(0), &["slow"], "stop", None)],
             ),
@@ -748,7 +763,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
         )?;
         let mut client = open_loopback_llama_client(
             LoopbackTransportConfig::conservative(),
-            fast_calibrated_client_config(),
+            ci_resilient_client_config(),
             None,
         );
         let mut sink = CoalescingEventRing::<16>::new();
@@ -874,12 +889,12 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
         .with_runtime(new_runtime(&self.blueprint), PUBLIC_SPACE);
         let mut client_a = open_loopback_llama_client(
             LoopbackTransportConfig::conservative(),
-            fast_calibrated_client_config(),
+            ci_resilient_client_config(),
             None,
         );
         let mut client_b = open_loopback_llama_client(
             LoopbackTransportConfig::conservative(),
-            fast_calibrated_client_config(),
+            ci_resilient_client_config(),
             None,
         );
         let mut sink_a = CoalescingEventRing::<16>::new();
@@ -1049,7 +1064,16 @@ fn live_tcp_and_fs_app_sandbox_contract_passes_full_lifecycle_without_depth_cras
             ..SandboxContractConfig::default()
         },
     );
-    assert!(report.passed, "live sandbox contract failed: {report:?}");
+    assert!(
+        report.passed,
+        "live sandbox contract failed: code={:?}, phases={:?}, snapshots={:?}, \
+         latest_latency={:?}, ndjson={:?}",
+        report.failure_code,
+        report.phases_verified,
+        report.phase_snapshots,
+        target.client.latest_latency_sample(),
+        report.ndjson_lines,
+    );
     assert_eq!(report.phases_verified, [true; 4]);
     assert!(report.pressure_contraction_observed);
     assert!(report.severe_depth_cap_respected);
@@ -1137,7 +1161,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     .with_runtime(new_runtime(&blueprint), PUBLIC_SPACE);
     let mut client = open_loopback_llama_client(
         LoopbackTransportConfig::conservative(),
-        fast_calibrated_client_config(),
+        ci_resilient_client_config(),
         None,
     );
     let mut llm_sink = CoalescingEventRing::<32>::new();
@@ -1324,4 +1348,160 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         captured[8].request_line,
         "POST /slots/0?action=erase HTTP/1.1"
     );
+}
+
+#[test]
+fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recovery() {
+    use liminika_llama::{LlamaSidecarClient, SsePostParams, StreamTransport, TransportTurnTiming};
+    use liminika_llm::http::{StreamCompletionSummary, StreamControl};
+    use liminika_llm::json_stream::TokenEvent;
+    use liminika_platform_net::LoopbackEndpoint;
+    use liminika_runtime::{EgressPermit, LoopbackErasePermit};
+
+    struct SimulatedClockTransport {
+        script: VecDeque<(Option<u32>, Option<u32>)>,
+    }
+
+    impl StreamTransport for SimulatedClockTransport {
+        fn execute_sse_post(
+            &mut self,
+            _params: SsePostParams<'_>,
+            on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+        ) -> Result<TransportTurnTiming, LlamaClientError> {
+            let (ttft_ms, mean_itl_ms) = self.script.pop_front().unwrap_or((Some(10), Some(5)));
+            let mut ev = TokenEvent::default();
+            ev.text = "ok".to_string();
+            ev.finish_reason = Some(FinishReason::Stop);
+            ev.id_slot = Some(0);
+            let _ = on_event(ev)?;
+            Ok(TransportTurnTiming {
+                stream: StreamCompletionSummary {
+                    status: 200,
+                    events_emitted: 1,
+                    body_bytes: 16,
+                    aborted_early: false,
+                    saw_terminal_marker: true,
+                    observed_id_slot: Some(0),
+                    id_slot_consistent: true,
+                },
+                ttft_ms,
+                mean_itl_ms,
+                elapsed_ms: ttft_ms.unwrap_or(0),
+            })
+        }
+
+        fn post_slot_erase(
+            &mut self,
+            _endpoint: LoopbackEndpoint,
+            _slot_id: u32,
+            _auth: Option<&liminika_llm::wire::ConfinedBearerToken>,
+            _permit: LoopbackErasePermit,
+        ) -> Result<u16, LlamaClientError> {
+            Ok(200)
+        }
+
+        fn post_public_slot_erase(
+            &mut self,
+            _endpoint: LoopbackEndpoint,
+            _slot_id: u32,
+            _auth: Option<&liminika_llm::wire::ConfinedBearerToken>,
+            _permit: EgressPermit,
+        ) -> Result<u16, LlamaClientError> {
+            Ok(200)
+        }
+    }
+
+    let blueprint = compile_blueprint();
+    let mut mint = ClearanceMint::new(&blueprint);
+    let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+    let mut board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FullTreeSearch,
+    )
+    .expect("board")
+    .with_runtime(new_runtime(&blueprint), PUBLIC_SPACE);
+
+    // Consumer-floor EMA (`alpha=1/2`, `hold_ticks=2`): 3 sustained ceiling spikes confirm
+    // `pressured=true`, followed by 3 clean turns to clear `pressured` and 1 final turn to
+    // observe the recovered 1-turn-lag budget as uncontracted.
+    let mut cfg = SidecarClientConfig::new(AxisId::new(0).expect("axis 0"));
+    cfg.latency_config = LatencyPressureConfig::consumer_floor();
+    let transport = SimulatedClockTransport {
+        script: VecDeque::from([
+            (Some(4_000), Some(350)), // Turn 0: runs nominal, records spike 1 (ceiling=true)
+            (Some(4_000), Some(350)), // Turn 1: runs severe (1-turn lag), records spike 2
+            (Some(4_000), Some(350)), // Turn 2: runs severe, records spike 3 (pressured=true)
+            (Some(100), Some(10)),    // Turn 3: runs severe, records recovery 1 (ema 14336->16384)
+            (Some(100), Some(10)),    // Turn 4: runs moderate, records recovery 2 (streak=1)
+            (Some(100), Some(10)),    // Turn 5: runs moderate, records recovery 3 (pressured=false)
+            (Some(100), Some(10)),    // Turn 6: observes recovered nominal budget (uncontracted)
+        ]),
+    };
+    let mut client = LlamaSidecarClient::new(transport, cfg);
+    let mut llm_sink = CoalescingEventRing::<32>::new();
+
+    let mut run_turn = |idx: u64| {
+        let mut inp = ShadowLlamaTurnInput::new_chat(
+            target,
+            PublicText::new("local"),
+            PublicText::new(format!("sim_{idx}")),
+        );
+        inp.depth1_branches = [
+            Some(CompositeBranchInput::interior(12)),
+            Some(CompositeBranchInput::interior(30)),
+            None,
+            None,
+        ];
+        inp.depth2_branches = [
+            Some(CompositeBranchInput::interior(6)),
+            Some(CompositeBranchInput::interior(20)),
+            None,
+            None,
+        ];
+        inp.commit_runtime = true;
+        inp.now_unix_sec = 6_000 + idx * 10;
+        execute_shadow_llama_public_turn(
+            &mut board,
+            &mut client,
+            &inp,
+            &NullContextProvider,
+            mint.mint_public(),
+            mint.topology_crc32,
+            &mut llm_sink,
+        )
+        .expect("simulated turn")
+    };
+
+    let t0 = run_turn(0);
+    assert!(!t0.shadow.pressure_contracted());
+    assert!(!t0.shadow.budget_contracted());
+
+    let t1 = run_turn(1);
+    assert!(t1.shadow.pressure_contracted());
+    assert_eq!(t1.shadow.effective_plan.expand_width_cap(), 1);
+    assert_eq!(t1.shadow.effective_plan.expand_depth_cap(), 1);
+
+    let t2 = run_turn(2);
+    assert!(t2.shadow.pressure_contracted());
+    assert!(t2.inference.latency_sample.pressured);
+
+    let t3 = run_turn(3);
+    assert!(t3.shadow.pressure_contracted());
+    assert!(t3.inference.latency_sample.pressured);
+    assert!(!t3.inference.latency_sample.ceiling_or_fault);
+
+    let t4 = run_turn(4);
+    assert!(t4.shadow.pressure_contracted());
+    assert_eq!(t4.shadow.effective_plan.expand_width_cap(), 2);
+    assert!(t4.inference.latency_sample.pressured);
+
+    let t5 = run_turn(5);
+    assert!(t5.shadow.pressure_contracted());
+    assert!(!t5.inference.latency_sample.pressured);
+
+    let t6 = run_turn(6);
+    assert!(!t6.shadow.pressure_contracted());
+    assert!(!t6.shadow.budget_contracted());
+    assert_eq!(t6.shadow.effective_plan.expand_width_cap(), 4);
+    assert_eq!(t6.shadow.effective_plan.expand_depth_cap(), 4);
 }

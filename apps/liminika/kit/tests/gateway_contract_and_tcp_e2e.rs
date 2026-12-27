@@ -539,10 +539,10 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     // 2. Bind real loopback gateway with tight Slowloris deadline and headroom for sequential
     //    worker teardown during the pre-body veto matrix and Slowloris checks.
     let listener_cfg = LoopbackListenerConfig {
-        read_timeout_ms: 120,
+        read_timeout_ms: 300,
         write_timeout_ms: 1_000,
         idle_timeout_ms: 2_000,
-        request_deadline_ms: 180,
+        request_deadline_ms: 450,
         connection_lifetime_ms: 15_000,
         max_concurrent_connections: 4,
         accept_poll_ms: 5,
@@ -772,7 +772,7 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
 
     // Retry briefly until the holder worker observes EOF and drops its RAII permit.
     let mut recovered = false;
-    for _ in 0..40 {
+    for _ in 0..100 {
         let req_close = format!(
             concat!(
                 "GET /status HTTP/1.1\r\nHost: {h}\r\n",

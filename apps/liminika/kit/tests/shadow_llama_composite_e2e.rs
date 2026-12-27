@@ -775,16 +775,17 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
     .with_cold_sink(Box::new(sink_b.clone()));
 
     let axis = AxisId::new(0).expect("axis");
-    let mut client_a = open_loopback_llama_client(
-        LoopbackTransportConfig::default(),
-        SidecarClientConfig::new(axis),
-        None,
-    );
-    let mut client_b = open_loopback_llama_client(
-        LoopbackTransportConfig::default(),
-        SidecarClientConfig::new(axis),
-        None,
-    );
+    // Keep wall-clock latency thresholds far above loopback jitter on this paired-world NI test
+    // so an OS vCPU preemption between SSE chunks cannot desync `pressure_q15` across World A/B.
+    let mut ni_client_cfg = SidecarClientConfig::new(axis);
+    ni_client_cfg.latency_config.ttft_nominal_ms = 10_000;
+    ni_client_cfg.latency_config.ttft_ceiling_ms = 20_000;
+    ni_client_cfg.latency_config.itl_nominal_ms = 10_000;
+    ni_client_cfg.latency_config.itl_ceiling_ms = 20_000;
+    let mut client_a =
+        open_loopback_llama_client(LoopbackTransportConfig::default(), ni_client_cfg, None);
+    let mut client_b =
+        open_loopback_llama_client(LoopbackTransportConfig::default(), ni_client_cfg, None);
     let mut llm_sink_a = CoalescingEventRing::<32>::new();
     let mut llm_sink_b = CoalescingEventRing::<32>::new();
 

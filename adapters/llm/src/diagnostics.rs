@@ -431,7 +431,17 @@ impl LatencyPressureFilter {
         );
         let prev = u64::from(self.ema_pressure_q15);
         let cur = u64::from(instant_q15);
-        let next = ((cur * num) + (prev * (den - num)) + (den / 2)) / den;
+        // Round directionally toward `cur` so integer EMA converges monotonically to exact target
+        // endpoints (`0` on sustained recovery and `Q15_UNIT` on sustained saturation) for every
+        // valid `1 <= alpha_num <= alpha_den` without stalling at a non-zero fixed-point residue.
+        let weighted = (cur * num) + (prev * (den - num));
+        let next = if cur < prev {
+            weighted / den
+        } else if cur > prev {
+            weighted.div_ceil(den)
+        } else {
+            prev
+        };
         self.ema_pressure_q15 = (next as u16).min(Q15_UNIT);
 
         let hold = self.config.hold_ticks.max(1);
@@ -611,5 +621,96 @@ mod tests {
         assert_eq!(sr.headroom_q7, Q7_UNIT);
         assert!(!sr.pressured);
         assert!(!sr.ceiling_or_fault);
+    }
+
+    #[test]
+    fn latency_pressure_filter_converges_to_exact_zero_and_q15_unit_across_ema_denominators() {
+        // Every valid EMA denominator must converge monotonically down to exact 0 (never stalling
+        // at a non-zero rounding residue) and up to exact Q15_UNIT.
+        for den in [1u16, 2, 4, 8] {
+            let cfg = LatencyPressureConfig {
+                ttft_nominal_ms: 100,
+                ttft_ceiling_ms: 500,
+                itl_nominal_ms: 20,
+                itl_ceiling_ms: 200,
+                alpha_num: 1,
+                alpha_den: den,
+                enter_pressure_q15: 10_000,
+                exit_pressure_q15: 0,
+                hold_ticks: 1,
+            };
+            let mut filter = LatencyPressureFilter::new(cfg);
+
+            // Sustained ceiling pressure must reach exact Q15_UNIT.
+            let mut hit_max = false;
+            for _ in 0..256 {
+                let s = filter.observe_ms(Some(500), Some(200), false);
+                if s.pressure_q15 == Q15_UNIT && s.pressured {
+                    hit_max = true;
+                    break;
+                }
+            }
+            assert!(hit_max, "EMA den={den} failed to converge to Q15_UNIT");
+
+            // Sustained nominal latency must converge to exact 0 and clear `pressured` even when
+            // `exit_pressure_q15 == 0`.
+            let mut reached_zero = false;
+            for _ in 0..256 {
+                let s = filter.observe_ms(Some(50), Some(10), false);
+                if s.pressure_q15 == 0 && !s.pressured && !s.ceiling_or_fault {
+                    reached_zero = true;
+                    assert_eq!(s.headroom_q7, Q7_UNIT);
+                    break;
+                }
+            }
+            assert!(
+                reached_zero,
+                "EMA den={den} stalled before reaching exact 0 pressure"
+            );
+        }
+
+        // Exact recovery step-count check for `consumer_floor()` after a fault latch:
+        // Tick 1: 32768 -> 16384 (> exit 11468, streak 0, pressured=true)
+        // Tick 2: 16384 -> 8192 (<= exit 11468, streak 1, pressured=true)
+        // Tick 3: 8192 -> 4096 (<= exit 11468, streak 2 >= hold 2 -> pressured=false)
+        let mut cf = LatencyPressureFilter::new(LatencyPressureConfig::consumer_floor());
+        let sf = cf.observe_ms(None, None, true);
+        assert!(sf.pressured && sf.ceiling_or_fault && sf.pressure_q15 == Q15_UNIT);
+
+        let r1 = cf.observe_ms(Some(100), Some(10), false);
+        assert_eq!(r1.pressure_q15, 16_384);
+        assert!(r1.pressured && !r1.ceiling_or_fault);
+
+        let r2 = cf.observe_ms(Some(100), Some(10), false);
+        assert_eq!(r2.pressure_q15, 8_192);
+        assert!(r2.pressured && !r2.ceiling_or_fault);
+
+        let r3 = cf.observe_ms(Some(100), Some(10), false);
+        assert_eq!(r3.pressure_q15, 4_096);
+        assert!(!r3.pressured && !r3.ceiling_or_fault);
+
+        // Exact single-step boundary math for `alpha=1/1, hold_ticks=1`:
+        let tight = LatencyPressureConfig {
+            ttft_nominal_ms: 4,
+            ttft_ceiling_ms: 45,
+            itl_nominal_ms: 2,
+            itl_ceiling_ms: 25,
+            alpha_num: 1,
+            alpha_den: 1,
+            enter_pressure_q15: 10_000,
+            exit_pressure_q15: 4_000,
+            hold_ticks: 1,
+        };
+        let mut tf = LatencyPressureFilter::new(tight);
+        let spike = tf.observe_ms(Some(70), Some(0), false);
+        assert!(spike.ceiling_or_fault && spike.pressured);
+        // 10 ms TTFT yields (10 - 4) * 32768 / 41 = 4795 > 4000 -> remains pressured.
+        let still_hot = tf.observe_ms(Some(10), Some(0), false);
+        assert_eq!(still_hot.pressure_q15, 4_795);
+        assert!(still_hot.pressured);
+        // 9 ms TTFT yields (9 - 4) * 32768 / 41 = 3996 <= 4000 -> exits pressured in 1 tick.
+        let cooled = tf.observe_ms(Some(9), Some(0), false);
+        assert_eq!(cooled.pressure_q15, 3_996);
+        assert!(!cooled.pressured);
     }
 }

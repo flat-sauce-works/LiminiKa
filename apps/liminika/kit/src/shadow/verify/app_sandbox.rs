@@ -135,6 +135,9 @@ pub struct SandboxContractReport {
     pub ablation_stage: ShadowAblationStage,
     /// Per-phase pass flags `[Nominal, Moderate, Severe, Recovered]`.
     pub phases_verified: [bool; 4],
+    /// Captured per-phase snapshots `[Nominal, Moderate, Severe, Recovered]` preserved even on
+    /// early failure so CI logs diagnose width/depth/contraction state without truncation.
+    pub phase_snapshots: [Option<SandboxPhaseSnapshot>; 4],
     /// `true` iff Moderate or Severe phase observed real pressure contraction (`pressure_contracted`).
     pub pressure_contraction_observed: bool,
     /// `true` iff Severe phase completed without error while obeying `max_depth_reached <= 1`.
@@ -220,6 +223,7 @@ pub fn run_app_sandbox_contract<T: AppSandboxTarget + ?Sized>(
         passed: false,
         ablation_stage: cfg.ablation_stage,
         phases_verified: [false; 4],
+        phase_snapshots: [None; 4],
         pressure_contraction_observed: false,
         severe_depth_cap_respected: false,
         recovery_restored_nominal: false,
@@ -243,6 +247,7 @@ pub fn run_app_sandbox_contract<T: AppSandboxTarget + ?Sized>(
                     return report;
                 }
             };
+            report.phase_snapshots[idx] = Some(snap);
             if snap.phase != phase || prev_seq.is_some_and(|p| snap.step_seq < p) {
                 report.failure_code = Some(110 + idx as u16);
                 report.ndjson_lines = target.drain_demo_ndjson();
@@ -781,6 +786,65 @@ mod tests {
             assert!(json.contains("\"schema_version\":1"));
             assert!(json.contains("\"ok\":true"));
             assert!(!json.contains('\n'));
+            assert!(report.phase_snapshots.iter().all(Option::is_some));
         }
+    }
+
+    #[test]
+    fn sandbox_contract_captures_phase_snapshot_and_fails_closed_with_124_when_recovery_stays_pressured()
+     {
+        struct StuckRecoveryTarget {
+            inner: ShadowBoardSandboxTarget,
+        }
+
+        impl AppSandboxTarget for StuckRecoveryTarget {
+            fn run_pressure_phase(
+                &mut self,
+                phase: SandboxPressurePhase,
+            ) -> Result<SandboxPhaseSnapshot, KitError> {
+                // Deliberately keep Moderate pressure active during Recovered to prove 124 fires
+                // and preserves all 4 diagnostic phase snapshots without truncation.
+                let actual = if phase == SandboxPressurePhase::Recovered {
+                    SandboxPressurePhase::Moderate
+                } else {
+                    phase
+                };
+                let mut snap = self.inner.run_pressure_phase(actual)?;
+                snap.phase = phase;
+                Ok(snap)
+            }
+
+            fn verify_session_reset(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_session_reset()
+            }
+
+            fn verify_paired_world_ni(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_paired_world_ni()
+            }
+
+            fn verify_sink_atomicity(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_sink_atomicity()
+            }
+
+            fn verify_level1_replay(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_level1_replay()
+            }
+
+            fn drain_demo_ndjson(&mut self) -> Vec<String> {
+                self.inner.drain_demo_ndjson()
+            }
+        }
+
+        let mut target = StuckRecoveryTarget {
+            inner: ShadowBoardSandboxTarget::new(ShadowAblationStage::FullTreeSearch)
+                .expect("sandbox target"),
+        };
+        let report = run_app_sandbox_contract(&mut target, SandboxContractConfig::default());
+        assert!(!report.passed);
+        assert_eq!(report.failure_code, Some(124));
+        assert_eq!(report.phases_verified, [true, true, true, false]);
+        let rec_snap = report.phase_snapshots[3].expect("recovered snapshot preserved on failure");
+        assert!(rec_snap.pressure_contracted);
+        assert!(rec_snap.budget_contracted);
     }
 }

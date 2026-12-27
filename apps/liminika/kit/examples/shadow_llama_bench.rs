@@ -125,6 +125,8 @@ space public_branch {
 
 const PUBLIC_SPACE: SpaceId = SpaceId(1);
 const MAX_JSON_NESTING: usize = 8;
+const MAX_INPUT_LINE_BYTES: usize = 1_048_576;
+const MAX_TURN_DEADLINE_MS: u64 = u32::MAX as u64;
 
 #[derive(Debug, Clone)]
 enum JVal {
@@ -167,6 +169,7 @@ impl JVal {
 }
 
 struct JsonParser<'a> {
+    raw: &'a str,
     src: &'a [u8],
     pos: usize,
 }
@@ -174,6 +177,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(raw: &'a str) -> Self {
         Self {
+            raw,
             src: raw.as_bytes(),
             pos: 0,
         }
@@ -234,8 +238,15 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
         }
         let digit_start = self.pos;
-        while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+        if self.src.get(self.pos) == Some(&b'0') {
             self.pos += 1;
+            if self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return Err("leading_zero_integer");
+            }
+        } else {
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
         }
         if self.pos == digit_start {
             return Err("invalid_json_integer");
@@ -243,7 +254,7 @@ impl<'a> JsonParser<'a> {
         if matches!(self.src.get(self.pos), Some(b'.' | b'e' | b'E')) {
             return Err("floats_not_supported");
         }
-        let s = core::str::from_utf8(&self.src[start..self.pos]).map_err(|_| "invalid_utf8")?;
+        let s = &self.raw[start..self.pos];
         s.parse::<i64>().map_err(|_| "integer_overflow")
     }
 
@@ -253,6 +264,9 @@ impl<'a> JsonParser<'a> {
             .src
             .get(self.pos..end)
             .ok_or("invalid_unicode_escape")?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid_unicode_escape");
+        }
         let s = core::str::from_utf8(slice).map_err(|_| "invalid_unicode_escape")?;
         let code = u16::from_str_radix(s, 16).map_err(|_| "invalid_unicode_escape")?;
         self.pos = end;
@@ -315,8 +329,10 @@ impl<'a> JsonParser<'a> {
                 }
                 continue;
             }
-            let tail = core::str::from_utf8(&self.src[self.pos..]).map_err(|_| "invalid_utf8")?;
-            let ch = tail.chars().next().ok_or("unexpected_eof")?;
+            let ch = self.raw[self.pos..]
+                .chars()
+                .next()
+                .ok_or("unexpected_eof")?;
             out.push(ch);
             self.pos += ch.len_utf8();
         }
@@ -383,6 +399,7 @@ struct DriverSession {
     mint_rt: Runtime,
     topology_crc32: u32,
     mint_tick: u64,
+    default_attach_runtime: bool,
     target: LoopbackTarget,
     board: ShadowCompositeBoard,
     client: LlamaSidecarClient<TcpLoopbackTransport>,
@@ -406,51 +423,43 @@ impl DriverSession {
             .ok_or_else(|| "missing_public_space".to_string())?
             .topology_crc32;
 
-        let port_u64 = obj.get("port").and_then(JVal::as_u64).unwrap_or(8080);
+        let port_u64 = opt_u64(obj, "port")?.unwrap_or(8080);
         let port = u16::try_from(port_u64).map_err(|_| "invalid_port".to_string())?;
-        let target = match obj
-            .get("host")
-            .and_then(JVal::as_str)
-            .unwrap_or("127.0.0.1")
-        {
+        let target = match opt_str(obj, "host")?.unwrap_or("127.0.0.1") {
             "127.0.0.1" => LoopbackTarget::ipv4_loopback(port),
             "::1" | "[::1]" => LoopbackTarget::ipv6_loopback(port),
             _ => return Err("non_loopback_host".to_string()),
         }
         .map_err(|e| format!("{e:?}"))?;
 
-        let stage_code = obj
-            .get("ablation_stage")
-            .and_then(JVal::as_u64)
-            .unwrap_or(2);
+        let stage_code = opt_u64(obj, "ablation_stage")?.unwrap_or(2);
         let stage = u8::try_from(stage_code)
             .ok()
             .and_then(ShadowAblationStage::from_code)
+            .filter(|s| *s != ShadowAblationStage::Autonomous)
             .ok_or_else(|| "invalid_ablation_stage".to_string())?;
 
-        let attach_rt = obj
-            .get("attach_runtime")
-            .and_then(JVal::as_bool)
-            .unwrap_or(true);
+        let attach_rt = opt_bool(obj, "attach_runtime")?.unwrap_or(true);
         let mut board = ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, stage)
             .map_err(|e| format!("{e:?}"))?;
         if attach_rt {
             board = board.with_runtime(new_driver_runtime(&blueprint)?, PUBLIC_SPACE);
         }
 
+        let connect_timeout_ms = opt_u64(obj, "connect_timeout_ms")?.unwrap_or(2_000);
+        let read_timeout_ms = opt_u64(obj, "read_timeout_ms")?.unwrap_or(30_000);
+        let turn_deadline_ms = opt_u64(obj, "turn_deadline_ms")?.unwrap_or(60_000);
+        if connect_timeout_ms == 0
+            || read_timeout_ms == 0
+            || turn_deadline_ms == 0
+            || turn_deadline_ms > MAX_TURN_DEADLINE_MS
+        {
+            return Err("invalid_transport_timeout".to_string());
+        }
         let transport_cfg = LoopbackTransportConfig {
-            connect_timeout_ms: obj
-                .get("connect_timeout_ms")
-                .and_then(JVal::as_u64)
-                .unwrap_or(2_000),
-            read_timeout_ms: obj
-                .get("read_timeout_ms")
-                .and_then(JVal::as_u64)
-                .unwrap_or(30_000),
-            turn_deadline_ms: obj
-                .get("turn_deadline_ms")
-                .and_then(JVal::as_u64)
-                .unwrap_or(60_000),
+            connect_timeout_ms,
+            read_timeout_ms,
+            turn_deadline_ms,
         };
         let axis = AxisId::new(0).ok_or_else(|| "invalid_axis".to_string())?;
         let mut client_cfg = SidecarClientConfig::new(axis);
@@ -467,6 +476,9 @@ impl DriverSession {
         if let Some(v) = opt_u32(obj, "itl_ceiling_ms")? {
             lat.itl_ceiling_ms = v;
         }
+        if lat.ttft_nominal_ms > lat.ttft_ceiling_ms || lat.itl_nominal_ms > lat.itl_ceiling_ms {
+            return Err("invalid_latency_config".to_string());
+        }
         client_cfg.latency_config = lat;
         let client = open_loopback_llama_client(transport_cfg, client_cfg, None);
 
@@ -475,6 +487,7 @@ impl DriverSession {
             mint_rt,
             topology_crc32,
             mint_tick: 1_000,
+            default_attach_runtime: attach_rt,
             target,
             board,
             client,
@@ -529,16 +542,10 @@ impl DriverSession {
     }
 
     fn handle_turn(&mut self, obj: &BTreeMap<String, JVal>) -> Result<String, String> {
-        let model = obj.get("model").and_then(JVal::as_str).unwrap_or("local");
-        let user_prompt = obj
-            .get("user_prompt")
-            .and_then(JVal::as_str)
-            .ok_or_else(|| "missing_user_prompt".to_string())?;
-        let dialect = match obj
-            .get("dialect")
-            .and_then(JVal::as_str)
-            .unwrap_or("openai_chat")
-        {
+        let model = opt_str(obj, "model")?.unwrap_or("local");
+        let user_prompt =
+            opt_str(obj, "user_prompt")?.ok_or_else(|| "missing_user_prompt".to_string())?;
+        let dialect = match opt_str(obj, "dialect")?.unwrap_or("openai_chat") {
             "openai_chat" => WireDialect::OpenAiChatCompletions,
             "native" => WireDialect::NativeCompletion,
             _ => return Err("invalid_dialect".to_string()),
@@ -551,7 +558,7 @@ impl DriverSession {
         )
         .with_dialect(dialect);
 
-        if let Some(sys) = obj.get("system_prompt").and_then(JVal::as_str) {
+        if let Some(sys) = opt_str(obj, "system_prompt")? {
             input.request.system_prompt = Some(PublicText::new(sys));
         }
         if let Some(mt) = opt_u32(obj, "max_tokens")? {
@@ -565,30 +572,31 @@ impl DriverSession {
         if let Some(seed) = opt_u32(obj, "seed")? {
             input.request.seed = Some(seed);
         }
-        if let Some(code) = obj.get("ablation_stage").and_then(JVal::as_u64) {
+        if let Some(code) = opt_u64(obj, "ablation_stage")? {
             let stage = u8::try_from(code)
                 .ok()
                 .and_then(ShadowAblationStage::from_code)
+                .filter(|s| *s != ShadowAblationStage::Autonomous)
                 .ok_or_else(|| "invalid_ablation_stage".to_string())?;
             input.ablation_stage = Some(stage);
         }
-        if let Some(raw) = obj.get("anchor").and_then(JVal::as_str) {
+        if let Some(raw) = opt_str(obj, "anchor")? {
             input.anchor =
                 Some(ShadowLaneFragment::parse_public(raw).map_err(|e| format!("{e:?}"))?);
         }
-        if let Some(raw) = obj.get("pull").and_then(JVal::as_str) {
+        if let Some(raw) = opt_str(obj, "pull")? {
             input.pull = Some(ShadowLaneFragment::parse_public(raw).map_err(|e| format!("{e:?}"))?);
         }
-        if let Some(raw) = obj.get("deny").and_then(JVal::as_str) {
+        if let Some(raw) = opt_str(obj, "deny")? {
             input.deny = Some(ShadowLaneFragment::parse_public(raw).map_err(|e| format!("{e:?}"))?);
         }
         if let Some(slot_id) = opt_u32(obj, "shared_kv_slot_id")? {
             input.shared_kv_slot_id = slot_id;
         }
-        if let Some(commit) = obj.get("commit_runtime").and_then(JVal::as_bool) {
+        if let Some(commit) = opt_bool(obj, "commit_runtime")? {
             input.commit_runtime = commit;
         }
-        if let Some(ts) = obj.get("now_unix_sec").and_then(JVal::as_u64) {
+        if let Some(ts) = opt_u64(obj, "now_unix_sec")? {
             input.now_unix_sec = ts;
         }
         parse_branch_costs(obj, "depth1_costs", &mut input.depth1_branches)?;
@@ -596,6 +604,11 @@ impl DriverSession {
 
         let host_axis = parse_host_axis(obj)?;
         input.host_axis = host_axis;
+
+        let verify_now = opt_bool(obj, "verify_replay")?.unwrap_or(false);
+        if verify_now && (self.board.runtime().is_none() || !input.commit_runtime) {
+            return Err("verify_replay_requires_attached_commit_runtime".to_string());
+        }
 
         let mut step_out = self.step_public_outcome()?;
         let clearance = step_out
@@ -615,10 +628,6 @@ impl DriverSession {
         )
         .map_err(|e| format!("{e:?}"))?;
 
-        let verify_now = obj
-            .get("verify_replay")
-            .and_then(JVal::as_bool)
-            .unwrap_or(false);
         let replay_rep = if verify_now {
             Some(
                 verify_board_level1_replay(&self.blueprint, &self.board)
@@ -643,16 +652,14 @@ impl DriverSession {
     }
 
     fn handle_reset(&mut self, obj: &BTreeMap<String, JVal>) -> Result<String, String> {
-        let reattach = obj
-            .get("reattach_runtime")
-            .and_then(JVal::as_bool)
-            .unwrap_or(true);
-        let fresh = if reattach {
-            Some((new_driver_runtime(&self.blueprint)?, PUBLIC_SPACE))
+        let reattach = opt_bool(obj, "reattach_runtime")?.unwrap_or(self.default_attach_runtime);
+        if reattach {
+            let fresh = Some((new_driver_runtime(&self.blueprint)?, PUBLIC_SPACE));
+            reset_shadow_llama_public_session(&mut self.board, &mut self.client, fresh);
         } else {
-            None
-        };
-        reset_shadow_llama_public_session(&mut self.board, &mut self.client, fresh);
+            reset_shadow_llama_public_session(&mut self.board, &mut self.client, None);
+            let _ = self.board.replace_runtime(None);
+        }
         Ok("{\"ok\":true,\"cmd\":\"reset\"}".to_string())
     }
 
@@ -707,6 +714,30 @@ fn new_driver_runtime(bp: &GraphBlueprint) -> Result<Runtime, String> {
     .map_err(|e| format!("{e:?}"))
 }
 
+fn opt_str<'a>(obj: &'a BTreeMap<String, JVal>, key: &str) -> Result<Option<&'a str>, String> {
+    match obj.get(key) {
+        None | Some(JVal::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| format!("invalid_{key}")),
+    }
+}
+
+fn opt_bool(obj: &BTreeMap<String, JVal>, key: &str) -> Result<Option<bool>, String> {
+    match obj.get(key) {
+        None | Some(JVal::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("invalid_{key}")),
+    }
+}
+
+fn opt_u64(obj: &BTreeMap<String, JVal>, key: &str) -> Result<Option<u64>, String> {
+    match obj.get(key) {
+        None | Some(JVal::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("invalid_{key}")),
+    }
+}
+
 fn opt_u32(obj: &BTreeMap<String, JVal>, key: &str) -> Result<Option<u32>, String> {
     match obj.get(key) {
         None | Some(JVal::Null) => Ok(None),
@@ -745,10 +776,14 @@ fn parse_branch_costs(
     key: &str,
     dst: &mut [Option<CompositeBranchInput>; 4],
 ) -> Result<(), String> {
-    let Some(arr) = obj.get(key).and_then(JVal::as_arr) else {
-        return Ok(());
+    let arr = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(()),
+        Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
     };
-    for (idx, item) in arr.iter().take(4).enumerate() {
+    if arr.len() > 4 {
+        return Err(format!("too_many_{key}"));
+    }
+    for (idx, item) in arr.iter().enumerate() {
         let n = item.as_u64().ok_or_else(|| format!("invalid_{key}"))?;
         let cost = u32::try_from(n).map_err(|_| format!("overflow_{key}"))?;
         dst[idx] = Some(CompositeBranchInput::interior(cost));
@@ -758,22 +793,16 @@ fn parse_branch_costs(
 
 fn parse_host_axis(obj: &BTreeMap<String, JVal>) -> Result<Option<PublicHostAxisSnapshot>, String> {
     let hr = opt_u8(obj, "host_headroom_q7")?;
-    let pressured = obj
-        .get("host_pressured")
-        .and_then(JVal::as_bool)
-        .unwrap_or(false);
-    let ceiling = obj
-        .get("host_ceiling_or_fault")
-        .and_then(JVal::as_bool)
-        .unwrap_or(false);
+    let pressured = opt_bool(obj, "host_pressured")?;
+    let ceiling = opt_bool(obj, "host_ceiling_or_fault")?;
     let vram_used = opt_u32(obj, "host_vram_used_mib")?;
     let vram_total = opt_u32(obj, "host_vram_total_mib")?;
     let temp = opt_u16(obj, "host_temp_c")?;
     let ram_used = opt_u32(obj, "host_ram_used_mib")?;
     let ram_total = opt_u32(obj, "host_ram_total_mib")?;
     let any = hr.is_some()
-        || pressured
-        || ceiling
+        || pressured.is_some()
+        || ceiling.is_some()
         || vram_used.is_some()
         || vram_total.is_some()
         || temp.is_some()
@@ -784,8 +813,8 @@ fn parse_host_axis(obj: &BTreeMap<String, JVal>) -> Result<Option<PublicHostAxis
     }
     let snap = PublicHostAxisSnapshot {
         observed_headroom_q7: hr,
-        any_observed_pressure: pressured,
-        ceiling_or_fault: ceiling,
+        any_observed_pressure: pressured.unwrap_or(false),
+        ceiling_or_fault: ceiling.unwrap_or(false),
         bound_summary: None,
         vram_used_mib: vram_used,
         vram_total_mib: vram_total,
@@ -809,6 +838,12 @@ fn handle_self_check() -> Result<String, String> {
 }
 
 fn dispatch_line(line: &str, session: &mut Option<DriverSession>) -> (String, bool) {
+    if line.len() > MAX_INPUT_LINE_BYTES {
+        return (
+            "{\"ok\":false,\"error\":\"input_line_too_large\"}".to_string(),
+            false,
+        );
+    }
     let parsed = match JsonParser::new(line).parse_root_object() {
         Ok(obj) => obj,
         Err(err) => {
