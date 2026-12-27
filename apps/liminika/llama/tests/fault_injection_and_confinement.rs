@@ -126,6 +126,7 @@ impl StreamTransport for MockScriptTransport {
                     stream: summary,
                     ttft_ms: Some(120),
                     mean_itl_ms: Some(15),
+                    elapsed_ms: 150,
                 })
             }
         }
@@ -138,6 +139,20 @@ impl StreamTransport for MockScriptTransport {
         _auth: Option<&ConfinedBearerToken>,
         _permit: liminika_runtime::LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
+        self.erase_calls.push(slot_id);
+        self.erase_statuses.pop_front().unwrap_or(Ok(404))
+    }
+
+    fn post_public_slot_erase(
+        &mut self,
+        _endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        _auth: Option<&ConfinedBearerToken>,
+        permit: liminika_runtime::EgressPermit,
+    ) -> Result<u16, LlamaClientError> {
+        if !permit.is_public_only() {
+            return Err(LlamaClientError::FailClosedAborted);
+        }
         self.erase_calls.push(slot_id);
         self.erase_statuses.pop_front().unwrap_or(Ok(404))
     }
@@ -1370,5 +1385,152 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
         mid_client.transport().erase_calls,
         vec![2],
         "mid-stream confined error must still best-effort erase last observed id_slot"
+    );
+}
+
+#[test]
+fn public_session_reset_erase_and_rewind_prefix_invalidation_preserve_confined_taint() {
+    let ep = LoopbackTarget::ipv4_loopback(8080).expect("loopback");
+    let axis = AxisId::new(0).expect("axis 0");
+    let mut sink = CoalescingEventRing::<16>::new();
+
+    // 1. Rewind in `run_public_arbitrated_turn_with_prefix` must invalidate stale StablePrefix
+    //    KV cache (never sending `cache_prompt:true` / stale `n_keep` or committing old digest).
+    let mut transport = MockScriptTransport::new();
+    let prime_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+        "data: {\"content\":\"primed\",\"stop\":true,\"id_slot\":0}\n\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let flat_probs = "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},\
+         {\"logprob\":-1.62},{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]";
+    let sharp_probs =
+        "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-0.01},{\"logprob\":-4.5}]}]";
+    let abort_sse = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+         data: {{\"content\":\"OK \",\"stop\":false,\"id_slot\":0,{sharp_probs}}}\n\n\
+         data: {{\"content\":\"BAD1\",\"stop\":false,\"id_slot\":0,{flat_probs}}}\n\n\
+         data: {{\"content\":\"BAD2\",\"stop\":false,\"id_slot\":0,{flat_probs}}}\n\n\
+         data: {{\"content\":\"BAD3\",\"stop\":true,\"id_slot\":0}}\n\n"
+    )
+    .into_bytes();
+    let recover_sse = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+         data: {{\"content\":\"RECOVERED\",\"stop\":true,\"id_slot\":0,{sharp_probs}}}\n\n"
+    )
+    .into_bytes();
+    transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(prime_sse));
+    transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(abort_sse));
+    transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(recover_sse));
+    transport.erase_statuses.push_back(Ok(200));
+    transport.erase_statuses.push_back(Ok(405));
+
+    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
+    let req = PublicCompletionRequest::new(
+        ep,
+        WireDialect::NativeCompletion,
+        PublicText::new("local"),
+        PublicText::new("prompt"),
+    );
+    let hint = liminika_llama::PublicStablePrefixHint::new(0x1234_5678, 12, 0).expect("hint");
+    let p1 = client
+        .run_public_turn_with_prefix(&req, Some(hint), mint_test_public_permit(), &mut sink)
+        .expect("prime");
+    assert_eq!(client.active_public_prefix_digest(), Some(0x1234_5678));
+    assert_eq!(p1.transport.observed_id_slot, Some(0));
+
+    let mut arbiter = StreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        ArbiterSession {
+            config: ArbiterConfig {
+                trigger_hold_tokens: 2,
+                ..ArbiterConfig::conservative()
+            },
+            base_budget: BudgetHint::nominal(256, 256, 64),
+            scope: PackScope::PublicOnly,
+            anchor_locality_sig: 0,
+            confined_source_active: false,
+            requests_egress: true,
+        },
+    );
+    let cands = [PackCandidate::public(
+        1,
+        "GUARD",
+        1.0,
+        PackPriority::GuardRequired,
+    )];
+    let arb_res = client
+        .run_public_arbitrated_turn_with_prefix(
+            liminika_llama::PublicArbitratedTurnInput {
+                request: &req,
+                prefix_hint: Some(hint),
+                candidates: &cands,
+            },
+            &mut arbiter,
+            mint_test_public_permit(),
+            |s| s.split_whitespace().count().max(1),
+            &mut sink,
+        )
+        .expect("rewound turn");
+    assert_eq!(arb_res.rewinds_performed, 1);
+    assert!(arb_res.kv_prefix_reused);
+    assert_eq!(client.active_public_prefix_digest(), Some(0x1234_5678));
+    assert_eq!(arb_res.transport.observed_id_slot, Some(0));
+
+    // 2. Public session reset clears latency & prefix state without touching confined taint.
+    let mut conf_req = LoopbackConfinedRequest::new(
+        ep,
+        WireDialect::OpenAiChatCompletions,
+        PublicText::new("local"),
+        ConfinedText::new("CONF_PERMANENT_TAINT_CANARY"),
+    );
+    conf_req.allow_unverified_openai_dialect = true;
+    let mut taint_transport = MockScriptTransport::new();
+    taint_transport.responses.push_back(ScriptedResponse::RawHttp(
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    ));
+    taint_transport.erase_statuses.push_back(Ok(200));
+    taint_transport.erase_statuses.push_back(Ok(405));
+    let mut taint_client = LlamaSidecarClient::new(taint_transport, SidecarClientConfig::new(axis));
+    let _ = taint_client
+        .run_confined_turn(&conf_req, mint_test_confined_permit(), &mut sink)
+        .expect("confined openai turn");
+    assert!(taint_client.is_kv_tainted());
+    assert!(taint_client.is_kv_taint_permanent());
+
+    taint_client.reset_public_session();
+    assert_eq!(taint_client.latest_latency_sample().pressure_q15, 0);
+    assert_eq!(taint_client.active_public_prefix_digest(), None);
+    assert!(taint_client.is_kv_tainted());
+    assert!(taint_client.is_kv_taint_permanent());
+
+    // 3. Public slot erase via EgressPermit: 200 succeeds without clearing confined taint, 405
+    //    fails closed.
+    let ok_status = taint_client
+        .erase_public_kv_slot(ep, 0, mint_test_public_permit(), &mut sink)
+        .expect("200 erase");
+    assert_eq!(ok_status, 200);
+    assert!(taint_client.is_kv_tainted());
+    assert!(taint_client.is_kv_taint_permanent());
+    let err_status = taint_client
+        .erase_public_kv_slot(ep, 0, mint_test_public_permit(), &mut sink)
+        .expect_err("405 erase must fail closed");
+    assert_eq!(
+        err_status,
+        LlamaClientError::Http(HttpError::HttpStatus { status: 405 })
     );
 }

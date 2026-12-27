@@ -1,0 +1,315 @@
+// name: apps/liminika/kit/src/shadow/telemetry/llama_ndjson.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Production cold-path unified RFC 8259 NDJSON telemetry formatter for public `Shadow` x `Llama`
+//! turns (`feature = "llama"`, `0` float, `0` direct OS I/O, `0` arbitrary user strings, `0` PII).
+//!
+//! Keeps the core `56 B` hot-path POD (`liminika_shadow::PublicShadowTelemetryEvent`) completely
+//! unchanged while joining public `Shadow` turn metrics, resolved budget contraction flags,
+//! client transport timings, quantized integer server timings, optional off-timer `0x0403`
+//! [`Level1ReplayReport`] summaries, and optional anonymous numeric [`PublicHostAxisSnapshot`]
+//! readings on `step_seq`.
+//!
+//! # `INV-09` Compile-Time Confinement
+//! Confined turn types cannot be passed into [`UnifiedLlamaTurnTelemetry`] or
+//! [`format_unified_llama_turn_ndjson`]:
+//!
+//! ```compile_fail,E0308
+//! use liminika_kit::{UnifiedLlamaTurnTelemetry, format_unified_llama_turn_ndjson};
+//! use liminika_llama::ConfinedTurnResult;
+//!
+//! fn reject_confined(confined: &ConfinedTurnResult) {
+//!     let input = UnifiedLlamaTurnTelemetry::new(confined);
+//!     let _ = format_unified_llama_turn_ndjson(&input);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use liminika_kit::{UnifiedLlamaTurnTelemetry, format_unified_llama_turn_ndjson};
+//! use liminika_shadow::ConfinedContinuationPlan;
+//!
+//! fn reject_confined_plan(plan: &ConfinedContinuationPlan) {
+//!     let input = UnifiedLlamaTurnTelemetry::new(plan);
+//!     let _ = format_unified_llama_turn_ndjson(&input);
+//! }
+//! ```
+
+use core::fmt::Write as _;
+
+use liminika_runtime::Level1ReplayReport;
+
+use crate::error::KitError;
+use crate::shadow::control::{PublicHostAxisSnapshot, ShadowAblationStage, ShadowLlamaTurnOutcome};
+use crate::shadow::telemetry::format::ColdTelemetrySink;
+
+/// Current schema version for unified public `Shadow` x `Llama` NDJSON telemetry records (`1`).
+pub const UNIFIED_LLAMA_TELEMETRY_SCHEMA_VERSION: u32 = 1;
+
+/// Borrowed strictly public bundle formatted into one RFC 8259 NDJSON telemetry line.
+#[derive(Debug, Clone, Copy)]
+pub struct UnifiedLlamaTurnTelemetry<'a> {
+    /// Completed strictly public `Shadow` x `Llama` turn outcome.
+    pub outcome: &'a ShadowLlamaTurnOutcome,
+    /// Optional off-timer `0x0403` Level-1 replay verification summary.
+    pub replay_report: Option<&'a Level1ReplayReport>,
+    /// Optional anonymous numeric public host-axis reading (`0` device names, `0` PII).
+    pub host_axis: Option<&'a PublicHostAxisSnapshot>,
+}
+
+impl<'a> UnifiedLlamaTurnTelemetry<'a> {
+    /// Constructs a unified telemetry input from a strictly public [`ShadowLlamaTurnOutcome`].
+    #[inline]
+    #[must_use]
+    pub const fn new(outcome: &'a ShadowLlamaTurnOutcome) -> Self {
+        Self {
+            outcome,
+            replay_report: None,
+            host_axis: None,
+        }
+    }
+
+    /// Attaches an optional off-timer `0x0403` [`Level1ReplayReport`].
+    #[inline]
+    #[must_use]
+    pub const fn with_replay_report(mut self, report: &'a Level1ReplayReport) -> Self {
+        self.replay_report = Some(report);
+        self
+    }
+
+    /// Attaches an optional anonymous numeric [`PublicHostAxisSnapshot`].
+    #[inline]
+    #[must_use]
+    pub const fn with_host_axis(mut self, host_axis: &'a PublicHostAxisSnapshot) -> Self {
+        self.host_axis = Some(host_axis);
+        self
+    }
+}
+
+fn push_opt_u64(out: &mut String, val: Option<u64>) {
+    match val {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_u32(out: &mut String, val: Option<u32>) {
+    match val {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_u16(out: &mut String, val: Option<u16>) {
+    match val {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_u8(out: &mut String, val: Option<u8>) {
+    match val {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_i32(out: &mut String, val: Option<i32>) {
+    match val {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_bool(out: &mut String, val: Option<bool>) {
+    match val {
+        Some(true) => out.push_str("true"),
+        Some(false) => out.push_str("false"),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_ascii_label(out: &mut String, val: Option<&'static str>) {
+    match val {
+        Some(s) => {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+}
+
+/// Formats a strictly public [`UnifiedLlamaTurnTelemetry`] bundle into a single-line RFC 8259
+/// JSON object joined on `step_seq`.
+///
+/// By construction, only fixed-width integers, booleans, `null`, and static lowercase ASCII
+/// enum labels enter this formatter (`0` prompt text, `0` completion text, `0` host paths, `0`
+/// hardware model strings).
+#[must_use]
+pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -> String {
+    let sh = &input.outcome.shadow;
+    let ev = &sh.event;
+    let plan = sh.effective_plan;
+    let inf = &input.outcome.inference;
+    let tr = inf.transport;
+    let lat = inf.latency_sample;
+    let srv = inf.server_timings;
+    let stage_label = ShadowAblationStage::from_code(ev.ablation_code)
+        .map_or("unknown", ShadowAblationStage::as_ascii_label);
+
+    let mut out = String::with_capacity(1_024);
+    let _ = write!(
+        out,
+        concat!(
+            "{{\"schema_version\":{},\"record_kind\":\"shadow_llama_turn\",",
+            "\"step_seq\":{},\"ablation_code\":{},\"ablation_stage\":\"{}\",",
+            "\"decision\":\"{}\",\"lacuna\":\"{}\",\"active_width\":{},",
+            "\"max_depth_reached\":{},\"expanded_nodes\":{},\"pruned_nodes\":{},",
+            "\"winner_effective_cost\":{},\"cost_margin\":{},\"tukey\":\"{}\",",
+            "\"mediate_friction_q7\":{},\"denied_overlap_units\":{},",
+            "\"pareto_frontier_count\":{},\"stable_prefix_digest\":{},\"flags\":{},",
+            "\"runtime_committed\":{},\"sector_prior_hit\":{},",
+            "\"effective_expand_width\":{},\"effective_expand_depth\":{},",
+            "\"effective_max_nodes\":{},\"budget_contracted\":{},\"pressure_contracted\":{},",
+            "\"attempts\":{},\"rewinds_performed\":{},",
+            "\"kv_tainted_by_confined\":{},\"cache_prompt_forced_off\":{},",
+            "\"kv_prefix_reused\":{},\"top_candidates_observed\":{},",
+            "\"http_status\":{},\"elapsed_ms\":{},\"events_emitted\":{},",
+            "\"body_bytes\":{},\"aborted_early\":{},\"saw_terminal_marker\":{},",
+            "\"id_slot_consistent\":{},",
+            "\"latency_pressure_q15\":{},\"latency_headroom_q7\":{},",
+            "\"latency_pressured\":{},\"latency_ceiling_or_fault\":{}"
+        ),
+        UNIFIED_LLAMA_TELEMETRY_SCHEMA_VERSION,
+        ev.step_seq,
+        ev.ablation_code,
+        stage_label,
+        ev.decision_kind.as_ascii_label(),
+        ev.lacuna_label(),
+        ev.active_width,
+        ev.max_depth_reached,
+        ev.expanded_nodes,
+        ev.pruned_nodes,
+        ev.winner_effective_cost,
+        ev.cost_margin,
+        ev.tukey_label(),
+        ev.mediate_friction_q7,
+        ev.denied_overlap_units,
+        ev.pareto_frontier_count,
+        ev.stable_prefix_digest,
+        ev.flags,
+        sh.runtime_committed,
+        sh.sector_prior_hit,
+        plan.expand_width_cap(),
+        plan.expand_depth_cap(),
+        plan.max_nodes(),
+        plan.budget_contracted(),
+        plan.pressure_contracted(),
+        inf.attempts,
+        inf.rewinds_performed,
+        inf.kv_tainted_by_confined,
+        inf.cache_prompt_forced_off,
+        inf.kv_prefix_reused,
+        inf.top_candidates_observed,
+        tr.status,
+        tr.elapsed_ms,
+        tr.events_emitted,
+        tr.body_bytes,
+        tr.aborted_early,
+        tr.saw_terminal_marker,
+        tr.id_slot_consistent,
+        lat.pressure_q15,
+        lat.headroom_q7,
+        lat.pressured,
+        lat.ceiling_or_fault,
+    );
+
+    out.push_str(",\"ttft_ms\":");
+    push_opt_u32(&mut out, tr.ttft_ms);
+    out.push_str(",\"mean_itl_ms\":");
+    push_opt_u32(&mut out, tr.mean_itl_ms);
+    out.push_str(",\"observed_id_slot\":");
+    push_opt_u32(&mut out, tr.observed_id_slot);
+    out.push_str(",\"finish_reason\":");
+    push_opt_ascii_label(&mut out, tr.finish_reason.map(|r| r.as_ascii_label()));
+    out.push_str(",\"last_token_logprob_milli\":");
+    push_opt_i32(&mut out, inf.last_token_logprob_milli);
+
+    out.push_str(",\"server_prompt_us\":");
+    push_opt_u64(&mut out, srv.and_then(|s| s.prompt_us()));
+    out.push_str(",\"server_predicted_us\":");
+    push_opt_u64(&mut out, srv.and_then(|s| s.predicted_us()));
+    out.push_str(",\"server_predicted_per_token_us\":");
+    push_opt_u64(&mut out, srv.and_then(|s| s.predicted_per_token_us()));
+    out.push_str(",\"server_predicted_per_second_milli\":");
+    push_opt_u64(&mut out, srv.and_then(|s| s.predicted_per_second_milli()));
+    out.push_str(",\"server_tokens_cached\":");
+    push_opt_u32(&mut out, srv.and_then(|s| s.tokens_cached));
+    out.push_str(",\"server_tokens_predicted\":");
+    push_opt_u32(&mut out, srv.and_then(|s| s.tokens_predicted));
+    out.push_str(",\"server_truncated\":");
+    push_opt_bool(&mut out, srv.and_then(|s| s.truncated));
+
+    out.push_str(",\"replay_verified\":");
+    push_opt_bool(&mut out, input.replay_report.map(|r| r.deterministic_match));
+    out.push_str(",\"replay_steps_checked\":");
+    push_opt_u64(
+        &mut out,
+        input.replay_report.map(|r| r.steps_replayed as u64),
+    );
+    out.push_str(",\"replay_first_divergence_step\":");
+    push_opt_u64(
+        &mut out,
+        input
+            .replay_report
+            .and_then(|r| r.first_divergence.map(|c| c.step_index)),
+    );
+
+    let host = input.host_axis;
+    out.push_str(",\"host_headroom_q7\":");
+    push_opt_u8(&mut out, host.and_then(|h| h.observed_headroom_q7));
+    out.push_str(",\"host_pressured\":");
+    push_opt_bool(&mut out, host.map(|h| h.any_observed_pressure));
+    out.push_str(",\"host_ceiling_or_fault\":");
+    push_opt_bool(&mut out, host.map(|h| h.ceiling_or_fault));
+    out.push_str(",\"host_vram_used_mib\":");
+    push_opt_u32(&mut out, host.and_then(|h| h.vram_used_mib));
+    out.push_str(",\"host_vram_total_mib\":");
+    push_opt_u32(&mut out, host.and_then(|h| h.vram_total_mib));
+    out.push_str(",\"host_temp_c\":");
+    push_opt_u16(&mut out, host.and_then(|h| h.host_temp_c));
+    out.push_str(",\"host_ram_used_mib\":");
+    push_opt_u32(&mut out, host.and_then(|h| h.ram_used_mib));
+    out.push_str(",\"host_ram_total_mib\":");
+    push_opt_u32(&mut out, host.and_then(|h| h.ram_total_mib));
+
+    out.push('}');
+    out
+}
+
+/// Formats and emits one unified public `Shadow` x `Llama` NDJSON record into `sink` with
+/// `INV-11` capacity preflighting and explicit flush, returning the emitted byte length.
+///
+/// # Errors
+/// Returns [`KitError`] fail-closed if `sink` rejects capacity, line emission, or flush.
+pub fn emit_unified_llama_turn_ndjson(
+    sink: &mut dyn ColdTelemetrySink,
+    input: &UnifiedLlamaTurnTelemetry<'_>,
+) -> Result<usize, KitError> {
+    let line = format_unified_llama_turn_ndjson(input);
+    let len = line.len();
+    sink.check_capacity(len)?;
+    sink.emit_ndjson_line(&line)?;
+    sink.flush()?;
+    Ok(len)
+}

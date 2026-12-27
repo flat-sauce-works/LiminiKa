@@ -1,0 +1,290 @@
+// name: apps/liminika/llama/src/session.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Transport contract types, sanitized public/confined turn results, and physically isolated
+//! public/confined per-session state structs for [`crate::client::LlamaSidecarClient`]
+//! (`0 std::net`, `0 std::time`, `0 unsafe`, `0` float, `0` external deps).
+
+use liminika_llm::diagnostics::{
+    LatencyPressureConfig, LatencyPressureFilter, LatencyPressureSample,
+};
+use liminika_llm::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
+use liminika_llm::json_stream::{FinishReason, ServerTimings, TokenEvent};
+use liminika_llm::packer::PackCandidate;
+use liminika_llm::wire::{ConfinedBearerToken, PublicCompletionRequest};
+use liminika_llm::wire_error::WireDialect;
+use liminika_platform_net::LoopbackEndpoint;
+use liminika_runtime::{AxisId, EgressPermit, LoopbackErasePermit, LoopbackInferencePermit};
+
+use crate::error::LlamaClientError;
+use crate::kv_prefix::{PublicKvPrefixState, PublicStablePrefixHint};
+
+/// Hard ceiling on transient HTTP `429` / `503` retries per turn.
+pub const MAX_TRANSIENT_RETRIES: u8 = 2;
+
+/// Strategy used after a bounded stream-arbiter early abort when regenerating the response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionResumeMode {
+    /// Restart generation cleanly from scratch with the guard-prioritized repacked context
+    /// (mandatory default for chat dialects and recommended baseline).
+    RestartFromScratch,
+    /// Explicit opt-in for `/completion` dialect only: append safe partial prefix before continuing.
+    AppendPartialPrefix,
+}
+
+/// Measured timing metadata returned by a [`StreamTransport`] execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportTurnTiming {
+    /// Stream completion summary from HTTP/SSE decoding.
+    pub stream: StreamCompletionSummary,
+    /// Time-to-first-token in milliseconds (`None` if zero non-empty tokens arrived before close).
+    pub ttft_ms: Option<u32>,
+    /// Mean inter-token latency in milliseconds (`None` if `< 2` non-empty tokens arrived).
+    pub mean_itl_ms: Option<u32>,
+    /// Total wall-clock elapsed milliseconds for the completing HTTP/SSE attempt.
+    pub elapsed_ms: u32,
+}
+
+/// Colorless, `Copy`, PII-zero transport observation summary exposed on [`PublicTurnResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportObservation {
+    /// Final HTTP status code of the completing attempt.
+    pub status: u16,
+    /// Time-to-first-non-empty-token in milliseconds (`None` if zero non-empty tokens arrived).
+    pub ttft_ms: Option<u32>,
+    /// Mean inter-token latency in milliseconds across non-empty tokens (`None` if `< 2`).
+    pub mean_itl_ms: Option<u32>,
+    /// Total wall-clock elapsed milliseconds for the completing HTTP/SSE attempt.
+    pub elapsed_ms: u32,
+    /// Total SSE events decoded during the completing attempt.
+    pub events_emitted: u32,
+    /// Cumulative HTTP response payload bytes read during the completing attempt.
+    pub body_bytes: usize,
+    /// `true` iff streaming halted early via `StreamControl::AbortEarly`.
+    pub aborted_early: bool,
+    /// `true` iff the server emitted an explicit terminal completion marker or `[DONE]`.
+    pub saw_terminal_marker: bool,
+    /// Server-reported non-negative KV slot identifier observed across the stream, if any.
+    pub observed_id_slot: Option<u32>,
+    /// `true` iff every non-negative `id_slot` observed on the stream agreed without drift.
+    pub id_slot_consistent: bool,
+    /// Last decoded terminal completion reason (`Stop`, `Length`, etc.), if reported by the server.
+    pub finish_reason: Option<FinishReason>,
+}
+
+impl TransportObservation {
+    /// Builds a fixed-width [`TransportObservation`] from a completed [`TransportTurnTiming`] and
+    /// optional terminal [`FinishReason`].
+    #[inline]
+    #[must_use]
+    pub const fn from_timing(
+        timing: TransportTurnTiming,
+        finish_reason: Option<FinishReason>,
+    ) -> Self {
+        Self {
+            status: timing.stream.status,
+            ttft_ms: timing.ttft_ms,
+            mean_itl_ms: timing.mean_itl_ms,
+            elapsed_ms: timing.elapsed_ms,
+            events_emitted: timing.stream.events_emitted,
+            body_bytes: timing.stream.body_bytes,
+            aborted_early: timing.stream.aborted_early,
+            saw_terminal_marker: timing.stream.saw_terminal_marker,
+            observed_id_slot: timing.stream.observed_id_slot,
+            id_slot_consistent: timing.stream.id_slot_consistent,
+            finish_reason,
+        }
+    }
+}
+
+/// Move-only zone-typed affine permit authorizing one physical loopback connection attempt.
+#[derive(Debug)]
+pub enum LoopbackAttemptPermit {
+    /// Public-zone loopback egress authorization.
+    Public(EgressPermit),
+    /// Confined numeric-loopback inference authorization.
+    ConfinedInference(LoopbackInferencePermit),
+}
+
+impl LoopbackAttemptPermit {
+    /// Splits off one single-use leaf permit from the conserved turn retry budget.
+    #[inline]
+    pub(crate) fn take_retry_permit(&mut self) -> Option<Self> {
+        match self {
+            Self::Public(p) => p.take_retry_permit().map(Self::Public),
+            Self::ConfinedInference(p) => p.take_retry_permit().map(Self::ConfinedInference),
+        }
+    }
+}
+
+/// Parameters for a single loopback HTTP/SSE `POST` attempt (consuming `permit` by value).
+pub struct SsePostParams<'a> {
+    /// Validated numeric loopback endpoint.
+    pub endpoint: LoopbackEndpoint,
+    /// HTTP request target path (e.g., `/completion` or `/v1/chat/completions`).
+    pub path: &'a str,
+    /// Serialized JSON request payload bytes.
+    pub body: &'a [u8],
+    /// Optional validated Move-only bearer authentication token.
+    pub auth: Option<&'a ConfinedBearerToken>,
+    /// Move-only zone-typed Clearance-minted permit authorizing this loopback socket connection.
+    pub permit: LoopbackAttemptPermit,
+    /// Target inference streaming dialect.
+    pub dialect: WireDialect,
+    /// Hard cumulative response byte ceiling.
+    pub max_response_bytes: usize,
+}
+
+/// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
+/// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
+pub trait StreamTransport: Send {
+    /// Sends a `POST` request described by `params` (consuming a Clearance-minted
+    /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedBearerToken`]) and streams decoded
+    /// [`TokenEvent`] chunks to `on_event`.
+    fn execute_sse_post(
+        &mut self,
+        params: SsePostParams<'_>,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+    ) -> Result<TransportTurnTiming, LlamaClientError>;
+
+    /// Sends a `POST /slots/{slot_id}?action=erase` control call by consuming a move-only
+    /// [`LoopbackErasePermit`] with optional [`ConfinedBearerToken`] bearer header, returning the
+    /// raw HTTP status.
+    fn post_slot_erase(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedBearerToken>,
+        permit: LoopbackErasePermit,
+    ) -> Result<u16, LlamaClientError>;
+
+    /// Sends a strictly public `POST /slots/{slot_id}?action=erase` control call by consuming an
+    /// affine public [`EgressPermit`] with optional [`ConfinedBearerToken`] bearer header,
+    /// returning the raw HTTP status (never clears confined KV taint latches).
+    fn post_public_slot_erase(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedBearerToken>,
+        permit: EgressPermit,
+    ) -> Result<u16, LlamaClientError>;
+}
+
+/// Borrowed input bundle for [`crate::client::LlamaSidecarClient::run_public_arbitrated_turn_with_prefix`].
+pub struct PublicArbitratedTurnInput<'a> {
+    /// Base public completion request template.
+    pub request: &'a PublicCompletionRequest,
+    /// Optional Public-only 1-slot `StablePrefix` KV sharing hint.
+    pub prefix_hint: Option<PublicStablePrefixHint>,
+    /// Public context candidates available for guard-priority repacking on rewind.
+    pub candidates: &'a [PackCandidate],
+}
+
+/// Outcome returned by [`crate::client::LlamaSidecarClient`] after completing a strictly public
+/// turn (`run_public_turn` or `run_public_arbitrated_turn`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicTurnResult {
+    /// Final accumulated public response text from the completing attempt (including preserved
+    /// accepted prefixes when [`CompletionResumeMode::AppendPartialPrefix`] rewound).
+    pub text: String,
+    /// Number of HTTP attempts executed (including transient retries and stream-arbiter rewinds).
+    pub attempts: u8,
+    /// Number of stream-arbiter rewinds performed (`<= 2`).
+    pub rewinds_performed: u8,
+    /// Latest normalized latency pressure sample derived from transport timings.
+    pub latency_sample: LatencyPressureSample,
+    /// Current state of the KV cache taint latch after this turn.
+    pub kv_tainted_by_confined: bool,
+    /// `true` when `cache_prompt: false` was enforced on the outgoing request.
+    pub cache_prompt_forced_off: bool,
+    /// `true` when this turn reused a matching public 1-slot `StablePrefix` KV boundary.
+    pub kv_prefix_reused: bool,
+    /// Cumulative bounded candidate token alternatives decoded across the completing attempt.
+    pub top_candidates_observed: u32,
+    /// Latest finite server-reported timing and cache metrics from the completing attempt.
+    pub server_timings: Option<ServerTimings>,
+    /// Last finite selected-token log-probability quantized in pure-integer milli-nats
+    /// (`round(logprob * 1000)`), keeping `liminika-llama` strictly `zero_float`.
+    pub last_token_logprob_milli: Option<i32>,
+    /// Measured client-side transport timing and HTTP/SSE stream completion summary (`Copy`, `0`
+    /// PII, `0` new OS clock dependencies).
+    pub transport: TransportObservation,
+}
+
+/// Configuration for [`crate::client::LlamaSidecarClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarClientConfig {
+    /// Maximum response body byte ceiling enforced per HTTP attempt.
+    pub max_response_bytes: usize,
+    /// Maximum retries on transient HTTP `429` / `503` (clamped `<= MAX_TRANSIENT_RETRIES`).
+    pub max_transient_retries: u8,
+    /// Latency-to-pressure hysteresis filter configuration.
+    pub latency_config: LatencyPressureConfig,
+    /// Anonymous physical axis index (`0..8`) used when exporting [`liminika_runtime::AxisReading`].
+    pub latency_axis: AxisId,
+    /// Resume strategy on arbiter rewind (defaults to [`CompletionResumeMode::RestartFromScratch`]).
+    pub resume_mode: CompletionResumeMode,
+    /// Space identifier stamped into client-level [`liminika_llm::diagnostics::SanitizedEvent`] records.
+    pub space_id_raw: u32,
+}
+
+impl SidecarClientConfig {
+    /// Constructs a conservative default configuration bound to `latency_axis`.
+    #[inline]
+    #[must_use]
+    pub const fn new(latency_axis: AxisId) -> Self {
+        Self {
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_transient_retries: MAX_TRANSIENT_RETRIES,
+            latency_config: LatencyPressureConfig::consumer_floor(),
+            latency_axis,
+            resume_mode: CompletionResumeMode::RestartFromScratch,
+            space_id_raw: 1,
+        }
+    }
+}
+
+/// Physically isolated public-zone per-session state inside [`crate::client::LlamaSidecarClient`].
+///
+/// Grouping every mutable public session member into one struct guarantees that
+/// [`crate::client::LlamaSidecarClient::reset_public_session`] clears all public carryover
+/// atomically without ever touching [`ConfinedSessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublicSessionState {
+    pub(crate) latency_filter: LatencyPressureFilter,
+    pub(crate) kv_prefix: PublicKvPrefixState,
+    pub(crate) turn_epoch: u32,
+}
+
+impl PublicSessionState {
+    #[inline]
+    pub(crate) const fn new(latency_config: LatencyPressureConfig) -> Self {
+        Self {
+            latency_filter: LatencyPressureFilter::new(latency_config),
+            kv_prefix: PublicKvPrefixState::new(),
+            turn_epoch: 0,
+        }
+    }
+}
+
+/// Physically isolated confined-zone state inside [`crate::client::LlamaSidecarClient`] holding
+/// the fail-closed KV taint latches and confined-partition latency/epoch tracking (`0` derives,
+/// non-cloneable, non-comparable per `EA-04-2`).
+pub(crate) struct ConfinedSessionState {
+    pub(crate) latency_filter: LatencyPressureFilter,
+    pub(crate) kv_tainted_by_confined: bool,
+    pub(crate) kv_taint_permanent: bool,
+    pub(crate) turn_epoch: u32,
+}
+
+impl ConfinedSessionState {
+    #[inline]
+    pub(crate) const fn new(latency_config: LatencyPressureConfig) -> Self {
+        Self {
+            latency_filter: LatencyPressureFilter::new(latency_config),
+            kv_tainted_by_confined: false,
+            kv_taint_permanent: false,
+            turn_epoch: 0,
+        }
+    }
+}

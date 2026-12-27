@@ -390,6 +390,7 @@ impl StreamTransport for DeterministicLlamaTransport {
             stream: summary,
             ttft_ms: Some(queued.ttft_ms),
             mean_itl_ms: Some(queued.mean_itl_ms),
+            elapsed_ms: queued.ttft_ms.saturating_add(queued.mean_itl_ms),
         })
     }
 
@@ -400,6 +401,25 @@ impl StreamTransport for DeterministicLlamaTransport {
         _auth: Option<&ConfinedBearerToken>,
         _permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
+        self.record_erase_call(slot_id)
+    }
+
+    fn post_public_slot_erase(
+        &mut self,
+        _endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        _auth: Option<&ConfinedBearerToken>,
+        permit: liminika_runtime::EgressPermit,
+    ) -> Result<u16, LlamaClientError> {
+        if !permit.is_public_only() {
+            return Err(LlamaClientError::FailClosedAborted);
+        }
+        self.record_erase_call(slot_id)
+    }
+}
+
+impl DeterministicLlamaTransport {
+    fn record_erase_call(&mut self, slot_id: u32) -> Result<u16, LlamaClientError> {
         self.erase_slots.push(slot_id);
         self.erase_statuses
             .pop_front()

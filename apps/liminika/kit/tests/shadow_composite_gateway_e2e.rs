@@ -182,6 +182,7 @@ fn rich_ablation_request(stage: ShadowAblationStage) -> CompositeTurnRequest {
             None,
             None,
         ],
+        host_axis: None,
         untrusted_ingress: false,
         commit_runtime: false,
         now_unix_sec: 1_500,

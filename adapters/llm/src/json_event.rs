@@ -62,6 +62,21 @@ pub enum FinishReason {
     Other,
 }
 
+impl FinishReason {
+    /// Returns the static lowercase ASCII identifier for pure-integer telemetry serialization.
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ascii_label(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::ContentFilter => "content_filter",
+            Self::ToolCalls => "tool_calls",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Finite server-reported timing and cache metrics decoded from a native completion response.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ServerTimings {
@@ -79,6 +94,82 @@ pub struct ServerTimings {
     pub tokens_predicted: Option<u32>,
     /// `true` when the server flagged context truncation (`"truncated"`).
     pub truncated: Option<bool>,
+}
+
+fn quantize_non_negative_milli(val: Option<f64>) -> Option<u64> {
+    let v = val?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    let scaled = (v * 1_000.0).round();
+    if !scaled.is_finite() || scaled < 0.0 {
+        return None;
+    }
+    if scaled >= (u64::MAX as f64) {
+        Some(u64::MAX)
+    } else {
+        Some(scaled as u64)
+    }
+}
+
+impl ServerTimings {
+    /// Merges non-`None` members from `incoming` into `self` so split streaming chunks never
+    /// overwrite previously decoded server timing or cache counters with `None`.
+    pub fn merge_from(&mut self, incoming: Self) {
+        if incoming.prompt_ms.is_some() {
+            self.prompt_ms = incoming.prompt_ms;
+        }
+        if incoming.predicted_ms.is_some() {
+            self.predicted_ms = incoming.predicted_ms;
+        }
+        if incoming.predicted_per_token_ms.is_some() {
+            self.predicted_per_token_ms = incoming.predicted_per_token_ms;
+        }
+        if incoming.predicted_per_second.is_some() {
+            self.predicted_per_second = incoming.predicted_per_second;
+        }
+        if incoming.tokens_cached.is_some() {
+            self.tokens_cached = incoming.tokens_cached;
+        }
+        if incoming.tokens_predicted.is_some() {
+            self.tokens_predicted = incoming.tokens_predicted;
+        }
+        if incoming.truncated.is_some() {
+            self.truncated = incoming.truncated;
+        }
+    }
+
+    /// Quantizes [`Self::prompt_ms`] into non-negative microseconds (`round(ms * 1000)`) for
+    /// `zero_float` consumers.
+    #[inline]
+    #[must_use]
+    pub fn prompt_us(&self) -> Option<u64> {
+        quantize_non_negative_milli(self.prompt_ms)
+    }
+
+    /// Quantizes [`Self::predicted_ms`] into non-negative microseconds (`round(ms * 1000)`) for
+    /// `zero_float` consumers.
+    #[inline]
+    #[must_use]
+    pub fn predicted_us(&self) -> Option<u64> {
+        quantize_non_negative_milli(self.predicted_ms)
+    }
+
+    /// Quantizes [`Self::predicted_per_token_ms`] into non-negative microseconds
+    /// (`round(ms * 1000)`) for `zero_float` consumers.
+    #[inline]
+    #[must_use]
+    pub fn predicted_per_token_us(&self) -> Option<u64> {
+        quantize_non_negative_milli(self.predicted_per_token_ms)
+    }
+
+    /// Quantizes [`Self::predicted_per_second`] into non-negative milli-tokens/sec
+    /// (`round(tps * 1000)`) for `zero_float` consumers.
+    #[inline]
+    #[must_use]
+    pub fn predicted_per_second_milli(&self) -> Option<u64> {
+        quantize_non_negative_milli(self.predicted_per_second)
+    }
 }
 
 /// Normalized single-chunk streaming event extracted without a JSON DOM tree.
@@ -280,5 +371,28 @@ mod tests {
         assert_eq!(ev.top_candidates.capacity(), 0);
         // Dropping `ev` invokes `impl Drop for TokenEvent` in O(1) idempotently.
         drop(ev);
+
+        let mut merged = ServerTimings {
+            tokens_cached: Some(128),
+            truncated: Some(false),
+            ..ServerTimings::default()
+        };
+        merged.merge_from(ServerTimings {
+            prompt_ms: Some(12.345),
+            predicted_ms: Some(45.6),
+            predicted_per_token_ms: Some(15.2),
+            predicted_per_second: Some(65.789),
+            tokens_predicted: Some(3),
+            ..ServerTimings::default()
+        });
+        assert_eq!(merged.tokens_cached, Some(128));
+        assert_eq!(merged.truncated, Some(false));
+        assert_eq!(merged.tokens_predicted, Some(3));
+        assert_eq!(merged.prompt_us(), Some(12_345));
+        assert_eq!(merged.predicted_us(), Some(45_600));
+        assert_eq!(merged.predicted_per_token_us(), Some(15_200));
+        assert_eq!(merged.predicted_per_second_milli(), Some(65_789));
+        assert_eq!(FinishReason::Stop.as_ascii_label(), "stop");
+        assert_eq!(FinishReason::Length.as_ascii_label(), "length");
     }
 }

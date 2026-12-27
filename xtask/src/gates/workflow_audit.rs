@@ -582,7 +582,8 @@ const STANDING_SHADOW_RELEASE_TOKENS: &[&str] = &[
     concat!(
         "cargo test --locked --release -p liminika-kit ",
         "--test verify_conformance_controls --test gateway_contract_and_tcp_e2e ",
-        "--test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e"
+        "--test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e ",
+        "--test app_sandbox_runtime_e2e"
     ),
     "cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e",
     concat!(
@@ -1096,6 +1097,14 @@ mod tests {
                 .any(|v| v.contains("weekly-stable-rust-check")
                     && v.contains("ghost `wasm32`")
                     && v.contains("ghost-weekly-wasm"))
+        );
+
+        let missing_sandbox = live_ci.replacen(" --test app_sandbox_runtime_e2e", "", 1);
+        assert_ne!(missing_sandbox, live_ci);
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&missing_sandbox)
+                .iter()
+                .any(|v| v.contains("app_sandbox_runtime_e2e"))
         );
     }
 }

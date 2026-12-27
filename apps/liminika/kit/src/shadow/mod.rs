@@ -25,8 +25,11 @@ pub use self::control::llama_bridge::*;
 pub use self::control::serve_runner::*;
 pub use self::control::{ablation::*, board::*, handler::*};
 pub use self::telemetry::format::*;
+#[cfg(feature = "llama")]
+pub use self::telemetry::llama_ndjson::*;
 #[cfg(feature = "native")]
 pub use self::telemetry::native::*;
+pub use self::verify::app_sandbox::*;
 pub use self::verify::format::*;
 pub use self::verify::gateway_target::*;
 #[cfg(feature = "llama")]

@@ -28,7 +28,8 @@ use liminika_shadow::{
 use crate::error::KitError;
 use crate::shadow::control::ablation::{
     BoardStateSnapshot, CompositeBranchInput, CompositeTurnOutcome, CompositeTurnRequest,
-    DEFAULT_COMPOSITE_PARTITION_BUDGET, ShadowAblationProfile, ShadowAblationStage,
+    DEFAULT_COMPOSITE_PARTITION_BUDGET, EffectiveTurnPlan, ShadowAblationProfile,
+    ShadowAblationStage,
 };
 use crate::shadow::telemetry::{ColdTelemetrySink, format_telemetry_event_ndjson};
 
@@ -263,12 +264,9 @@ impl ShadowCompositeBoard {
             None
         };
 
-        let mut budget = derive_board_budget(&self.policy, self.runtime.as_ref(), req)?;
-        if profile.max_expand_depth == 0 {
-            budget = budget.clamp_dimensions(1, 1);
-        } else if budget.depth > profile.max_expand_depth {
-            budget = budget.clamp_dimensions(budget.width, profile.max_expand_depth);
-        }
+        let raw_budget = derive_board_budget(&self.policy, self.runtime.as_ref(), req)?;
+        let effective_plan = EffectiveTurnPlan::resolve(&self.policy, profile, raw_budget);
+        let budget = effective_plan.budget();
 
         let partition = if profile.use_frame_partition {
             let items = build_partition_items(req, &self.mounted_fragments, mediation.as_ref());
@@ -303,13 +301,16 @@ impl ShadowCompositeBoard {
         let mut tree = PublicShadowTree::try_new(budget, &root_spec, None)?;
 
         let mut d1_ids: [Option<NodeId>; SHADOW_TREE_MAX_WIDTH as usize] = [None; 4];
-        if profile.max_expand_depth >= 1 {
+        if effective_plan.allows_depth(1) {
             for (slot_idx, branch_opt) in req
                 .depth1_branches
                 .iter()
                 .enumerate()
-                .take(usize::from(budget.width))
+                .take(usize::from(effective_plan.expand_width_cap()))
             {
+                if !effective_plan.can_add_node(usize::from(tree.len())) {
+                    break;
+                }
                 if let Some(branch) = branch_opt {
                     let spec = build_branch_spec(
                         req.locality_sig ^ ((slot_idx as u32 + 1).wrapping_mul(0x9E37_79B9)),
@@ -323,7 +324,7 @@ impl ShadowCompositeBoard {
             }
             if d1_ids.iter().any(Option::is_some) {
                 let d1_verdict = tree.evaluate_children_lv0(NodeId::ROOT, false)?;
-                if profile.max_expand_depth >= 2
+                if effective_plan.allows_depth(2)
                     && let Some(win_slot) = d1_verdict.selected_slot()
                     && let Some(parent_id) = d1_ids[usize::from(win_slot)]
                 {
@@ -331,8 +332,11 @@ impl ShadowCompositeBoard {
                         .depth2_branches
                         .iter()
                         .enumerate()
-                        .take(usize::from(budget.width))
+                        .take(usize::from(effective_plan.expand_width_cap()))
                     {
+                        if !effective_plan.can_add_node(usize::from(tree.len())) {
+                            break;
+                        }
                         if let Some(branch) = branch_opt {
                             let spec = build_branch_spec(
                                 req.locality_sig
@@ -528,6 +532,7 @@ impl ShadowCompositeBoard {
 
         Ok(CompositeTurnOutcome {
             ablation_profile: profile,
+            effective_plan,
             event,
             plan,
             mediation,
@@ -631,11 +636,25 @@ const fn mount_lane_index(lane: MountLaneKind) -> usize {
     }
 }
 
+fn merge_optional_headroom(a: Option<u8>, b: Option<u8>) -> Option<u8> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 fn derive_board_budget(
     policy: &ExpansionPolicy,
     runtime: Option<&(Runtime, SpaceId)>,
     req: &CompositeTurnRequest,
 ) -> Result<liminika_shadow::ExpansionBudget, KitError> {
+    let host_axis = req.host_axis;
+    if let Some(axis) = host_axis {
+        axis.validate()?;
+    }
+
     let req_observed = req.root_pressure_q15 > 0
         || req.root_deficit_q7 > 0
         || req.root_observed_pressure
@@ -649,38 +668,43 @@ fn derive_board_budget(
     } else {
         None
     };
+    let host_headroom = host_axis.and_then(|a| {
+        if a.ceiling_or_fault {
+            Some(0)
+        } else {
+            a.observed_headroom_q7
+        }
+    });
+    let combined_req_headroom = merge_optional_headroom(req_headroom, host_headroom);
+    let host_bound_summary = host_axis.and_then(|a| a.bound_summary);
+    let host_observed = host_axis.is_some_and(|a| a.has_control_signal());
     let req_pressured = req.root_observed_pressure
         || req.root_ceiling_or_fault
         || req.root_pressure_q15 >= 22_000
-        || req_headroom.is_some_and(|h| h <= policy.tight_headroom_q7);
+        || host_axis.is_some_and(|a| a.any_observed_pressure || a.ceiling_or_fault)
+        || combined_req_headroom.is_some_and(|h| h <= policy.tight_headroom_q7);
 
     if let Some((rt, _)) = runtime {
         let view = rt.whole_view(TelemetryScope::PublicOnly);
-        let rt_budget = derive_budget_from_whole_view(policy, &view, None, false)?;
-        if !req_observed {
-            return Ok(rt_budget);
+        if !req_observed && !host_observed {
+            return Ok(derive_budget_from_whole_view(policy, &view, None, false)?);
         }
-        let merged_headroom = match (
+        let merged_headroom = merge_optional_headroom(
             view.axis_telemetry().observed_tightest_headroom_q7(),
-            req_headroom,
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+            combined_req_headroom,
+        );
         let tel = TelemetryHeadroomInput {
             observed_headroom_q7: merged_headroom,
             any_observed_pressure: view.axis_telemetry().any_observed_pressure() || req_pressured,
-            bound_summary: None,
+            bound_summary: host_bound_summary,
         };
         return Ok(derive_expansion_budget(policy, tel, false)?);
     }
 
     let tel = TelemetryHeadroomInput {
-        observed_headroom_q7: req_headroom,
+        observed_headroom_q7: combined_req_headroom,
         any_observed_pressure: req_pressured,
-        bound_summary: None,
+        bound_summary: host_bound_summary,
     };
     Ok(derive_expansion_budget(policy, tel, false)?)
 }

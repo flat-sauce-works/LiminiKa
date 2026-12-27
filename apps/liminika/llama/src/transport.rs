@@ -12,9 +12,9 @@ use liminika_llm::json_stream::TokenEvent;
 use liminika_llm::wire::ConfinedBearerToken;
 use liminika_platform_net::{
     LoopbackDeadlineReader, LoopbackEndpoint, LoopbackTransportConfig, MonotonicStopwatch,
-    TcpLoopbackConnector,
+    TcpLoopbackConnector, TcpLoopbackStream,
 };
-use liminika_runtime::LoopbackErasePermit;
+use liminika_runtime::{EgressPermit, LoopbackErasePermit};
 
 use crate::client::{LoopbackAttemptPermit, SsePostParams, StreamTransport, TransportTurnTiming};
 use crate::error::LlamaClientError;
@@ -95,7 +95,7 @@ impl StreamTransport for TcpLoopbackTransport {
                     ev.scrub();
                     return Err(LlamaClientError::TurnDeadlineExceeded);
                 }
-                if !ev.is_done_marker {
+                if !ev.is_done_marker && !ev.text.is_empty() {
                     let (total_ms, delta_ms) = stopwatch.mark_tick_ms();
                     if ttft_ms.is_none() {
                         ttft_ms = Some(total_ms);
@@ -108,6 +108,7 @@ impl StreamTransport for TcpLoopbackTransport {
             },
         );
 
+        let elapsed_ms = stopwatch.elapsed_ms();
         stream.shutdown_both();
         drop(stream);
 
@@ -132,6 +133,7 @@ impl StreamTransport for TcpLoopbackTransport {
             stream: summary,
             ttft_ms,
             mean_itl_ms,
+            elapsed_ms,
         })
     }
 
@@ -143,43 +145,81 @@ impl StreamTransport for TcpLoopbackTransport {
         permit: LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
         let cfg = self.connector.config();
-        let target = loopback_endpoint_to_target(endpoint)?;
-        // Independent bounded deadline so erase still executes after an inference turn timeout
-        // while remaining immune to slow-drip control responses.
         let stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
-        let mut stream = self.connector.connect_confined_erase(endpoint, permit)?;
-        let path = format!("/slots/{slot_id}?action=erase");
-        if let Err(err) = write_http_post_empty_with_auth(&mut stream, target, &path, auth)
-            .map_err(LlamaClientError::from)
-        {
-            stream.shutdown_both();
-            if stopwatch.is_expired()
-                && matches!(
-                    err,
-                    LlamaClientError::ReadTimeout
-                        | LlamaClientError::Io {
-                            kind: std::io::ErrorKind::Other,
-                        }
-                )
-            {
-                return Err(LlamaClientError::TurnDeadlineExceeded);
-            }
-            return Err(err);
+        let stream = self.connector.connect_confined_erase(endpoint, permit)?;
+        send_slot_erase_http(
+            stream,
+            endpoint,
+            slot_id,
+            auth,
+            stopwatch,
+            cfg.read_timeout_ms,
+        )
+    }
+
+    fn post_public_slot_erase(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedBearerToken>,
+        permit: EgressPermit,
+    ) -> Result<u16, LlamaClientError> {
+        if !permit.is_public_only() {
+            return Err(LlamaClientError::FailClosedAborted);
         }
-        let mut deadline_reader =
-            LoopbackDeadlineReader::new(&mut stream, stopwatch, cfg.read_timeout_ms);
-        let status =
-            match read_http_control_status(&mut deadline_reader).map_err(LlamaClientError::from) {
-                Ok(code) => Ok(code),
-                Err(
-                    LlamaClientError::ReadTimeout
+        let cfg = self.connector.config();
+        let stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
+        let stream = self.connector.connect_with_permit(endpoint, permit)?;
+        send_slot_erase_http(
+            stream,
+            endpoint,
+            slot_id,
+            auth,
+            stopwatch,
+            cfg.read_timeout_ms,
+        )
+    }
+}
+
+fn send_slot_erase_http(
+    mut stream: TcpLoopbackStream,
+    endpoint: LoopbackEndpoint,
+    slot_id: u32,
+    auth: Option<&ConfinedBearerToken>,
+    stopwatch: MonotonicStopwatch,
+    read_timeout_ms: u64,
+) -> Result<u16, LlamaClientError> {
+    let target = loopback_endpoint_to_target(endpoint)?;
+    let path = format!("/slots/{slot_id}?action=erase");
+    if let Err(err) = write_http_post_empty_with_auth(&mut stream, target, &path, auth)
+        .map_err(LlamaClientError::from)
+    {
+        stream.shutdown_both();
+        if stopwatch.is_expired()
+            && matches!(
+                err,
+                LlamaClientError::ReadTimeout
                     | LlamaClientError::Io {
                         kind: std::io::ErrorKind::Other,
-                    },
-                ) if stopwatch.is_expired() => Err(LlamaClientError::TurnDeadlineExceeded),
-                Err(err) => Err(err),
-            };
-        stream.shutdown_both();
-        status
+                    }
+            )
+        {
+            return Err(LlamaClientError::TurnDeadlineExceeded);
+        }
+        return Err(err);
     }
+    let mut deadline_reader = LoopbackDeadlineReader::new(&mut stream, stopwatch, read_timeout_ms);
+    let status =
+        match read_http_control_status(&mut deadline_reader).map_err(LlamaClientError::from) {
+            Ok(code) => Ok(code),
+            Err(
+                LlamaClientError::ReadTimeout
+                | LlamaClientError::Io {
+                    kind: std::io::ErrorKind::Other,
+                },
+            ) if stopwatch.is_expired() => Err(LlamaClientError::TurnDeadlineExceeded),
+            Err(err) => Err(err),
+        };
+    stream.shutdown_both();
+    status
 }

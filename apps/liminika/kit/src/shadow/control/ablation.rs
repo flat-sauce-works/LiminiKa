@@ -6,9 +6,12 @@
 //! `0 unsafe`, WASM-compatible).
 
 use liminika_shadow::{
-    ExternalScoreSlot, MediationVerdict, PartitionPlan, PublicContinuationPlan, PublicParetoReport,
-    PublicShadowTelemetryEvent, SHADOW_TREE_MAX_WIDTH, UndirectedFragment,
+    BoundSummary, ExpansionBudget, ExpansionPolicy, ExternalScoreSlot, MediationVerdict,
+    PartitionPlan, PublicContinuationPlan, PublicParetoReport, PublicShadowTelemetryEvent,
+    SHADOW_TREE_MAX_WIDTH, ShadowSearchError, UndirectedFragment,
 };
+
+use crate::error::KitError;
 
 /// Default total abstract budget for the composite board's `StablePrefix`/`DynamicTail`
 /// partitioner (`512` abstract capacity units).
@@ -184,6 +187,208 @@ impl Default for ShadowAblationProfile {
     }
 }
 
+/// Anonymous, pure-integer, PII-zero public host-axis telemetry snapshot (`Copy`, `0` float,
+/// `0` device names/hostnames/paths, WASM-compatible).
+///
+/// Feeds optional host-side resource headroom and folded `Lv.2` [`BoundSummary`] into
+/// [`crate::ShadowCompositeBoard`] budget derivation while keeping `platform/*` and `adapters/*`
+/// completely free of hardware-specific probe commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublicHostAxisSnapshot {
+    /// Tightest observed anonymous host headroom in Q0.7 (`0..=128`), or `None` when unobserved.
+    pub observed_headroom_q7: Option<u8>,
+    /// `true` iff an anonymous host axis is under sustained pressure.
+    pub any_observed_pressure: bool,
+    /// `true` iff an anonymous host axis breached a hard ceiling or fault threshold.
+    pub ceiling_or_fault: bool,
+    /// Optional folded `Lv.2` [`BoundSummary`] from a strictly public `BoundBank`.
+    pub bound_summary: Option<BoundSummary>,
+    /// Optional anonymous accelerator memory used in MiB (`0` device names).
+    pub vram_used_mib: Option<u32>,
+    /// Optional anonymous accelerator memory total in MiB (`0` device names).
+    pub vram_total_mib: Option<u32>,
+    /// Optional anonymous thermal reading in degrees Celsius.
+    pub host_temp_c: Option<u16>,
+    /// Optional anonymous system memory used in MiB.
+    pub ram_used_mib: Option<u32>,
+    /// Optional anonymous system memory total in MiB.
+    pub ram_total_mib: Option<u32>,
+}
+
+impl PublicHostAxisSnapshot {
+    /// Validates all bounded Q0.7 members fail-closed (`0..=128`).
+    ///
+    /// # Errors
+    /// Returns [`KitError::Shadow`] (`InvalidBudget`) when any headroom member exceeds `128`.
+    #[inline]
+    pub const fn validate(&self) -> Result<(), KitError> {
+        if let Some(hr) = self.observed_headroom_q7
+            && hr > 128
+        {
+            return Err(KitError::Shadow(ShadowSearchError::InvalidBudget));
+        }
+        if let Some(s) = self.bound_summary
+            && s.min_headroom_q7 > 128
+        {
+            return Err(KitError::Shadow(ShadowSearchError::InvalidBudget));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when at least one headroom, pressure, ceiling, or `BoundSummary` control
+    /// input is populated.
+    #[inline]
+    #[must_use]
+    pub const fn has_control_signal(&self) -> bool {
+        self.observed_headroom_q7.is_some()
+            || self.any_observed_pressure
+            || self.ceiling_or_fault
+            || self.bound_summary.is_some()
+    }
+}
+
+/// Single authoritative resolution of ideal [`ShadowAblationProfile`] ceilings against runtime
+/// [`ExpansionBudget`] for one composite turn (`Copy`, `0` float).
+///
+/// Resolved once at turn entry so tree expansion, continuation planning, and request projection
+/// consume one unified ceiling rather than mixing raw profile limits with contracted budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EffectiveTurnPlan {
+    budget: ExpansionBudget,
+    expand_width_cap: u8,
+    expand_depth_cap: u8,
+    raw_budget_width: u8,
+    raw_budget_depth: u8,
+    budget_contracted: bool,
+    pressure_contracted: bool,
+}
+
+impl EffectiveTurnPlan {
+    /// Resolves `profile` and telemetry-derived `raw_budget` against `policy` into a single
+    /// structurally consistent [`EffectiveTurnPlan`].
+    #[must_use]
+    pub const fn resolve(
+        policy: &ExpansionPolicy,
+        profile: ShadowAblationProfile,
+        raw_budget: ExpansionBudget,
+    ) -> Self {
+        let budget = if profile.max_expand_depth == 0 {
+            raw_budget.clamp_dimensions(1, 1)
+        } else if raw_budget.depth > profile.max_expand_depth {
+            raw_budget.clamp_dimensions(raw_budget.width, profile.max_expand_depth)
+        } else {
+            raw_budget
+        };
+
+        let (expand_width_cap, expand_depth_cap, nominal_expand_width, nominal_expand_depth) =
+            if profile.max_expand_depth == 0 {
+                (0u8, 0u8, 0u8, 0u8)
+            } else {
+                let eff_d = if budget.depth < profile.max_expand_depth {
+                    budget.depth
+                } else {
+                    profile.max_expand_depth
+                };
+                let nom_d = if policy.max_depth < profile.max_expand_depth {
+                    policy.max_depth
+                } else {
+                    profile.max_expand_depth
+                };
+                (budget.width, eff_d, policy.max_width, nom_d)
+            };
+
+        let budget_contracted =
+            expand_width_cap < nominal_expand_width || expand_depth_cap < nominal_expand_depth;
+        let pressure_contracted = raw_budget.width < policy.max_width
+            || raw_budget.depth < policy.max_depth
+            || raw_budget.max_nodes < policy.max_nodes
+            || raw_budget.max_chunks < policy.max_chunks_per_branch;
+
+        Self {
+            budget,
+            expand_width_cap,
+            expand_depth_cap,
+            raw_budget_width: raw_budget.width,
+            raw_budget_depth: raw_budget.depth,
+            budget_contracted,
+            pressure_contracted,
+        }
+    }
+
+    /// Returns the resolved, validated [`ExpansionBudget`] governing this turn.
+    #[inline(always)]
+    #[must_use]
+    pub const fn budget(&self) -> ExpansionBudget {
+        self.budget
+    }
+
+    /// Returns the effective child branching width cap (`0` for root-only stages, else `1..=4`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn expand_width_cap(&self) -> u8 {
+        self.expand_width_cap
+    }
+
+    /// Returns the effective child expansion depth cap (`0` for root-only stages, else `1..=4`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn expand_depth_cap(&self) -> u8 {
+        self.expand_depth_cap
+    }
+
+    /// Returns the active total node ceiling (`1..=85`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn max_nodes(&self) -> u16 {
+        self.budget.max_nodes
+    }
+
+    /// Returns `true` iff child expansion at 1-based `depth` (`1` = depth-1, `2` = depth-2) is
+    /// permitted by both the ablation profile and the contracted runtime budget.
+    #[inline(always)]
+    #[must_use]
+    pub const fn allows_depth(&self, depth: u8) -> bool {
+        depth >= 1 && depth <= self.expand_depth_cap
+    }
+
+    /// Returns `true` iff inserting one additional node remains within `self.max_nodes()`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn can_add_node(&self, current_nodes: usize) -> bool {
+        current_nodes < (self.budget.max_nodes as usize)
+    }
+
+    /// Returns `true` strictly when load/headroom actually contracted the search width or depth
+    /// permitted by the active ablation profile (`false` on nominal turns and root-only stages).
+    #[inline(always)]
+    #[must_use]
+    pub const fn budget_contracted(&self) -> bool {
+        self.budget_contracted
+    }
+
+    /// Returns `true` iff telemetry pressure contracted any raw budget dimension (`width`,
+    /// `depth`, `max_nodes`, or `max_chunks`) below nominal `ExpansionPolicy` ceilings.
+    #[inline(always)]
+    #[must_use]
+    pub const fn pressure_contracted(&self) -> bool {
+        self.pressure_contracted
+    }
+
+    /// Returns the pre-profile telemetry-derived raw width (`1..=4`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn raw_budget_width(&self) -> u8 {
+        self.raw_budget_width
+    }
+
+    /// Returns the pre-profile telemetry-derived raw depth (`1..=4`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn raw_budget_depth(&self) -> u8 {
+        self.raw_budget_depth
+    }
+}
+
 /// Colorless public candidate branch specification supplied to a composite turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CompositeBranchInput {
@@ -262,6 +467,8 @@ pub struct CompositeTurnRequest {
     pub depth1_branches: [Option<CompositeBranchInput>; SHADOW_TREE_MAX_WIDTH as usize],
     /// Optional depth-2 candidate branches expanded beneath the winning depth-1 child (`0..=4`).
     pub depth2_branches: [Option<CompositeBranchInput>; SHADOW_TREE_MAX_WIDTH as usize],
+    /// Optional anonymous public host-axis telemetry snapshot folded into budget derivation.
+    pub host_axis: Option<PublicHostAxisSnapshot>,
     /// Stamps `POLICY_TAG_UNTRUSTED_IN` onto all signals when `true` (mandatory for HTTP ingress).
     pub untrusted_ingress: bool,
     /// When `true` and a `Runtime` is attached, commits final surviving frontier once via CAS.
@@ -288,6 +495,7 @@ impl Default for CompositeTurnRequest {
             deny_fragment: None,
             depth1_branches: [None; SHADOW_TREE_MAX_WIDTH as usize],
             depth2_branches: [None; SHADOW_TREE_MAX_WIDTH as usize],
+            host_axis: None,
             untrusted_ingress: false,
             commit_runtime: false,
             now_unix_sec: 1_000,
@@ -300,6 +508,8 @@ impl Default for CompositeTurnRequest {
 pub struct CompositeTurnOutcome {
     /// Resolved ablation capability profile used for this turn.
     pub ablation_profile: ShadowAblationProfile,
+    /// Single-source-of-truth resolved turn budget and contraction state.
+    pub effective_plan: EffectiveTurnPlan,
     /// Fixed-width (`56 B <= 64 B`) hot-path telemetry event recorded for this turn.
     pub event: PublicShadowTelemetryEvent,
     /// Continuation or bounded synthesis plan over the surviving width-4 frontier.
@@ -326,6 +536,24 @@ pub struct CompositeTurnOutcome {
     pub ranked_branches: [(u8, u8); SHADOW_TREE_MAX_WIDTH as usize],
     /// Number of valid entries in `ranked_branches` (`0..=4`).
     pub ranked_branch_count: u8,
+}
+
+impl CompositeTurnOutcome {
+    /// Returns `true` strictly when load/headroom contracted the profile's permitted expansion
+    /// width or depth (`0` false positives on nominal turns and root-only stages).
+    #[inline(always)]
+    #[must_use]
+    pub const fn budget_contracted(&self) -> bool {
+        self.effective_plan.budget_contracted()
+    }
+
+    /// Returns `true` iff telemetry pressure contracted any raw budget dimension below nominal
+    /// policy ceilings on this turn.
+    #[inline(always)]
+    #[must_use]
+    pub const fn pressure_contracted(&self) -> bool {
+        self.effective_plan.pressure_contracted()
+    }
 }
 
 /// Fixed-width public state snapshot returned by [`crate::ShadowCompositeBoard::state_snapshot`].
@@ -357,6 +585,8 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ShadowAblationStage>();
     assert_send_sync::<ShadowAblationProfile>();
+    assert_send_sync::<PublicHostAxisSnapshot>();
+    assert_send_sync::<EffectiveTurnPlan>();
     assert_send_sync::<CompositeTurnRequest>();
     assert_send_sync::<CompositeTurnOutcome>();
     assert_send_sync::<BoardStateSnapshot>();

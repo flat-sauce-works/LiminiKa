@@ -7,10 +7,15 @@
 
 /// Cold-path pure NDJSON/summary formatters and pluggable [`ColdTelemetrySink`] port.
 pub mod format;
+/// Unified public `Shadow` x `Llama` RFC 8259 NDJSON telemetry formatter (`feature = "llama"`).
+#[cfg(feature = "llama")]
+pub mod llama_ndjson;
 /// Physical bounded owner-only NDJSON [`ColdTelemetrySink`] (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod native;
 
 pub use self::format::*;
+#[cfg(feature = "llama")]
+pub use self::llama_ndjson::*;
 #[cfg(feature = "native")]
 pub use self::native::*;

@@ -11,6 +11,8 @@
 //! - Harmless AI-consumable Schema v1 failure report JSON (`0` host paths, `0` real secrets,
 //!   `0` raw confined payloads).
 
+/// Reusable WASM-compatible application sandbox runtime verification contract (`0` LLM).
+pub mod app_sandbox;
 /// Pure Schema v1 JSON and text formatters for conformance reports and suite summaries.
 pub mod format;
 /// Built-in WASM `MemoryGatewayPort` conformance target (`VerifyTargetPort`).
@@ -36,6 +38,7 @@ pub use liminika_shadow::{
     DEFAULT_PROBE_SCHEDULE_STEPS, MAX_PROBE_SCHEDULE_STEPS, ProbeOp, ProbeOpKind,
 };
 
+pub use self::app_sandbox::*;
 pub use self::format::*;
 pub use self::gateway_target::*;
 #[cfg(feature = "llama")]

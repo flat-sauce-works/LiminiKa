@@ -23,7 +23,8 @@ use liminika_shadow::{
 use crate::error::KitError;
 use crate::local_llama::{mint_verified_confined_loopback_permit, mint_verified_egress_permit};
 use crate::shadow::control::ablation::{
-    CompositeBranchInput, CompositeTurnOutcome, CompositeTurnRequest, ShadowAblationStage,
+    CompositeBranchInput, CompositeTurnOutcome, CompositeTurnRequest, PublicHostAxisSnapshot,
+    ShadowAblationStage,
 };
 use crate::shadow::control::board::ShadowCompositeBoard;
 use crate::shadow::control::llama_projection::project_shadow_plan_to_request;
@@ -111,6 +112,9 @@ pub struct ShadowLlamaTurnInput {
     pub shared_kv_slot_id: u32,
     /// Logical wall-clock seconds forwarded when `commit_runtime` is enabled.
     pub now_unix_sec: u64,
+    /// Optional anonymous public host-axis snapshot folded into `ShadowCompositeBoard` budget
+    /// derivation (`0` device names, `0` PII).
+    pub host_axis: Option<PublicHostAxisSnapshot>,
     /// Stamps `POLICY_TAG_UNTRUSTED_IN` onto `Shadow` signals when `true`.
     pub untrusted_ingress: bool,
     /// When `true` and a `Runtime` is attached to `board`, commits the surviving frontier once.
@@ -137,6 +141,7 @@ impl ShadowLlamaTurnInput {
             root_external_score: ExternalScoreSlot::NEUTRAL,
             shared_kv_slot_id: 0,
             now_unix_sec: 1_000,
+            host_axis: None,
             untrusted_ingress: false,
             commit_runtime: false,
         }
@@ -200,9 +205,10 @@ pub struct ShadowLlamaTurnOutcome {
     pub prefix_hint: Option<PublicStablePrefixHint>,
 }
 
-/// Resets public session state symmetrically across `board` and `client` between independent
-/// problems (`Sector`, `FoldLog`, telemetry ring, sequence counter, `StablePrefix` digest, and
-/// client prefix tracking) without ever clearing `Confined` KV taint latches (`INV-09`).
+/// Resets public session state symmetrically and atomically across `board` and `client` between
+/// independent problems (`Sector`, `FoldLog`, telemetry ring, sequence counter, `StablePrefix`
+/// digest, public latency pressure filter, and client prefix tracking) without ever clearing
+/// `Confined` KV taint latches (`INV-09`).
 ///
 /// When `fresh_runtime` is `Some`, replaces the `Runtime` attached to `board` so subsequent
 /// `commit_runtime: true` turns record a clean `0x0403` trace for the new session.
@@ -215,7 +221,35 @@ pub fn reset_shadow_llama_public_session<T: StreamTransport>(
     if let Some(rt_binding) = fresh_runtime {
         let _ = board.replace_runtime(Some(rt_binding));
     }
-    client.invalidate_public_prefix_cache();
+    client.reset_public_session();
+}
+
+/// Erases a strictly public server KV cache slot (`POST /slots/{slot_id}?action=erase`) gated by
+/// an authentic caller-provided public `Lv.1` [`Clearance<Action, JunctionMatchInfo>`],
+/// invalidating client and board public prefix digests immediately.
+///
+/// Fails closed on denied clearance, non-`2xx` server status (including `404`/`405` when server
+/// `--slots` is disabled), or transport failure, and **never** clears confined KV taint latches.
+///
+/// # Errors
+/// Returns [`KitError`] on denied clearance, invalid endpoint, non-`2xx` HTTP status, or
+/// transport failure.
+pub fn erase_shadow_llama_public_kv_slot<T, S>(
+    board: &mut ShadowCompositeBoard,
+    client: &mut LlamaSidecarClient<T>,
+    target: LoopbackTarget,
+    slot_id: u32,
+    clearance: Clearance<Action, JunctionMatchInfo>,
+    topology_crc32: u32,
+    llm_sink: &mut S,
+) -> Result<u16, KitError>
+where
+    T: StreamTransport,
+    S: EventSink,
+{
+    let permit = mint_verified_egress_permit(clearance, topology_crc32, true)?;
+    board.invalidate_prefix_digest();
+    Ok(client.erase_public_kv_slot(target, slot_id, permit, llm_sink)?)
 }
 
 /// Borrowed input bundle for [`execute_shadow_llama_confined_turn`].
@@ -312,6 +346,7 @@ where
         deny_fragment: input.deny.as_ref().map(ShadowLaneFragment::fragment),
         depth1_branches: input.depth1_branches,
         depth2_branches: input.depth2_branches,
+        host_axis: input.host_axis,
         untrusted_ingress: input.untrusted_ingress,
         commit_runtime: input.commit_runtime,
         now_unix_sec: input.now_unix_sec,

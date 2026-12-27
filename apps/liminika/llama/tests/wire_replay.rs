@@ -71,6 +71,7 @@ impl StreamTransport for ReplayTransport {
             stream: summary,
             ttft_ms: Some(42),
             mean_itl_ms: Some(8),
+            elapsed_ms: 60,
         })
     }
 
@@ -81,6 +82,29 @@ impl StreamTransport for ReplayTransport {
         auth: Option<&ConfinedBearerToken>,
         _permit: liminika_runtime::LoopbackErasePermit,
     ) -> Result<u16, LlamaClientError> {
+        let target = loopback_endpoint_to_target(endpoint)?;
+        let path = format!("/slots/{slot_id}?action=erase");
+        let mut wire = Vec::new();
+        write_http_post_empty_with_auth(&mut wire, target, &path, auth)?;
+        self.captured_raw_frames.push(wire);
+        let raw = self
+            .erase_responses
+            .pop_front()
+            .ok_or(LlamaClientError::ReadTimeout)?;
+        let mut cursor = Cursor::new(raw);
+        read_http_control_status(&mut cursor).map_err(LlamaClientError::from)
+    }
+
+    fn post_public_slot_erase(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedBearerToken>,
+        permit: liminika_runtime::EgressPermit,
+    ) -> Result<u16, LlamaClientError> {
+        if !permit.is_public_only() {
+            return Err(LlamaClientError::FailClosedAborted);
+        }
         let target = loopback_endpoint_to_target(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");
         let mut wire = Vec::new();

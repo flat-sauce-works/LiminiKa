@@ -21,6 +21,8 @@ pub mod error;
 pub mod kv_prefix;
 /// Thin `liminika-runtime` <-> `liminika-llm` telemetry adapter helpers.
 pub mod runtime_telemetry;
+/// Transport contract types and physically separated public/confined session state.
+pub(crate) mod session;
 /// Loopback HTTP/SSE [`StreamTransport`] adapter wired over `liminika-platform-net`.
 pub mod transport;
 
@@ -29,7 +31,7 @@ pub use liminika_llm::{http, json_stream, stream_arbiter, wire, wire_error};
 pub use self::client::{
     CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, LoopbackAttemptPermit,
     MAX_TRANSIENT_RETRIES, PublicArbitratedTurnInput, PublicTurnResult, SidecarClientConfig,
-    SsePostParams, StreamTransport, TransportTurnTiming,
+    SsePostParams, StreamTransport, TransportObservation, TransportTurnTiming,
 };
 pub use self::error::{HttpError, JsonError, LlamaClientError, WireProtocolError};
 pub use self::kv_prefix::PublicStablePrefixHint;

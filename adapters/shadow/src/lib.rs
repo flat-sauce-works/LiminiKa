@@ -120,6 +120,7 @@ pub use self::verify_probe::{
     build_dense_deny_probe, build_invisible_control_probe, build_multilingual_crlf_pair,
     build_zero_iqr_spike_series, generate_probe_schedule,
 };
+pub use liminika_core::BoundSummary;
 
 #[cfg(test)]
 mod tests {

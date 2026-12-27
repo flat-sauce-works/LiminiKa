@@ -377,6 +377,16 @@ impl LatencyPressureFilter {
         }
     }
 
+    /// Resets dynamic EMA, hysteresis streak, pressured state, and ceiling/fault latch back to
+    /// nominal headroom while preserving the configured [`LatencyPressureConfig`].
+    #[inline]
+    pub fn reset(&mut self) {
+        self.ema_pressure_q15 = 0;
+        self.pressured = false;
+        self.streak = 0;
+        self.last_ceiling_or_fault = false;
+    }
+
     /// Returns the latest normalized sample without mutating filter state.
     #[inline]
     #[must_use]
@@ -593,5 +603,13 @@ mod tests {
         assert_eq!(sf.headroom_q7, 0);
         assert!(sf.pressured);
         assert!(sf.ceiling_or_fault);
+
+        // Reset restores clean nominal baseline while keeping configuration intact.
+        filter.reset();
+        let sr = filter.current_sample();
+        assert_eq!(sr.pressure_q15, 0);
+        assert_eq!(sr.headroom_q7, Q7_UNIT);
+        assert!(!sr.pressured);
+        assert!(!sr.ceiling_or_fault);
     }
 }

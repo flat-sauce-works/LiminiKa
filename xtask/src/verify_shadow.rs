@@ -196,7 +196,8 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
                  --test verify_conformance_controls \
                  --test gateway_contract_and_tcp_e2e \
                  --test shadow_composite_gateway_e2e \
-                 --test shadow_llama_composite_e2e",
+                 --test shadow_llama_composite_e2e \
+                 --test app_sandbox_runtime_e2e",
                 &[],
             )
         },

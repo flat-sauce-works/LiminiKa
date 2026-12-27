@@ -346,7 +346,7 @@ fn project_selected_branches(
     dynamic_tail: &mut String,
     wire_req: &mut PublicCompletionRequest,
 ) {
-    if shadow.ablation_profile.max_expand_depth == 0 {
+    if !shadow.effective_plan.allows_depth(1) {
         return;
     }
 
