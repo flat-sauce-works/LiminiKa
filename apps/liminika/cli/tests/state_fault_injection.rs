@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SQLite-style real-byte fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation, and
-//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` v3 (`TestSealedStore`) and
-//! `.lmnkp` (`pack_lmnk_to_lmnkp` / `verify_lmnkp`), plus full error-variant boundary matrices for
-//! `IntegrityError`, `LmnkPackageError`, `SpecCompileError`, `StateIoError`, and
-//! `PathGuardError::InvalidUtf8`.
+//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` (`TestSealedStore`) and
+//! `.lmnkp` (`pack_lmnk_to_lmnkp` / `verify_lmnkp_bytes_with_port`), plus full error-variant
+//! boundary matrices for `IntegrityError`, `LmnkPackageError`, `SpecCompileError`, `StateIoError`,
+//! and `PathGuardError::InvalidUtf8`.
 
 #![forbid(unsafe_code)]
 

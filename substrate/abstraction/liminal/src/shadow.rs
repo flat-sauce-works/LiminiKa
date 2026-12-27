@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!(v4b.selected_slot(), None);
         assert_eq!(v4b.why_rejected_mask(), 0b0001);
 
-        // 5. All legal candidates -> why_rejected_mask == 0 (runners-up never flagged!).
+        // 5. All legal candidates -> why_rejected_mask == 0 (runners-up never flagged).
         // Tier 1: Interior > Exterior > Unobserved (even with higher cost).
         let tier1 = [
             mk_branch(Lacuna::Unobserved, 0, 0, 1),

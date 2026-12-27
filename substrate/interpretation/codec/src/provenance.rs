@@ -342,6 +342,11 @@ impl ArtifactProvenance {
             return Err(BaseArtifactError::MalformedProvenance);
         }
 
+        let min_needed = align_up_8(ARTIFACT_PROVENANCE_FIXED_HEADER_BYTES + spdx_len + prod_len);
+        if bytes.len() < min_needed {
+            return Err(BaseArtifactError::MalformedProvenance);
+        }
+
         // Classify unknown non-zero future PQ or fork parent hash schemes as `Lacuna::Exterior`
         // strictly prior to enforcing the active 4 x 32 B BLAKE3 table size.
         if parent_hash_scheme != HashScheme::Blake3.code_u16() {
@@ -640,5 +645,34 @@ impl ArtifactAdmissionPolicy for CallerDecidedPolicy {
             return ArtifactAdmissionDecision::Reject(AdmissionRejectReason::UnresolvedParentChain);
         }
         ArtifactAdmissionDecision::Admit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liminika_liminal::Lacuna;
+
+    #[test]
+    fn truncated_unknown_scheme_classifies_as_undefined_not_exterior() {
+        // 24 B header claiming scheme=2 with spdx_len=64, prod_len=64 has zero payload bytes
+        // and MUST fail closed as Undefined (`MalformedProvenance`), never `Exterior`.
+        let mut truncated = [0u8; ARTIFACT_PROVENANCE_FIXED_HEADER_BYTES];
+        truncated[0..2].copy_from_slice(&ARTIFACT_PROVENANCE_SCHEMA_V1.to_le_bytes());
+        truncated[2..4].copy_from_slice(&2u16.to_le_bytes());
+        truncated[4] = ArtifactOriginKind::Derived.code();
+        truncated[5] = 1;
+        truncated[16..18].copy_from_slice(&64u16.to_le_bytes());
+        truncated[18..20].copy_from_slice(&64u16.to_le_bytes());
+        let err = ArtifactProvenance::from_le_bytes(&truncated, true).unwrap_err();
+        assert_eq!(err, BaseArtifactError::MalformedProvenance);
+        assert_eq!(err.lacuna(), Lacuna::Undefined);
+
+        // Adequately sized `align(8)` unknown-scheme payload still classifies as `Exterior`.
+        let mut full = vec![0u8; 256];
+        full[..ARTIFACT_PROVENANCE_FIXED_HEADER_BYTES].copy_from_slice(&truncated);
+        let pq_err = ArtifactProvenance::from_le_bytes(&full, true).unwrap_err();
+        assert_eq!(pq_err, BaseArtifactError::UnsupportedParentHashScheme(2));
+        assert_eq!(pq_err.lacuna(), Lacuna::Exterior);
     }
 }

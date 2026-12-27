@@ -762,7 +762,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     hit_capacity_rejected += 1;
 
     // 4. Step handle[0], verify read-only t-1 observation & immutable graph CRC32, then expire via
-    //    decay and delete remaining slots -> zero residue & zero disk writes!
+    //    decay and delete remaining slots -> zero residue & zero disk writes.
     let graph_pub_crc_before = rt_b.graph().public_base_crc32();
     let graph_act_crc_before = rt_b.graph().map_crc32(TelemetryScope::LocalInclusive);
     let step_out = rt_b
@@ -828,7 +828,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     }
 
     // 5. Quarantined `Clearance<Commit>` promotion checks on `new_h0`:
-    //    (a) Wrong epoch clearance -> fail closed & error-atomic (overlay stays intact!)
+    //    (a) Wrong epoch clearance -> fail closed & error-atomic (overlay stays intact)
     let current_ep = rt_b
         .whole_view(TelemetryScope::LocalInclusive)
         .effective_macro_epoch();
@@ -873,7 +873,7 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
         Err(OverlayError::StaleHandle(new_h0))
     );
 
-    // Zero disk writes occurred during the entire overlay lifecycle!
+    // Zero disk writes occurred during the entire overlay lifecycle.
     assert_eq!(
         *store_b.saves.lock().unwrap_or_else(|e| e.into_inner()),
         saves_before_overlays

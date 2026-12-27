@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(pub_store.critical_overflow_count(), 5);
         assert_eq!(pub_store.critical_records()[0].step_index, 0);
 
-        // RoutineChannel coalesces deterministically past 64 records.
+        // RoutineChannel coalesces deterministically past TRACE_ROUTINE_CAPACITY (256) records.
         for i in 0..(TRACE_ROUTINE_CAPACITY + 10) {
             let mut rec = ShadowTraceRecord::empty();
             rec.step_index = 100 + i as u64;

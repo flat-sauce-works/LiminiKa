@@ -5,10 +5,10 @@
 //! structural validator (`liminika-spec`, `#![forbid(unsafe_code)]`, `0` external deps,
 //! `0 std::fs`, WASM-compatible).
 //!
-//! Parses `.lmnk 1.0` source text into [`SpecDocument`], enforces DoS bounds and tree-integrity
-//! invariants (including hard rejection of portable spaces beneath confined parents), and
-//! supports deterministic local-space detachment ([`SpecDocument::detach_local`]) and canonical
-//! formatting ([`SpecDocument::render_canonical`]).
+//! Parses `.lmnk 1.0` source text into [`SpecDocument`], enforces DoS bounds and multi-parent
+//! DAG integrity invariants (including hard rejection of portable spaces beneath confined
+//! parents), and supports deterministic local-space detachment ([`SpecDocument::detach_local`])
+//! and canonical formatting ([`SpecDocument::render_canonical`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

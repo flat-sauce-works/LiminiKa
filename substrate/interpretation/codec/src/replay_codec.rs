@@ -228,6 +228,16 @@ impl Lmr2Header {
     }
 }
 
+fn scrub_trace_records_vec(records: &mut Vec<ShadowTraceRecord>) {
+    let cap = records.capacity();
+    records.resize(cap, ShadowTraceRecord::empty());
+    for rec in records.iter_mut() {
+        *rec = ShadowTraceRecord::empty();
+        core::hint::black_box(&mut *rec);
+    }
+    records.clear();
+}
+
 /// Move-only, redacted, zero-scrubbing Level-2 decrypted replay snapshot (`EA-04`).
 ///
 /// ```compile_fail,E0599
@@ -300,10 +310,7 @@ impl ConfinedReplaySnapshot {
 
     /// Deterministically zeroes all sensitive payload and record memory across full capacity.
     pub fn zero_scrub(&mut self) {
-        for rec in &mut self.confined_records {
-            *rec = ShadowTraceRecord::empty();
-        }
-        self.confined_records.clear();
+        scrub_trace_records_vec(&mut self.confined_records);
         scrub_vec_capacity(&mut self.opaque_payload);
         scrub_bytes(&mut self.level1_blake3);
         self.public_base_crc32 = 0;
@@ -608,10 +615,7 @@ pub fn unseal_level2_replay_snapshot(
     struct ScrubRecordsGuard(Vec<ShadowTraceRecord>);
     impl Drop for ScrubRecordsGuard {
         fn drop(&mut self) {
-            for rec in &mut self.0 {
-                *rec = ShadowTraceRecord::empty();
-            }
-            self.0.clear();
+            scrub_trace_records_vec(&mut self.0);
         }
     }
 
@@ -1043,7 +1047,7 @@ mod tests {
             .unwrap_err(),
             TraceCodecError::BindingMismatch
         );
-        let loaded = load_level2_replay_blob(
+        let mut loaded = load_level2_replay_blob(
             &blobs,
             "replay/r0.lmr2",
             0xCAFE_BABE,
@@ -1053,6 +1057,11 @@ mod tests {
         )
         .expect("load blob");
         assert_eq!(loaded.confined_record_at(0), Some(rec));
+        loaded.zero_scrub();
+        assert_eq!(loaded.confined_record_count(), 0);
+        assert_eq!(loaded.opaque_payload_len(), 0);
+        assert_eq!(loaded.public_base_crc32(), 0);
+        assert!(!loaded.verify_level1_blake3(&l1_digest));
 
         // Fire Display across remaining error variants for 100% coverage.
         for err in [

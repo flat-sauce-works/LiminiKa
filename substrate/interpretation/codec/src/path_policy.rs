@@ -652,10 +652,28 @@ pub fn find_host_path_fragment(text: &str) -> Option<&'static str> {
         "/tmp/",
         "/root/",
         "/opt/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/proc/",
+        "/mnt/",
+        "/dev/",
+        "/sys/",
+        "/applications/",
+        "/volumes/",
+        "/library/",
+        "/private/",
+        "/workspace/",
         "~/",
         "\\\\?\\",
         "\\\\.\\",
-        "file:///",
+        "//?/",
+        "//./",
+        "file://",
+        "\\windows\\",
+        "\\users\\",
+        "\\program files",
+        "\\programdata\\",
         "c:\\users\\",
         "c:/users/",
     ];
@@ -673,19 +691,35 @@ pub fn find_host_path_fragment(text: &str) -> Option<&'static str> {
         if drive.is_ascii_alphabetic() && colon == b':' && (sep == b'\\' || sep == b'/') {
             let preceded_by_ident =
                 idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
-            if !preceded_by_ident {
+            // Backslash drive specs (`C:\`, `build_D:\`) never appear in URLs or `.lmnk` syntax.
+            if sep == b'\\' || !preceded_by_ident {
                 return Some("<drive>:/");
             }
         }
         if (bytes[idx] == b'\\'
             && bytes[idx + 1] == b'\\'
-            && bytes[idx + 2].is_ascii_alphanumeric())
+            && (bytes[idx + 2].is_ascii_alphanumeric()
+                || matches!(bytes[idx + 2], b'_' | b'-' | b'[')))
             || (bytes[idx] == b'/'
                 && bytes[idx + 1] == b'/'
-                && bytes[idx + 2].is_ascii_alphanumeric()
+                && (bytes[idx + 2].is_ascii_alphanumeric() || bytes[idx + 2] == b'[')
                 && (idx == 0 || bytes[idx - 1] != b':'))
         {
             return Some("<unc>://");
+        }
+        if bytes[idx] == b'~'
+            && (idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_'))
+        {
+            let mut end = idx + 1;
+            let limit = bytes.len().min(idx + 1 + 32);
+            while end < limit
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'_' | b'-'))
+            {
+                end += 1;
+            }
+            if end > idx + 1 && end < bytes.len() && bytes[end] == b'/' {
+                return Some("~<user>/");
+            }
         }
     }
     None
@@ -1070,5 +1104,60 @@ mod tests {
                 PathSyntaxReason::FileDirectoryCollision
             ))
         );
+    }
+
+    #[test]
+    fn host_path_fragment_blocks_unix_unc_file_uri_tilde_and_preserves_portable_syntax() {
+        for leak in [
+            "/usr/local/bin/tool",
+            "/bin/sh",
+            "/sbin/init",
+            "/proc/self/environ",
+            "/mnt/c/secret",
+            "/dev/null",
+            "/sys/class/net",
+            "/Applications/Tool.app",
+            "/Volumes/Data/blob",
+            "/Library/Caches/x",
+            "/private/tmp/x",
+            "/workspace/secret",
+            "file://host/share/key",
+            "file:///tmp/x",
+            "//?/C:foo",
+            "//./pipe/secret",
+            "\\\\_server\\share",
+            "\\\\-host\\share",
+            "\\\\[fe80::1]\\share",
+            "//[fe80::1]/share",
+            "build_D:\\secret\\key",
+            "\\Windows\\System32\\cmd.exe",
+            "\\Users\\alice\\key",
+            "~alice/repo",
+            "~/secrets",
+        ] {
+            assert!(
+                find_host_path_fragment(leak).is_some(),
+                "expected host path detection for '{leak}'"
+            );
+        }
+
+        for clean in [
+            "MIT OR Apache-2.0",
+            "liminika/producer-v1",
+            "resources/weights_0.bin",
+            "https://example.com/path/to/spec",
+            "parents = a:p0 | b:2",
+            "//--- section divider",
+            "application/json",
+            "/v1/health",
+            "/v1/shadow/step",
+            "foo~bar/baz",
+        ] {
+            assert_eq!(
+                find_host_path_fragment(clean),
+                None,
+                "unexpected false positive for portable string '{clean}'"
+            );
+        }
     }
 }

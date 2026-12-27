@@ -27,8 +27,14 @@
 //!   predicate, and fail-closed [`audit_blueprint`] SSOT producing [`AuditedBlueprint`].
 //! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
 //!   [`AuditedBlueprint`].
-//! - [`package`]: Pure `R1` PKZIP Store-only `.lmnkp` package builder and verifier.
-//! - [`trace_codec`]: Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`) trace codec.
+//! - [`base_artifact`]: Domain-agnostic standalone `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`)
+//!   portable container codec and two-axis verification.
+//! - [`provenance`]: Policy-neutral covered [`ArtifactProvenance`] (`SECTION_KIND_PROVENANCE = 4`)
+//!   and caller admission policy traits.
+//! - [`package`]: Pure `R1` PKZIP Store-only 4-element `.lmnkp` package builder and verifier.
+//! - [`trace_codec`]: Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`,
+//!   `0x0400..=0x0404`) trace and chained-segment codec.
+//! - [`trace_shadow_codec`]: Pure `R1` `0x0403` width-4 public shadow ingress skeleton codec.
 //! - [`replay_codec`]: Pure `R1` independent-magic `LMR2` AEAD Level-2 replay snapshot codec.
 
 #![forbid(unsafe_code)]

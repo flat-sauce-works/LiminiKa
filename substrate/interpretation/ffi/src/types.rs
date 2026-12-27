@@ -857,7 +857,7 @@ pub(crate) const MAX_VERSIONED_POD_BYTES: usize = size_of::<LmnkKernelStepParams
 /// Internal contract for `struct_size`-prefixed PODs supporting bidirectional Prefix-Compat using
 /// strictly safe little-endian byte decoding (`0 unsafe`, zero `transmute`, zero `copy_nonoverlapping`).
 pub(crate) trait PrefixPod: Copy {
-    /// Minimum accepted `caller_size` (for `0x0000_0A00` production types, `size_of::<Self>()`).
+    /// Minimum accepted `caller_size` (for `0x0000_0B00` production types, `size_of::<Self>()`).
     const MIN_PREFIX_SIZE: usize = size_of::<Self>();
 
     /// Decodes `Self` from a zero-extended little-endian buffer of exact length `size_of::<Self>()`.

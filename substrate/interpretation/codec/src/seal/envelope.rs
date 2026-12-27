@@ -286,6 +286,9 @@ fn wrap_dek(
     ctx: KeyWrapContext<'_>,
 ) -> Result<KeyWrapEntry, SlotSealError> {
     let nonce = nonce_source.next_nonce_24()?;
+    if nonce == [0u8; 24] {
+        return Err(SlotSealError::Crypto(CryptoError::RngFailed));
+    }
     let aad = build_keywrap_aad(
         LMSL_FORMAT_VERSION_V1,
         SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -441,6 +444,9 @@ pub fn seal_slot_bytes(
     };
 
     let payload_nonce = nonce_source.next_nonce_24()?;
+    if payload_nonce == [0u8; 24] {
+        return Err(SlotSealError::Crypto(CryptoError::RngFailed));
+    }
     let header = LmslHeader {
         format_version: LMSL_FORMAT_VERSION_V1,
         seal_scheme_id: SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -608,4 +614,97 @@ pub fn unseal_slot_bytes(
         inner_lmnk,
         used_recovery_only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::{KeyProvider, SlotKek};
+    use liminika_core::{AeadCipherPort, AeadScheme, CoreCryptoError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StaticKeys(SlotKek);
+    impl KeyProvider for StaticKeys {
+        fn primary_kek(&self) -> Option<&SlotKek> {
+            Some(&self.0)
+        }
+        fn recovery_kek(&self) -> Option<&SlotKek> {
+            None
+        }
+    }
+
+    struct PermissiveAead;
+    impl AeadCipherPort for PermissiveAead {
+        fn seal_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            nonce: &[u8],
+            _aad: &[u8],
+            _in_out: &mut [u8],
+            out_tag: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            if nonce.len() != 24 || out_tag.len() < 16 {
+                return Err(CoreCryptoError::InvalidLength);
+            }
+            out_tag[..16].fill(0xA5);
+            Ok(16)
+        }
+        fn open_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            _nonce: &[u8],
+            _aad: &[u8],
+            _in_out: &mut [u8],
+            _tag: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            Ok(())
+        }
+    }
+
+    struct ZeroAtCallNonceSource {
+        zero_call_idx: usize,
+        calls: AtomicUsize,
+    }
+    impl TempNonceSource for ZeroAtCallNonceSource {
+        fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
+            Ok([0x33; 16])
+        }
+        fn next_nonce_24(&self) -> Result<[u8; 24], CryptoError> {
+            let idx = self.calls.fetch_add(1, Ordering::Relaxed);
+            if idx == self.zero_call_idx {
+                Ok([0u8; 24])
+            } else {
+                Ok([(idx as u8).wrapping_add(1); 24])
+            }
+        }
+        fn next_random_32(&self) -> Result<[u8; 32], CryptoError> {
+            Ok([0x44; 32])
+        }
+    }
+
+    #[test]
+    fn seal_slot_bytes_rejects_all_zero_wrap_and_payload_nonces() {
+        let mut raw_kek = [0x11; 32];
+        let keys = StaticKeys(SlotKek::from_bytes_zeroizing(&mut raw_kek).expect("valid kek"));
+        // Call 0: wrap_dek nonce, call 1: payload nonce.
+        for zero_idx in [0usize, 1usize] {
+            let rng = ZeroAtCallNonceSource {
+                zero_call_idx: zero_idx,
+                calls: AtomicUsize::new(0),
+            };
+            let err = seal_slot_bytes(
+                b"inner-lmnk-bytes",
+                SlotId::SlotA,
+                1,
+                [0x22; 32],
+                &keys,
+                &PermissiveAead,
+                &rng,
+            )
+            .unwrap_err();
+            assert_eq!(err, SlotSealError::Crypto(CryptoError::RngFailed));
+        }
+    }
 }

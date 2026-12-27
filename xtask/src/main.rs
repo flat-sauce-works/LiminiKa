@@ -1,8 +1,9 @@
 // name: xtask/src/main.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency Rust `xtask` CLI for LiminiKa architecture verification, single-ledger
-//! `invariants.rs` magic-number prohibition, domain-agnostic purity gates, and repository hygiene.
+//! Zero-dependency Rust `xtask` CLI for LiminiKa `Envelope Axioms` (`EA-01..EA-05`), single-ledger
+//! `invariants.rs` hardcoded-literal checks, domain-agnostic purity gates, standing Shadow
+//! verification (`--verify-shadow`, `--ci-local`), `--perf-radar`, map generation, and hygiene.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

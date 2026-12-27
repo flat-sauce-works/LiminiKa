@@ -21,7 +21,8 @@ Upstream contributions are kept intentionally light, welcoming, and low-pressure
 
 Keeping the repository permanently open and legally clear is the one non-negotiable requirement, enforced on every Pull Request by the **`License & IP Gate (Mandatory)`** (`license-ip-gate`) CI check.
 
-- **Submission agreement**: By opening a Pull Request, you agree that code contributions are dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)**, and documentation contributions under **[CC BY 4.0](LICENSE-CC-BY-4.0)**.
+- **Submission agreement (active Inbound = Outbound)**: By opening a Pull Request, you agree that code contributions are licensed under the currently active **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** terms, and documentation contributions under **[CC BY 4.0](LICENSE-CC-BY-4.0)**.
+- **Planned `v1.0.0` optional `CC0-1.0` addition (not yet in effect; non-binding)**: At the `v1.0.0` release, LiminiKa plans to add `CC0-1.0` as an optional choice alongside the existing permissive licenses (code: `CC0-1.0 OR MIT OR Apache-2.0`; documentation: `CC0-1.0 OR CC-BY-4.0`; no trademark restrictions). This future plan does **not** alter the current submission agreement above and does not imply retroactive relicensing of existing contributions without contributor consent.
 - **Prohibited sources**: Do not submit, adapt, or derive code from:
   - **Copyleft licenses** (GPL, LGPL, AGPL, SSPL, or similar reciprocal licenses)
   - **Non-commercial or restrictive terms** (e.g., CC-BY-NC, proprietary code, reverse-engineered binaries)
@@ -35,13 +36,13 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 
 - **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release snapshots).
 - **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`**, **`resolver = "3"`**.
-- **5-tier, 17-crate unified workspace** (governed by `xtask/` `Envelope` with `<= 4` immediate subdirectories per non-exempt directory):
+- **5-tier, 18-crate unified workspace** (governed by `xtask/` `Envelope` with `<= 4` immediate subdirectories per non-exempt directory):
   - `substrate/` (`abstraction/{liminal,kernel,core}` + `interpretation/{spec,codec,runtime,ffi}`) stays 100% domain-agnostic with zero LLM code and zero external dependencies (`Law R2 = 0`, `Law R3 = 0`).
-  - `substrate/abstraction/*`, `substrate/interpretation/{spec,codec,runtime}`, and `adapters/{projection,llm}` remain zero external dependencies and zero OS I/O (`8` WASM-compatible crates).
+  - `substrate/abstraction/*`, `substrate/interpretation/{spec,codec,runtime}`, `adapters/{projection,shadow,llm}`, and `liminika-kit --no-default-features` remain zero external dependencies and zero OS I/O (`10` WASM-compatible crates).
   - `platform/crypto` is the sole crate permitted external cryptographic dependencies (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`); never add custom crypto. `platform/{fs,crypto,net,process}` confine environment-dependent OS and cryptographic logic into four single-capability layers strictly over `liminika-codec` (`0 runtime`, `0` cross-platform or adapter dependencies).
   - `substrate/interpretation/ffi` depends strictly on `substrate/abstraction/{liminal,kernel,core}` (`0` external deps, `0` codec/runtime dep, `0` alloc, `0` float, `0 void*`).
-  - `apps/liminika/{cli,kit,llama}` wire official `R2` workflows over `substrate/` + `adapters/` + `platform/` (`liminika-kit` defaults to `default = ["llama"]` with `--no-default-features` non-LLM support, `0` direct OS I/O in `src/`, `Law R2 = 0`, `Copy` `KitError`, and zero synthetic `Clearance` forging; `liminika-llama` keeps `0 platform/{fs,crypto,process}`).
-- **Unsafe code policy**: All 16 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `18` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
+  - `apps/liminika/{cli,kit,llama}` wire official `R2` workflows over `substrate/` + `adapters/` + `platform/` (`liminika-kit` defaults to `default = ["native", "serve", "llama"]` with `--no-default-features` as the 10th `wasm32` non-LLM crate, `0` direct OS I/O in `src/`, `Law R2 = 0`, `Copy` `KitError`, and zero synthetic `Clearance` forging; `liminika-llama` keeps `0 platform/{fs,crypto,process}`).
+- **Unsafe code policy**: All 17 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `18` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
 - **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `substrate/abstraction/liminal/src/invariants.rs` and each crate's `invariants.rs`.
 - **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
 - **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `<= 2,000` total lines/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
@@ -73,6 +74,7 @@ cargo xtask --check --hotspots
 cargo xtask --check-copyleft
 cargo xtask --check-cpp
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
 cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets --all-features

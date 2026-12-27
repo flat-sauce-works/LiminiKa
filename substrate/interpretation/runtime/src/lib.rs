@@ -21,6 +21,17 @@
 //!   `Clearance<Commit>` promotion, zero-residue `delete_state`).
 //! - [`runtime`]: Single authoritative [`Runtime`] execution gateway.
 //! - [`broker`]: Domain-agnostic telemetry pressure gradient and single-broker contention arbiter.
+//! - [`confinement`]: Biba provenance pinning, irreversible [`BroadcastProfile`], and debug
+//!   inspector.
+//! - [`frame_boundary`]: Release lifecycle, dynamic 4-lane overflow folding, and cross-frame
+//!   `FrameBoundary` handoff.
+//! - [`shadow_tx`]: Tree-Borrows `Reserved -> Active | Disabled` staging and zone-separated shadow
+//!   arenas.
+//! - [`window_frame`]: Active/Staging double-buffered `+-4` window frame.
+//! - [`recall`]: Zone-separated disposable recall indices (`EA-04`).
+//! - [`trace`]: Zone-separated `PublicTraceStore`/`ConfinedTraceStore` and two-zone ingress rings.
+//! - [`verify`]: Offline Level-1/chained-segment/Level-2 replay, `FirstDivergenceCell`, bounded
+//!   `ddmin`, and `.lmnkp` public-seal verification.
 //! - [`whole_view`]: Visibility-scoped, zero-copy read-only whole-view projection
 //!   ([`WholeView`]).
 
