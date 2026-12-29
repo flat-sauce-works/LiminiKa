@@ -25,9 +25,9 @@ use liminika_core::{
 use liminika_liminal::{Clearance, Observed, Unclassified};
 
 use crate::framing::{
-    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, CryptoEnvelopeKind, CryptoEnvelopeOutcome,
-    CryptoEnvelopePolicy, FramingReject, HASH_SCHEME_BLAKE3, SIG_SCHEME_ED25519,
-    classify_crypto_envelope, encode_hash_envelope, encode_signature_envelope,
+    ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, CryptoFrameKind, CryptoFrameOutcome,
+    CryptoFramePolicy, FramingReject, HASH_SCHEME_BLAKE3, SIG_SCHEME_ED25519,
+    classify_crypto_frame, encode_hash_frame, encode_signature_frame,
 };
 use crate::path_policy::PathGuardError;
 use crate::ports::{
@@ -174,17 +174,17 @@ impl fmt::Display for IntegrityTrustLevel {
 }
 
 /// Explicit signature verification status reported inside [`IntegrityReport`], preventing callers
-/// from mistaking an unverified signature envelope for a cryptographically verified signature.
+/// from mistaking an unverified signature frame for a cryptographically verified signature.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureStatus {
     /// No signature section or archive signature entry was present.
     Absent,
-    /// A structurally valid signature envelope was present, but caller policy did not pin a
+    /// A structurally valid signature frame was present, but caller policy did not pin a
     /// verifying key (`AllowUnsigned` or `RequireContentHash`), so cryptographic verification was
     /// intentionally not performed.
     UncheckedPresent {
-        /// Wire [`SigScheme`] parsed from the framing envelope.
+        /// Wire [`SigScheme`] parsed from the framing header.
         scheme: SigScheme,
     },
     /// The signature was strictly verified over the canonical transcript under the policy-pinned
@@ -252,15 +252,15 @@ pub enum IntegrityError {
     InvalidKey,
     /// Integrity payload had an unexpected length, non-zero flags, bad order, or dual hashes.
     MalformedPayload,
-    /// Hash envelope carried a structurally valid future PQ or fork-band scheme (`Lacuna::Exterior`).
+    /// Hash frame carried a structurally valid future PQ or fork-band scheme (`Lacuna::Exterior`).
     UnsupportedHashScheme(u8),
-    /// Signature envelope carried a structurally valid future PQ or fork-band scheme (`Lacuna::Exterior`).
+    /// Signature frame carried a structurally valid future PQ or fork-band scheme (`Lacuna::Exterior`).
     UnsupportedSignatureScheme(u8),
-    /// Signature envelope scheme disagreed with the pinned [`VerifyingPublicKey::scheme`].
+    /// Signature frame scheme disagreed with the pinned [`VerifyingPublicKey::scheme`].
     KeySchemeMismatch {
         /// Scheme identifier pinned on the trusted verifying key.
         expected: u8,
-        /// Different scheme identifier found in the untrusted envelope.
+        /// Different scheme identifier found in the untrusted frame.
         found: u8,
     },
     /// Signature appeared without a paired content hash (`0xFF01`).
@@ -283,13 +283,13 @@ impl fmt::Display for IntegrityError {
             Self::RngFailed => f.write_str("CSPRNG entropy error"),
             Self::InvalidKey => f.write_str("invalid or weak verifying key material"),
             Self::MalformedPayload => f.write_str("malformed cryptographic integrity payload"),
-            Self::UnsupportedHashScheme(s) => write!(f, "unsupported hash envelope scheme {s}"),
+            Self::UnsupportedHashScheme(s) => write!(f, "unsupported hash frame scheme {s}"),
             Self::UnsupportedSignatureScheme(s) => {
-                write!(f, "unsupported signature envelope scheme {s}")
+                write!(f, "unsupported signature frame scheme {s}")
             }
             Self::KeySchemeMismatch { expected, found } => write!(
                 f,
-                "signature envelope scheme {found} disagrees with pinned key scheme {expected}"
+                "signature frame scheme {found} disagrees with pinned key scheme {expected}"
             ),
             Self::SignatureWithoutContentHash => {
                 f.write_str("signature 0xFF02 present without content hash (0xFF01)")
@@ -688,7 +688,7 @@ pub fn seal_container_sections_with_port(
     };
     let hash =
         compute_container_digest_with_port(hash_scheme, &pseudo_header, sections, digest_port)?;
-    let hash_env = encode_hash_envelope(hash_scheme, hash.as_slice())
+    let hash_env = encode_hash_frame(hash_scheme, hash.as_slice())
         .map_err(|_| IntegrityError::MalformedPayload)?;
     let sig_env_opt = match signing_key {
         Some(kp) => {
@@ -700,7 +700,7 @@ pub fn seal_container_sections_with_port(
                 hash.as_slice(),
             )?;
             let raw_sig = kp.sign_message(msg.as_bytes())?;
-            let sig_env = encode_signature_envelope(sig_scheme, &raw_sig)
+            let sig_env = encode_signature_frame(sig_scheme, &raw_sig)
                 .map_err(|_| IntegrityError::MalformedPayload)?;
             Some(sig_env)
         }
@@ -766,7 +766,7 @@ struct ClassifiedHashAndSig<'a> {
     embedded_signature: Option<(SigScheme, &'a [u8])>,
 }
 
-fn classify_hash_and_sig_envelopes<'a>(
+fn classify_hash_and_sig_frames<'a>(
     raw_hash: Option<&'a [u8]>,
     raw_sig: Option<&'a [u8]>,
     policy: &IntegrityPolicy,
@@ -775,10 +775,10 @@ fn classify_hash_and_sig_envelopes<'a>(
         return Err(IntegrityError::SignatureWithoutContentHash);
     }
 
-    let hash_outcome = classify_crypto_envelope(
+    let hash_outcome = classify_crypto_frame(
         raw_hash.map(Unclassified::new),
-        CryptoEnvelopePolicy {
-            kind: CryptoEnvelopeKind::Hash,
+        CryptoFramePolicy {
+            kind: CryptoFrameKind::Hash,
             min_scheme: HASH_SCHEME_BLAKE3,
             pinned_scheme: None,
             required: false,
@@ -787,8 +787,8 @@ fn classify_hash_and_sig_envelopes<'a>(
     .map_err(map_hash_framing_reject)?;
 
     let (hash_scheme, embedded_hash) = match hash_outcome {
-        CryptoEnvelopeOutcome::Unobserved => (HashScheme::Blake3, None),
-        CryptoEnvelopeOutcome::Interior(obs) => {
+        CryptoFrameOutcome::Unobserved => (HashScheme::Blake3, None),
+        CryptoFrameOutcome::Interior(obs) => {
             let env = obs.into_inner();
             let scheme = HashScheme::from_code(env.header.scheme_id)
                 .ok_or(IntegrityError::UnsupportedHashScheme(env.header.scheme_id))?;
@@ -801,10 +801,10 @@ fn classify_hash_and_sig_envelopes<'a>(
         IntegrityPolicy::RequireSignature(pk) => Some(pk.scheme().code()),
         IntegrityPolicy::AllowUnsigned | IntegrityPolicy::RequireContentHash => None,
     };
-    let sig_outcome = classify_crypto_envelope(
+    let sig_outcome = classify_crypto_frame(
         raw_sig.map(Unclassified::new),
-        CryptoEnvelopePolicy {
-            kind: CryptoEnvelopeKind::Signature,
+        CryptoFramePolicy {
+            kind: CryptoFrameKind::Signature,
             min_scheme: SIG_SCHEME_ED25519,
             pinned_scheme: pinned_sig_scheme,
             required: false,
@@ -813,8 +813,8 @@ fn classify_hash_and_sig_envelopes<'a>(
     .map_err(map_sig_framing_reject)?;
 
     let embedded_signature = match sig_outcome {
-        CryptoEnvelopeOutcome::Unobserved => None,
-        CryptoEnvelopeOutcome::Interior(obs) => {
+        CryptoFrameOutcome::Unobserved => None,
+        CryptoFrameOutcome::Interior(obs) => {
             let env = obs.into_inner();
             let scheme = SigScheme::from_code(env.header.scheme_id).ok_or(
                 IntegrityError::UnsupportedSignatureScheme(env.header.scheme_id),
@@ -863,7 +863,7 @@ pub fn verify_container_view_integrity_with_port(
         }
     }
 
-    let classified = classify_hash_and_sig_envelopes(raw_hash, raw_sig, policy)?;
+    let classified = classify_hash_and_sig_frames(raw_hash, raw_sig, policy)?;
     let mut digest_buf = [0u8; MAX_HASH_BYTES];
     let written =
         digest_canonical_container(view, classified.hash_scheme, digest_port, &mut digest_buf)?;
@@ -900,7 +900,7 @@ pub fn parse_and_verify_container_with_port<'a>(
 
 /// Parses an untrusted `Unclassified<&[u8]>` `LMNK` binary container and verifies its `8 B`-
 /// enveloped content hash (`0xFF01`) and optional signature (`0xFF02`) fail-closed via
-/// `framing::classify_crypto_envelope`, `digest_port`, and `sig_port`.
+/// `framing::classify_crypto_frame`, `digest_port`, and `sig_port`.
 ///
 /// # Errors
 /// Returns [`IntegrityError`] on container corruption, tampering, unknown security sections,
@@ -917,7 +917,7 @@ pub fn verify_container_integrity_with_port(
 }
 
 /// Verifies `.lmnkp` archive entries (`integrity.lmnkhash` plus optional `signature.lmnksig`)
-/// fail-closed via `framing::classify_crypto_envelope`, `digest_port`, and `sig_port`.
+/// fail-closed via `framing::classify_crypto_frame`, `digest_port`, and `sig_port`.
 ///
 /// Rejects legacy `"integrity.blake3"` and `"signature.ed25519"` entry names fail-closed.
 ///
@@ -954,7 +954,7 @@ pub fn verify_archive_entries_integrity_with_port(
         }
     }
 
-    let classified = classify_hash_and_sig_envelopes(raw_hash, raw_sig, policy)?;
+    let classified = classify_hash_and_sig_frames(raw_hash, raw_sig, policy)?;
     let computed_hash =
         compute_archive_entries_digest_with_port(classified.hash_scheme, entries, digest_port)?;
     finalize_integrity_verification(
@@ -1264,8 +1264,8 @@ mod tests {
         )
         .expect("state msg");
         let transplanted_sig = signer.sign_message(state_msg.as_bytes()).expect("sign");
-        let hash_env = encode_hash_envelope(HashScheme::Blake3, cache_digest.as_slice()).unwrap();
-        let sig_env = encode_signature_envelope(SigScheme::Ed25519, &transplanted_sig).unwrap();
+        let hash_env = encode_hash_frame(HashScheme::Blake3, cache_digest.as_slice()).unwrap();
+        let sig_env = encode_signature_frame(SigScheme::Ed25519, &transplanted_sig).unwrap();
         let all = [
             sec,
             SectionInput {
@@ -1304,8 +1304,8 @@ mod tests {
     }
 
     #[test]
-    fn crypto_envelope_rejects_legacy_names_fork_band_and_key_scheme_mismatch() {
-        use crate::framing::CryptoEnvelopeHeader;
+    fn crypto_frame_rejects_legacy_names_fork_band_and_key_scheme_mismatch() {
+        use crate::framing::CryptoFrameHeader;
 
         let stub = StubDigestAndSig;
         let src = b"lmnk 1.0\nspace root {}\n";
@@ -1316,7 +1316,7 @@ mod tests {
         )
         .expect("archive digest");
         let valid_hash_env =
-            encode_hash_envelope(HashScheme::Blake3, valid_digest.as_slice()).expect("hash env");
+            encode_hash_frame(HashScheme::Blake3, valid_digest.as_slice()).expect("hash env");
 
         // 1. Legacy entry names fail closed.
         assert_eq!(
@@ -1347,11 +1347,11 @@ mod tests {
             IntegrityError::MalformedPayload
         );
 
-        // 2. Fork-band hash envelope (0x81) -> UnsupportedHashScheme(0x81).
+        // 2. Fork-band hash frame (0x81) -> UnsupportedHashScheme(0x81).
         let mut fork_hash = vec![0u8; 8 + 48];
         fork_hash[..8].copy_from_slice(
-            &CryptoEnvelopeHeader {
-                envelope_version: 1,
+            &CryptoFrameHeader {
+                frame_version: 1,
                 scheme_id: 0x81,
                 reserved: 0,
                 payload_len: 48,
@@ -1372,13 +1372,13 @@ mod tests {
             IntegrityError::UnsupportedHashScheme(0x81)
         );
 
-        // 3. Fork-band signature envelope (0x81):
+        // 3. Fork-band signature frame (0x81):
         //    - without pinned key -> UnsupportedSignatureScheme(0x81) (Exterior)
         //    - with pinned Ed25519 key -> KeySchemeMismatch (Undefined before crypto verify)
         let mut fork_sig = vec![0u8; 8 + 96];
         fork_sig[..8].copy_from_slice(
-            &CryptoEnvelopeHeader {
-                envelope_version: 1,
+            &CryptoFrameHeader {
+                frame_version: 1,
                 scheme_id: 0x81,
                 reserved: 0,
                 payload_len: 96,

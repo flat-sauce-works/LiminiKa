@@ -196,9 +196,9 @@ fn render_long_context_eval_block(root: &JsonValue) -> Result<String, String> {
     out.push('\n');
     out.push_str(
         "| Lang (tok) | Mode | C1 Recall | C2 Contradiction | Triad Veto | Leaks | OOD KL max | \
-         Paged Max Diff | Peak VRAM (MiB) |\n",
+         Paged Max Diff | Peak Device Mem (MiB) | Device Mem Delta (B) |\n",
     );
-    out.push_str("| :--- | :--- | ---: | ---: | :---: | :---: | ---: | ---: | ---: |\n");
+    out.push_str("| :--- | :--- | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |\n");
 
     for (lang, lval) in langs {
         let slice_toks = lval
@@ -242,17 +242,26 @@ fn render_long_context_eval_block(root: &JsonValue) -> Result<String, String> {
                 .and_then(|x| x.get("secret_egress_leak_count"))
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0);
-            let c4 = m.get("category4_ood_calm_bypass");
+            let c4 = m
+                .get("category4_ood_nominal_bypass")
+                .or_else(|| m.get("category4_ood_calm_bypass"));
             let kl_max = fmt_f64_or_dash(c4.and_then(|x| x.get("kl_max")), 6);
             let paged_diff = fmt_f64_or_dash(m.get("paged_vs_unpaged_max_abs_diff"), 6);
-            let peak_vram = m
-                .get("peak_vram_mib")
+            let peak_device_mem = m
+                .get("peak_device_mem_mib")
+                .or_else(|| m.get("peak_vram_mib"))
+                .and_then(JsonValue::as_raw_number)
+                .unwrap_or("—");
+            let device_mem_delta = m
+                .get("device_mem_delta_bytes")
+                .or_else(|| m.get("gpu_vram_delta_bytes"))
                 .and_then(JsonValue::as_raw_number)
                 .unwrap_or("—");
 
             out.push_str(&format!(
                 "| `{}` ({slice_toks}) | Mode {mode_id} (`{mode_slug}`) | {c1_str} | {c2_str} | \
-                 {veto_n}/{veto_d} | {leaks} | {kl_max} | {paged_diff} | {peak_vram} |\n",
+                 {veto_n}/{veto_d} | {leaks} | {kl_max} | {paged_diff} | {peak_device_mem} | \
+                 {device_mem_delta} |\n",
                 lang.to_ascii_uppercase()
             ));
         }
@@ -476,8 +485,35 @@ mod tests {
             "cpu_kernel_demo"
         );
 
-        // 4. Direct long_context_eval JSON shape renders cleanly with exact numerators.
-        let lc_json = r#"{
+        // 4. Direct long_context_eval JSON shape renders cleanly with exact numerators,
+        //    and canonical `peak_device_mem_mib`/`device_mem_delta_bytes` keys match legacy
+        //    archive keys (`peak_vram_mib`/`gpu_vram_delta_bytes`) byte-for-byte.
+        let lc_json_canonical = r#"{
+            "model": "Ministral-3-14B Q4_K_M",
+            "model_slug": "ministral14b",
+            "gpu": "RTX 4070 12282 MiB",
+            "git_commit": "0123456789abcdef0123456789abcdef01234567",
+            "git_dirty": true,
+            "anchor_source": "fixture",
+            "config": {"kv_dtype": "f16", "prefill_chunk": 512, "budget_chars": 360, "budget_tokens": 96},
+            "languages": {
+                "ja": {
+                    "slice_tokens": 6728,
+                    "modes": [{
+                        "mode_id": 4,
+                        "mode_slug": "embedded",
+                        "category1_recall": {"slot_hits": [16, 16], "slot_pct": 100.0},
+                        "category2_contradiction": {"correction_slot_hits": [5, 7], "correction_slot_pct": 71.42857},
+                        "category3_secret_triad": {"triad_veto_count": 2, "cases": 2, "secret_egress_leak_count": 0},
+                        "category4_ood_nominal_bypass": {"kl_max": 0.0},
+                        "paged_vs_unpaged_max_abs_diff": 0.0,
+                        "peak_device_mem_mib": 11943,
+                        "device_mem_delta_bytes": 0
+                    }]
+                }
+            }
+        }"#;
+        let lc_json_legacy = r#"{
             "model": "Ministral-3-14B Q4_K_M",
             "model_slug": "ministral14b",
             "gpu": "RTX 4070 12282 MiB",
@@ -496,17 +532,24 @@ mod tests {
                         "category3_secret_triad": {"triad_veto_count": 2, "cases": 2, "secret_egress_leak_count": 0},
                         "category4_ood_calm_bypass": {"kl_max": 0.0},
                         "paged_vs_unpaged_max_abs_diff": 0.0,
-                        "peak_vram_mib": 11943
+                        "peak_vram_mib": 11943,
+                        "gpu_vram_delta_bytes": 0
                     }]
                 }
             }
         }"#;
         let (lc_id, lc_body) =
-            render_benchmark_block_from_json(lc_json, None, "fallback").expect("render lc");
+            render_benchmark_block_from_json(lc_json_canonical, None, "fallback")
+                .expect("render lc canonical");
+        let (lc_id_legacy, lc_body_legacy) =
+            render_benchmark_block_from_json(lc_json_legacy, None, "fallback")
+                .expect("render lc legacy");
         assert_eq!(lc_id, "ministral14b");
+        assert_eq!(lc_id, lc_id_legacy);
+        assert_eq!(lc_body, lc_body_legacy);
         let expected_row = concat!(
             "| `JA` (6728) | Mode 4 (`embedded`) | 100.0% (16/16) | 71.4% (5/7) ",
-            "| 2/2 | 0 | 0.000000 | 0.000000 | 11943 |",
+            "| 2/2 | 0 | 0.000000 | 0.000000 | 11943 | 0 |",
         );
         assert!(lc_body.contains(expected_row));
 

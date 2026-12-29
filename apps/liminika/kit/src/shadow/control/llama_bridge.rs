@@ -70,6 +70,9 @@ pub struct ShadowLlamaTurnInput {
     /// Optional bounded public retained context slots lowered strictly into `DynamicTail`
     /// (leaving `StablePrefix` KV reuse invariant).
     pub retained_slots: Vec<RetainedContextSlot>,
+    /// Optional explicit public deny-guard terms registered directly into `PublicStreamArbiter`
+    /// ahead of auto-extracted `ExclusionBoundaryProfile` terms (never alters `StablePrefix`).
+    pub deny_guard_terms: Vec<String>,
     /// Optional explicit token count estimate for the assembled `system_prompt` (`n_keep`); when
     /// `None` and `request.n_keep` is `None`, derived via UTF-8/CJK-aware estimation over the full
     /// assembled `system_prompt`.
@@ -106,6 +109,7 @@ impl ShadowLlamaTurnInput {
             depth1_branch_prefills: [None, None, None, None],
             depth2_branch_prefills: [None, None, None, None],
             retained_slots: Vec::new(),
+            deny_guard_terms: Vec::new(),
             system_prompt_token_estimate: None,
             root_external_score: ExternalScoreSlot::NEUTRAL,
             shared_kv_slot_id: 0,
@@ -445,9 +449,12 @@ where
 
     let (wire_req, prefix_hint, ir_opt) = project_shadow_plan_to_request_with_ir(input, &shadow)?;
     arbiter.upward_mut().clear_deny_terms();
+    for explicit in &input.deny_guard_terms {
+        let _ = arbiter.upward_mut().register_deny_term(explicit);
+    }
     if let Some(ref ir) = ir_opt {
         for term in collect_public_deny_terms(ir) {
-            let _ = arbiter.upward_mut().register_deny_term(term);
+            let _ = arbiter.upward_mut().register_deny_term(&term);
         }
     }
 

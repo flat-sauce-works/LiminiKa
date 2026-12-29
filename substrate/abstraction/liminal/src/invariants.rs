@@ -322,11 +322,11 @@ pub const SECTION_KIND_KERNEL_STATE: u16 = 3;
 /// hash-covered core namespace `0x0000..=0x00FF`).
 pub const SECTION_KIND_PROVENANCE: u16 = 4;
 
-/// Reserved security section ID `0xFF01`: cryptographic content hash envelope (`8 B` header +
+/// Reserved security section ID `0xFF01`: cryptographic content hash frame (`8 B` header +
 /// variable-length digest up to `128 B`; `40 B` for BLAKE3).
 pub const SECTION_KIND_CONTENT_HASH: u16 = 0xFF01;
 
-/// Reserved security section ID `0xFF02`: cryptographic signature envelope (`8 B` header +
+/// Reserved security section ID `0xFF02`: cryptographic signature frame (`8 B` header +
 /// variable-length signature up to `4,691 B`; `72 B` for Ed25519).
 pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;
 

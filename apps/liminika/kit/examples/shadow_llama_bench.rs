@@ -28,19 +28,20 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 use liminika_kit::{
-    CompositeBranchInput, PublicHostAxisSnapshot, PublicIrText, RetainedContextSlot,
-    SandboxContractConfig, ShadowAblationStage, ShadowBoardSandboxTarget, ShadowCompositeBoard,
-    ShadowLaneFragment, ShadowLlamaCallContext, ShadowLlamaTurnInput, ShadowRetainedSession,
-    UnifiedLlamaTurnTelemetry, WasmDeterministicCryptoBackend,
+    CompositeBranchInput, MAX_IR_RETAINED_SLOTS, PublicHostAxisSnapshot, PublicIrText,
+    RetainedContextSlot, SandboxContractConfig, ShadowAblationStage, ShadowBoardSandboxTarget,
+    ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaCallContext, ShadowLlamaTurnInput,
+    ShadowRetainedSession, UnifiedLlamaTurnTelemetry, WasmDeterministicCryptoBackend,
     erase_shadow_llama_public_retained_kv_slot, execute_shadow_llama_public_retained_turn,
     format_sandbox_contract_report_json, format_unified_llama_turn_ndjson,
     open_loopback_llama_client, reset_shadow_llama_public_retained_session,
     run_app_sandbox_contract, verify_board_level1_replay,
 };
 use liminika_llama::{
-    ArbiterConfig, LlamaSidecarClient, LoopbackTarget, PublicArbiterSession, PublicStreamArbiter,
-    SidecarClientConfig, StopSequences, TcpLoopbackTransport, WireDialect,
-    default_stream_arbiter_policy, default_stream_arbiter_topology,
+    ArbiterConfig, LlamaSidecarClient, LoopbackTarget, MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES,
+    PublicArbiterSession, PublicStreamArbiter, SidecarClientConfig, StopSequences,
+    TcpLoopbackTransport, WireDialect, default_stream_arbiter_policy,
+    default_stream_arbiter_topology,
 };
 use liminika_llm::confinement::PublicText;
 use liminika_llm::diagnostics::{CoalescingEventRing, LatencyPressureConfig};
@@ -701,8 +702,23 @@ impl DriverSession {
         let host_axis = parse_host_axis(obj)?;
         input.host_axis = host_axis;
 
+        // Pre-validate every turn member (`INV-11` atomicity) BEFORE mutating the `0x0405`
+        // retained reference ring or stepping the mint runtime.
         let expand_digests = parse_hex_digests(obj, "expand_retained_digests")?;
         let include_active_leaf = opt_bool(obj, "include_active_retained_leaf")?.unwrap_or(false);
+        let mut explicit_slots = Vec::new();
+        parse_retained_slots(obj, "retained_slots", &mut explicit_slots)?;
+        parse_deny_guard_terms(obj, "deny_guard_terms", &mut input.deny_guard_terms)?;
+
+        let verify_now = opt_bool(obj, "verify_replay")?.unwrap_or(false);
+        if verify_now && (self.session.board().runtime().is_none() || !input.commit_runtime) {
+            return Err("verify_replay_requires_attached_commit_runtime".to_string());
+        }
+        let use_arbiter = opt_bool(obj, "use_arbiter")?.unwrap_or(self.arbiter.is_some());
+        if use_arbiter && self.arbiter.is_none() {
+            return Err("arbiter_not_configured".to_string());
+        }
+
         if !expand_digests.is_empty() || include_active_leaf {
             let backend = WasmDeterministicCryptoBackend;
             let expansion = self
@@ -718,12 +734,7 @@ impl DriverSession {
                 .map_err(|e| format!("{e:?}"))?;
             input.retained_slots.extend(expansion.slots);
         }
-        parse_retained_slots(obj, "retained_slots", &mut input.retained_slots)?;
-
-        let verify_now = opt_bool(obj, "verify_replay")?.unwrap_or(false);
-        if verify_now && (self.session.board().runtime().is_none() || !input.commit_runtime) {
-            return Err("verify_replay_requires_attached_commit_runtime".to_string());
-        }
+        input.retained_slots.extend(explicit_slots);
 
         let mut step_out = self.step_public_outcome()?;
         let clearance = step_out
@@ -732,10 +743,6 @@ impl DriverSession {
             .primary_action_clearance
             .take()
             .ok_or_else(|| "clearance_denied".to_string())?;
-        let use_arbiter = opt_bool(obj, "use_arbiter")?.unwrap_or(self.arbiter.is_some());
-        if use_arbiter && self.arbiter.is_none() {
-            return Err("arbiter_not_configured".to_string());
-        }
         let arb_opt = if use_arbiter {
             self.arbiter.as_mut()
         } else {
@@ -782,10 +789,10 @@ impl DriverSession {
         let text = opt_str(obj, "text")?.ok_or_else(|| "missing_text".to_string())?;
         let scope_key = opt_u64(obj, "scope_key")?.unwrap_or(1);
         let generation = opt_u64(obj, "generation")?.unwrap_or(1);
-        self.retained_seq = self.retained_seq.saturating_add(1);
-        let span_id = opt_u64(obj, "span_id")?.unwrap_or(self.retained_seq);
-        let epoch = opt_u64(obj, "epoch")?.unwrap_or(self.retained_seq);
         let kind = parse_retained_kind(opt_str(obj, "kind")?.unwrap_or("fact"))?;
+        let next_seq = self.retained_seq.saturating_add(1);
+        let span_id = opt_u64(obj, "span_id")?.unwrap_or(next_seq);
+        let epoch = opt_u64(obj, "epoch")?.unwrap_or(next_seq);
         let backend = WasmDeterministicCryptoBackend;
         let refs = self
             .session
@@ -803,6 +810,7 @@ impl DriverSession {
                 None,
             )
             .map_err(|e| format!("{e:?}"))?;
+        self.retained_seq = next_seq;
         Ok(format!(
             "{{\"ok\":true,\"cmd\":\"retained_append\",\"persisted_digests\":{}}}",
             format_digest_array(&refs)
@@ -844,6 +852,10 @@ impl DriverSession {
         } else {
             reset_shadow_llama_public_retained_session(&mut self.session, &mut self.client, None);
             self.session.replace_runtime(None);
+        }
+        if let Some(arb) = self.arbiter.as_mut() {
+            arb.reset_for_new_turn();
+            arb.upward_mut().clear_deny_terms();
         }
         Ok("{\"ok\":true,\"cmd\":\"reset\"}".to_string())
     }
@@ -1144,6 +1156,9 @@ fn parse_retained_slots(
         None | Some(JVal::Null) => return Ok(()),
         Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
     };
+    if arr.len() > MAX_IR_RETAINED_SLOTS {
+        return Err(format!("too_many_{key}"));
+    }
     for item in arr {
         let map = item.as_obj().ok_or_else(|| format!("invalid_{key}"))?;
         let text = opt_str(map, "text")?.ok_or_else(|| format!("missing_{key}_text"))?;
@@ -1158,6 +1173,31 @@ fn parse_retained_slots(
             record_kind,
             content: PublicIrText::new(text),
         });
+    }
+    Ok(())
+}
+
+fn parse_deny_guard_terms(
+    obj: &BTreeMap<String, JVal>,
+    key: &str,
+    dst: &mut Vec<String>,
+) -> Result<(), String> {
+    let arr = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(()),
+        Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    if arr.len() > MAX_DENY_GUARD_TERMS {
+        return Err(format!("too_many_{key}"));
+    }
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("invalid_{key}"))?
+            .trim();
+        if s.is_empty() || s.len() > MAX_DENY_TERM_BYTES {
+            return Err(format!("invalid_{key}_term"));
+        }
+        dst.push(s.to_string());
     }
     Ok(())
 }

@@ -112,7 +112,7 @@ pub enum TraceCodecError {
     /// Backing [`crate::ports::LocalBlobStore`] path guard, limit, or I/O failure.
     Storage(StorageError),
     /// Level-2 `LMSR` outer seal failed magic, size, bucket alignment, or reserved-byte checks.
-    MalformedEnvelope,
+    MalformedFrame,
     /// Level-2 `LMSR` format version is unsupported.
     UnsupportedFormatVersion(u16),
     /// Level-2 `LMSR` seal scheme is unsupported (`Lacuna::Exterior` future PQ or fork band).
@@ -146,7 +146,7 @@ impl fmt::Display for TraceCodecError {
             Self::Integrity(e) => write!(f, "trace container integrity error: {e}"),
             Self::Crypto(e) => write!(f, "trace codec crypto error: {e}"),
             Self::Storage(e) => write!(f, "trace blob storage error: {e}"),
-            Self::MalformedEnvelope => f.write_str("malformed LMSR replay snapshot frame"),
+            Self::MalformedFrame => f.write_str("malformed LMSR replay snapshot frame"),
             Self::UnsupportedFormatVersion(v) => {
                 write!(f, "unsupported LMSR format version {v}")
             }

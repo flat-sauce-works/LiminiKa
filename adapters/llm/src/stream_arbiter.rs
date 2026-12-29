@@ -38,14 +38,13 @@ pub use crate::stream_arbiter_confined::{
 };
 pub use crate::stream_arbiter_signals::{
     ArbiterAction, ArbiterConfig, ArbiterStepOutput, DownwardInterpreter, MAX_ARBITER_REWINDS,
-    MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES, PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT,
-    PORT_RESPONSE_EGRESS, PORT_STREAM_SIGNAL, TokenCountMode, UpwardTokenMetrics,
-    compute_entropy_and_margin_milli, default_stream_arbiter_policy,
-    default_stream_arbiter_topology,
+    PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT, PORT_RESPONSE_EGRESS, PORT_STREAM_SIGNAL,
+    TokenCountMode, UpwardTokenMetrics, compute_entropy_and_margin_milli,
+    default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
-use crate::stream_arbiter_signals::{
-    TokenRepetitionRing, TrailingDenyWindow, UpwardSignalContext, build_upward_kernel_input,
-};
+use crate::stream_arbiter_signals::{UpwardSignalContext, build_upward_kernel_input};
+pub use crate::stream_arbiter_windows::{MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES};
+use crate::stream_arbiter_windows::{TokenRepetitionRing, TrailingDenyWindow};
 use crate::wire_error::WireProtocolError;
 
 /// Per-turn session parameters binding a [`PublicStreamArbiter`] strictly to
@@ -156,7 +155,6 @@ impl PublicUpwardInterpreter {
 
         if !event.text.is_empty() {
             self.sketcher.push_str(&event.text);
-            self.pending_text.push_str(&event.text);
             repetition_detected = self.repetition.observe(
                 &event.text,
                 self.config.repeat_token_limit,
@@ -164,7 +162,12 @@ impl PublicUpwardInterpreter {
             );
             let check = self.deny_window.push_and_check(&event.text, at_eof);
             deny_guard_triggered = check.matched;
-            self.last_holdback_bytes = check.holdback_bytes;
+            if check.matched {
+                self.discard_pending();
+            } else {
+                self.pending_text.push_str(&event.text);
+                self.last_holdback_bytes = check.holdback_bytes;
+            }
         } else if at_eof {
             deny_guard_triggered = self.deny_window.check_eof();
             self.last_holdback_bytes = 0;
@@ -394,14 +397,14 @@ impl PublicStreamArbiter {
         )
     }
 
-    /// Repacks public `candidates` with `PackPriority::GuardRequired` elevated strictly under
-    /// [`PackScope::PublicOnly`] while controlling whether safely committed text is retained
-    /// (`keep_committed = true` for `AppendPartialPrefix` rewinds).
-    pub fn repack_for_guard_recovery_with_mode<F, S>(
-        &mut self,
+    /// Builds a guard-prioritized public context pack without mutating arbiter attempt state.
+    ///
+    /// Intended for read-only rewind callbacks (`&PublicStreamArbiter`) where the orchestrator
+    /// invokes [`Self::begin_rewind_attempt`] once after validating the repacked tail.
+    pub fn build_guard_recovery_pack<F, S>(
+        &self,
         repack_hint: BudgetHint,
         candidates: &[PackCandidate],
-        keep_committed: bool,
         token_counter: F,
         sink: &mut S,
     ) -> ScopedPackOutcome
@@ -460,6 +463,25 @@ impl PublicStreamArbiter {
                 ),
             );
         }
+        outcome
+    }
+
+    /// Repacks public `candidates` with `PackPriority::GuardRequired` elevated strictly under
+    /// [`PackScope::PublicOnly`] while controlling whether safely committed text is retained
+    /// (`keep_committed = true` for `AppendPartialPrefix` rewinds).
+    pub fn repack_for_guard_recovery_with_mode<F, S>(
+        &mut self,
+        repack_hint: BudgetHint,
+        candidates: &[PackCandidate],
+        keep_committed: bool,
+        token_counter: F,
+        sink: &mut S,
+    ) -> ScopedPackOutcome
+    where
+        F: FnMut(&str) -> usize,
+        S: EventSink,
+    {
+        let outcome = self.build_guard_recovery_pack(repack_hint, candidates, token_counter, sink);
         self.begin_rewind_attempt(keep_committed);
         outcome
     }
@@ -687,6 +709,27 @@ mod tests {
         assert!(out3.upward.deny_guard_triggered);
         assert!(matches!(out3.action, ArbiterAction::EarlyAbortAndRepack(_)));
         assert!(arb.committed_text().is_empty());
+
+        // 5. Chunk atomicity on >= 512 B chunks: if first subchunk hits a deny term, 0 bytes
+        //    of that chunk leak into committed_text or pending_text.
+        arb.reset_for_new_turn();
+        let mut safe_ev = TokenEvent::default();
+        safe_ev.text = "Clean prefix. ".to_string();
+        assert_eq!(
+            arb.step_token(&safe_ev, false, &mut sink).action,
+            ArbiterAction::Continue
+        );
+        assert_eq!(arb.committed_text(), "Clean prefix. ");
+        let mut huge_hit = TokenEvent::default();
+        huge_hit.text = format!("Early AWS leak followed by {}", "z".repeat(600));
+        let out_huge = arb.step_token(&huge_hit, false, &mut sink);
+        assert!(out_huge.upward.deny_guard_triggered);
+        assert!(matches!(
+            out_huge.action,
+            ArbiterAction::EarlyAbortAndRepack(_)
+        ));
+        assert_eq!(arb.committed_text(), "Clean prefix. ");
+        assert!(arb.upward().pending_text().is_empty());
     }
 
     #[test]

@@ -150,6 +150,14 @@ pub trait StreamTransport: Send {
         None
     }
 
+    /// Returns elapsed milliseconds consumed by the most recent [`Self::execute_sse_post`] call
+    /// (including failed transient HTTP `429`/`503` attempts) so logical-turn deadline accounting
+    /// stays accurate without exposing OS clocks outside `platform/net`.
+    #[inline]
+    fn last_attempt_elapsed_ms(&self) -> u32 {
+        0
+    }
+
     /// Sends a `POST` request described by `params` (consuming a Clearance-minted
     /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedOutboundBearerToken`]) and streams decoded
     /// [`TokenEvent`] chunks to `on_event`.
@@ -229,7 +237,12 @@ pub struct PublicTurnResult {
     pub aborted_events_emitted: u32,
     /// Sum of HTTP response payload bytes read across early-aborted attempts.
     pub aborted_body_bytes: u64,
-    /// Combined logical-turn wall-clock milliseconds (`aborted_elapsed_ms + transport.elapsed_ms`).
+    /// Count of failed transient HTTP `429` / `503` retry attempts executed before completion.
+    pub transient_retry_count: u8,
+    /// Sum of wall-clock milliseconds spent across failed transient HTTP `429` / `503` retries.
+    pub transient_retry_elapsed_ms: u32,
+    /// Combined logical-turn wall-clock milliseconds
+    /// (`transport.elapsed_ms + aborted_elapsed_ms + transient_retry_elapsed_ms`, saturating).
     pub total_elapsed_ms: u32,
     /// Latest normalized latency pressure sample derived from transport timings.
     pub latency_sample: LatencyPressureSample,

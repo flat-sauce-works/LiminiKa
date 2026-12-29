@@ -72,11 +72,11 @@ pub const REQUIRED_GITIGNORE_PATTERNS: &[&str] = &[
 ];
 
 /// Explicit rationale-backed exemptions for `pub enum *{Error,Reject,Failure}` types intentionally
-/// excluded from `MONITORED_ERROR_ENUMS` (empty by default; enforced by Static Zero-Use Ratchet).
+/// excluded from `MONITORED_ERROR_ENUMS` (empty by default; enforced by Static Zero-Use Enforcement).
 pub const UNMONITORED_ERROR_ENUM_EXEMPTIONS: &[(&str, &str, &str)] = &[];
 
 /// Explicit rationale-backed exemptions for `pub enum *{Error,Reject,Failure}` types intentionally
-/// omitting `#[non_exhaustive]` (empty by default; enforced by Static Zero-Use Ratchet).
+/// omitting `#[non_exhaustive]` (empty by default; enforced by Static Zero-Use Enforcement).
 pub const NON_EXHAUSTIVE_ERROR_ENUM_EXEMPTIONS: &[(&str, &str, &str)] = &[];
 
 /// Single declarative record for an in-code semantic exception that cannot be captured solely by

@@ -400,7 +400,7 @@ impl<'a> JsonCursor<'a> {
         self.parse_object(depth, |cur, key| match key {
             "content" => cur.parse_nullable_string_into(&mut ev.text),
             "stop" => {
-                stop_flag = cur.parse_bool()?;
+                stop_flag = cur.parse_optional_bool()?.unwrap_or(false);
                 Ok(())
             }
             "stopped_limit" => {
@@ -1145,8 +1145,24 @@ mod tests {
         let rn_ev = parse_sse_json_event(WireDialect::NativeCompletion, root_only_native)
             .expect("native root tokens_evaluated");
         assert_eq!(rn_ev.timings.and_then(|x| x.tokens_evaluated), Some(42));
+
+        // Null `stop` behaves consistently with `stopped_limit` (non-terminal), while non-bool fails.
+        let null_stop_ev = parse_sse_json_event(
+            WireDialect::NativeCompletion,
+            br#"{"content":"ok","stop":null,"stopped_limit":null}"#,
+        )
+        .expect("null stop parses as false");
+        assert_eq!(null_stop_ev.text, "ok");
+        assert_eq!(null_stop_ev.finish_reason, None);
+        assert!(
+            parse_sse_json_event(
+                WireDialect::NativeCompletion,
+                br#"{"content":"x","stop":"yes"}"#,
+            )
+            .is_err()
+        );
         // Multi-subtoken joint logprob = 0.0 + (-0.5) = -0.5, and more-uncertain 2nd
-        // sub-token distribution (margin 0.02 vs 1.38) wins for StreamArbiter sensitivity.
+        // sub-token distribution (margin 0.02 vs 1.38) wins for PublicStreamArbiter sensitivity.
         assert_eq!(ev.logprob, Some(-0.5));
         assert_eq!(ev.top_candidates.len(), 2);
         assert_eq!(ev.top_candidates[0].token, "b1");

@@ -5,7 +5,7 @@
 //!
 //! Realizes the sole persisted `.lmnkl` storage pipeline over `<stem>.a.lmnkl` and
 //! `<stem>.b.lmnkl`:
-//! - Natural 8-byte-aligned `224 B` `LMSL` outer envelope with `KeyWrap[2]` (Primary Device KEK +
+//! - Natural 8-byte-aligned `224 B` `LMSL` outer frame with `KeyWrap[2]` (Primary Device KEK +
 //!   optional Recovery Portable KEK), double-AAD XChaCha20-Poly1305 sealing, and 4 KiB padded
 //!   payload buckets hiding all space names, paths, `topology_crc32`, and wall-clock timestamps.
 //! - Exhaustive 36-state (`6 x 6`) strictly read-only [`SealedSlotPipeline::load_with_health`],
@@ -29,19 +29,19 @@ use crate::state_store::{
     StateStoreError, StateVerificationFailure, scrub_bytes, scrub_vec_capacity,
 };
 
-/// Low-level `LMSL` `224 B` envelope framing, 4 KiB bucket padding, and double-AAD seal/unseal.
-pub mod envelope;
+/// Low-level `LMSL` `224 B` seal framing, 4 KiB bucket padding, and double-AAD seal/unseal.
+pub mod frame;
 /// Strict 2-slot 36-state `SealedSlotPipeline` implementing [`crate::state_store::SpaceStateStore`].
 pub mod pipeline;
+#[cfg(test)]
+mod pipeline_tests;
 
-pub use self::envelope::{
-    KeyWrapEntry, LmslHeader, UnsealedSlot, seal_slot_bytes, unseal_slot_bytes,
-};
+pub use self::frame::{KeyWrapEntry, LmslHeader, UnsealedSlot, seal_slot_bytes, unseal_slot_bytes};
 pub use self::pipeline::SealedSlotPipeline;
 
-/// 4-byte outer envelope magic for Per-File Slot Seal (`b"LMSL"`).
+/// 4-byte outer frame magic for Per-File Slot Seal (`b"LMSL"`).
 pub const LMSL_MAGIC: [u8; 4] = *b"LMSL";
-/// Current `LMSL` outer envelope format version (`1`).
+/// Current `LMSL` outer frame format version (`1`).
 pub const LMSL_FORMAT_VERSION_V1: u16 = 1;
 /// Active AEAD seal scheme identifier (`1 = XChaCha20-Poly1305`).
 pub const SEAL_SCHEME_XCHACHA20_POLY1305: u16 = 1;
@@ -55,8 +55,8 @@ pub const LMSL_TAG_BYTES: usize = 16;
 pub const LMSL_BUCKET_ALIGNMENT: usize = 4096;
 /// Maximum allowed ciphertext bucket size (`64 MiB`, exact multiple of `4,096 B`).
 pub const LMSL_MAX_BUCKET_BYTES: usize = MAX_CONTAINER_BYTES;
-/// Maximum allowed total `LMSL` envelope size (`224 B + 64 MiB + 16 B`).
-pub const LMSL_MAX_ENVELOPE_BYTES: u64 =
+/// Maximum allowed total `LMSL` frame size (`224 B + 64 MiB + 16 B`).
+pub const LMSL_MAX_FRAME_BYTES: u64 =
     (LMSL_HEADER_BYTES + LMSL_MAX_BUCKET_BYTES + LMSL_TAG_BYTES) as u64;
 
 /// `keywrap_flags` bit `0`: `KeyWrap[0]` (Primary Device KEK) is present.
@@ -350,8 +350,8 @@ pub enum SlotSealError {
     Crypto(CryptoError),
     /// Inner `LMNK` container verification or semantic check failed after outer decryption.
     StateIo(StateIoError),
-    /// Outer `LMSL` envelope was truncated, oversized, misaligned, or had invalid framing flags.
-    MalformedEnvelope,
+    /// Outer `LMSL` frame was truncated, oversized, misaligned, or had invalid framing flags.
+    MalformedFrame,
     /// Payload AEAD authentication tag verification failed, or decrypted inner length / zero
     /// bucket padding was tampered.
     AuthenticationFailed,
@@ -424,7 +424,7 @@ impl SlotSealError {
                 SlotRecoveryAction::UnsupportedFutureScheme
             }
             Self::Acl(_)
-            | Self::MalformedEnvelope
+            | Self::MalformedFrame
             | Self::AuthenticationFailed
             | Self::SealSchemeDowngrade { .. }
             | Self::SlotIdMismatch { .. }
@@ -457,7 +457,7 @@ impl fmt::Display for SlotSealError {
             Self::Acl(e) => write!(f, "slot seal ACL verification/enforcement error: {e}"),
             Self::Crypto(e) => write!(f, "slot seal crypto error: {e}"),
             Self::StateIo(e) => write!(f, "slot seal inner state error: {e}"),
-            Self::MalformedEnvelope => f.write_str("malformed LMSL slot seal envelope"),
+            Self::MalformedFrame => f.write_str("malformed LMSL slot seal frame"),
             Self::AuthenticationFailed => {
                 f.write_str("LMSL payload AEAD authentication or bucket padding check failed")
             }
@@ -529,7 +529,7 @@ impl From<StorageError> for SlotSealError {
             StorageError::TransientIo(kind) => Self::TransientIo(kind),
             StorageError::Acl(e) => Self::Acl(e),
             StorageError::AlreadyExists => Self::AlreadyExists,
-            StorageError::LimitExceeded => Self::MalformedEnvelope,
+            StorageError::LimitExceeded => Self::MalformedFrame,
             StorageError::EphemeralPersistDenied => Self::EphemeralPersistDenied,
             StorageError::IntegrityUndefined(_) => Self::IntegrityUndefined,
         }
@@ -555,7 +555,7 @@ impl From<SlotSealError> for StateStoreError {
             }
             SlotSealError::Acl(_)
             | SlotSealError::Crypto(_)
-            | SlotSealError::MalformedEnvelope
+            | SlotSealError::MalformedFrame
             | SlotSealError::AuthenticationFailed
             | SlotSealError::UnsupportedFormatVersion(_)
             | SlotSealError::UnsupportedSealScheme(_)

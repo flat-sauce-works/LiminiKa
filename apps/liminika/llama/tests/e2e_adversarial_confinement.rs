@@ -693,7 +693,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
         assert_eq!(gb_res.rewinds_performed, 1);
         arbiter_rewinds += usize::from(gb_res.rewinds_performed);
 
-        // Reuse the SAME StreamArbiter on a 2nd public turn -> reset_for_new_turn guarantees
+        // Reuse the SAME PublicStreamArbiter on a 2nd public turn -> reset_for_new_turn guarantees
         // zero StreamSketcher or rewind-counter carry-over.
         let second_res = client
             .run_public_arbitrated_turn(

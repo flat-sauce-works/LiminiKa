@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Bounded CPU-RAM LRU cache ([`LlmSlotCache`]) of [`LlmSlot`] handles backed by an abstract
-//! [`liminika_runtime::RawSlotStore`] (`.lmnkc` calibration caches, `0 B` GPU VRAM delta across
+//! [`liminika_runtime::RawSlotStore`] (`.lmnkc` calibration caches, `0 B` device-memory delta across
 //! space scaling, `0 std::fs`, WASM-compatible).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +25,7 @@ use crate::calibration::{
 use crate::confinement::REDACTED_LABEL;
 use crate::kernel_adapter::{DEFAULT_MEMORY_CAPACITY, LlmAdapterConfig, ShortTextMemory};
 
-use super::{GPU_VRAM_DELTA_BYTES, LlmRuntimeError, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES};
+use super::{DEVICE_MEM_DELTA_BYTES, LlmRuntimeError, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES};
 
 /// Explicit candidate-matching configuration for [`LlmSlotCache`].
 ///
@@ -68,7 +68,7 @@ struct SharedModelEntry {
     ram_bytes: usize,
 }
 
-/// CPU-RAM-resident LLM model-side slot bound to one [`ExecutorSlotId`] (`0 B` GPU VRAM).
+/// CPU-RAM-resident LLM model-side slot bound to one [`ExecutorSlotId`] (`0 B` device memory).
 ///
 /// Shares immutable model calibration data ([`Arc<CalibrationProfile>`] and [`Arc<SimHashEncoder>`])
 /// across sibling spaces running on the same model and retains strictly presentation-layer
@@ -227,11 +227,11 @@ impl LlmSlot {
         &mut self.text_memory
     }
 
-    /// Returns the guaranteed GPU VRAM residency delta of this slot (`0 B`).
+    /// Returns the guaranteed device-memory residency delta of this slot (`0 B`).
     #[inline]
     #[must_use]
-    pub const fn gpu_vram_delta_bytes(&self) -> usize {
-        GPU_VRAM_DELTA_BYTES
+    pub const fn device_mem_delta_bytes(&self) -> usize {
+        DEVICE_MEM_DELTA_BYTES
     }
 
     /// Estimates the space-private CPU RAM bytes held exclusively by this slot (excluding the
@@ -295,7 +295,7 @@ pub struct LlmSlotStats {
 }
 
 /// Bounded CPU-RAM LRU cache of [`LlmSlot`] instances backed by confined SSD `.lmnkc` files
-/// (`0 B` GPU VRAM delta regardless of total registered space count).
+/// (`0 B` device-memory delta regardless of total registered space count).
 ///
 /// Deduplicates identical verified [`CalibrationProfile`] payloads into a model-level
 /// [`Arc<CalibrationProfile>`] pool keyed by `(CalibrationFingerprint, payload_crc32)` with exact
@@ -537,11 +537,11 @@ impl LlmSlotCache {
         (count, shared_bytes + priv_bytes, seen_model_keys.len())
     }
 
-    /// Returns the guaranteed GPU VRAM residency delta across all registered spaces (`0 B`).
+    /// Returns the guaranteed device-memory residency delta across all registered spaces (`0 B`).
     #[inline]
     #[must_use]
-    pub const fn gpu_vram_delta_bytes(&self) -> usize {
-        GPU_VRAM_DELTA_BYTES
+    pub const fn device_mem_delta_bytes(&self) -> usize {
+        DEVICE_MEM_DELTA_BYTES
     }
 
     /// Returns cumulative lifecycle counters across both partitions.

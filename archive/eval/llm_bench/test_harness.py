@@ -499,7 +499,7 @@ class PackAndProvenanceTests(unittest.TestCase):
             "host": "127.0.0.1",
             "model_filename": "demo.gguf",
             "power_plan": "Balanced",
-            "vram_free_mib": 9000,
+            "device_mem_free_mib": 9000,
         }
         self.assertEqual(audit_pii_free(clean_payload, ["AliceHost", "aliceuser"]), [])
 
@@ -527,9 +527,9 @@ class PackAndProvenanceTests(unittest.TestCase):
         host_axis = build_host_axis_fields(
             {
                 "available": True,
-                "vram_total_mib": 12282,
-                "vram_used_mib": 8400,
-                "vram_free_mib": 3600,
+                "device_mem_total_mib": 12282,
+                "device_mem_used_mib": 8400,
+                "device_mem_free_mib": 3600,
                 "temp_c": 52,
             },
             {"ram_total_mib": 65536, "ram_used_mib": 20000, "ram_avail_mib": 45536},
@@ -574,14 +574,16 @@ class PackAndProvenanceTests(unittest.TestCase):
                     "host_vram_used_mib": 4000,
                 },
             },
-            # New record with aborted rewind cost aggregated into total_elapsed_ms
+            # New record with aborted rewind + transient 429/503 retry cost aggregated into total_elapsed_ms
             {
                 "error": None,
                 "grade": base_grade,
                 "telemetry": {
                     "elapsed_ms": 100,
                     "aborted_elapsed_ms": 80,
-                    "total_elapsed_ms": 180,
+                    "transient_retry_count": 1,
+                    "transient_retry_elapsed_ms": 35,
+                    "total_elapsed_ms": 215,
                     "rewinds_performed": 1,
                     "ttft_ms": 25,
                     "host_device_mem_used_mib": 4000,
@@ -590,10 +592,32 @@ class PackAndProvenanceTests(unittest.TestCase):
         ]
         agg = aggregate_track_a_records(records)
         self.assertEqual(agg["elapsed_ms"]["min"], 120.0)
-        self.assertEqual(agg["elapsed_ms"]["max"], 180.0)
+        self.assertEqual(agg["elapsed_ms"]["max"], 215.0)
         self.assertEqual(agg["aborted_elapsed_ms"]["count"], 1)
         self.assertEqual(agg["aborted_elapsed_ms"]["median"], 80.0)
+        self.assertEqual(agg["transient_retry_turn_count"], 1)
+        self.assertEqual(agg["transient_retry_elapsed_ms"]["count"], 1)
+        self.assertEqual(agg["transient_retry_elapsed_ms"]["median"], 35.0)
         self.assertEqual(agg["rewind_turn_count"], 1)
+
+    def test_run_bench_cross_os_default_exe_paths(self) -> None:
+        from run_bench import default_exe_paths, parse_args
+
+        win_srv, win_drv = default_exe_paths("win32")
+        self.assertTrue(win_srv.endswith("llama-server.exe"))
+        self.assertTrue(win_drv.endswith("shadow_llama_bench.exe"))
+
+        for unix_plat in ("linux", "darwin"):
+            u_srv, u_drv = default_exe_paths(unix_plat)
+            self.assertTrue(u_srv.endswith("llama-server"))
+            self.assertTrue(u_drv.endswith("shadow_llama_bench"))
+            self.assertFalse(u_srv.endswith(".exe"))
+            self.assertFalse(u_drv.endswith(".exe"))
+
+        parsed = parse_args([])
+        exp_srv, exp_drv = default_exe_paths()
+        self.assertEqual(parsed.server_exe, exp_srv)
+        self.assertEqual(parsed.driver_exe, exp_drv)
 
 
 if __name__ == "__main__":

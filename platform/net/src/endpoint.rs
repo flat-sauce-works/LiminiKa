@@ -195,7 +195,7 @@ impl LoopbackEndpoint {
 
     /// Formats the canonical `host:port` authority value (`127.0.0.1:8080` or `[::1]:8080`).
     #[must_use]
-    pub fn host_header_value(self) -> String {
+    pub fn authority_string(self) -> String {
         match self.host.ipv4_octets() {
             Some([a, b, c, d]) => format!("{a}.{b}.{c}.{d}:{}", self.port),
             None => format!("[::1]:{}", self.port),
@@ -205,13 +205,13 @@ impl LoopbackEndpoint {
 
 impl fmt::Debug for LoopbackEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "LoopbackEndpoint({})", self.host_header_value())
+        write!(f, "LoopbackEndpoint({})", self.authority_string())
     }
 }
 
 impl fmt::Display for LoopbackEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.host_header_value())
+        f.write_str(&self.authority_string())
     }
 }
 
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(v4.host().ipv4_octets(), Some([127, 0, 0, 1]));
         assert!(!v4.host().is_ipv6());
         assert_eq!(v4.port(), 8080);
-        assert_eq!(v4.host_header_value(), "127.0.0.1:8080");
+        assert_eq!(v4.authority_string(), "127.0.0.1:8080");
 
         let v4_alt =
             LoopbackEndpoint::parse_numeric_loopback("127.0.1.5:11434").expect("127/8 loopback");
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(v6.host(), LoopbackHost::ipv6_loopback());
         assert!(v6.host().is_ipv6());
         assert_eq!(v6.port(), 8080);
-        assert_eq!(v6.host_header_value(), "[::1]:8080");
+        assert_eq!(v6.authority_string(), "[::1]:8080");
 
         // Sealed host constructors reject non-loopback octets fail-closed.
         assert_eq!(

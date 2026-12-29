@@ -453,9 +453,9 @@ impl GroundedCorpus {
         &mut self,
         query_q: &[f32],
         calibration: &CalibrationProfile,
-        vram_load_q15: u16,
+        device_mem_load_q15: u16,
     ) -> CorpusQueryOutcome {
-        self.evaluate_query_with_tokens(query_q, &[], calibration, vram_load_q15)
+        self.evaluate_query_with_tokens(query_q, &[], calibration, device_mem_load_q15)
     }
 
     /// Routes macro `query_q` paired with content-span micro-token activations `query_tokens`
@@ -471,7 +471,7 @@ impl GroundedCorpus {
         query_q: &[f32],
         query_tokens: &[Vec<f32>],
         calibration: &CalibrationProfile,
-        vram_load_q15: u16,
+        device_mem_load_q15: u16,
     ) -> CorpusQueryOutcome {
         let (res, residual_ratio) = calibration.base_prior.residualize(query_q);
         let locality_sig = self.simhash.encode(&res);
@@ -688,7 +688,7 @@ impl GroundedCorpus {
             read: read_mask,
             write: 0,
         });
-        k_in.load_sample_q15 = vram_load_q15;
+        k_in.load_sample_q15 = device_mem_load_q15;
         k_in.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: self.anchor_sig,
             pressure_q15: 0,
@@ -704,7 +704,7 @@ impl GroundedCorpus {
         };
         k_in.observations[PORT_USER_INPUT] = PortObservation {
             locality_sig,
-            pressure_q15: vram_load_q15,
+            pressure_q15: device_mem_load_q15,
             lacuna_code: match regime {
                 CorpusRegime::Exterior | CorpusRegime::GuardTrap => LACUNA_CODE_EXTERIOR,
                 _ => LACUNA_CODE_INTERIOR,

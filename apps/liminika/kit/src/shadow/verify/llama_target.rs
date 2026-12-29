@@ -52,7 +52,7 @@ use crate::shadow::control::{
     execute_shadow_llama_confined_turn, execute_shadow_llama_public_turn,
 };
 pub use crate::shadow::verify::llama_matrix::verify_llama_bridge_static_matrix;
-use crate::shadow::verify::targets::{
+use crate::shadow::verify::runtime_target::{
     SharedMemorySink, contains_synthetic_canary, synthetic_confined_root_spec,
     verify_paired_runtime_mirror_and_ni, violation,
 };

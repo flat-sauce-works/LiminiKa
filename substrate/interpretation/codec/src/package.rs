@@ -11,10 +11,10 @@
 //! - `base.lmnkb` (optional): 64B-aligned portable domain-agnostic `.lmnkb` base artifact with
 //!   covered `ArtifactProvenance` (`SECTION_KIND_PROVENANCE = 4`)
 //! - `resources/<name>.bin`: 64B-aligned raw immutable binaries matching `source.lmnk` `blake3`
-//! - `integrity.lmnkhash`: `8 B CryptoEnvelopeHeader` + `LMNK-V1-PKG-HASH\0` scheme-bound
+//! - `integrity.lmnkhash`: `8 B CryptoFrameHeader` + `LMNK-V1-PKG-HASH\0` scheme-bound
 //!   transcript digest over `source.lmnk`, optional `base.lmnkb`, and all `resources/*.bin`
 //!   (`40 B` for BLAKE3)
-//! - `signature.lmnksig` (optional): `8 B CryptoEnvelopeHeader` + `LMNK-V1-PKG-SIG\0` signature
+//! - `signature.lmnksig` (optional): `8 B CryptoFrameHeader` + `LMNK-V1-PKG-SIG\0` signature
 //!   over `integrity.lmnkhash` (`72 B` for Ed25519)
 
 use std::collections::BTreeSet;
@@ -35,7 +35,7 @@ use crate::base_artifact::{
 use crate::blueprint::{AuditedBlueprint, GraphBlueprint, audit_blueprint};
 use crate::framing::{
     ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, DigestPort, HashScheme, SignatureVerifierPort,
-    encode_hash_envelope, encode_signature_envelope,
+    encode_hash_frame, encode_signature_frame,
 };
 use crate::integrity_codec::{
     IntegrityError, IntegrityPolicy, IntegrityReport, build_archive_sig_message,
@@ -392,13 +392,13 @@ impl LmnkPackageBuilder {
             .map(|e| (e.name.as_str(), e.payload.as_slice()))
             .collect();
         let digest = compute_archive_entries_digest_with_port(hash_scheme, &refs, digest_port)?;
-        let hash_env = encode_hash_envelope(hash_scheme, digest.as_slice())
+        let hash_frame = encode_hash_frame(hash_scheme, digest.as_slice())
             .map_err(|_| IntegrityError::MalformedPayload)?;
 
         let mut extra = Vec::with_capacity(extra_entries);
         extra.push(StagedZipEntry {
             name: ARCHIVE_ENTRY_HASH.to_string(),
-            payload: hash_env,
+            payload: hash_frame,
             align_64: false,
         });
         if let Some(kp) = signing_key {
@@ -407,11 +407,11 @@ impl LmnkPackageBuilder {
             let sig = kp
                 .sign_message(msg.as_bytes())
                 .map_err(IntegrityError::from)?;
-            let sig_env = encode_signature_envelope(sig_scheme, &sig)
+            let sig_frame = encode_signature_frame(sig_scheme, &sig)
                 .map_err(|_| IntegrityError::MalformedPayload)?;
             extra.push(StagedZipEntry {
                 name: ARCHIVE_ENTRY_SIGNATURE.to_string(),
-                payload: sig_env,
+                payload: sig_frame,
                 align_64: false,
             });
         }

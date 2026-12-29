@@ -1155,7 +1155,8 @@ mod tests {
     }
 
     #[test]
-    fn wasm_non_llm_mediation_ir_enforces_retained_slot_caps_and_mounted_deny_without_partition() {
+    fn wasm_domain_neutral_mediation_ir_enforces_retained_slot_caps_and_mounted_deny_without_partition()
+     {
         let mut board =
             ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Passthrough)
                 .expect("board");

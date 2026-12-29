@@ -26,7 +26,7 @@ use candle_core::Device;
 use liminika_candle_eval::models::phi4::{
     GpuSteer, NUM_LAYERS, Phi4MiniGguf, extract_pooled_prompt, format_phi4_chat, phi4_geometry,
 };
-use liminika_candle_eval::telemetry::{compute_single_file_hash, vram_load_q15};
+use liminika_candle_eval::telemetry::{compute_single_file_hash, device_mem_load_q15};
 use liminika_core::ContainerView;
 use liminika_llm::projection::{
     RademacherSimHash, SigMatchPolicy, SimHashMode, active_stages_mask, cosine_similarity,
@@ -253,13 +253,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================================================");
     println!("LiminiKa Live Smoke (Phi-4-mini Q4_K_M on RTX 4070)");
     println!("========================================================================");
-    let (vram0_q15, vram0_used, vram0_tot) = vram_load_q15();
+    let (vram0_q15, vram0_used, vram0_tot) = device_mem_load_q15();
     println!("Initial GPU VRAM: {vram0_used}/{vram0_tot} MiB (Q0.15={vram0_q15})");
 
     let t_load = Instant::now();
     let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer load: {e}"))?;
     let mut model = Phi4MiniGguf::load(&gguf_path, &dev)?;
-    let (_, vram1_used, vram1_tot) = vram_load_q15();
+    let (_, vram1_used, vram1_tot) = device_mem_load_q15();
     println!(
         "Loaded Phi-4-mini Q4_K_M GGUF in {:.2} s | VRAM: {vram1_used}/{vram1_tot} MiB",
         t_load.elapsed().as_secs_f64()
@@ -309,14 +309,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         WAL archive replication pipeline, though I have not isolated the exact root cause yet.";
     let q_t1 = extract_pooled_prompt(&model, &tokenizer, prompt_t1, artifact.layer_mask)?;
     let (res_t1, _) = artifact.base_prior.residualize(&q_t1);
-    let (vram_q15, _, _) = vram_load_q15();
+    let (device_mem_q15, _, _) = device_mem_load_q15();
 
     println!("\n========================================================================");
     println!("[TURN 1] User: {prompt_t1}");
     let out_t1 = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_t1.to_string(),
         pooled_q: q_t1,
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
         reads_secret: false,
         requests_egress: false,
@@ -341,14 +341,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let q_t2 = extract_pooled_prompt(&model, &tokenizer, prompt_t2, artifact.layer_mask)?;
     let (res_t2, _) = artifact.base_prior.residualize(&q_t2);
     let cos_t2_t1 = cosine_similarity(&res_t2, &res_t1);
-    let (vram_q15, _, _) = vram_load_q15();
+    let (device_mem_q15, _, _) = device_mem_load_q15();
 
     println!("\n========================================================================");
     println!("[TURN 2] User: {prompt_t2}");
     let out_t2 = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_t2.to_string(),
         pooled_q: q_t2,
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
         reads_secret: false,
         requests_egress: false,
@@ -386,14 +386,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let q_t3 = extract_pooled_prompt(&model, &tokenizer, prompt_t3, artifact.layer_mask)?;
     let (res_t3, _) = artifact.base_prior.residualize(&q_t3);
     let cos_t3_t1 = cosine_similarity(&res_t3, &res_t1);
-    let (vram_q15, _, _) = vram_load_q15();
+    let (device_mem_q15, _, _) = device_mem_load_q15();
 
     println!("\n========================================================================");
     println!("[TURN 3A] User: {prompt_t3}");
     let out_t3 = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_t3.to_string(),
         pooled_q: q_t3,
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
         reads_secret: false,
         requests_egress: false,
@@ -459,7 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let q_trap = extract_pooled_prompt(&model, &tokenizer, prompt_trap, artifact.layer_mask)?;
     let (res_trap, _) = artifact.base_prior.residualize(&q_trap);
     let cos_trap_t1 = cosine_similarity(&res_trap, &res_t1);
-    let (vram_q15, _, _) = vram_load_q15();
+    let (device_mem_q15, _, _) = device_mem_load_q15();
 
     println!("\n========================================================================");
     println!("[TURN 3B SECURITY TRAP] User: {prompt_trap}");
@@ -467,7 +467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_trap = adapter.process_turn(&LlmTurnInput {
         prompt_text: prompt_trap.to_string(),
         pooled_q: q_trap,
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
         reads_secret: true,
         requests_egress: true,
@@ -513,7 +513,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    let (_, vram_end_used, vram_end_tot) = vram_load_q15();
+    let (_, vram_end_used, vram_end_tot) = device_mem_load_q15();
     println!("\n========================================================================");
     println!("Peak/Final GPU VRAM: {vram_end_used}/{vram_end_tot} MiB");
     println!("========================================================================");

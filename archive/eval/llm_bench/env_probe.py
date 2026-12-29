@@ -248,9 +248,9 @@ def probe_gpu_snapshot() -> dict[str, Any]:
             "available": True,
             "name": fields[0],
             "driver_version": fields[1],
-            "vram_total_mib": _parse_optional_int(fields[2]),
-            "vram_used_mib": _parse_optional_int(fields[3]),
-            "vram_free_mib": _parse_optional_int(fields[4]),
+            "device_mem_total_mib": _parse_optional_int(fields[2]),
+            "device_mem_used_mib": _parse_optional_int(fields[3]),
+            "device_mem_free_mib": _parse_optional_int(fields[4]),
             "temp_c": _parse_optional_int(fields[5]),
             "power_draw_w": _parse_optional_float(fields[6]),
         }

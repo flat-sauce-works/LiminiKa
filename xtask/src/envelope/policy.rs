@@ -243,7 +243,7 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = words! {
     "adapter_feature_isolation", "verification_envelope", "frozen_archive_integrity",
     "citation_cff_schema", "integrity_and_docs", "tree_audit", "workflow_audit",
     "c_header_parity", "boundary_coverage", "wire_audit", "excisions", "declassify_constitution",
-    "no_raw_string_security_error", "envelope_axioms", "allowlist_ratchet",
+    "no_raw_string_security_error", "envelope_axioms", "allowlist_audit",
     "design_rationale_freshness",
 };
 

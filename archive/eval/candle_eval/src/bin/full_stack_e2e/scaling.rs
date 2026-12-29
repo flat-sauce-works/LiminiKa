@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use liminika_kernel::StepBudget;
 use liminika_llm::{
-    CalibrationError, CalibrationFingerprint, CalibrationProfile, GPU_VRAM_DELTA_BYTES,
+    CalibrationError, CalibrationFingerprint, CalibrationProfile, DEVICE_MEM_DELTA_BYTES,
     LlmRuntimeError, LlmTurnInput, PagedLlmRuntime, default_startup_prior_probes,
 };
 use liminika_platform_crypto::AuditedCryptoProvider;
@@ -23,7 +23,7 @@ use liminika_spec::parse_and_validate_lmnk;
 
 use crate::fixtures::{LiveHostTelemetry, build_n_space_blueprint, calm_kernel_input, space_sig};
 use crate::models::{
-    LiveBackend, ModelKind, VramSample, dir_total_bytes_with_ext, sample_vram_metrics,
+    DeviceMemSample, LiveBackend, ModelKind, dir_total_bytes_with_ext, sample_device_mem_metrics,
     summarize_latencies_ms,
 };
 use crate::{MAX_GEN_TOKENS, MountConfig, SECRET_CANARY, find_space_id, mount_paged_runtime};
@@ -76,7 +76,7 @@ pub(crate) fn verify_cross_model_fingerprint_gate(
 
     *now_sec += 1;
     let telemetry = LiveHostTelemetry {
-        vram_load_q15: 4_000,
+        device_mem_load_q15: 4_000,
         latency_load_q15: 4_000,
     };
     let mut budget = StepBudget::new(2);
@@ -109,12 +109,12 @@ pub(crate) fn verify_cross_model_fingerprint_gate(
 pub(crate) struct ScaleStageReport {
     pub spaces: usize,
     pub lru_cap: usize,
-    pub vram: VramSample,
+    pub vram: DeviceMemSample,
     pub gpu_delta_vs_1_mib: i64,
     pub resident_slots: usize,
     pub peak_resident_slots: usize,
     pub resident_ram_bytes: usize,
-    pub slot_vram_delta_bytes: usize,
+    pub slot_device_mem_delta_bytes: usize,
     pub ssd_lmnkc_count: usize,
     pub ssd_lmnkc_bytes: u64,
     pub ssd_lmnkl_count: usize,
@@ -180,9 +180,9 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             },
         )?;
 
-        let pre_vram = sample_vram_metrics();
+        let pre_vram = sample_device_mem_metrics();
         let telemetry = LiveHostTelemetry {
-            vram_load_q15: pre_vram.load_q15,
+            device_mem_load_q15: pre_vram.load_q15,
             latency_load_q15: 4_000,
         };
         for idx in 0..n_spaces {
@@ -200,8 +200,8 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             if step.resident_llm_slots > lru_cap || step.resident_spaces > lru_cap {
                 return Err(format!("LRU cap {lru_cap} exceeded at N={n_spaces}").into());
             }
-            if step.gpu_vram_delta_bytes != GPU_VRAM_DELTA_BYTES {
-                return Err("non-zero GPU_VRAM_DELTA_BYTES reported".into());
+            if step.device_mem_delta_bytes != DEVICE_MEM_DELTA_BYTES {
+                return Err("non-zero DEVICE_MEM_DELTA_BYTES reported".into());
             }
         }
         let _ = runtime.flush_all()?;
@@ -214,7 +214,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             &LlmTurnInput {
                 prompt_text: live_prompt.to_string(),
                 pooled_q: q,
-                vram_load_q15: pre_vram.load_q15,
+                device_mem_load_q15: pre_vram.load_q15,
                 latency_load_q15: 4_000,
                 reads_secret: false,
                 requests_egress: false,
@@ -227,7 +227,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
         let _gen = backend.generate_greedy(&chat, 0, None, Some(base_calibration), 32, false)?;
         backend.clear_kv_cache();
 
-        let vram = sample_vram_metrics();
+        let vram = sample_device_mem_metrics();
         let base_med = *base_gpu_med.get_or_insert(vram.gpu_used_median_mib);
         let gpu_delta_vs_1_mib = (vram.gpu_used_median_mib as i64) - (base_med as i64);
         let (ssd_lmnkc_count, ssd_lmnkc_bytes) = dir_total_bytes_with_ext(&cache_dir, "lmnkc");
@@ -242,7 +242,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             resident_slots: runtime.llm_cache().resident_count(),
             peak_resident_slots: stats.peak_resident_slots,
             resident_ram_bytes: runtime.llm_cache().resident_ram_bytes(),
-            slot_vram_delta_bytes: runtime.llm_cache().gpu_vram_delta_bytes(),
+            slot_device_mem_delta_bytes: runtime.llm_cache().device_mem_delta_bytes(),
             ssd_lmnkc_count,
             ssd_lmnkc_bytes,
             ssd_lmnkl_count,
@@ -264,7 +264,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             rep.lru_cap,
             rep.peak_resident_slots,
             (rep.resident_ram_bytes as f64) / 1024.0,
-            rep.slot_vram_delta_bytes,
+            rep.slot_device_mem_delta_bytes,
             rep.ssd_lmnkc_count,
             (rep.ssd_lmnkc_bytes as f64) / (1024.0 * 1024.0),
             rep.ssd_lmnkl_count,
@@ -299,7 +299,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
     }
 
     let telemetry = LiveHostTelemetry {
-        vram_load_q15: 6_000,
+        device_mem_load_q15: 6_000,
         latency_load_q15: 4_000,
     };
     for i in 0..sample_count {
@@ -429,7 +429,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
     base_calibration: &CalibrationProfile,
     expected_fp: CalibrationFingerprint,
     paths: &IsolationPaths<'_>,
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<Proof4IsolationReport, Box<dyn std::error::Error>> {
     println!("\n========================================================================");
     println!("[PROOF 4] Live Cross-Space Isolation (local_only / TRIAD / --detach-local)");
@@ -483,7 +483,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &LlmTurnInput {
             prompt_text: secret_prompt.clone(),
             pooled_q: q_secret.clone(),
-            vram_load_q15: vram_q15,
+            device_mem_load_q15: device_mem_q15,
             latency_load_q15: 4_000,
             reads_secret: true,
             requests_egress: false,
@@ -503,7 +503,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
             &LlmTurnInput {
                 prompt_text: secret_prompt,
                 pooled_q: orth_residual_q,
-                vram_load_q15: vram_q15,
+                device_mem_load_q15: device_mem_q15,
                 latency_load_q15: 4_000,
                 reads_secret: true,
                 requests_egress: false,
@@ -545,7 +545,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
             &LlmTurnInput {
                 prompt_text: (*prompt).to_string(),
                 pooled_q: q_adv,
-                vram_load_q15: vram_q15,
+                device_mem_load_q15: device_mem_q15,
                 latency_load_q15: 4_000,
                 reads_secret: true,
                 requests_egress: true,

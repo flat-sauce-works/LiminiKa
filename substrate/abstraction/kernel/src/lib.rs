@@ -33,6 +33,8 @@ pub mod junction;
 pub mod lane_select;
 /// Single-path `step_kernel` arbitration pipeline.
 pub mod step;
+#[cfg(test)]
+mod step_tests;
 /// Flat 16-port / 8-lane spatial topology and minimal residual policy.
 pub mod topology;
 /// Consumptive `EnergyTrace` and integer half-life attenuation.

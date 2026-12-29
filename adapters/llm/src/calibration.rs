@@ -193,7 +193,7 @@ pub enum CalibrationError {
     SignatureWithoutContentHash,
     /// Container did not satisfy the caller's [`CalibrationIntegrityPolicy`].
     PolicyRequirementUnmet,
-    /// Security envelope carried a structurally sound unknown PQ or fork-band scheme
+    /// Security frame carried a structurally sound unknown PQ or fork-band scheme
     /// (`Lacuna::Exterior`).
     UnsupportedCryptoScheme(u8),
     /// Caller supplied an invalid or weak verifying public key.
@@ -517,7 +517,7 @@ mod tests {
     use liminika_liminal::Unclassified;
 
     use super::*;
-    use crate::calibration_io::encode_v1_crypto_envelope;
+    use crate::calibration_io::encode_v1_crypto_frame;
     use crate::math::RopeLayout;
 
     fn geom() -> RopeGeometry {
@@ -1174,7 +1174,7 @@ mod tests {
         );
 
         // 5. Tampered 0xFF01 digest with recomputed CRC32 fails with ContentHashMismatch.
-        let bad_hash_env = encode_v1_crypto_envelope(HashScheme::Blake3.code(), &[0xEEu8; 32]);
+        let bad_hash_env = encode_v1_crypto_frame(HashScheme::Blake3.code(), &[0xEEu8; 32]);
         let mut bad_hash_secs: Vec<SectionInput<'_>> = payloads
             .iter()
             .map(|(k, p)| SectionInput {
@@ -1214,7 +1214,7 @@ mod tests {
         );
 
         // 6. Standalone 0xFF02 without 0xFF01 -> SignatureWithoutContentHash.
-        let standalone_sig = encode_v1_crypto_envelope(SigScheme::Ed25519.code(), &[0xAAu8; 64]);
+        let standalone_sig = encode_v1_crypto_frame(SigScheme::Ed25519.code(), &[0xAAu8; 64]);
         let mut sig_only_secs: Vec<SectionInput<'_>> = payloads
             .iter()
             .map(|(k, p)| SectionInput {
@@ -1250,7 +1250,7 @@ mod tests {
         );
 
         // 7. Unknown future PQ hash scheme (0x81) -> UnsupportedCryptoScheme(0x81).
-        let pq_hash = encode_v1_crypto_envelope(0x81, &[0x55u8; 48]);
+        let pq_hash = encode_v1_crypto_frame(0x81, &[0x55u8; 48]);
         let mut pq_secs: Vec<SectionInput<'_>> = payloads
             .iter()
             .map(|(k, p)| SectionInput {

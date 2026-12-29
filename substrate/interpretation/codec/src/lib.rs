@@ -22,7 +22,7 @@
 //!   [`DigestPort`], [`SignatureVerifierPort`], and [`SigningKeyPort`].
 //! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
 //!   `decode_lmnkl_for_space_with_port`).
-//! - [`seal`]: Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, `KeyWrap[2]`, 4 KiB
+//! - [`seal`]: Pure `R1` Per-File Slot Seal (`224 B` `LMSL` frame, `KeyWrap[2]`, 4 KiB
 //!   buckets, 36-state [`SealedSlotPipeline`], [`SealedExportLease`]).
 //! - [`blueprint`]: Static graph blueprint types, deterministic CRC32 digests, public-eligibility
 //!   predicate, and fail-closed [`audit_blueprint`] SSOT producing [`AuditedBlueprint`].
@@ -73,7 +73,7 @@ pub mod retained_checkpoint;
 pub mod retained_seal;
 /// Pure `R1` domain-agnostic `4^d` opaque folded retained store over `.lmnkb` / `LMSN`.
 pub mod retained_store;
-/// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 36-state `SealedSlotPipeline`).
+/// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` frame, 36-state `SealedSlotPipeline`).
 pub mod seal;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `AuditedBlueprint`.
 pub mod spec_compiler;

@@ -875,7 +875,7 @@ mod tests {
             format_name: ".fake",
             fuzz_target_rel: "fuzz/fuzz_targets/missing_target.rs",
             corruption_tests: &[(
-                "substrate/abstraction/core/tests/non_llm_core.rs",
+                "substrate/abstraction/core/tests/domain_neutral_core.rs",
                 "nonexistent_corruption_test_fn",
             )],
         }];

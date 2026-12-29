@@ -24,6 +24,7 @@ use crate::loopback_endpoint_to_target;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpLoopbackTransport {
     connector: TcpLoopbackConnector,
+    last_attempt_elapsed_ms: u32,
 }
 
 impl TcpLoopbackTransport {
@@ -33,6 +34,7 @@ impl TcpLoopbackTransport {
     pub const fn new(config: LoopbackTransportConfig) -> Self {
         Self {
             connector: TcpLoopbackConnector::new(config),
+            last_attempt_elapsed_ms: 0,
         }
     }
 }
@@ -43,11 +45,17 @@ impl StreamTransport for TcpLoopbackTransport {
         Some(self.connector.config().turn_deadline_ms)
     }
 
+    #[inline]
+    fn last_attempt_elapsed_ms(&self) -> u32 {
+        self.last_attempt_elapsed_ms
+    }
+
     fn execute_sse_post(
         &mut self,
         params: SsePostParams<'_>,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
     ) -> Result<TransportTurnTiming, LlamaClientError> {
+        self.last_attempt_elapsed_ms = 0;
         let cfg = self.connector.config();
         let target = loopback_endpoint_to_target(params.endpoint)?;
         let effective_deadline_ms = match params.remaining_deadline_ms {
@@ -55,14 +63,29 @@ impl StreamTransport for TcpLoopbackTransport {
             Some(rem) => rem.min(cfg.turn_deadline_ms),
             None => cfg.turn_deadline_ms,
         };
+        if effective_deadline_ms == 0 {
+            return Err(LlamaClientError::TurnDeadlineExceeded);
+        }
         let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(effective_deadline_ms)?;
-        let mut stream = match params.permit {
-            LoopbackAttemptPermit::Public(p) => {
-                self.connector.connect_with_permit(params.endpoint, p)?
-            }
+        let connect_res = match params.permit {
+            LoopbackAttemptPermit::Public(p) => self.connector.connect_with_permit_within(
+                params.endpoint,
+                p,
+                Some(effective_deadline_ms),
+            ),
             LoopbackAttemptPermit::ConfinedInference(p) => self
                 .connector
-                .connect_confined_primary(params.endpoint, p)?,
+                .connect_confined_primary_within(params.endpoint, p, Some(effective_deadline_ms)),
+        };
+        let mut stream = match connect_res {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_attempt_elapsed_ms = stopwatch.elapsed_ms();
+                if stopwatch.is_expired() {
+                    return Err(LlamaClientError::TurnDeadlineExceeded);
+                }
+                return Err(LlamaClientError::from(err));
+            }
         };
         if let Err(err) = write_http_post_request_with_auth(
             &mut stream,
@@ -74,6 +97,7 @@ impl StreamTransport for TcpLoopbackTransport {
         )
         .map_err(LlamaClientError::from)
         {
+            self.last_attempt_elapsed_ms = stopwatch.elapsed_ms();
             stream.shutdown_both();
             if stopwatch.is_expired()
                 && matches!(
@@ -120,6 +144,7 @@ impl StreamTransport for TcpLoopbackTransport {
         );
 
         let elapsed_ms = stopwatch.elapsed_ms();
+        self.last_attempt_elapsed_ms = elapsed_ms;
         stream.shutdown_both();
         drop(stream);
 

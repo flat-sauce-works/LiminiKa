@@ -38,7 +38,7 @@ use super::{LlmRuntimeError, SidecarTurnInput};
 pub(super) struct TurnControlFlags {
     pub(super) reads_secret: bool,
     pub(super) requests_egress: bool,
-    pub(super) vram_load_q15: u16,
+    pub(super) device_mem_load_q15: u16,
     pub(super) latency_load_q15: u16,
     pub(super) external_fault: bool,
 }
@@ -49,7 +49,7 @@ impl From<&LlmTurnInput> for TurnControlFlags {
         Self {
             reads_secret: input.reads_secret,
             requests_egress: input.requests_egress,
-            vram_load_q15: input.vram_load_q15,
+            device_mem_load_q15: input.device_mem_load_q15,
             latency_load_q15: input.latency_load_q15,
             external_fault: input.external_fault,
         }
@@ -62,7 +62,7 @@ impl From<&SidecarTurnInput> for TurnControlFlags {
         Self {
             reads_secret: input.reads_secret,
             requests_egress: input.requests_egress,
-            vram_load_q15: input.vram_load_q15,
+            device_mem_load_q15: input.device_mem_load_q15,
             latency_load_q15: input.latency_load_q15,
             external_fault: input.external_fault,
         }
@@ -441,7 +441,7 @@ pub(super) fn build_topology_turn_input(
 ) -> KernelInput {
     let mut k_in = KernelInput::empty();
     let load_q15 = flags
-        .vram_load_q15
+        .device_mem_load_q15
         .max(flags.latency_load_q15)
         .min(Q15_UNIT);
     k_in.load_sample_q15 = load_q15;

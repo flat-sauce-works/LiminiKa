@@ -247,14 +247,14 @@ const F_LIM_FRAME: &str = "substrate/abstraction/liminal/src/frame.rs";
 const F_LIM_SCOPE: &str = "substrate/abstraction/liminal/src/scope.rs";
 const F_KRN_TOPO: &str = "substrate/abstraction/kernel/src/topology.rs";
 const F_KRN_JUNC: &str = "substrate/abstraction/kernel/src/junction.rs";
-const F_KRN_STEP: &str = "substrate/abstraction/kernel/src/step.rs";
+const F_KRN_STEP_TESTS: &str = "substrate/abstraction/kernel/src/step_tests.rs";
 const F_KRN_DIFF: &str = "substrate/abstraction/kernel/tests/kernel_taint_diff.rs";
 const F_CORE_CONT: &str = "substrate/abstraction/core/src/container.rs";
 const F_CORE_VS: &str = "substrate/abstraction/core/src/vector_scale.rs";
 const F_SPEC_LIB: &str = "substrate/interpretation/spec/src/lib.rs";
 const F_CODEC_FRAM: &str = "substrate/interpretation/codec/src/framing.rs";
 const F_CODEC_PKG: &str = "substrate/interpretation/codec/src/package.rs";
-const F_CODEC_PIPE: &str = "substrate/interpretation/codec/src/seal/pipeline.rs";
+const F_CODEC_PIPE_TESTS: &str = "substrate/interpretation/codec/src/seal/pipeline_tests.rs";
 const F_CODEC_RSEAL: &str = "substrate/interpretation/codec/src/retained_seal.rs";
 const F_CODEC_SS: &str = "substrate/interpretation/codec/src/state_store.rs";
 const F_RT_CHAIN: &str = "substrate/interpretation/runtime/tests/chained_segment_replay.rs";
@@ -280,7 +280,7 @@ const F_PROC_ACL: &str = "platform/process/src/acl.rs";
 const F_CLI_OV: &str = "apps/liminika/cli/tests/overlay_package_isolation.rs";
 const F_CLI_SP: &str = "apps/liminika/cli/tests/spec_and_package.rs";
 const F_CLI_PERM: &str = "apps/liminika/cli/tests/permit_enforcement_e2e.rs";
-const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_five_facades_e2e.rs";
+const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_facades_e2e.rs";
 const F_KIT_GW: &str = "apps/liminika/kit/tests/gateway_contract_and_tcp_e2e.rs";
 const F_KIT_VC: &str = "apps/liminika/kit/tests/verify_conformance_controls.rs";
 const F_LLAMA_PE: &str = "apps/liminika/llama/tests/permit_egress_e2e.rs";
@@ -411,7 +411,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         "SECRET & UNTRUSTED_IN & EGRESS_SINK => Veto",
         "Admits non-tainted or confined internal lanes; revokes Action/Commit clearances in lockstep on tainted egress",
         + (F_KRN_DIFF, "inv08_kernel_taint_independent_reference_differential_sweep"),
-        - (F_KRN_STEP, "blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse"),
+        - (F_KRN_STEP_TESTS, "blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse"),
     ),
     cell!(
         "CELL-12", "cell-r0-affine-verified-link-clearance-seal",
@@ -460,15 +460,15 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         - (F_SPEC_LIB, "rejects_portable_child_under_confined_parent_and_float_literals"),
     ),
     cell!(
-        "CELL-16", "cell-r1-axiom-crypto-framing-gate-and-v1-envelopes",
-        "Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Envelopes",
+        "CELL-16", "cell-r1-axiom-crypto-framing-gate-and-v1-frames",
+        "Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Frames",
         R1R2 / Gate @ (SystemR1, 0, 2), "Interpret (R1)", "Verify", "liminika-codec",
-        "8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first",
+        "8 B CryptoFrameHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first",
         concat!(
-            "Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; ",
+            "Admits Interior frames (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; ",
             "rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches"
         ),
-        + (F_CODEC_FRAM, "crypto_envelope_gate_classifies_all_four_lacuna_states"),
+        + (F_CODEC_FRAM, "crypto_frame_gate_classifies_all_four_lacuna_states"),
         - (F_CODEC_FRAM, "seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade"),
     ),
     cell!(
@@ -480,7 +480,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "Admits authenticated A/B sealed slots and portable archives over abstract ports; ",
             "rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries"
         ),
-        + (F_CODEC_PIPE, "exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense"),
+        + (F_CODEC_PIPE_TESTS, "exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense"),
         - (F_CODEC_PKG, "canonical_store_zip_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts"),
     ),
     cell!(
@@ -699,14 +699,14 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-36", "cell-app-kit-facades-and-llm-wire-split",
-        "App Kit Five-Facade R2 Wiring, Zero-Forgery Clearance & Pure LLM Wire Split",
+        "App Kit R2 Facade Wiring, Zero-Forgery Clearance & Pure LLM Wire Split",
         R2Physical / Gate @ (SystemR2, 1, 0), "Realize (R2)", "Contact", "liminika-kit",
         concat!(
             "0 OS-I/O in kit/src, Law R2=0, Copy KitError, ",
             "0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint"
         ),
         concat!(
-            "Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; ",
+            "Admits real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; ",
             "rejects internal-memory clearance forgery, mixed-slot seal blends, and endpoint parser drift"
         ),
         + (F_KIT_E2E, "facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e"),
@@ -714,7 +714,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-37", "cell-app-llama-wire-arbiter",
-        "App Llama 3-Stage StreamArbiter & Zero-Leak Wire Confinement",
+        "App Llama 3-Stage PublicStreamArbiter / ConfinedStreamArbiter & Zero-Leak Wire Confinement",
         R2Physical / Gate @ (SystemR2, 1, 1), "Realize (R2)", "Contact", "liminika-llama",
         "cache_prompt=false (confined), 0 canary leak",
         concat!(

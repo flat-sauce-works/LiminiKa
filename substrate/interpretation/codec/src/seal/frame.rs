@@ -1,7 +1,7 @@
-// name: substrate/interpretation/codec/src/seal/envelope.rs
+// name: substrate/interpretation/codec/src/seal/frame.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Natural 8-byte-aligned `224 B` `LMSL` outer envelope codec, 4 KiB zero-padded payload bucketing,
+//! Natural 8-byte-aligned `224 B` `LMSL` outer frame codec, 4 KiB zero-padded payload bucketing,
 //! and double-AAD XChaCha20-Poly1305 seal/unseal (`0` external deps, `0 unsafe`, WASM).
 
 use liminika_liminal::Unclassified;
@@ -30,7 +30,7 @@ fn map_seal_reject(reject: SealCryptoReject) -> SlotSealError {
         SealCryptoReject::Crypto(err) => SlotSealError::Crypto(err),
         SealCryptoReject::KeyUnwrapFailed => SlotSealError::KeyUnwrapFailed,
         SealCryptoReject::AuthenticationFailed => SlotSealError::AuthenticationFailed,
-        SealCryptoReject::LimitExceeded => SlotSealError::MalformedEnvelope,
+        SealCryptoReject::LimitExceeded => SlotSealError::MalformedFrame,
     }
 }
 
@@ -61,7 +61,7 @@ impl KeyWrapEntry {
 /// Strictly omits `topology_crc32`, `rel_path`, wall-clock timestamps, and raw space names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LmslHeader {
-    /// Outer envelope format version (`1`).
+    /// Outer frame format version (`1`).
     pub format_version: u16,
     /// AEAD seal scheme (`1 = XChaCha20-Poly1305`).
     pub seal_scheme_id: u16,
@@ -113,7 +113,7 @@ impl LmslHeader {
     /// nonce.
     pub fn decode(raw: &[u8]) -> Result<Self, SlotSealError> {
         if raw.len() < 16 || raw[0..4] != LMSL_MAGIC {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         let format_version = u16::from_le_bytes([raw[4], raw[5]]);
         if format_version != LMSL_FORMAT_VERSION_V1 {
@@ -121,7 +121,7 @@ impl LmslHeader {
         }
         let seal_scheme_id = u16::from_le_bytes([raw[6], raw[7]]);
         if seal_scheme_id == 0 {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         let header_bytes = u16::from_le_bytes([raw[8], raw[9]]);
         let header_usize = usize::from(header_bytes);
@@ -129,18 +129,18 @@ impl LmslHeader {
             || !header_usize.is_multiple_of(8)
             || raw.len() < header_usize
         {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         if seal_scheme_id != SEAL_SCHEME_XCHACHA20_POLY1305 {
             return Err(SlotSealError::UnsupportedSealScheme(seal_scheme_id));
         }
         if header_usize != LMSL_HEADER_BYTES {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
-        let slot_id = SlotId::from_code(raw[10]).ok_or(SlotSealError::MalformedEnvelope)?;
+        let slot_id = SlotId::from_code(raw[10]).ok_or(SlotSealError::MalformedFrame)?;
         let keywrap_flags = raw[11];
         if keywrap_flags == 0 || (keywrap_flags & !KEYWRAP_KNOWN_FLAGS) != 0 {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         let bucket_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let bucket_usize = bucket_len as usize;
@@ -148,13 +148,13 @@ impl LmslHeader {
             || !bucket_usize.is_multiple_of(LMSL_BUCKET_ALIGNMENT)
             || bucket_usize > LMSL_MAX_BUCKET_BYTES
         {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         let save_seq = u64::from_le_bytes([
             raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
         if save_seq == 0 {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         let mut space_binding_blake3 = [0u8; 32];
         space_binding_blake3.copy_from_slice(&raw[24..56]);
@@ -169,22 +169,22 @@ impl LmslHeader {
         let has_kw0 = (keywrap_flags & KEYWRAP_FLAG_PRIMARY) != 0;
         let has_kw1 = (keywrap_flags & KEYWRAP_FLAG_RECOVERY) != 0;
         if !has_kw0 && !kw0.is_all_zero() {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         if !has_kw1 && !kw1.is_all_zero() {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         if has_kw0 && kw0.nonce == [0u8; 24] {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
         if has_kw1 && kw1.nonce == [0u8; 24] {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
 
         let mut payload_nonce = [0u8; 24];
         payload_nonce.copy_from_slice(&raw[200..224]);
         if payload_nonce == [0u8; 24] {
-            return Err(SlotSealError::MalformedEnvelope);
+            return Err(SlotSealError::MalformedFrame);
         }
 
         Ok(Self {
@@ -330,7 +330,7 @@ fn try_unwrap_dek(
     SealDek::from_unwrapped_zeroizing(buf.as_mut_array()).map_err(map_seal_reject)
 }
 
-/// Seals `inner_lmnk` into a 4 KiB padded `LMSL` outer envelope authenticated under `KeyWrap[2]`
+/// Seals `inner_lmnk` into a 4 KiB padded `LMSL` outer frame authenticated under `KeyWrap[2]`
 /// and double-AAD XChaCha20-Poly1305.
 ///
 /// - For `SlotId::SlotA` / `SlotId::SlotB`: requires `keys.primary_kek()` (`KeyWrap[0]`) and
@@ -351,21 +351,21 @@ pub fn seal_slot_bytes(
     nonce_source: &dyn TempNonceSource,
 ) -> Result<Vec<u8>, SlotSealError> {
     if save_seq == 0 {
-        return Err(SlotSealError::MalformedEnvelope);
+        return Err(SlotSealError::MalformedFrame);
     }
     if inner_lmnk.is_empty() {
-        return Err(SlotSealError::MalformedEnvelope);
+        return Err(SlotSealError::MalformedFrame);
     }
     let framed_len = inner_lmnk
         .len()
         .checked_add(4)
-        .ok_or(SlotSealError::MalformedEnvelope)?;
+        .ok_or(SlotSealError::MalformedFrame)?;
     let bucket_len = framed_len
         .div_ceil(LMSL_BUCKET_ALIGNMENT)
         .saturating_mul(LMSL_BUCKET_ALIGNMENT)
         .max(LMSL_BUCKET_ALIGNMENT);
     if bucket_len > LMSL_MAX_BUCKET_BYTES || u32::try_from(bucket_len).is_err() {
-        return Err(SlotSealError::MalformedEnvelope);
+        return Err(SlotSealError::MalformedFrame);
     }
 
     let dek = SealDek::generate(nonce_source).map_err(map_seal_reject)?;
@@ -458,14 +458,14 @@ pub fn seal_slot_bytes(
         return Err(SlotSealError::Crypto(CryptoError::MalformedPayload));
     }
 
-    let mut envelope = Vec::with_capacity(LMSL_HEADER_BYTES + bucket_len + LMSL_TAG_BYTES);
-    envelope.extend_from_slice(&header_raw);
-    envelope.extend_from_slice(&bucket);
-    envelope.extend_from_slice(&tag);
-    Ok(envelope)
+    let mut frame = Vec::with_capacity(LMSL_HEADER_BYTES + bucket_len + LMSL_TAG_BYTES);
+    frame.extend_from_slice(&header_raw);
+    frame.extend_from_slice(&bucket);
+    frame.extend_from_slice(&tag);
+    Ok(frame)
 }
 
-/// Authenticates and decrypts an `LMSL` outer envelope fail-closed, verifying exact length,
+/// Authenticates and decrypts an `LMSL` outer frame fail-closed, verifying exact length,
 /// `min_seal_scheme`, `expected_slot`, `expected_space_binding`, `KeyWrap` unwrap, payload AEAD
 /// over the full `224 B` header AAD, and strict zero-filled 4 KiB bucket padding.
 ///
@@ -473,7 +473,7 @@ pub fn seal_slot_bytes(
 /// Returns [`SlotSealError`] on any framing, downgrade, slot-ID, space-binding, KEK unwrap, AEAD
 /// tag, or bucket-padding violation.
 pub fn unseal_slot_bytes(
-    envelope: &[u8],
+    frame_bytes: &[u8],
     expected_slot: SlotId,
     expected_space_binding: [u8; 32],
     min_seal_scheme: u16,
@@ -481,7 +481,7 @@ pub fn unseal_slot_bytes(
     aead: &dyn AeadCipherPort,
 ) -> Result<UnsealedSlot, SlotSealError> {
     let frame = classify_seal_frame(
-        Unclassified::new(envelope),
+        Unclassified::new(frame_bytes),
         SealFramePolicy {
             magic: LMSL_MAGIC,
             expected_version: LMSL_FORMAT_VERSION_V1,
@@ -506,7 +506,7 @@ pub fn unseal_slot_bytes(
         FramingReject::UnsupportedScheme(s) => SlotSealError::UnsupportedSealScheme(s),
         FramingReject::Malformed
         | FramingReject::MissingRequired
-        | FramingReject::KeySchemeMismatch { .. } => SlotSealError::MalformedEnvelope,
+        | FramingReject::KeySchemeMismatch { .. } => SlotSealError::MalformedFrame,
     })?
     .into_inner();
     let header = LmslHeader::decode(frame.header)?;
@@ -520,7 +520,7 @@ pub fn unseal_slot_bytes(
     if expected_slot == SlotId::Export
         && (header.keywrap_flags != KEYWRAP_FLAG_RECOVERY || !header.key_wrap[0].is_all_zero())
     {
-        return Err(SlotSealError::MalformedEnvelope);
+        return Err(SlotSealError::MalformedFrame);
     }
     if !ct_eq_32(&header.space_binding_blake3, &expected_space_binding) {
         return Err(SlotSealError::SpaceBindingMismatch);

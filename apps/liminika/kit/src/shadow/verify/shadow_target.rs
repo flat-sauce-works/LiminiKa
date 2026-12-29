@@ -23,7 +23,7 @@ use crate::shadow::control::{
     CompositeBranchInput, CompositeTurnRequest, ShadowAblationStage, ShadowCompositeBoard,
 };
 use crate::shadow::telemetry::format_telemetry_event_ndjson;
-use crate::shadow::verify::targets::{
+use crate::shadow::verify::runtime_target::{
     SharedMemorySink, check_empty_scope_fail_closed, compile_conformance_blueprint,
     contains_synthetic_canary, new_conformance_runtime, synthetic_confined_root_spec,
     verify_paired_runtime_mirror_and_ni, violation,

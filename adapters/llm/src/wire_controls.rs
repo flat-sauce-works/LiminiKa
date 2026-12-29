@@ -6,7 +6,7 @@
 
 use liminika_liminal::{
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, restrict_blocks_egress, scrub_bytes_in_place,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScrubBytesGuard, restrict_blocks_egress,
 };
 
 use crate::confinement::PublicText;
@@ -127,9 +127,27 @@ fn contains_boundary_crossing_control_token(combined: &str, boundary: usize) -> 
     false
 }
 
+#[inline]
+fn utf8_tail_slice(s: &str, max_bytes: usize) -> &[u8] {
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s.as_bytes()[start..]
+}
+
+#[inline]
+fn utf8_head_slice(s: &str, max_bytes: usize) -> &[u8] {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
 /// Validates that concatenating `user_text` immediately before `prefill` cannot stitch a
 /// chat-template control token across the `<= 32 B` boundary window (stack-allocated, zero heap
-/// allocations, scrubbed before return so confined user tails leave no stack residue).
+/// allocations, RAII drop-scrubbed via [`ScrubBytesGuard`] so confined tails leave no residue).
 pub(crate) fn validate_user_prefill_stitching(
     user_text: &str,
     prefill: &str,
@@ -137,25 +155,17 @@ pub(crate) fn validate_user_prefill_stitching(
     if user_text.is_empty() || prefill.is_empty() {
         return Ok(());
     }
-    let mut tail_start = user_text.len().saturating_sub(STITCH_WINDOW_HALF_BYTES);
-    while tail_start < user_text.len() && !user_text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let mut head_end = prefill.len().min(STITCH_WINDOW_HALF_BYTES);
-    while head_end > 0 && !prefill.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let tail = &user_text.as_bytes()[tail_start..];
-    let head = &prefill.as_bytes()[..head_end];
-    let mut window = [0u8; STITCH_WINDOW_HALF_BYTES * 2];
+    let tail = utf8_tail_slice(user_text, STITCH_WINDOW_HALF_BYTES);
+    let head = utf8_head_slice(prefill, STITCH_WINDOW_HALF_BYTES);
+    let mut window = ScrubBytesGuard::<{ STITCH_WINDOW_HALF_BYTES * 2 }>::zeroed();
     let total = tail.len() + head.len();
     let boundary = tail.len();
-    window[..boundary].copy_from_slice(tail);
-    window[boundary..total].copy_from_slice(head);
-    let stitched = core::str::from_utf8(&window[..total])
+    let buf = window.as_mut_array();
+    buf[..boundary].copy_from_slice(tail);
+    buf[boundary..total].copy_from_slice(head);
+    let stitched = core::str::from_utf8(&buf[..total])
         .map(|s| contains_boundary_crossing_control_token(s, boundary))
         .unwrap_or(true);
-    scrub_bytes_in_place(&mut window);
     if stitched {
         return Err(WireProtocolError::InvalidRequest);
     }
@@ -166,7 +176,8 @@ pub(crate) fn validate_user_prefill_stitching(
 /// (and optional `guided_prefill`) during `/completion` `AppendPartialPrefix` rewinds.
 ///
 /// Rejects NUL, CR, non-tab/LF control characters, invisible controls, BiDi overrides, BOM,
-/// embedded chat-template control tokens, and boundary-crossing control tokens stitched across
+/// embedded chat-template control tokens across the entire `partial_prefix`, and 2-way or 3-way
+/// boundary-crossing control tokens stitched across
 /// `base_user_prompt | guided_prefill | partial_prefix`.
 ///
 /// # Errors
@@ -180,15 +191,39 @@ pub fn validate_appended_partial_prefix(
     if partial_prefix.is_empty() {
         return Ok(());
     }
-    if has_disallowed_control_or_bidi(partial_prefix, true)
+    if has_disallowed_control_or_bidi(partial_prefix, false)
         || contains_forbidden_chat_control_token(partial_prefix)
     {
         return Err(WireProtocolError::InvalidRequest);
     }
     match guided_prefill {
         Some(gp) if !gp.is_empty() => {
-            validate_user_prefill_stitching(base_user_prompt, gp)?;
-            validate_user_prefill_stitching(gp, partial_prefix)
+            if gp.len() <= STITCH_WINDOW_HALF_BYTES {
+                let tail = utf8_tail_slice(base_user_prompt, STITCH_WINDOW_HALF_BYTES);
+                let gp_bytes = gp.as_bytes();
+                let head = utf8_head_slice(partial_prefix, STITCH_WINDOW_HALF_BYTES);
+                let mut window = ScrubBytesGuard::<{ STITCH_WINDOW_HALF_BYTES * 3 }>::zeroed();
+                let b1 = tail.len();
+                let b2 = b1 + gp_bytes.len();
+                let total = b2 + head.len();
+                let buf = window.as_mut_array();
+                buf[..b1].copy_from_slice(tail);
+                buf[b1..b2].copy_from_slice(gp_bytes);
+                buf[b2..total].copy_from_slice(head);
+                let stitched = core::str::from_utf8(&buf[..total])
+                    .map(|s| {
+                        (b1 > 0 && contains_boundary_crossing_control_token(s, b1))
+                            || contains_boundary_crossing_control_token(s, b2)
+                    })
+                    .unwrap_or(true);
+                if stitched {
+                    return Err(WireProtocolError::InvalidRequest);
+                }
+                Ok(())
+            } else {
+                validate_user_prefill_stitching(base_user_prompt, gp)?;
+                validate_user_prefill_stitching(gp, partial_prefix)
+            }
         }
         _ => validate_user_prefill_stitching(base_user_prompt, partial_prefix),
     }
@@ -389,6 +424,42 @@ mod tests {
         // Non-crossing decoy inside user text alone remains permitted.
         assert_eq!(
             validate_user_prefill_stitching("<s> hello ", "Answer: "),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn appended_partial_prefix_rejects_cr_3way_stitching_and_handles_multibyte_utf8_boundaries() {
+        // CR is strictly rejected (matching doc contract).
+        assert_eq!(
+            validate_appended_partial_prefix("hello ", None, "ok\r\nnext"),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        // 3-way stitched chat control token across base | short guided_prefill | partial_prefix.
+        assert_eq!(
+            validate_appended_partial_prefix("prompt <start_of_", Some("tu"), "rn> answer"),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            validate_appended_partial_prefix("prompt <", Some("|"), "im_start>"),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        // Control / BiDi character appearing beyond byte 32 of partial_prefix must still fail.
+        let deep_bidi = format!("{}safe\u{202E}tail", "a".repeat(48));
+        assert_eq!(
+            validate_appended_partial_prefix("prompt ", Some("Answer: "), &deep_bidi),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        // Multi-byte UTF-8 chars straddling the 32-byte tail/head cuts must not panic or false-fail.
+        let mb_base = format!("{}<start_of_", "\u{6F22}".repeat(12)); // 36 B + 10 B
+        assert_eq!(
+            validate_appended_partial_prefix(&mb_base, Some("tu"), "rn>\u{1F680}"),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        let mb_clean_base = "\u{6F22}".repeat(15); // 45 B -> 32 B cut lands mid-char
+        let mb_clean_partial = format!("{}\u{1F680}ok", "\u{3042}".repeat(15));
+        assert_eq!(
+            validate_appended_partial_prefix(&mb_clean_base, Some("Answer: "), &mb_clean_partial),
             Ok(())
         );
     }

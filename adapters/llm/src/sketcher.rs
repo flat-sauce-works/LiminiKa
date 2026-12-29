@@ -31,6 +31,15 @@ pub const STRATUM_LATIN: u8 = 0;
 /// Script stratum bucket for CJK / non-ASCII (or mixed CJK + ASCII technical) text.
 pub const STRATUM_NON_ASCII: u8 = 1;
 
+#[inline]
+const fn script_stratum_from_counts(ascii_alnum_chars: u32, non_ascii_alnum_chars: u32) -> u8 {
+    if non_ascii_alnum_chars >= 2 || (non_ascii_alnum_chars > 0 && ascii_alnum_chars == 0) {
+        STRATUM_NON_ASCII
+    } else {
+        STRATUM_LATIN
+    }
+}
+
 const MAX_ASCII_TOKEN_CHARS: usize = 64;
 const MAX_SCRIPT_RUN_CHARS: usize = 16;
 
@@ -129,13 +138,7 @@ impl TextSketch {
     #[inline]
     #[must_use]
     pub const fn script_stratum(&self) -> u8 {
-        if self.non_ascii_alnum_chars >= 2
-            || (self.non_ascii_alnum_chars > 0 && self.ascii_alnum_chars == 0)
-        {
-            STRATUM_NON_ASCII
-        } else {
-            STRATUM_LATIN
-        }
+        script_stratum_from_counts(self.ascii_alnum_chars, self.non_ascii_alnum_chars)
     }
 
     /// Returns the deterministic 32-bit locality signature derived from this sketch's features.
@@ -313,16 +316,7 @@ impl StreamSketcher {
     #[inline]
     #[must_use]
     pub const fn script_stratum(&self) -> u8 {
-        if self.non_ascii_alnum_chars > 0
-            && self.non_ascii_alnum_chars.saturating_mul(4)
-                >= self
-                    .ascii_alnum_chars
-                    .saturating_add(self.non_ascii_alnum_chars)
-        {
-            STRATUM_NON_ASCII
-        } else {
-            STRATUM_LATIN
-        }
+        script_stratum_from_counts(self.ascii_alnum_chars, self.non_ascii_alnum_chars)
     }
 
     /// Returns the live 32-bit locality signature over all flushed features in $O(1)$ time with
@@ -1251,6 +1245,17 @@ mod tests {
         assert_eq!(live_out.lacuna, Lacuna::Interior);
         assert_eq!(live_out.matches[0].id, 7);
         assert!(live_out.matches[0].score_milli() > 0);
+
+        // Mixed ASCII-heavy + short CJK technical text must agree on script_stratum & query_stream.
+        let mixed_ja_en = "Notation Table specifies beta_Q7 = 1/128 \u{306E}\u{5B9A}\u{7FA9} ";
+        let mut mixed_stream = StreamSketcher::new();
+        mixed_stream.push_str(mixed_ja_en);
+        let live_mixed = idx.query_stream(&mixed_stream);
+        let live_stratum = mixed_stream.script_stratum();
+        let finished_mixed = mixed_stream.finish();
+        assert_eq!(live_stratum, finished_mixed.script_stratum());
+        assert_eq!(live_stratum, STRATUM_NON_ASCII);
+        assert_eq!(live_mixed, idx.query_sketch(&finished_mixed));
 
         let nan_match = SketchMatch {
             id: 1,

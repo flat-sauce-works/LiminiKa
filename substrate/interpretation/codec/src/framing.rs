@@ -13,7 +13,7 @@
 //!   retained node, `header_bytes: u16` + `flags: u16`)
 //!
 //! Classification contract:
-//! - [`liminika_liminal::Lacuna::Unobserved`]: absent optional envelope (permitted only when
+//! - [`liminika_liminal::Lacuna::Unobserved`]: absent optional frame (permitted only when
 //!   `required == false`).
 //! - [`liminika_liminal::Lacuna::Interior`]: bounded, aligned, zero-reserved frame matching the
 //!   active audited suite (`BLAKE3 = 1`, `Ed25519 = 1`, `XChaCha20-Poly1305 = 1`), `min_scheme`,
@@ -38,48 +38,48 @@ pub use liminika_core::{
 };
 use liminika_liminal::{Clearance, Lacuna, Observed, Unclassified};
 
-/// Fixed byte size of the canonical [`CryptoEnvelopeHeader`] (`8 B`).
-pub const CRYPTO_ENVELOPE_HEADER_BYTES: usize = 8;
+/// Fixed byte size of the canonical [`CryptoFrameHeader`] (`8 B`).
+pub const CRYPTO_FRAME_HEADER_BYTES: usize = 8;
 
-/// Active [`CryptoEnvelopeHeader`] wire version (`1`).
-pub const CRYPTO_ENVELOPE_VERSION_V1: u8 = 1;
+/// Active [`CryptoFrameHeader`] wire version (`1`).
+pub const CRYPTO_FRAME_VERSION_V1: u8 = 1;
 
 /// Hard upper bound on self-framed sealed AEAD outer headers (`LMSL` / `LMSR` / `LMSN`, `8,192 B`).
 pub const MAX_SEAL_HEADER_BYTES: usize = 8_192;
 
-/// Exact wire byte length of a `v1` BLAKE3 crypto envelope (`8 B` header + `32 B` digest = `40 B`).
-pub const BLAKE3_ENVELOPE_BYTES: usize = CRYPTO_ENVELOPE_HEADER_BYTES + 32;
+/// Exact wire byte length of a `v1` BLAKE3 crypto frame (`8 B` header + `32 B` digest = `40 B`).
+pub const BLAKE3_FRAME_BYTES: usize = CRYPTO_FRAME_HEADER_BYTES + 32;
 
-/// Exact wire byte length of a `v1` Ed25519 crypto envelope (`8 B` header + `64 B` sig = `72 B`).
+/// Exact wire byte length of a `v1` Ed25519 crypto frame (`8 B` header + `64 B` sig = `72 B`).
 #[cfg(test)]
-const ED25519_ENVELOPE_BYTES: usize = CRYPTO_ENVELOPE_HEADER_BYTES + 64;
+const ED25519_FRAME_BYTES: usize = CRYPTO_FRAME_HEADER_BYTES + 64;
 
 /// Minimum detached AEAD tag byte length accepted for structurally valid unknown future PQ
 /// schemes (`16 B`).
 const MIN_SEAL_TAG_BYTES: usize = 16;
 
-/// Canonical `.lmnkp` archive entry name carrying the `8 B`-enveloped content hash (`40 B` BLAKE3).
+/// Canonical `.lmnkp` archive entry name carrying the `8 B`-framed content hash (`40 B` BLAKE3).
 pub const ARCHIVE_ENTRY_HASH: &str = "integrity.lmnkhash";
 
-/// Canonical `.lmnkp` archive entry name carrying the `8 B`-enveloped signature (`72 B` Ed25519).
+/// Canonical `.lmnkp` archive entry name carrying the `8 B`-framed signature (`72 B` Ed25519).
 pub const ARCHIVE_ENTRY_SIGNATURE: &str = "signature.lmnksig";
 
-/// Discriminator selecting hash vs. signature rules in [`classify_crypto_envelope`].
+/// Discriminator selecting hash vs. signature rules in [`classify_crypto_frame`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CryptoEnvelopeKind {
-    /// Content hash envelope (`0xFF01` / `integrity.lmnkhash`, `<= MAX_HASH_BYTES`).
+pub enum CryptoFrameKind {
+    /// Content hash frame (`0xFF01` / `integrity.lmnkhash`, `<= MAX_HASH_BYTES`).
     Hash,
-    /// Detached signature envelope (`0xFF02` / `signature.lmnksig`, `<= MAX_SIGNATURE_BYTES`).
+    /// Detached signature frame (`0xFF02` / `signature.lmnksig`, `<= MAX_SIGNATURE_BYTES`).
     Signature,
 }
 
-/// Canonical `8 B` self-describing cryptographic envelope header shared by `integrity.lmnkhash`,
+/// Canonical `8 B` self-describing cryptographic frame header shared by `integrity.lmnkhash`,
 /// `signature.lmnksig`, `LMNK 0xFF01`, and `LMNK 0xFF02`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CryptoEnvelopeHeader {
-    /// Envelope framing version (`@0`, strictly `1`).
-    pub envelope_version: u8,
+pub struct CryptoFrameHeader {
+    /// Frame format version (`@0`, strictly `1`).
+    pub frame_version: u8,
     /// Scheme code (`@1`: `1 = BLAKE3` for hash, `1 = Ed25519` for signature).
     pub scheme_id: u8,
     /// Reserved alignment member (`@2..4`, strictly `0`).
@@ -88,15 +88,15 @@ pub struct CryptoEnvelopeHeader {
     pub payload_len: u32,
 }
 
-impl CryptoEnvelopeHeader {
+impl CryptoFrameHeader {
     /// Encodes this header into its exact canonical `8 B` little-endian wire representation.
     #[inline]
     #[must_use]
-    pub const fn encode(self) -> [u8; CRYPTO_ENVELOPE_HEADER_BYTES] {
+    pub const fn encode(self) -> [u8; CRYPTO_FRAME_HEADER_BYTES] {
         let res = self.reserved.to_le_bytes();
         let len = self.payload_len.to_le_bytes();
         [
-            self.envelope_version,
+            self.frame_version,
             self.scheme_id,
             res[0],
             res[1],
@@ -108,48 +108,48 @@ impl CryptoEnvelopeHeader {
     }
 }
 
-/// Encodes a cryptographic digest slice into its canonical `8 + N` byte [`CryptoEnvelopeHeader`]
+/// Encodes a cryptographic digest slice into its canonical `8 + N` byte [`CryptoFrameHeader`]
 /// wire frame (`40 B` for BLAKE3, up to `8 + MAX_HASH_BYTES` for PQ digests).
 ///
 /// # Errors
 /// Returns [`FramingReject::Malformed`] if `digest.len()` disagrees with `scheme.digest_len()` or
 /// exceeds [`MAX_HASH_BYTES`].
-pub fn encode_hash_envelope(scheme: HashScheme, digest: &[u8]) -> Result<Vec<u8>, FramingReject> {
+pub fn encode_hash_frame(scheme: HashScheme, digest: &[u8]) -> Result<Vec<u8>, FramingReject> {
     if digest.len() != scheme.digest_len() || digest.len() > MAX_HASH_BYTES {
         return Err(FramingReject::Malformed);
     }
-    let hdr = CryptoEnvelopeHeader {
-        envelope_version: CRYPTO_ENVELOPE_VERSION_V1,
+    let hdr = CryptoFrameHeader {
+        frame_version: CRYPTO_FRAME_VERSION_V1,
         scheme_id: scheme.code(),
         reserved: 0,
         payload_len: digest.len() as u32,
     };
-    let mut out = Vec::with_capacity(CRYPTO_ENVELOPE_HEADER_BYTES + digest.len());
+    let mut out = Vec::with_capacity(CRYPTO_FRAME_HEADER_BYTES + digest.len());
     out.extend_from_slice(&hdr.encode());
     out.extend_from_slice(digest);
     Ok(out)
 }
 
-/// Encodes a detached signature slice into its canonical `8 + N` byte [`CryptoEnvelopeHeader`]
+/// Encodes a detached signature slice into its canonical `8 + N` byte [`CryptoFrameHeader`]
 /// wire frame (`72 B` for Ed25519).
 ///
 /// # Errors
 /// Returns [`FramingReject::Malformed`] if `signature.len()` disagrees with `scheme.signature_len()`
 /// or exceeds [`MAX_SIGNATURE_BYTES`].
-pub fn encode_signature_envelope(
+pub fn encode_signature_frame(
     scheme: SigScheme,
     signature: &[u8],
 ) -> Result<Vec<u8>, FramingReject> {
     if signature.len() != scheme.signature_len() || signature.len() > MAX_SIGNATURE_BYTES {
         return Err(FramingReject::Malformed);
     }
-    let hdr = CryptoEnvelopeHeader {
-        envelope_version: CRYPTO_ENVELOPE_VERSION_V1,
+    let hdr = CryptoFrameHeader {
+        frame_version: CRYPTO_FRAME_VERSION_V1,
         scheme_id: scheme.code(),
         reserved: 0,
         payload_len: signature.len() as u32,
     };
-    let mut out = Vec::with_capacity(CRYPTO_ENVELOPE_HEADER_BYTES + signature.len());
+    let mut out = Vec::with_capacity(CRYPTO_FRAME_HEADER_BYTES + signature.len());
     out.extend_from_slice(&hdr.encode());
     out.extend_from_slice(signature);
     Ok(out)
@@ -160,7 +160,7 @@ pub fn encode_signature_envelope(
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FramingReject {
-    /// Required envelope was absent (`Lacuna::Unobserved` promoted to required rejection).
+    /// Required frame was absent (`Lacuna::Unobserved` promoted to required rejection).
     MissingRequired,
     /// Truncated, oversized, misaligned, non-zero reserved bits, trailing bytes, or zero scheme
     /// (`Lacuna::Undefined`).
@@ -179,10 +179,10 @@ pub enum FramingReject {
     KeySchemeMismatch {
         /// Scheme identifier pinned on the trusted verifying key.
         expected: u8,
-        /// Different scheme identifier observed in the untrusted envelope.
+        /// Different scheme identifier observed in the untrusted frame.
         found: u8,
     },
-    /// Structurally sound bounded envelope in an unknown official future PQ or fork band
+    /// Structurally sound bounded frame in an unknown official future PQ or fork band
     /// (`Lacuna::Exterior`, cleanly separated from corruption).
     UnsupportedScheme(u16),
 }
@@ -206,9 +206,9 @@ impl FramingReject {
 impl fmt::Display for FramingReject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::MissingRequired => f.write_str("required cryptographic envelope is absent"),
-            Self::Malformed => f.write_str("malformed cryptographic or sealed envelope framing"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported envelope format version {v}"),
+            Self::MissingRequired => f.write_str("required cryptographic frame is absent"),
+            Self::Malformed => f.write_str("malformed cryptographic or sealed frame"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported frame format version {v}"),
             Self::SchemeDowngrade {
                 min_required,
                 found,
@@ -218,7 +218,7 @@ impl fmt::Display for FramingReject {
             ),
             Self::KeySchemeMismatch { expected, found } => write!(
                 f,
-                "envelope scheme {found} disagrees with pinned verifying key scheme {expected}"
+                "frame scheme {found} disagrees with pinned verifying key scheme {expected}"
             ),
             Self::UnsupportedScheme(s) => {
                 write!(f, "unsupported future or fork cryptographic scheme {s}")
@@ -229,11 +229,11 @@ impl fmt::Display for FramingReject {
 
 impl std::error::Error for FramingReject {}
 
-/// Caller policy passed into [`classify_crypto_envelope`].
+/// Caller policy passed into [`classify_crypto_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CryptoEnvelopePolicy {
+pub struct CryptoFramePolicy {
     /// Hash vs. signature framing rules.
-    pub kind: CryptoEnvelopeKind,
+    pub kind: CryptoFrameKind,
     /// Minimum acceptable `scheme_id` (`>= 1`).
     pub min_scheme: u8,
     /// Optional pinned verifying-key `scheme_id` enforced strictly prior to crypto verification.
@@ -242,49 +242,48 @@ pub struct CryptoEnvelopePolicy {
     pub required: bool,
 }
 
-/// Validated `Lacuna::Interior` cryptographic envelope slice unlocked via `Clearance<Observed, _>`.
+/// Validated `Lacuna::Interior` cryptographic frame slice unlocked via `Clearance<Observed, _>`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ValidatedCryptoEnvelope<'a> {
-    /// Authenticated `8 B` envelope header.
-    pub header: CryptoEnvelopeHeader,
+pub struct ValidatedCryptoFrame<'a> {
+    /// Authenticated `8 B` frame header.
+    pub header: CryptoFrameHeader,
     /// Exact cryptographic payload slice (`32 B` BLAKE3 or `64 B` Ed25519).
     pub payload: &'a [u8],
 }
 
-/// Successful classification output of [`classify_crypto_envelope`].
+/// Successful classification output of [`classify_crypto_frame`].
 #[non_exhaustive]
 #[derive(Debug)]
-pub enum CryptoEnvelopeOutcome<'a> {
-    /// Optional envelope was absent (`Lacuna::Unobserved`).
+pub enum CryptoFrameOutcome<'a> {
+    /// Optional frame was absent (`Lacuna::Unobserved`).
     Unobserved,
-    /// Envelope satisfied `Lacuna::Interior` and is authorized to enter cryptographic verification.
-    Interior(Clearance<Observed, ValidatedCryptoEnvelope<'a>>),
+    /// Frame satisfied `Lacuna::Interior` and is authorized to enter cryptographic verification.
+    Interior(Clearance<Observed, ValidatedCryptoFrame<'a>>),
 }
 
 enum CryptoInspect {
-    Interior(CryptoEnvelopeHeader),
+    Interior(CryptoFrameHeader),
     Exterior(u16),
     Undefined(FramingReject),
 }
 
-fn inspect_crypto_bytes(raw: &[u8], policy: CryptoEnvelopePolicy) -> CryptoInspect {
+fn inspect_crypto_bytes(raw: &[u8], policy: CryptoFramePolicy) -> CryptoInspect {
     let max_payload = match policy.kind {
-        CryptoEnvelopeKind::Hash => MAX_HASH_BYTES,
-        CryptoEnvelopeKind::Signature => MAX_SIGNATURE_BYTES,
+        CryptoFrameKind::Hash => MAX_HASH_BYTES,
+        CryptoFrameKind::Signature => MAX_SIGNATURE_BYTES,
     };
-    if raw.len() < CRYPTO_ENVELOPE_HEADER_BYTES
-        || raw.len() > CRYPTO_ENVELOPE_HEADER_BYTES + max_payload
+    if raw.len() < CRYPTO_FRAME_HEADER_BYTES || raw.len() > CRYPTO_FRAME_HEADER_BYTES + max_payload
     {
         return CryptoInspect::Undefined(FramingReject::Malformed);
     }
-    let envelope_version = raw[0];
+    let frame_version = raw[0];
     let scheme_id = raw[1];
     let reserved = u16::from_le_bytes([raw[2], raw[3]]);
     let payload_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    if envelope_version != CRYPTO_ENVELOPE_VERSION_V1 {
+    if frame_version != CRYPTO_FRAME_VERSION_V1 {
         return CryptoInspect::Undefined(FramingReject::UnsupportedVersion(u16::from(
-            envelope_version,
+            frame_version,
         )));
     }
     if reserved != 0 || scheme_id == 0 {
@@ -293,7 +292,7 @@ fn inspect_crypto_bytes(raw: &[u8], policy: CryptoEnvelopePolicy) -> CryptoInspe
     let payload_usize = payload_len as usize;
     if payload_usize == 0
         || payload_usize > max_payload
-        || CRYPTO_ENVELOPE_HEADER_BYTES.checked_add(payload_usize) != Some(raw.len())
+        || CRYPTO_FRAME_HEADER_BYTES.checked_add(payload_usize) != Some(raw.len())
     {
         return CryptoInspect::Undefined(FramingReject::Malformed);
     }
@@ -312,18 +311,16 @@ fn inspect_crypto_bytes(raw: &[u8], policy: CryptoEnvelopePolicy) -> CryptoInspe
         });
     }
     let active_expected_len = match policy.kind {
-        CryptoEnvelopeKind::Hash => HashScheme::from_code(scheme_id).map(HashScheme::digest_len),
-        CryptoEnvelopeKind::Signature => {
-            SigScheme::from_code(scheme_id).map(SigScheme::signature_len)
-        }
+        CryptoFrameKind::Hash => HashScheme::from_code(scheme_id).map(HashScheme::digest_len),
+        CryptoFrameKind::Signature => SigScheme::from_code(scheme_id).map(SigScheme::signature_len),
     };
     match active_expected_len {
         Some(expected_len) => {
             if payload_usize != expected_len {
                 return CryptoInspect::Undefined(FramingReject::Malformed);
             }
-            CryptoInspect::Interior(CryptoEnvelopeHeader {
-                envelope_version,
+            CryptoInspect::Interior(CryptoFrameHeader {
+                frame_version,
                 scheme_id,
                 reserved,
                 payload_len,
@@ -333,26 +330,26 @@ fn inspect_crypto_bytes(raw: &[u8], policy: CryptoEnvelopePolicy) -> CryptoInspe
     }
 }
 
-/// Classifies an optional untrusted `Unclassified<&[u8]>` hash or signature envelope through the
+/// Classifies an optional untrusted `Unclassified<&[u8]>` hash or signature frame through the
 /// four-state `Lacuna` gate.
 ///
-/// Only `Lacuna::Interior` yields `Ok(CryptoEnvelopeOutcome::Interior(Clearance<Observed, _>))`.
+/// Only `Lacuna::Interior` yields `Ok(CryptoFrameOutcome::Interior(Clearance<Observed, _>))`.
 /// `Lacuna::Exterior` (valid future PQ or fork band) fails closed with
 /// [`FramingReject::UnsupportedScheme`], and `Lacuna::Undefined` fails closed with the exact
 /// structural/downgrade/key-mismatch reason.
 ///
 /// # Errors
-/// Returns [`FramingReject`] whenever the envelope is missing (when required), `Exterior`, or
+/// Returns [`FramingReject`] whenever the frame is missing (when required), `Exterior`, or
 /// `Undefined`.
-pub fn classify_crypto_envelope<'a>(
+pub fn classify_crypto_frame<'a>(
     raw: Option<Unclassified<&'a [u8]>>,
-    policy: CryptoEnvelopePolicy,
-) -> Result<CryptoEnvelopeOutcome<'a>, FramingReject> {
+    policy: CryptoFramePolicy,
+) -> Result<CryptoFrameOutcome<'a>, FramingReject> {
     let Some(unclassified) = raw else {
         return if policy.required {
             Err(FramingReject::MissingRequired)
         } else {
-            Ok(CryptoEnvelopeOutcome::Unobserved)
+            Ok(CryptoFrameOutcome::Unobserved)
         };
     };
 
@@ -371,12 +368,12 @@ pub fn classify_crypto_envelope<'a>(
     match (classified, verdict) {
         (Ok(obs), Some(CryptoInspect::Interior(header))) => {
             let bytes = obs.into_inner();
-            let env = ValidatedCryptoEnvelope {
+            let frame = ValidatedCryptoFrame {
                 header,
-                payload: &bytes[CRYPTO_ENVELOPE_HEADER_BYTES..],
+                payload: &bytes[CRYPTO_FRAME_HEADER_BYTES..],
             };
-            match Unclassified::new(env).classify(Lacuna::Interior) {
-                Ok(validated) => Ok(CryptoEnvelopeOutcome::Interior(validated)),
+            match Unclassified::new(frame).classify(Lacuna::Interior) {
+                Ok(validated) => Ok(CryptoFrameOutcome::Interior(validated)),
                 Err(_) => Err(FramingReject::Malformed),
             }
         }
@@ -421,7 +418,7 @@ pub struct SealFramePolicy {
     pub tag_bytes: usize,
 }
 
-/// Validated `Lacuna::Interior` self-framed AEAD envelope slices unlocked via
+/// Validated `Lacuna::Interior` self-framed AEAD frame slices unlocked via
 /// `Clearance<Observed, _>`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,11 +521,11 @@ fn inspect_seal_bytes(raw: &[u8], policy: SealFramePolicy) -> SealInspect {
 ///
 /// Only `Lacuna::Interior` yields `Ok(Clearance<Observed, ValidatedSealFrame<'a>>)` eligible for
 /// DEK unwrap and AEAD decryption. Unknown future official PQ (`2..=0x7FFF`) and fork-reserved
-/// (`0x8000..=0xFFFF`) envelopes with valid bounded `header_bytes` and bucket framing classify as
+/// (`0x8000..=0xFFFF`) frames with valid bounded `header_bytes` and bucket framing classify as
 /// `Lacuna::Exterior` and fail closed with [`FramingReject::UnsupportedScheme`].
 ///
 /// # Errors
-/// Returns [`FramingReject`] whenever the envelope is `Exterior` or `Undefined`.
+/// Returns [`FramingReject`] whenever the frame is `Exterior` or `Undefined`.
 pub fn classify_seal_frame<'a>(
     raw: Unclassified<&'a [u8]>,
     policy: SealFramePolicy,
@@ -584,68 +581,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crypto_envelope_gate_classifies_all_four_lacuna_states() {
+    fn crypto_frame_gate_classifies_all_four_lacuna_states() {
         let digest = [0x42u8; 32];
-        let env = encode_hash_envelope(HashScheme::Blake3, &digest).expect("hash env");
-        assert_eq!(env.len(), BLAKE3_ENVELOPE_BYTES);
+        let frame = encode_hash_frame(HashScheme::Blake3, &digest).expect("hash frame");
+        assert_eq!(frame.len(), BLAKE3_FRAME_BYTES);
         assert_eq!(
-            encode_hash_envelope(HashScheme::Blake3, &[0x42u8; 16]).unwrap_err(),
+            encode_hash_frame(HashScheme::Blake3, &[0x42u8; 16]).unwrap_err(),
             FramingReject::Malformed
         );
 
-        let opt_policy = CryptoEnvelopePolicy {
-            kind: CryptoEnvelopeKind::Hash,
+        let opt_policy = CryptoFramePolicy {
+            kind: CryptoFrameKind::Hash,
             min_scheme: HASH_SCHEME_BLAKE3,
             pinned_scheme: None,
             required: false,
         };
         // 1. Unobserved (optional absent) vs MissingRequired (required absent).
         assert!(matches!(
-            classify_crypto_envelope(None, opt_policy),
-            Ok(CryptoEnvelopeOutcome::Unobserved)
+            classify_crypto_frame(None, opt_policy),
+            Ok(CryptoFrameOutcome::Unobserved)
         ));
-        let req_policy = CryptoEnvelopePolicy {
+        let req_policy = CryptoFramePolicy {
             required: true,
             ..opt_policy
         };
-        let miss = classify_crypto_envelope(None, req_policy).unwrap_err();
+        let miss = classify_crypto_frame(None, req_policy).unwrap_err();
         assert_eq!(miss, FramingReject::MissingRequired);
         assert_eq!(miss.lacuna(), Lacuna::Unobserved);
 
-        // 2. Interior (valid active BLAKE3 envelope).
-        match classify_crypto_envelope(Some(Unclassified::new(&env)), req_policy).expect("interior")
+        // 2. Interior (valid active BLAKE3 frame).
+        match classify_crypto_frame(Some(Unclassified::new(&frame)), req_policy).expect("interior")
         {
-            CryptoEnvelopeOutcome::Interior(obs) => {
+            CryptoFrameOutcome::Interior(obs) => {
                 let inner = obs.into_inner();
                 assert_eq!(inner.header.scheme_id, HASH_SCHEME_BLAKE3);
                 assert_eq!(inner.payload, &digest);
             }
-            CryptoEnvelopeOutcome::Unobserved => panic!("expected Interior"),
+            CryptoFrameOutcome::Unobserved => panic!("expected Interior"),
         }
 
         // 3. Exterior (bounded future official scheme 2 and fork band 0x81).
         for ext_scheme in [2u8, 0x81u8] {
-            let mut ext = vec![0u8; CRYPTO_ENVELOPE_HEADER_BYTES + 64];
-            let hdr = CryptoEnvelopeHeader {
-                envelope_version: CRYPTO_ENVELOPE_VERSION_V1,
+            let mut ext = vec![0u8; CRYPTO_FRAME_HEADER_BYTES + 64];
+            let hdr = CryptoFrameHeader {
+                frame_version: CRYPTO_FRAME_VERSION_V1,
                 scheme_id: ext_scheme,
                 reserved: 0,
                 payload_len: 64,
             };
             ext[..8].copy_from_slice(&hdr.encode());
-            let err =
-                classify_crypto_envelope(Some(Unclassified::new(&ext)), req_policy).unwrap_err();
+            let err = classify_crypto_frame(Some(Unclassified::new(&ext)), req_policy).unwrap_err();
             assert_eq!(err, FramingReject::UnsupportedScheme(u16::from(ext_scheme)));
             assert_eq!(err.lacuna(), Lacuna::Exterior);
         }
 
         // 4. Undefined: downgrade, pinned key mismatch, non-zero reserved, trailing bytes, OOM cap.
-        let downgrade_policy = CryptoEnvelopePolicy {
+        let downgrade_policy = CryptoFramePolicy {
             min_scheme: 2,
             ..req_policy
         };
         let dg =
-            classify_crypto_envelope(Some(Unclassified::new(&env)), downgrade_policy).unwrap_err();
+            classify_crypto_frame(Some(Unclassified::new(&frame)), downgrade_policy).unwrap_err();
         assert_eq!(
             dg,
             FramingReject::SchemeDowngrade {
@@ -656,25 +652,25 @@ mod tests {
         assert_eq!(dg.lacuna(), Lacuna::Undefined);
 
         let sig_bytes = [0xABu8; 64];
-        let sig_env = encode_signature_envelope(SigScheme::Ed25519, &sig_bytes).expect("sig env");
-        assert_eq!(sig_env.len(), ED25519_ENVELOPE_BYTES);
+        let sig_frame = encode_signature_frame(SigScheme::Ed25519, &sig_bytes).expect("sig frame");
+        assert_eq!(sig_frame.len(), ED25519_FRAME_BYTES);
         let mut fork_sig = vec![0u8; 8 + 96];
         fork_sig[..8].copy_from_slice(
-            &CryptoEnvelopeHeader {
-                envelope_version: 1,
+            &CryptoFrameHeader {
+                frame_version: 1,
                 scheme_id: 0x81,
                 reserved: 0,
                 payload_len: 96,
             }
             .encode(),
         );
-        let pinned_sig_policy = CryptoEnvelopePolicy {
-            kind: CryptoEnvelopeKind::Signature,
+        let pinned_sig_policy = CryptoFramePolicy {
+            kind: CryptoFrameKind::Signature,
             min_scheme: SIG_SCHEME_ED25519,
             pinned_scheme: Some(SIG_SCHEME_ED25519),
             required: true,
         };
-        let km = classify_crypto_envelope(Some(Unclassified::new(&fork_sig)), pinned_sig_policy)
+        let km = classify_crypto_frame(Some(Unclassified::new(&fork_sig)), pinned_sig_policy)
             .unwrap_err();
         assert_eq!(
             km,
@@ -685,30 +681,29 @@ mod tests {
         );
         assert_eq!(km.lacuna(), Lacuna::Undefined);
 
-        let mut bad_ver = env.clone();
+        let mut bad_ver = frame.clone();
         bad_ver[0] = 2;
-        let uv =
-            classify_crypto_envelope(Some(Unclassified::new(&bad_ver)), req_policy).unwrap_err();
+        let uv = classify_crypto_frame(Some(Unclassified::new(&bad_ver)), req_policy).unwrap_err();
         assert_eq!(uv, FramingReject::UnsupportedVersion(2));
         assert_eq!(uv.lacuna(), Lacuna::Undefined);
 
-        let mut trailing = env.clone();
+        let mut trailing = frame.clone();
         trailing.push(0x00);
         assert_eq!(
-            classify_crypto_envelope(Some(Unclassified::new(&trailing)), req_policy).unwrap_err(),
+            classify_crypto_frame(Some(Unclassified::new(&trailing)), req_policy).unwrap_err(),
             FramingReject::Malformed
         );
 
-        let mut bad_res = env;
+        let mut bad_res = frame;
         bad_res[2] = 1;
         assert_eq!(
-            classify_crypto_envelope(Some(Unclassified::new(&bad_res)), req_policy).unwrap_err(),
+            classify_crypto_frame(Some(Unclassified::new(&bad_res)), req_policy).unwrap_err(),
             FramingReject::Malformed
         );
 
-        let oversized = vec![0u8; CRYPTO_ENVELOPE_HEADER_BYTES + MAX_HASH_BYTES + 1];
+        let oversized = vec![0u8; CRYPTO_FRAME_HEADER_BYTES + MAX_HASH_BYTES + 1];
         assert_eq!(
-            classify_crypto_envelope(Some(Unclassified::new(&oversized)), req_policy).unwrap_err(),
+            classify_crypto_frame(Some(Unclassified::new(&oversized)), req_policy).unwrap_err(),
             FramingReject::Malformed
         );
     }

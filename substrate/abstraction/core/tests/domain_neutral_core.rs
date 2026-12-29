@@ -1,7 +1,7 @@
-// name: substrate/abstraction/core/tests/non_llm_core.rs
+// name: substrate/abstraction/core/tests/domain_neutral_core.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Domain-agnostic non-LLM integration tests spanning `Lv.0 liminal -> Lv.1 kernel -> Lv.2 core`:
+//! Domain-agnostic integration tests spanning `Lv.0 liminal -> Lv.1 kernel -> Lv.2 core`:
 //! - Test 1: `step_kernel` -> non-saturating 64B vector scaler bridge (nominal skip, 0-bit veto
 //!   leakage, monotonic headroom contraction, scale-monotonic non-saturation sweep)
 //! - Test 2: 3-axis physical telemetry `BoundBank` + long-term `TraceBank` (spike/recovery,
@@ -191,8 +191,8 @@ fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling()
 }
 
 #[test]
-fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
-    // 3 physical axes: 0 = memory pressure, 1 = I/O latency, 2 = thermal envelope.
+fn test2_bound_bank_and_trace_bank_multi_axis_telemetry() {
+    // 3 physical axes: 0 = memory pressure, 1 = I/O latency, 2 = thermal headroom.
     let specs = [
         PhysicalBoundSpec::new(26_000, 2_000, 2, 12, 48),
         PhysicalBoundSpec::new(22_000, 1_500, 2, 12, 48),

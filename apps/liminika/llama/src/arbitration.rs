@@ -20,7 +20,9 @@ use liminika_llm::confinement::{PackScope, PublicText};
 use liminika_llm::diagnostics::EventSink;
 use liminika_llm::http::StreamControl;
 use liminika_llm::json_stream::{FinishReason, ServerTimings};
-use liminika_llm::packer::{PackCandidate, PublicPackedContext, ScopedPackOutcome};
+use liminika_llm::packer::{
+    BudgetHint, PackCandidate, PublicPackedContext, ScopedPackOutcome, truncate_to_budget,
+};
 use liminika_llm::stream_arbiter::{ArbiterAction, PublicStreamArbiter};
 use liminika_llm::wire::{
     GuidedPrefill, PublicCompletionRequest, validate_appended_partial_prefix,
@@ -86,18 +88,15 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         S: EventSink,
     {
         let candidates = input.candidates;
-        let keep_committed = self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
-            && input.request.dialect == WireDialect::NativeCompletion;
         self.run_public_arbitrated_turn_with_rewind(
             input.request,
             input.prefix_hint,
             arbiter,
             permit,
             |ctx, arb, ev_sink| {
-                let repacked = arb.repack_for_guard_recovery_with_mode(
+                let repacked = arb.build_guard_recovery_pack(
                     ctx.budget_hint,
                     candidates,
-                    keep_committed,
                     &mut token_counter,
                     ev_sink,
                 );
@@ -107,7 +106,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 Some(merge_guard_repack_with_dynamic_tail(
                     context,
                     ctx.previous_dynamic_tail,
-                    ctx.budget_hint.max_bytes,
+                    ctx.budget_hint,
                     &mut token_counter,
                 ))
             },
@@ -135,7 +134,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     where
         R: FnMut(
             &PublicRewindContext<'_>,
-            &mut PublicStreamArbiter,
+            &PublicStreamArbiter,
             &mut S,
         ) -> Option<PublicPackedContext>,
         S: EventSink,
@@ -157,9 +156,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         let keep_committed = self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
             && active_req.dialect == WireDialect::NativeCompletion;
         let turn_budget_ms = self.transport.turn_deadline_ms();
-        let mut spent_turn_ms = 0u64;
-        let mut permit_slot = Some(LoopbackAttemptPermit::Public(permit));
-        let mut total_attempts = 0u8;
+        let mut attempt_state = ArbitratedAttemptState {
+            spent_turn_ms: 0,
+            transient_retry_count: 0,
+            transient_retry_elapsed_ms: 0,
+            permit_slot: Some(LoopbackAttemptPermit::Public(permit)),
+            total_attempts: 0,
+        };
         let mut rewinds_performed = 0u8;
         let mut aborted_attempts = 0u8;
         let mut aborted_elapsed_ms = 0u32;
@@ -170,7 +173,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
 
         loop {
             if let Some(total) = turn_budget_ms
-                && total.saturating_sub(spent_turn_ms) == 0
+                && total.saturating_sub(attempt_state.spent_turn_ms) == 0
             {
                 self.public_session.kv_prefix.invalidate();
                 let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
@@ -217,10 +220,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     payload,
                     dialect: active_req.dialect,
                     turn_budget_ms,
-                    spent_turn_ms,
                 },
-                &mut permit_slot,
-                &mut total_attempts,
+                &mut attempt_state,
                 arbiter,
                 sink,
             );
@@ -268,13 +269,15 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     aborted_events_emitted.saturating_add(out.timing.stream.events_emitted);
                 aborted_body_bytes =
                     aborted_body_bytes.saturating_add(out.timing.stream.body_bytes as u64);
-                spent_turn_ms = spent_turn_ms.saturating_add(u64::from(out.timing.elapsed_ms));
+                attempt_state.spent_turn_ms = attempt_state
+                    .spent_turn_ms
+                    .saturating_add(u64::from(out.timing.elapsed_ms));
                 if !out.timing.stream.id_slot_consistent {
                     any_slot_drift = true;
                 }
 
                 if let Some(total) = turn_budget_ms
-                    && total.saturating_sub(spent_turn_ms) == 0
+                    && total.saturating_sub(attempt_state.spent_turn_ms) == 0
                 {
                     self.public_session.kv_prefix.invalidate();
                     let _ = self.record_latency(
@@ -304,7 +307,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     previous_dynamic_tail: active_req.packed_context.as_ref(),
                     accepted_prefix: &accepted_prefix_snapshot,
                 };
-                let Some(new_tail) = on_rewind(&ctx, arbiter, sink) else {
+                let Some(new_tail) = on_rewind(&ctx, &*arbiter, sink) else {
                     self.public_session.kv_prefix.invalidate();
                     let _ = self.record_latency(
                         out.timing.ttft_ms,
@@ -399,15 +402,21 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 kv_tainted,
             );
             let final_text = arbiter.take_committed_text();
-            let total_elapsed_ms = aborted_elapsed_ms.saturating_add(out.timing.elapsed_ms);
+            let total_elapsed_ms = out
+                .timing
+                .elapsed_ms
+                .saturating_add(aborted_elapsed_ms)
+                .saturating_add(attempt_state.transient_retry_elapsed_ms);
             return Ok(PublicTurnResult {
                 text: final_text,
-                attempts: total_attempts,
+                attempts: attempt_state.total_attempts,
                 rewinds_performed,
                 aborted_attempts,
                 aborted_elapsed_ms,
                 aborted_events_emitted,
                 aborted_body_bytes,
+                transient_retry_count: attempt_state.transient_retry_count,
+                transient_retry_elapsed_ms: attempt_state.transient_retry_elapsed_ms,
                 total_elapsed_ms,
                 latency_sample: sample,
                 kv_tainted_by_confined: kv_tainted,
@@ -424,8 +433,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     fn run_arbitrated_attempt_with_retries<S: EventSink>(
         &mut self,
         req: ArbitratedAttemptRequest<'_>,
-        permit_slot: &mut Option<LoopbackAttemptPermit>,
-        total_attempts: &mut u8,
+        state: &mut ArbitratedAttemptState,
         arbiter: &mut PublicStreamArbiter,
         sink: &mut S,
     ) -> Result<ArbitratedAttemptCapture, LlamaClientError> {
@@ -434,7 +442,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         loop {
             let remaining_deadline_ms = match req.turn_budget_ms {
                 Some(total) => {
-                    let rem = total.saturating_sub(req.spent_turn_ms);
+                    let rem = total.saturating_sub(state.spent_turn_ms);
                     if rem == 0 {
                         return Err(LlamaClientError::TurnDeadlineExceeded);
                     }
@@ -442,7 +450,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 }
                 None => None,
             };
-            *total_attempts = total_attempts.saturating_add(1);
+            state.total_attempts = state.total_attempts.saturating_add(1);
             let mut pending_repack = None;
             let mut fail_closed = false;
             let mut deny_guard_triggered = false;
@@ -451,7 +459,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let mut latest_timings: Option<ServerTimings> = None;
             let mut last_logprob_milli: Option<i32> = None;
             let mut last_finish_reason: Option<FinishReason> = None;
-            let attempt_permit = take_next_attempt_permit(permit_slot)?;
+            let attempt_permit = take_next_attempt_permit(&mut state.permit_slot)?;
 
             let res = self.send_sse_attempt(
                 req.endpoint,
@@ -514,6 +522,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                     if matches!(status, 429 | 503) =>
                 {
+                    let failed_ms = self.transport.last_attempt_elapsed_ms();
+                    state.spent_turn_ms = state.spent_turn_ms.saturating_add(u64::from(failed_ms));
+                    state.transient_retry_count = state.transient_retry_count.saturating_add(1);
+                    state.transient_retry_elapsed_ms =
+                        state.transient_retry_elapsed_ms.saturating_add(failed_ms);
                     if retry_idx >= max_retries {
                         return Err(LlamaClientError::RetryBudgetExhausted {
                             last_status: status,
@@ -527,12 +540,19 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     }
 }
 
+struct ArbitratedAttemptState {
+    spent_turn_ms: u64,
+    transient_retry_count: u8,
+    transient_retry_elapsed_ms: u32,
+    permit_slot: Option<LoopbackAttemptPermit>,
+    total_attempts: u8,
+}
+
 struct ArbitratedAttemptRequest<'a> {
     endpoint: liminika_platform_net::LoopbackEndpoint,
     payload: OutboundPayload<'a>,
     dialect: WireDialect,
     turn_budget_ms: Option<u64>,
-    spent_turn_ms: u64,
 }
 
 struct ArbitratedAttemptCapture {
@@ -547,10 +567,27 @@ struct ArbitratedAttemptCapture {
     finish_reason: Option<FinishReason>,
 }
 
+fn normalize_segment_key(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let mut prev_ws = false;
+    for ch in seg.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_ws = false;
+        }
+    }
+    out
+}
+
 fn merge_guard_repack_with_dynamic_tail<F>(
     repacked: PublicPackedContext,
     previous_tail: Option<&PublicPackedContext>,
-    max_bytes: usize,
+    budget_hint: BudgetHint,
     token_counter: &mut F,
 ) -> PublicPackedContext
 where
@@ -562,27 +599,93 @@ where
     if repacked.text.is_empty() || prev.text.is_empty() || prev.text == repacked.text {
         return repacked;
     }
-    if prev.text.as_str().starts_with(repacked.text.as_str()) {
+    if budget_hint.max_bytes == 0 || budget_hint.max_chars == 0 || budget_hint.max_tokens == 0 {
         return repacked;
     }
+
+    let mut seen_keys: Vec<String> = Vec::new();
+    for line in repacked.text.as_str().lines() {
+        let key = normalize_segment_key(line);
+        if !key.is_empty() && !seen_keys.contains(&key) {
+            seen_keys.push(key);
+        }
+    }
+    for para in repacked.text.as_str().split("\n\n") {
+        let key = normalize_segment_key(para);
+        if !key.is_empty() && !seen_keys.contains(&key) {
+            seen_keys.push(key);
+        }
+    }
+
+    let mut merged = repacked.text.as_str().to_string();
     let sep = "\n\n";
-    let combined_len = repacked.text.len().saturating_add(sep.len());
-    if combined_len >= max_bytes {
+    for raw_para in prev.text.as_str().split("\n\n") {
+        let para = raw_para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        let para_key = normalize_segment_key(para);
+        if seen_keys.contains(&para_key) {
+            continue;
+        }
+        // Filter out individual lines already present in `repacked` so reordered line-joined
+        // repacks never duplicate guard clauses.
+        let mut fresh_lines = Vec::new();
+        for line in para.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lkey = normalize_segment_key(trimmed);
+            if !seen_keys.contains(&lkey) {
+                seen_keys.push(lkey);
+                fresh_lines.push(trimmed);
+            }
+        }
+        if fresh_lines.is_empty() {
+            continue;
+        }
+        let candidate_para = fresh_lines.join("\n");
+        let cur_bytes = merged.len();
+        let cur_chars = merged.chars().count();
+        let cur_tokens = token_counter(&merged);
+        let rem_bytes = budget_hint
+            .max_bytes
+            .saturating_sub(cur_bytes.saturating_add(sep.len()));
+        let rem_chars = budget_hint
+            .max_chars
+            .saturating_sub(cur_chars.saturating_add(sep.len()));
+        let rem_tokens = budget_hint.max_tokens.saturating_sub(cur_tokens);
+        if rem_bytes == 0 || rem_chars == 0 || rem_tokens == 0 {
+            break;
+        }
+        let clipped = truncate_to_budget(
+            &candidate_para,
+            rem_bytes,
+            rem_chars,
+            rem_tokens,
+            &mut *token_counter,
+        );
+        if clipped.is_empty() {
+            break;
+        }
+        let mut trial = String::with_capacity(cur_bytes + sep.len() + clipped.len());
+        trial.push_str(&merged);
+        trial.push_str(sep);
+        trial.push_str(&clipped);
+        if trial.len() <= budget_hint.max_bytes
+            && trial.chars().count() <= budget_hint.max_chars
+            && token_counter(&trial) <= budget_hint.max_tokens
+        {
+            merged = trial;
+        } else {
+            break;
+        }
+    }
+
+    if merged == repacked.text.as_str() {
         return repacked;
     }
-    let remaining_bytes = max_bytes - combined_len;
-    let prev_str = prev.text.as_str();
-    let mut take = prev_str.len().min(remaining_bytes);
-    while take > 0 && !prev_str.is_char_boundary(take) {
-        take -= 1;
-    }
-    if take == 0 {
-        return repacked;
-    }
-    let mut merged = String::with_capacity(combined_len + take);
-    merged.push_str(repacked.text.as_str());
-    merged.push_str(sep);
-    merged.push_str(&prev_str[..take]);
     let used_bytes = merged.len();
     let used_chars = merged.chars().count();
     let used_tokens = token_counter(&merged);
@@ -594,5 +697,56 @@ where
         used_tokens,
         dropped_over_budget: repacked.dropped_over_budget,
         effective_max_bytes: repacked.effective_max_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws_tokens(s: &str) -> usize {
+        s.split_whitespace().count()
+    }
+
+    #[test]
+    fn merge_guard_repack_deduplicates_reordered_lines_and_enforces_3axis_budget() {
+        let repacked = PublicPackedContext {
+            text: PublicText::new("Guard B\nGuard A"),
+            adopted: Vec::new(),
+            used_bytes: 15,
+            used_chars: 15,
+            used_tokens: 4,
+            dropped_over_budget: 0,
+            effective_max_bytes: 128,
+        };
+        let prev = PublicPackedContext {
+            text: PublicText::new("Guard A\nGuard B\n\nExtra context one two three four five"),
+            adopted: Vec::new(),
+            used_bytes: 54,
+            used_chars: 54,
+            used_tokens: 11,
+            dropped_over_budget: 0,
+            effective_max_bytes: 128,
+        };
+        // Tight token budget (max_tokens = 6) must cap total tokens even when max_bytes is large.
+        let hint = BudgetHint::nominal(256, 256, 6);
+        let merged =
+            merge_guard_repack_with_dynamic_tail(repacked, Some(&prev), hint, &mut ws_tokens);
+        assert_eq!(
+            merged.text.as_str().matches("Guard A").count(),
+            1,
+            "Guard A must not be duplicated: {:?}",
+            merged.text.as_str()
+        );
+        assert_eq!(
+            merged.text.as_str().matches("Guard B").count(),
+            1,
+            "Guard B must not be duplicated: {:?}",
+            merged.text.as_str()
+        );
+        assert!(merged.used_bytes <= hint.max_bytes);
+        assert!(merged.used_chars <= hint.max_chars);
+        assert!(merged.used_tokens <= hint.max_tokens);
+        assert!(merged.text.as_str().contains("Extra context"));
     }
 }

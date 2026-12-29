@@ -33,7 +33,7 @@ use crate::invariants::{
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HashScheme {
-    /// Canonical BLAKE3 256-bit digest (`scheme_id = 1`, `32 B` payload, `40 B` envelope).
+    /// Canonical BLAKE3 256-bit digest (`scheme_id = 1`, `32 B` payload, `40 B` frame).
     #[default]
     Blake3 = HASH_SCHEME_BLAKE3,
 }

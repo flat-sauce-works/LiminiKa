@@ -1,10 +1,11 @@
 // name: apps/liminika/llama/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Thin loopback HTTP/1.1 + SSE + StreamArbiter sidecar application shell (`liminika-llama`,
+//! Thin loopback HTTP/1.1 + SSE + stream-arbiter sidecar application shell (`liminika-llama`,
 //! `#![forbid(unsafe_code)]`, `0` external crates.io dependencies).
 //!
-//! Pure HTTP/SSE/JSON framing, request confinement, and 3-stage `StreamArbiter` live in
+//! Pure HTTP/SSE/JSON framing, request confinement, and 3-stage `PublicStreamArbiter` /
+//! `ConfinedStreamArbiter` live in
 //! `adapters/llm` (`liminika-llm`, `--no-default-features`, WASM-compatible) and are re-exported
 //! here alongside thin `R2` loopback TCP transport (`platform/net`) and KV taint-latched sidecar
 //! orchestration (`0 std::net`, `0 std::fs`, `0 platform/fs`, `0 platform/crypto`,

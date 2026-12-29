@@ -460,7 +460,7 @@ fn loopback_endpoint_and_target_have_zero_differential_interpretation() {
         let target = LoopbackTarget::parse_numeric_loopback(raw).expect("valid R1 target");
         assert_eq!(loopback_endpoint_to_target(ep), Ok(target));
         assert_eq!(loopback_target_to_endpoint(target), Ok(ep));
-        assert_eq!(target.host_header_value(), ep.host_header_value());
+        assert_eq!(target.host_header_value(), ep.authority_string());
         assert_eq!(target.port(), ep.port());
     }
 

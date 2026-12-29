@@ -175,7 +175,7 @@ pub enum RetainedStoreError {
     /// Unsupported `LMSN` outer seal format version (`Lacuna::Undefined`).
     UnsupportedFormatVersion(u16),
     /// Malformed `LMSN` framing, zero nonce, non-zero reserved bytes, or cross-format tag.
-    MalformedEnvelope,
+    MalformedFrame,
     /// `LMSN` DEK unwrap failed under the supplied [`SlotKek`].
     KeyUnwrapFailed,
     /// `LMSN` payload AEAD authentication or zero-padding check failed.
@@ -236,7 +236,7 @@ impl fmt::Display for RetainedStoreError {
                 "LMSN seal scheme downgrade rejected: found {found} < min {min_required}"
             ),
             Self::UnsupportedFormatVersion(v) => write!(f, "unsupported LMSN format version {v}"),
-            Self::MalformedEnvelope => f.write_str("malformed LMSN retained node frame"),
+            Self::MalformedFrame => f.write_str("malformed LMSN retained node frame"),
             Self::KeyUnwrapFailed => f.write_str("LMSN DEK unwrap failed"),
             Self::AuthenticationFailed => f.write_str("LMSN payload authentication failed"),
             Self::DomainTagMismatch => {
@@ -569,7 +569,7 @@ impl LmsnHeader {
     /// tail.
     pub fn decode(raw: &[u8]) -> Result<Self, RetainedStoreError> {
         if raw.len() < 16 || raw[0..4] != LMSN_MAGIC {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         let format_version = u16::from_le_bytes([raw[4], raw[5]]);
         if format_version != LMSN_FORMAT_VERSION_V1 {
@@ -577,7 +577,7 @@ impl LmsnHeader {
         }
         let seal_scheme_id = u16::from_le_bytes([raw[6], raw[7]]);
         if seal_scheme_id == 0 {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         let header_bytes = u16::from_le_bytes([raw[8], raw[9]]);
         let header_usize = usize::from(header_bytes);
@@ -585,17 +585,17 @@ impl LmsnHeader {
             || !header_usize.is_multiple_of(8)
             || raw.len() < header_usize
         {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         let flags = u16::from_le_bytes([raw[10], raw[11]]);
         if flags != 0 {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         if seal_scheme_id != LMSN_SEAL_SCHEME_XCHACHA20_POLY1305 {
             return Err(RetainedStoreError::UnsupportedSealScheme(seal_scheme_id));
         }
         if header_usize != LMSN_HEADER_BYTES {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         let bucket_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let bucket_usize = bucket_len as usize;
@@ -603,13 +603,13 @@ impl LmsnHeader {
             || !bucket_usize.is_multiple_of(LMSN_BUCKET_ALIGNMENT)
             || bucket_usize > LMSN_MAX_BUCKET_BYTES
         {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         let domain_tag = u64::from_le_bytes([
             raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
         if raw[152..160] != [0u8; 8] {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         let mut space_binding_blake3 = [0u8; 32];
         space_binding_blake3.copy_from_slice(&raw[24..56]);
@@ -620,7 +620,7 @@ impl LmsnHeader {
         let mut payload_nonce = [0u8; 24];
         payload_nonce.copy_from_slice(&raw[128..152]);
         if kw_nonce == [0u8; 24] || payload_nonce == [0u8; 24] {
-            return Err(RetainedStoreError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedFrame);
         }
         Ok(Self {
             format_version,
@@ -674,7 +674,7 @@ pub(crate) const fn map_lmsn_framing_reject(rej: FramingReject) -> RetainedStore
         FramingReject::UnsupportedScheme(s) => RetainedStoreError::UnsupportedSealScheme(s),
         FramingReject::Malformed
         | FramingReject::MissingRequired
-        | FramingReject::KeySchemeMismatch { .. } => RetainedStoreError::MalformedEnvelope,
+        | FramingReject::KeySchemeMismatch { .. } => RetainedStoreError::MalformedFrame,
     }
 }
 
@@ -1449,12 +1449,12 @@ mod tests {
         assert_eq!(
             unseal_confined_retained_node(&lmsl, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
                 .unwrap_err(),
-            RetainedStoreError::MalformedEnvelope
+            RetainedStoreError::MalformedFrame
         );
         assert_eq!(
             unseal_confined_retained_node(&lmsr, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
                 .unwrap_err(),
-            RetainedStoreError::MalformedEnvelope
+            RetainedStoreError::MalformedFrame
         );
         assert!(
             unseal_slot_bytes(
@@ -1527,7 +1527,7 @@ mod tests {
                 &cipher,
             )
             .unwrap_err(),
-            RetainedStoreError::MalformedEnvelope
+            RetainedStoreError::MalformedFrame
         );
         let mut zero_pl_nonce = lmsn.clone();
         zero_pl_nonce[128..152].fill(0);
@@ -1542,7 +1542,7 @@ mod tests {
                 &cipher,
             )
             .unwrap_err(),
-            RetainedStoreError::MalformedEnvelope
+            RetainedStoreError::MalformedFrame
         );
 
         // min_seal_scheme downgrade -> Undefined; future PQ scheme (with 32 B tag) -> Exterior.

@@ -1082,7 +1082,7 @@ liminika-bridge-llama = { path = "../../apps/liminika/llama", version = "0.8.0" 
             .is_empty()
         );
 
-        // 5. Relative Topology Law R3: unratcheted Rank 1 -> Rank 2 upward inversion MUST FAIL.
+        // 5. Relative Topology Law R3: unauthorized Rank 1 -> Rank 2 upward inversion MUST FAIL.
         let r3_hits = validate_relative_topology_edges(
             &nodes,
             &[("liminika-runtime", "liminika-platform-fs")],
