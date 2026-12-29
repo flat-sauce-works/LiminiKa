@@ -33,6 +33,8 @@ use crate::state_store::{
 pub mod frame;
 /// Strict 2-slot 36-state `SealedSlotPipeline` implementing [`crate::state_store::SpaceStateStore`].
 pub mod pipeline;
+#[cfg(test)]
+mod pipeline_tests;
 
 pub use self::frame::{KeyWrapEntry, LmslHeader, UnsealedSlot, seal_slot_bytes, unseal_slot_bytes};
 pub use self::pipeline::SealedSlotPipeline;

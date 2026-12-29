@@ -697,7 +697,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 "metrics": model_metrics,
             }
 
-        # Give CUDA driver a brief moment to release VRAM before probing idle state.
+        # Give accelerator driver a brief moment to release device memory before probing idle state.
         time.sleep(0.5)
         summary_models[model_id]["gpu_after_unload"] = probe_gpu_snapshot()
 

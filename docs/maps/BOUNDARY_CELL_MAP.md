@@ -154,7 +154,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **RuleMask**: `SECRET & UNTRUSTED_IN & EGRESS_SINK => Veto`
 - **Boundary Duality**: Admits non-tainted or confined internal lanes; revokes Action/Commit clearances in lockstep on tainted egress
 - **Positive Witness**: [`inv08_kernel_taint_independent_reference_differential_sweep`](../../substrate/abstraction/kernel/tests/kernel_taint_diff.rs)
-- **Veto Witness**: [`blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse`](../../substrate/abstraction/kernel/src/step.rs)
+- **Veto Witness**: [`blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse`](../../substrate/abstraction/kernel/src/step_tests.rs)
 
 ### <a id="cell-r0-affine-verified-link-clearance-seal"></a>`CELL-12` — Affine VerifiedLink Clearance Non-Forgery & Safe-Rust Minting Closure
 
@@ -201,7 +201,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **Position**: MacroCell `MC-R1-0` (`2.0.3`) | Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-codec`
 - **RuleMask**: `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
 - **Boundary Duality**: Admits authenticated A/B sealed slots and portable archives over abstract ports; rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries
-- **Positive Witness**: [`exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline.rs)
+- **Positive Witness**: [`exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline_tests.rs)
 - **Veto Witness**: [`canonical_store_zip_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)
 
 ### <a id="cell-r1-frame-boundary-release"></a>`CELL-18` — FrameBoundary<Src, Dst> & Residency vs Persistent Release

@@ -247,14 +247,14 @@ const F_LIM_FRAME: &str = "substrate/abstraction/liminal/src/frame.rs";
 const F_LIM_SCOPE: &str = "substrate/abstraction/liminal/src/scope.rs";
 const F_KRN_TOPO: &str = "substrate/abstraction/kernel/src/topology.rs";
 const F_KRN_JUNC: &str = "substrate/abstraction/kernel/src/junction.rs";
-const F_KRN_STEP: &str = "substrate/abstraction/kernel/src/step.rs";
+const F_KRN_STEP_TESTS: &str = "substrate/abstraction/kernel/src/step_tests.rs";
 const F_KRN_DIFF: &str = "substrate/abstraction/kernel/tests/kernel_taint_diff.rs";
 const F_CORE_CONT: &str = "substrate/abstraction/core/src/container.rs";
 const F_CORE_VS: &str = "substrate/abstraction/core/src/vector_scale.rs";
 const F_SPEC_LIB: &str = "substrate/interpretation/spec/src/lib.rs";
 const F_CODEC_FRAM: &str = "substrate/interpretation/codec/src/framing.rs";
 const F_CODEC_PKG: &str = "substrate/interpretation/codec/src/package.rs";
-const F_CODEC_PIPE: &str = "substrate/interpretation/codec/src/seal/pipeline.rs";
+const F_CODEC_PIPE_TESTS: &str = "substrate/interpretation/codec/src/seal/pipeline_tests.rs";
 const F_CODEC_RSEAL: &str = "substrate/interpretation/codec/src/retained_seal.rs";
 const F_CODEC_SS: &str = "substrate/interpretation/codec/src/state_store.rs";
 const F_RT_CHAIN: &str = "substrate/interpretation/runtime/tests/chained_segment_replay.rs";
@@ -411,7 +411,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         "SECRET & UNTRUSTED_IN & EGRESS_SINK => Veto",
         "Admits non-tainted or confined internal lanes; revokes Action/Commit clearances in lockstep on tainted egress",
         + (F_KRN_DIFF, "inv08_kernel_taint_independent_reference_differential_sweep"),
-        - (F_KRN_STEP, "blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse"),
+        - (F_KRN_STEP_TESTS, "blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse"),
     ),
     cell!(
         "CELL-12", "cell-r0-affine-verified-link-clearance-seal",
@@ -480,7 +480,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "Admits authenticated A/B sealed slots and portable archives over abstract ports; ",
             "rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries"
         ),
-        + (F_CODEC_PIPE, "exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense"),
+        + (F_CODEC_PIPE_TESTS, "exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense"),
         - (F_CODEC_PKG, "canonical_store_zip_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts"),
     ),
     cell!(

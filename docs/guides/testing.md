@@ -123,6 +123,7 @@ cargo test --locked -p liminika-runtime --test zero_alloc
 cargo test --locked -p liminika-runtime --test shadow_cas_properties
 cargo test --locked -p liminika-runtime --test multi_parent_window_recall
 cargo test --locked -p liminika-runtime --test trace_verify_replay
+cargo test --locked -p liminika-runtime --test shadow_replay_and_mirror
 cargo test --locked -p liminika-runtime --test chained_segment_replay
 
 # Dynamic Verification Envelope: whole-view deterministic simulation + 22-category Hit-Count Guard + ddmin shrinker

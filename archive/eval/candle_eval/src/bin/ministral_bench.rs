@@ -1155,7 +1155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "en_axis1": axis1_json,
             "suites": suites,
             "security": security_json,
-            "vram_mib": {
+            "device_mem_mib": {
                 "before_load": vram0_u,
                 "after_load": vram1_u,
                 "final": vram_end_u,
