@@ -595,6 +595,25 @@ class PackAndProvenanceTests(unittest.TestCase):
         self.assertEqual(agg["aborted_elapsed_ms"]["median"], 80.0)
         self.assertEqual(agg["rewind_turn_count"], 1)
 
+    def test_run_bench_cross_os_default_exe_paths(self) -> None:
+        from run_bench import default_exe_paths, parse_args
+
+        win_srv, win_drv = default_exe_paths("win32")
+        self.assertTrue(win_srv.endswith("llama-server.exe"))
+        self.assertTrue(win_drv.endswith("shadow_llama_bench.exe"))
+
+        for unix_plat in ("linux", "darwin"):
+            u_srv, u_drv = default_exe_paths(unix_plat)
+            self.assertTrue(u_srv.endswith("llama-server"))
+            self.assertTrue(u_drv.endswith("shadow_llama_bench"))
+            self.assertFalse(u_srv.endswith(".exe"))
+            self.assertFalse(u_drv.endswith(".exe"))
+
+        parsed = parse_args([])
+        exp_srv, exp_drv = default_exe_paths()
+        self.assertEqual(parsed.server_exe, exp_srv)
+        self.assertEqual(parsed.driver_exe, exp_drv)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,7 +63,7 @@ use core::fmt;
 use liminika_kernel::{
     KernelInput, KernelPolicy, KernelState, ValidatedTopology, step_kernel_validated,
 };
-use liminika_liminal::{Lacuna, scrub_bytes_in_place, scrub_slot_in_place};
+use liminika_liminal::{Lacuna, ScrubBytesGuard, scrub_slot_in_place};
 
 use crate::confinement::{ConfinedText, PackScope, REDACTED_LABEL};
 use crate::contour::LlmContourProjector;
@@ -73,9 +73,9 @@ use crate::packer::{BudgetHint, PackCandidate, PackPriority, ScopedPackOutcome, 
 use crate::sketcher::StreamSketcher;
 use crate::stream_arbiter_signals::{
     ArbiterAction, ArbiterConfig, ArbiterStepOutput, DownwardInterpreter, TokenCountMode,
-    TokenRepetitionRing, TrailingDenyWindow, UpwardSignalContext, UpwardTokenMetrics,
-    build_upward_kernel_input,
+    UpwardSignalContext, UpwardTokenMetrics, build_upward_kernel_input,
 };
+use crate::stream_arbiter_windows::{TokenRepetitionRing, TrailingDenyWindow};
 use crate::wire_error::WireProtocolError;
 
 /// Pure non-secret session parameters binding a [`ConfinedStreamArbiter`] strictly to
@@ -165,7 +165,6 @@ impl ConfinedUpwardInterpreter {
 
         if !event.text.is_empty() {
             self.sketcher.push_str(&event.text);
-            self.pending_text.push_str_scrubbing(&event.text);
             repetition_detected = self.repetition.observe(
                 &event.text,
                 self.config.repeat_token_limit,
@@ -173,7 +172,12 @@ impl ConfinedUpwardInterpreter {
             );
             let check = self.deny_window.push_and_check(&event.text, at_eof);
             deny_guard_triggered = check.matched;
-            self.last_holdback_bytes = check.holdback_bytes;
+            if check.matched {
+                self.discard_pending();
+            } else {
+                self.pending_text.push_str_scrubbing(&event.text);
+                self.last_holdback_bytes = check.holdback_bytes;
+            }
         } else if at_eof {
             deny_guard_triggered = self.deny_window.check_eof();
             self.last_holdback_bytes = 0;
@@ -240,10 +244,12 @@ impl ConfinedUpwardInterpreter {
         self.repetition.zero_scrub();
         self.last_holdback_bytes = 0;
         if keep_committed {
-            let mut tail_buf = [0u8; 256];
-            let tail_len = self.committed_text.copy_utf8_tail_into(&mut tail_buf);
-            self.deny_window.reseed_bytes(&tail_buf[..tail_len]);
-            scrub_bytes_in_place(&mut tail_buf);
+            let mut tail_buf = ScrubBytesGuard::<256>::zeroed();
+            let tail_len = self
+                .committed_text
+                .copy_utf8_tail_into(tail_buf.as_mut_array());
+            self.deny_window
+                .reseed_bytes(&tail_buf.as_slice()[..tail_len]);
         } else {
             self.committed_text.clear_scrubbing();
             self.deny_window.clear_window();

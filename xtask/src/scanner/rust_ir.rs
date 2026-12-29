@@ -1523,7 +1523,7 @@ impl RustIr {
     }
 
     /// Extracts all production `std::<sub>[::leaf]` references (Shared SSOT for Axiom `EA-01`
-    /// and the Static Zero-Use Ratchet).
+    /// and Static Zero-Use Enforcement).
     pub fn iter_prod_std_cap_refs(
         &self,
         source: &str,

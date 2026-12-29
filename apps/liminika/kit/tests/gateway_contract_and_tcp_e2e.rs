@@ -407,7 +407,7 @@ fn gateway_real_loopback_tcp_keepalive_sse_parity_and_clean_shutdown_e2e() {
             "differential interpretation detected for `{raw}`"
         );
         if let (Ok(ep), Ok(gw)) = (ep_res, gw_res) {
-            assert_eq!(ep.host_header_value(), gw.canonical_host_header());
+            assert_eq!(ep.authority_string(), gw.canonical_host_header());
             assert_eq!(ep.port(), gw.port());
             assert_eq!(ep.host().is_ipv6(), gw.is_ipv6());
             assert_eq!(ep.host().ipv4_octets(), gw.ipv4_octets());
@@ -433,7 +433,7 @@ fn gateway_real_loopback_tcp_keepalive_sse_parity_and_clean_shutdown_e2e() {
     assert_eq!(port.max_concurrent_connections(), 4);
     assert_eq!(port.active_connections(), 0);
 
-    let host_str = ep.host_header_value();
+    let host_str = ep.authority_string();
     let expected_host = port.expected_host();
     assert_eq!(expected_host.canonical_host_header(), host_str);
 
@@ -550,7 +550,7 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     let port =
         LoopbackGatewayPort::bind(LoopbackBindSpec::ephemeral_ipv4_localhost(), listener_cfg)
             .expect("bind veto gateway");
-    let host_str = port.local_endpoint().host_header_value();
+    let host_str = port.local_endpoint().authority_string();
     let expected_host = port.expected_host();
     let shutdown = port.shutdown_handle();
 
@@ -718,7 +718,7 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     };
     let sat_port = LoopbackGatewayPort::bind(LoopbackBindSpec::ephemeral_ipv4_localhost(), sat_cfg)
         .expect("bind saturation gateway");
-    let sat_host = sat_port.local_endpoint().host_header_value();
+    let sat_host = sat_port.local_endpoint().authority_string();
     let sat_expected = sat_port.expected_host();
     let sat_shutdown = sat_port.shutdown_handle();
     let sat_token = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("sat token");

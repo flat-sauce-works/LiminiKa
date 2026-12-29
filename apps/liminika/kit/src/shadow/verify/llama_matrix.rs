@@ -32,7 +32,7 @@ use crate::shadow::verify::llama_target::{
     conf_err, confined_slot_sse, det_err, golden_settled_sse, new_bridge_runtime, ni_err,
     null_timings_chunked_sse, openai_settled_sse, unresolved_slot_sse,
 };
-use crate::shadow::verify::targets::synthetic_confined_root_spec;
+use crate::shadow::verify::runtime_target::synthetic_confined_root_spec;
 use crate::shadow::verify::{VerifyHitCounts, VerifyViolation};
 
 fn check_token_event_scrub(hits: &mut VerifyHitCounts) -> Result<(), VerifyViolation> {

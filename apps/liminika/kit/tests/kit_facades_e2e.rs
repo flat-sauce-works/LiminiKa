@@ -1,8 +1,8 @@
-// name: apps/liminika/kit/tests/kit_five_facades_e2e.rs
+// name: apps/liminika/kit/tests/kit_facades_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Real OS NTFS + real XChaCha20-Poly1305 + real loopback TCP E2E tests covering all five
-//! `liminika-kit` facades with `0` direct `Rank 0` crate dependencies and `0` synthetic
+//! Real OS NTFS + real XChaCha20-Poly1305 + real loopback TCP E2E tests covering all
+//! `liminika-kit` R2 facades with `0` direct `Rank 0` crate dependencies and `0` synthetic
 //! `Clearance` forging.
 
 #![cfg(feature = "native")]

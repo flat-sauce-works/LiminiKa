@@ -280,7 +280,7 @@ const F_PROC_ACL: &str = "platform/process/src/acl.rs";
 const F_CLI_OV: &str = "apps/liminika/cli/tests/overlay_package_isolation.rs";
 const F_CLI_SP: &str = "apps/liminika/cli/tests/spec_and_package.rs";
 const F_CLI_PERM: &str = "apps/liminika/cli/tests/permit_enforcement_e2e.rs";
-const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_five_facades_e2e.rs";
+const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_facades_e2e.rs";
 const F_KIT_GW: &str = "apps/liminika/kit/tests/gateway_contract_and_tcp_e2e.rs";
 const F_KIT_VC: &str = "apps/liminika/kit/tests/verify_conformance_controls.rs";
 const F_LLAMA_PE: &str = "apps/liminika/llama/tests/permit_egress_e2e.rs";
@@ -699,14 +699,14 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-36", "cell-app-kit-facades-and-llm-wire-split",
-        "App Kit Five-Facade R2 Wiring, Zero-Forgery Clearance & Pure LLM Wire Split",
+        "App Kit R2 Facade Wiring, Zero-Forgery Clearance & Pure LLM Wire Split",
         R2Physical / Gate @ (SystemR2, 1, 0), "Realize (R2)", "Contact", "liminika-kit",
         concat!(
             "0 OS-I/O in kit/src, Law R2=0, Copy KitError, ",
             "0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint"
         ),
         concat!(
-            "Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; ",
+            "Admits real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; ",
             "rejects internal-memory clearance forgery, mixed-slot seal blends, and endpoint parser drift"
         ),
         + (F_KIT_E2E, "facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e"),
@@ -714,7 +714,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-37", "cell-app-llama-wire-arbiter",
-        "App Llama 3-Stage StreamArbiter & Zero-Leak Wire Confinement",
+        "App Llama 3-Stage PublicStreamArbiter / ConfinedStreamArbiter & Zero-Leak Wire Confinement",
         R2Physical / Gate @ (SystemR2, 1, 1), "Realize (R2)", "Contact", "liminika-llama",
         "cache_prompt=false (confined), 0 canary leak",
         concat!(

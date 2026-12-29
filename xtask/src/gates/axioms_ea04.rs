@@ -842,6 +842,34 @@ fn collect_ea04_error_roots(filter_prefix: Option<&str>) -> Vec<(&'static str, &
     roots
 }
 
+pub(crate) fn prod_impl_has_direct_fn(
+    ir: &RustIr,
+    source: &str,
+    imp: &ProdImplBlock,
+    fn_name: &str,
+) -> bool {
+    let mut k = imp.body_open + 1;
+    let limit = imp.body_close.saturating_sub(1);
+    while k < limit {
+        match ir.tokens[k].kind {
+            TokKind::OpenBrace => {
+                k = ir.tokens[k].pair.map_or(k + 1, |p| p + 1);
+                continue;
+            }
+            TokKind::Ident
+                if ir.ident_text(ir.tokens[k], source) == "fn"
+                    && ir.tokens[k + 1].kind == TokKind::Ident
+                    && ir.ident_text(ir.tokens[k + 1], source) == fn_name =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
 /// Runs all Axiom EA-04 sub-gates across the workspace (or one crate when `filter_src_prefix` is
 /// `Some`).
 pub(crate) fn run_ea04_for_scope(
@@ -936,12 +964,7 @@ pub(crate) fn run_ea04_for_scope(
                     .iter()
                     .any(|imp| {
                         imp.target_type == acc_ty
-                            && (imp.body_open + 1..imp.body_close.saturating_sub(1)).any(|k| {
-                                p.ir.tokens[k].kind == TokKind::Ident
-                                    && p.ir.ident_text(p.ir.tokens[k], &p.source) == "fn"
-                                    && p.ir.tokens[k + 1].kind == TokKind::Ident
-                                    && p.ir.ident_text(p.ir.tokens[k + 1], &p.source) == acc_fn
-                            })
+                            && prod_impl_has_direct_fn(&p.ir, &p.source, imp, acc_fn)
                     })
             });
             if !found {
@@ -1223,6 +1246,43 @@ mod tests {
                 && pub_hits.iter().any(|h| h.contains("confined_resident"))
                 && pub_hits.iter().any(|h| h.contains("confined_zone"))
                 && pub_hits.iter().any(|h| h.contains("ConfinedShadowTree"))
+        );
+
+        // EA-04-2 ghost accessor check must skip nested `{ ... }` method bodies so inner helper
+        // `fn` declarations cannot spoof a top-level `impl` method.
+        let nested_src = concat!(
+            "pub struct Demo;\n",
+            "impl Demo {\n",
+            "    pub fn real_method(&self) {\n",
+            "        fn spoofed_inner_fn() {}\n",
+            "        { fn deeply_nested_fn() {} }\n",
+            "        spoofed_inner_fn();\n",
+            "    }\n",
+            "    pub fn second_method(&self) -> usize { 1 }\n",
+            "}\n",
+        );
+        let nested_ir = RustIr::parse(nested_src);
+        let impls = extract_prod_impl_blocks(&nested_ir, nested_src);
+        assert_eq!(impls.len(), 1);
+        assert!(prod_impl_has_direct_fn(
+            &nested_ir,
+            nested_src,
+            &impls[0],
+            "real_method"
+        ));
+        assert!(prod_impl_has_direct_fn(
+            &nested_ir,
+            nested_src,
+            &impls[0],
+            "second_method"
+        ));
+        assert!(
+            !prod_impl_has_direct_fn(&nested_ir, nested_src, &impls[0], "spoofed_inner_fn"),
+            "nested helper fn inside method body must not satisfy ghost-accessor check"
+        );
+        assert!(
+            !prod_impl_has_direct_fn(&nested_ir, nested_src, &impls[0], "deeply_nested_fn"),
+            "deeply nested fn inside block must not satisfy ghost-accessor check"
         );
     }
 }

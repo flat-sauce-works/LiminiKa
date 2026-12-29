@@ -35,7 +35,7 @@ use crate::shadow::control::{
     ShadowCompositeBoard,
 };
 use crate::shadow::telemetry::{ColdTelemetrySink, MemoryNdjsonTelemetrySink};
-use crate::shadow::verify::targets::{
+use crate::shadow::verify::runtime_target::{
     SharedMemorySink, compile_conformance_blueprint, contains_synthetic_canary, level1_cipher,
     new_conformance_runtime, verify_paired_runtime_mirror_and_ni,
 };

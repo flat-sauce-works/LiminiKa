@@ -37,8 +37,8 @@ pub use self::verify::gateway_target::*;
 pub use self::verify::integrity_target::*;
 #[cfg(feature = "llama")]
 pub use self::verify::llama_target::*;
+pub use self::verify::runtime_target::*;
 pub use self::verify::shadow_target::*;
-pub use self::verify::targets::*;
 pub use self::verify::{
     DEFAULT_CONFORMANCE_DDMIN_EVALS, DEFAULT_PROBE_SCHEDULE_STEPS, InvariantCheckKind,
     MAX_CONFORMANCE_SEEDS, MAX_PROBE_SCHEDULE_STEPS, ProbeOp, ProbeOpKind,

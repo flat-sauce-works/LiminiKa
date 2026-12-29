@@ -150,6 +150,14 @@ pub trait StreamTransport: Send {
         None
     }
 
+    /// Returns elapsed milliseconds consumed by the most recent [`Self::execute_sse_post`] call
+    /// (including failed transient HTTP `429`/`503` attempts) so logical-turn deadline accounting
+    /// stays accurate without exposing OS clocks outside `platform/net`.
+    #[inline]
+    fn last_attempt_elapsed_ms(&self) -> u32 {
+        0
+    }
+
     /// Sends a `POST` request described by `params` (consuming a Clearance-minted
     /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedOutboundBearerToken`]) and streams decoded
     /// [`TokenEvent`] chunks to `on_event`.

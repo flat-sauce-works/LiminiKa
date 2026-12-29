@@ -18,7 +18,8 @@
 //!   `LlmBrokerClient`, single-SSOT `PagedLlmRuntime` over `liminika_runtime::Runtime`) and
 //!   re-exports `runtime` and `spec`.
 //! - `--no-default-features`: Builds the pure zero-runtime contour, steerer, math, calibration,
-//!   confinement, sketcher, packer, pure `R1` wire/HTTP/SSE framing, and 3-stage `StreamArbiter`
+//!   confinement, sketcher, packer, pure `R1` wire/HTTP/SSE framing, and 3-stage
+//!   `PublicStreamArbiter` / `ConfinedStreamArbiter`
 //!   core strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, `Lv.2 liminika-core`,
 //!   and `liminika-projection`.
 
@@ -64,6 +65,7 @@ pub mod steerer;
 pub mod stream_arbiter;
 mod stream_arbiter_confined;
 mod stream_arbiter_signals;
+mod stream_arbiter_windows;
 /// Type-safe request boundaries (`PublicCompletionRequest`, `LoopbackConfinedRequest`,
 /// `ConfinedWireBody`, `ConfinedOutboundBearerToken`) and RFC 8259 JSON request encoder.
 pub mod wire;

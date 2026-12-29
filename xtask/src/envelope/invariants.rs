@@ -632,8 +632,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(G_AX_EA04, "adversarial_positive_and_negative_controls_for_axiom_ea04"),
             g("tree_audit", G_TREE), g("workflow_audit", G_WF), g("boundary_coverage", G_BC),
             g("excisions", G_EXC),
-            g("allowlist_ratchet", G_ALW), g("design_rationale_freshness", G_ALW),
-            t(G_ALW, "static_zero_use_ratchet_detects_unused_capabilities_and_deps_and_accepts_live_uses"),
+            g("allowlist_audit", G_ALW), g("design_rationale_freshness", G_ALW),
+            t(G_ALW, "static_zero_use_enforcement_detects_unused_capabilities_and_deps_and_accepts_live_uses"),
             t(G_ALW, "semantic_exception_fk_join_rejects_ghost_symbol_and_cap_overflow"),
             t(G_ALW, "design_rationale_fk_join_catches_broken_links_and_unknown_ids_with_zero_false_positives"),
             t(G_ALW, "shadow_conformance_fk_join_catches_unknown_inv_target_and_doc_drift"),
@@ -675,7 +675,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         Gate / R2Physical, CiAndFuzz, [C, NA, C, NA, NA, C],
         concat!(
             "OOD query bleeds across null floor, malformed HTTP/SSE/JSON panics or accepts ",
-            "truncated stream/redirect, or StreamArbiter bypasses Lv.1 arbitration / guard repack."
+            "truncated stream/redirect, or PublicStreamArbiter/ConfinedStreamArbiter \
+             bypasses Lv.1 arbitration / guard repack."
         ),
         [
             t(F_LLM_SK, "calibrated_index_rejects_ood_at_64_anchors_and_isolates_confined_items_bit_for_bit"),

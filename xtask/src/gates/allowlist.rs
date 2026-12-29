@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Read-only gates for:
-//! 1. **Static Zero-Use Ratchet** (`allowlist_ratchet`): fails closed if any allowlisted OS
+//! 1. **Static Zero-Use Enforcement** (`allowlist_audit`): fails closed if any allowlisted OS
 //!    capability (`std::{fs,net,time,process,os,env}`), FFI `unsafe` file, declassification call
 //!    file, or declared external dependency drops to zero actual uses.
-//! 2. **Layer 2 Semantic Exception FK-JOIN** (`allowlist_ratchet`): verifies `<= 8` cap, unique
+//! 2. **Layer 2 Semantic Exception FK-JOIN** (`allowlist_audit`): verifies `<= 8` cap, unique
 //!    IDs, live source file & symbol existence, distinct non-ignored positive + veto test anchors,
 //!    and verified necessity proofs in [`SEMANTIC_EXCEPTIONS`].
 //! 3. **`docs/guides/design_rationale.md` FK-JOIN Freshness** (`design_rationale_freshness`):
@@ -42,7 +42,7 @@ pub fn prod_source_uses_std_capability(source: &str, ir: &RustIr, cap: &str) -> 
 }
 
 /// Checks that every declared external dependency in `allowed_external_deps` actually appears in
-/// `manifest_text` (Static Zero-Use Ratchet for crate external allowlists).
+/// `manifest_text` (Static Zero-Use Enforcement for crate external allowlists).
 pub fn audit_external_dep_zero_use(
     crate_dir: &str,
     allowed_external_deps: &[&str],
@@ -56,7 +56,7 @@ pub fn audit_external_dep_zero_use(
     for &dep in allowed_external_deps {
         if !declared.contains(dep) {
             violations.push(format!(
-                "Static zero-use ratchet ({crate_dir}/Cargo.toml): allowed external dependency \
+                "Static zero-use enforcement ({crate_dir}/Cargo.toml): allowed external dependency \
                  `{dep}` has 0 uses in manifest; tighten WORKSPACE_CRATES"
             ));
         }
@@ -64,9 +64,9 @@ pub fn audit_external_dep_zero_use(
     violations
 }
 
-/// Runs the Static Zero-Use Ratchet across all allowlisted OS capabilities, external crate
+/// Runs Static Zero-Use Enforcement across all allowlisted OS capabilities, external crate
 /// dependencies, FFI `unsafe` files, and declassification call files.
-pub fn check_static_zero_use_ratchet(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+pub fn check_static_zero_use_enforcement(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
 
     for spec in WORKSPACE_CRATES {
@@ -85,7 +85,7 @@ pub fn check_static_zero_use_ratchet(repo_root: &Path, tree: &RepoTree) -> Vec<S
                 };
                 if !prod_source_uses_std_capability(&parsed.source, &parsed.ir, cap) {
                     violations.push(format!(
-                        "Static zero-use ratchet ({}): `{rel}` is allowlisted for `std::{cap}` \
+                        "Static zero-use enforcement ({}): `{rel}` is allowlisted for `std::{cap}` \
                          but has 0 production uses; remove stale allowlist entry",
                         spec.dir
                     ));
@@ -123,8 +123,8 @@ pub fn check_static_zero_use_ratchet(repo_root: &Path, tree: &RepoTree) -> Vec<S
             };
             if !prod_source_uses_std_capability(&parsed.source, &parsed.ir, cap) {
                 violations.push(format!(
-                    "Static zero-use ratchet ({list_name}): `{rel}` has 0 production `std::{cap}` \
-                     uses; remove stale allowlist entry"
+                    "Static zero-use enforcement ({list_name}): `{rel}` has 0 production \
+                     `std::{cap}` uses; remove stale allowlist entry"
                 ));
             }
         }
@@ -136,7 +136,7 @@ pub fn check_static_zero_use_ratchet(repo_root: &Path, tree: &RepoTree) -> Vec<S
         };
         if parsed.ir.iter_prod_unsafe_blocks(&parsed.source).is_empty() {
             violations.push(format!(
-                "Static zero-use ratchet (ALLOWED_FFI_UNSAFE_FILES): `{rel}` has 0 production \
+                "Static zero-use enforcement (ALLOWED_FFI_UNSAFE_FILES): `{rel}` has 0 production \
                  `unsafe` blocks; remove stale allowlist entry"
             ));
         }
@@ -148,7 +148,7 @@ pub fn check_static_zero_use_ratchet(repo_root: &Path, tree: &RepoTree) -> Vec<S
         };
         if !prod_source_has_declassify_call(&parsed) {
             violations.push(format!(
-                "Static zero-use ratchet (ALLOWED_DECLASSIFY_CALL_FILES): `{rel}` has 0 \
+                "Static zero-use enforcement (ALLOWED_DECLASSIFY_CALL_FILES): `{rel}` has 0 \
                  production declassification calls; remove stale allowlist entry"
             ));
         }
@@ -158,7 +158,7 @@ pub fn check_static_zero_use_ratchet(repo_root: &Path, tree: &RepoTree) -> Vec<S
 }
 
 /// Verifies all Layer 2 [`SemanticExceptionSpec`] records against live source files, symbols,
-/// and non-ignored test witnesses (FK-JOIN + cap ratchet).
+/// and non-ignored test witnesses (FK-JOIN + cap enforcement).
 pub fn check_semantic_exceptions(
     repo_root: &Path,
     tree: &RepoTree,
@@ -509,9 +509,9 @@ pub fn check_constant_bound_prose(repo_root: &Path, tree: &RepoTree) -> Vec<Stri
     violations
 }
 
-/// Runs all read-only allowlist ratchet and semantic exception checks across the workspace.
+/// Runs all read-only allowlist audit and semantic exception checks across the workspace.
 pub fn check_allowlist_and_semantic_exceptions(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
-    let mut violations = check_static_zero_use_ratchet(repo_root, tree);
+    let mut violations = check_static_zero_use_enforcement(repo_root, tree);
     violations.extend(check_semantic_exceptions(
         repo_root,
         tree,
@@ -775,7 +775,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn static_zero_use_ratchet_detects_unused_capabilities_and_deps_and_accepts_live_uses() {
+    fn static_zero_use_enforcement_detects_unused_capabilities_and_deps_and_accepts_live_uses() {
         let unused_src = "pub fn pure_add(a: u32, b: u32) -> u32 { a + b }\n";
         let unused_parsed = ParsedRustFile::from_source(unused_src.to_string());
         assert!(!prod_source_uses_std_capability(

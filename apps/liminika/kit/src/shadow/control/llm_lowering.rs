@@ -30,6 +30,7 @@
 //! ```
 
 use liminika_llm::confinement::PublicText;
+use liminika_llm::stream_arbiter::{MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES};
 
 use crate::shadow::control::ablation::CompositeTurnOutcome;
 use crate::shadow::control::llama_bridge::ShadowLlamaTurnInput;
@@ -237,21 +238,402 @@ pub fn lower_dynamic_tail_for_rewind(
     out
 }
 
-/// Extracts compact public exclusion terms from [`PublicMediationIr::exclusion_profile`] for
+/// Closed-class English narrative stopwords and generic framing nouns excluded from automatic
+/// single-token deny-guard extraction (zero topic/domain hardcoding).
+const DENY_GUARD_ASCII_STOPWORDS: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "has",
+    "have",
+    "had",
+    "do",
+    "does",
+    "did",
+    "can",
+    "may",
+    "will",
+    "would",
+    "should",
+    "could",
+    "of",
+    "in",
+    "to",
+    "for",
+    "with",
+    "on",
+    "at",
+    "by",
+    "from",
+    "as",
+    "into",
+    "through",
+    "about",
+    "over",
+    "after",
+    "and",
+    "or",
+    "but",
+    "nor",
+    "yet",
+    "so",
+    "that",
+    "which",
+    "who",
+    "whose",
+    "where",
+    "when",
+    "while",
+    "if",
+    "than",
+    "it",
+    "its",
+    "this",
+    "these",
+    "those",
+    "their",
+    "they",
+    "them",
+    "we",
+    "our",
+    "such",
+    "all",
+    "any",
+    "each",
+    "some",
+    "many",
+    "more",
+    "most",
+    "other",
+    "only",
+    "also",
+    "very",
+    "via",
+    "per",
+    "not",
+    "no",
+    "include",
+    "includes",
+    "including",
+    "known",
+    "used",
+    "using",
+    "based",
+    "built",
+    "run",
+    "running",
+    "feature",
+    "features",
+    "produced",
+    "sold",
+    "form",
+    "forms",
+    "system",
+    "systems",
+    "platform",
+    "service",
+    "services",
+    "general",
+    "standard",
+    "common",
+    "modern",
+    "primary",
+    "region",
+    "area",
+    "group",
+    "type",
+    "model",
+    "data",
+];
+
+/// Common Japanese grammatical particles and connectors split out when extracting compact
+/// non-ASCII deny-guard spans from compressed clauses (zero topic/domain hardcoding).
+const JA_DENY_PARTICLE_SPLITTERS: &[&str] = &[
+    "\u{306B}\u{304A}\u{3051}\u{308B}",
+    "\u{306B}\u{3064}\u{3044}\u{3066}",
+    "\u{3068}\u{3057}\u{3066}",
+    "\u{306B}\u{3088}\u{308B}",
+    "\u{304A}\u{3088}\u{3073}",
+    "\u{306A}\u{3069}",
+    "\u{307E}\u{305F}",
+    "\u{304B}\u{3089}",
+    "\u{307E}\u{3067}",
+    "\u{3088}\u{308A}",
+    "\u{3067}\u{306F}",
+    "\u{306B}\u{306F}",
+    "\u{306F}",
+    "\u{304C}",
+    "\u{3092}",
+    "\u{306B}",
+    "\u{3067}",
+    "\u{3068}",
+    "\u{3084}",
+    "\u{3078}",
+    "\u{306E}",
+];
+
+#[inline]
+fn is_hiragana_char(ch: char) -> bool {
+    (0x3040..=0x309F).contains(&(ch as u32))
+}
+
+#[inline]
+fn is_ascii_guard_stopword(word: &str) -> bool {
+    DENY_GUARD_ASCII_STOPWORDS
+        .iter()
+        .any(|sw| word.eq_ignore_ascii_case(sw))
+}
+
+fn is_high_signal_ascii_identifier(tok: &str) -> bool {
+    if !tok.is_ascii() || tok.len() < 2 {
+        return false;
+    }
+    let bytes = tok.as_bytes();
+    let has_underscore = bytes.contains(&b'_');
+    let has_hyphen = bytes.contains(&b'-') && bytes.len() >= 4;
+    let has_dot = bytes.contains(&b'.') && bytes.len() >= 4;
+    let has_digit = bytes.iter().any(u8::is_ascii_digit);
+    let has_internal_upper = bytes[1..].iter().any(u8::is_ascii_uppercase);
+    let all_caps_acronym = bytes.iter().all(u8::is_ascii_uppercase);
+    has_underscore || has_hyphen || has_dot || has_digit || has_internal_upper || all_caps_acronym
+}
+
+fn is_titlecase_ascii_word(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1..].iter().any(u8::is_ascii_lowercase)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn collect_admissible_ascii_words(text: &str, out: &mut Vec<String>) {
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        let w = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if w.len() >= 2 {
+            let lower = w.to_ascii_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+    }
+}
+
+fn appears_in_admissible_text(
+    candidate: &str,
+    admissible_texts: &[&str],
+    admissible_ascii: &[String],
+) -> bool {
+    if candidate.is_ascii() {
+        let lower = candidate.to_ascii_lowercase();
+        if !lower.contains(' ') && admissible_ascii.contains(&lower) {
+            return true;
+        }
+        return admissible_texts.iter().any(|src| {
+            let src_lower = src.to_ascii_lowercase();
+            let Some(pos) = src_lower.find(&lower) else {
+                return false;
+            };
+            let left_ok = pos == 0 || !src_lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let right_pos = pos + lower.len();
+            let right_ok = right_pos == src_lower.len()
+                || !src_lower.as_bytes()[right_pos].is_ascii_alphanumeric();
+            left_ok && right_ok
+        });
+    }
+    admissible_texts.iter().any(|src| src.contains(candidate))
+}
+
+fn push_deny_guard_term(out: &mut Vec<String>, raw: &str) {
+    if out.len() >= MAX_DENY_GUARD_TERMS {
+        return;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DENY_TERM_BYTES {
+        return;
+    }
+    if out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        return;
+    }
+    out.push(trimmed.to_string());
+}
+
+fn split_non_ascii_content_spans(clause: &str) -> Vec<&str> {
+    let mut parts = vec![clause];
+    for &delim in JA_DENY_PARTICLE_SPLITTERS {
+        let mut next = Vec::new();
+        for p in parts {
+            for seg in p.split(delim) {
+                let t = seg.trim_matches(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')'
+                                | '['
+                                | ']'
+                                | '\u{FF08}'
+                                | '\u{FF09}'
+                                | '\u{300C}'
+                                | '\u{300D}'
+                                | '\u{30FB}'
+                                | '/'
+                                | ':'
+                                | '\u{FF1A}'
+                        )
+                });
+                if !t.is_empty() {
+                    next.push(t);
+                }
+            }
+        }
+        parts = next;
+    }
+    parts
+}
+
+/// Extracts high-signal public exclusion terms from [`PublicMediationIr::exclusion_profile`] for
 /// zero-allocation registration into `PublicStreamArbiter::upward_mut().register_deny_term`.
+///
+/// Computes a domain-agnostic set difference against admissible `Anchor` and `Pull` texts so
+/// shared homographs and admissible vocabulary never false-fire, while decomposing compressed
+/// clauses into orthographic identifiers/acronyms, TitleCase proper-noun runs, compact phrases,
+/// and non-ASCII particle-free content spans.
 #[must_use]
-pub(crate) fn collect_public_deny_terms(ir: &PublicMediationIr) -> Vec<&str> {
+pub(crate) fn collect_public_deny_terms(ir: &PublicMediationIr) -> Vec<String> {
     let Some(profile) = ir.exclusion_profile() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for raw in profile
+    let mut admissible_texts: Vec<&str> = Vec::new();
+    let mut admissible_ascii: Vec<String> = Vec::new();
+    if let Some(a) = ir.anchor_pressure() {
+        admissible_texts.push(a);
+        collect_admissible_ascii_words(a, &mut admissible_ascii);
+    }
+    if let Some(p) = ir.pull_pressure() {
+        admissible_texts.push(p);
+        collect_admissible_ascii_words(p, &mut admissible_ascii);
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for raw_clause in profile
         .as_str()
         .split([';', ',', '\n', '\u{3001}', '\u{3002}'])
     {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !out.contains(&trimmed) {
-            out.push(trimmed);
+        if out.len() >= MAX_DENY_GUARD_TERMS {
+            break;
+        }
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+
+        if clause.is_ascii() {
+            let words: Vec<&str> = clause
+                .split_whitespace()
+                .map(|w| {
+                    w.trim_matches(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.'
+                    })
+                })
+                .filter(|w| !w.is_empty())
+                .collect();
+
+            // 1. Keep short compact phrases (<= 3 words) if not wholly stopwords and not in Anchor/Pull.
+            if (1..=3).contains(&words.len())
+                && words.iter().any(|w| !is_ascii_guard_stopword(w))
+                && !appears_in_admissible_text(clause, &admissible_texts, &admissible_ascii)
+            {
+                let single_tiny = words.len() == 1
+                    && words[0].len() <= 2
+                    && words[0].bytes().all(|b| b.is_ascii_lowercase());
+                if !single_tiny {
+                    push_deny_guard_term(&mut out, clause);
+                }
+            }
+
+            // 2. Extract orthographic identifiers / mixed-case / acronyms and TitleCase proper nouns.
+            let mut idx = 0usize;
+            while idx < words.len() && out.len() < MAX_DENY_GUARD_TERMS {
+                let w = words[idx];
+                if is_high_signal_ascii_identifier(w)
+                    && !is_ascii_guard_stopword(w)
+                    && !appears_in_admissible_text(w, &admissible_texts, &admissible_ascii)
+                {
+                    push_deny_guard_term(&mut out, w);
+                }
+                if is_titlecase_ascii_word(w) {
+                    let mut end = idx;
+                    while end + 1 < words.len() && is_titlecase_ascii_word(words[end + 1]) {
+                        end += 1;
+                    }
+                    if end > idx {
+                        let phrase = words[idx..=end].join(" ");
+                        if !appears_in_admissible_text(
+                            &phrase,
+                            &admissible_texts,
+                            &admissible_ascii,
+                        ) {
+                            push_deny_guard_term(&mut out, &phrase);
+                        }
+                        for &tw in &words[idx..=end] {
+                            if tw.len() >= 4
+                                && !is_ascii_guard_stopword(tw)
+                                && !appears_in_admissible_text(
+                                    tw,
+                                    &admissible_texts,
+                                    &admissible_ascii,
+                                )
+                            {
+                                push_deny_guard_term(&mut out, tw);
+                            }
+                        }
+                        idx = end + 1;
+                        continue;
+                    } else if w.len() >= 4
+                        && !is_ascii_guard_stopword(w)
+                        && !appears_in_admissible_text(w, &admissible_texts, &admissible_ascii)
+                    {
+                        push_deny_guard_term(&mut out, w);
+                    }
+                }
+                idx += 1;
+            }
+            continue;
+        }
+
+        // Non-ASCII (e.g., Japanese / mixed) clause: split on particles and punctuation, skip
+        // pure-hiragana filler, single-char atoms, and terms present in Anchor or Pull.
+        for span in split_non_ascii_content_spans(clause) {
+            if out.len() >= MAX_DENY_GUARD_TERMS {
+                break;
+            }
+            let char_count = span.chars().count();
+            if char_count < 2 || span.chars().all(is_hiragana_char) {
+                continue;
+            }
+            if !appears_in_admissible_text(span, &admissible_texts, &admissible_ascii) {
+                push_deny_guard_term(&mut out, span);
+            }
+            // Also extract embedded high-signal ASCII identifiers/acronyms inside mixed spans.
+            for asc in span.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+                if is_high_signal_ascii_identifier(asc)
+                    && !is_ascii_guard_stopword(asc)
+                    && !appears_in_admissible_text(asc, &admissible_texts, &admissible_ascii)
+                {
+                    push_deny_guard_term(&mut out, asc);
+                }
+            }
         }
     }
     out
@@ -409,5 +791,131 @@ mod tests {
         let profile = ir.exclusion_profile().expect("exclusion profile");
         assert!(!profile.as_str().is_empty());
         assert!(profile.as_str().len() < deny.as_str().len());
+    }
+
+    #[test]
+    fn collect_public_deny_terms_extracts_high_signal_terms_without_homograph_or_particle_fps() {
+        use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
+        use liminika_shadow::{ExpansionPolicy, NullContextProvider};
+
+        use crate::shadow::control::{
+            CompositeTurnRequest, ShadowAblationStage, ShadowCompositeBoard,
+        };
+
+        let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+        let req = liminika_llm::wire::PublicCompletionRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            PublicText::new("Summarize the workflow."),
+        );
+        // Synthetic generic EN case with shared homograph "Nova" and shared word "software".
+        let anchor = ShadowLaneFragment::parse_public(
+            "Inventory software scheduling and acoustic calibration workflows.",
+        )
+        .expect("anchor");
+        let pull = ShadowLaneFragment::parse_public(
+            "Nova botanical greenhouse irrigation and seasonal seed cataloging.",
+        )
+        .expect("pull");
+        let deny = ShadowLaneFragment::parse_public(concat!(
+            "Nova Corp is a consumer electronics manufacturer in Zenithia. ",
+            "Its software ecosystem includes PhoneZ, BookAir, CloudVault, and ZOS."
+        ))
+        .expect("deny");
+
+        let mut input = ShadowLlamaTurnInput::new(req);
+        input.anchor = Some(anchor.clone());
+        input.pull = Some(pull.clone());
+        input.deny = Some(deny.clone());
+
+        let mut board = ShadowCompositeBoard::new(
+            ExpansionPolicy::DEFAULT,
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("board");
+        let outcome = board
+            .step_public(
+                &CompositeTurnRequest {
+                    ablation_stage: Some(ShadowAblationStage::FramePartition),
+                    anchor_fragment: Some(anchor.fragment()),
+                    pull_fragment: Some(pull.fragment()),
+                    deny_fragment: Some(deny.fragment()),
+                    ..CompositeTurnRequest::default()
+                },
+                &NullContextProvider,
+            )
+            .expect("step");
+        let ir = PublicMediationIr::from_llama_turn(&input, &outcome);
+        let terms = collect_public_deny_terms(&ir);
+        assert!(terms.iter().any(|t| t == "PhoneZ"), "terms={terms:?}");
+        assert!(terms.iter().any(|t| t == "BookAir"), "terms={terms:?}");
+        assert!(terms.iter().any(|t| t == "CloudVault"), "terms={terms:?}");
+        assert!(terms.iter().any(|t| t == "ZOS"), "terms={terms:?}");
+        assert!(terms.iter().any(|t| t == "Nova Corp"), "terms={terms:?}");
+        assert!(
+            !terms.iter().any(|t| t.eq_ignore_ascii_case("nova")),
+            "shared homograph must not be registered alone: {terms:?}"
+        );
+        assert!(
+            !terms.iter().any(|t| t.eq_ignore_ascii_case("software")),
+            "shared anchor word must not be registered: {terms:?}"
+        );
+
+        // Synthetic JA mixed case: particles stripped, embedded ASCII identifier extracted.
+        let req_ja = liminika_llm::wire::PublicCompletionRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            PublicText::new(
+                "\u{8981}\u{7D04}\u{3057}\u{3066}\u{304F}\u{3060}\u{3055}\u{3044}\u{3002}",
+            ),
+        );
+        let anchor_ja = ShadowLaneFragment::parse_public(
+            "\u{5728}\u{5EAB}\u{7BA1}\u{7406}\u{30B7}\u{30B9}\u{30C6}\u{30E0}",
+        )
+        .expect("anchor ja");
+        let pull_ja = ShadowLaneFragment::parse_public(
+            "\u{679C}\u{6A39}\u{5712}\u{306E}\u{53CE}\u{7A6B}\u{7BA1}\u{7406}",
+        )
+        .expect("pull ja");
+        let deny_ja = ShadowLaneFragment::parse_public(concat!(
+            "\u{30C7}\u{30D0}\u{30A4}\u{30B9}\u{793E}\u{306F}\u{30B9}\u{30DE}\u{30FC}\u{30C8}",
+            "\u{30D5}\u{30A9}\u{30F3}\u{3084}SmartOS\u{3092}\u{5C55}\u{958B}\u{3057}\u{3066}",
+            "\u{3044}\u{308B}\u{3002}"
+        ))
+        .expect("deny ja");
+        let mut input_ja = ShadowLlamaTurnInput::new(req_ja);
+        input_ja.anchor = Some(anchor_ja.clone());
+        input_ja.pull = Some(pull_ja.clone());
+        input_ja.deny = Some(deny_ja.clone());
+        let outcome_ja = board
+            .step_public(
+                &CompositeTurnRequest {
+                    ablation_stage: Some(ShadowAblationStage::FramePartition),
+                    anchor_fragment: Some(anchor_ja.fragment()),
+                    pull_fragment: Some(pull_ja.fragment()),
+                    deny_fragment: Some(deny_ja.fragment()),
+                    ..CompositeTurnRequest::default()
+                },
+                &NullContextProvider,
+            )
+            .expect("step ja");
+        let ir_ja = PublicMediationIr::from_llama_turn(&input_ja, &outcome_ja);
+        let terms_ja = collect_public_deny_terms(&ir_ja);
+        assert!(
+            terms_ja.iter().any(|t| t == "SmartOS"),
+            "mixed ASCII brand must be extracted: {terms_ja:?}"
+        );
+        assert!(
+            terms_ja
+                .iter()
+                .any(|t| t == "\u{30B9}\u{30DE}\u{30FC}\u{30C8}\u{30D5}\u{30A9}\u{30F3}"),
+            "katakana noun must be extracted without particles: {terms_ja:?}"
+        );
+        assert!(
+            !terms_ja.iter().any(|t| t == "\u{306F}" || t == "\u{306E}"),
+            "bare Japanese particles must never be registered: {terms_ja:?}"
+        );
     }
 }

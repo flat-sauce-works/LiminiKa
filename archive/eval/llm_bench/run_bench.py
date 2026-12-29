@@ -774,8 +774,19 @@ def run_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def default_exe_paths(platform: str | None = None) -> tuple[str, str]:
+    """Return cross-OS default relative paths for (server_exe, driver_exe)."""
+    plat = sys.platform if platform is None else platform
+    suffix = ".exe" if plat == "win32" else ""
+    return (
+        f".scratch/tools/llama-cpp/llama-server{suffix}",
+        f"target/release/examples/shadow_llama_bench{suffix}",
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the zero-pip evaluation runner."""
+    default_server_exe, default_driver_exe = default_exe_paths()
     parser = argparse.ArgumentParser(
         description="Run real-LLM Shadow evaluation via production shadow_llama_bench."
     )
@@ -800,11 +811,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--server-exe",
-        default=".scratch/tools/llama-cpp/llama-server.exe",
+        default=default_server_exe,
     )
     parser.add_argument(
         "--driver-exe",
-        default="target/release/examples/shadow_llama_bench.exe",
+        default=default_driver_exe,
     )
     return parser.parse_args(argv)
 

@@ -16,7 +16,7 @@ This document records the durable architectural axioms, rejected design paths, c
 Every formal axiom in LiminiKa holds strictly inside **Abstraction (`R0`)** and **Interpretation (`R1`)**. Concrete neural forward passes, operating systems, physical hardware, and human intent remain **undefinable realities outside `liminal`** (`False` / `Unclassified<T>`):
 
 - **External input quarantine (`Unclassified<T>`)**: Raw inputs from outside the formal boundary enter wrapped in `Unclassified<T>` and can be promoted to at most `Lacuna::Exterior` (epistemological exteriority) by an interpretation boundary. They drop to `Lacuna::Undefined` strictly when an invariant, framing rule, or safety contract is violated. Epistemological exteriority (`Exterior`) and runtime failure (`Undefined`) are never conflated.
-- **Honest scope of `O(1)` control**: Deterministic `liminal` classification, `Shadow` pruning, and 3-stage `StreamArbiter` control eliminate redundant routing, invalid side effects, and tainted egress in `O(1)` integer time. They do **not** bypass or replace continuous neural forward passes when an external LLM must process distinct prompts. Keeping this line between discrete control and continuous inference explicit prevents overstated claims and overfitting.
+- **Honest scope of `O(1)` control**: Deterministic `liminal` classification, `Shadow` pruning, and 3-stage `PublicStreamArbiter` / `ConfinedStreamArbiter` control eliminate redundant routing, invalid side effects, and tainted egress in `O(1)` integer time. They do **not** bypass or replace continuous neural forward passes when an external LLM must process distinct prompts. Keeping this line between discrete control and continuous inference explicit prevents overstated claims and overfitting.
 
 ### 1.2 Primitive Binary Cut `liminal` -> Minimal 4-Valued `Lacuna` & Plane Separation
 
@@ -67,7 +67,7 @@ Every exception to a Default-Deny rule is treated first as a **missing `liminal`
 
 To prevent allowlists from decaying into stale exemptions:
 
-- **Static Zero-Use Ratchet (`cargo xtask --check`)**: Any allowlisted OS capability (`std::{fs,net,time,process,os,env}`), FFI `unsafe` file, declassification call file, declared external dependency, or `GLOBAL_IGNORE_ALLOWLIST` entry that drops to zero actual uses fails closed immediately ([`INV-20`](../maps/VERIFICATION_MAP.md)).
+- **Static Zero-Use Enforcement (`cargo xtask --check`)**: Any allowlisted OS capability (`std::{fs,net,time,process,os,env}`), FFI `unsafe` file, declassification call file, declared external dependency, or `GLOBAL_IGNORE_ALLOWLIST` entry that drops to zero actual uses fails closed immediately ([`INV-20`](../maps/VERIFICATION_MAP.md)).
 - **Counterfactual ablation in tests (`LawEnvelope`), zero production toggles**: Necessity proofs for Layer 2 semantic exceptions live strictly in `cargo test` against strict baselines. Production code must never add bypass flags or test-only allowlist disable toggles.
 
 <!-- BEGIN:AUTO_ALLOWLIST_SUMMARY -->
@@ -75,13 +75,14 @@ To prevent allowlists from decaying into stale exemptions:
 
 | Allowlist Axis | Current Allocation | Enforcement |
 | :--- | :--- | :--- |
-| Audited FFI `unsafe` | `7` files / exact cap `18` blocks | `EA-03` + Exact-Cap & Zero-Use Ratchet |
-| External dependencies (`platform/crypto` only) | `6` audited crates (`17/18` crates at `0`) | `dag` + `cargo deny` + Zero-Use Ratchet |
+| Audited FFI `unsafe` | `7` files / exact cap `18` blocks | `EA-03` + Exact-Cap & Zero-Use Enforcement |
+| External dependencies (`platform/crypto` only) | `6` audited crates (`17/18` crates at `0`) | `dag` + `cargo deny` + Zero-Use Enforcement |
 | Zero-float policy | `15` strict zero-float / `2` float-permitted System crates | `purity` (`zero_float`) |
-| Default-Deny OS files (`fs`/`net`/`time`/`process`) | `3` / `1` / `1` / `3` src files | `EA-01` + Static Zero-Use Ratchet |
-| Declassification call cap | `4` files / exact cap `5` calls | `declassify_constitution` + Exact-Cap & Zero-Use Ratchet |
+| Default-Deny OS files (`fs`/`net`/`time`/`process`) | `3` / `1` / `1` / `3` src files | `EA-01` + Static Zero-Use Enforcement |
+| Declassification call cap | `4` files / exact cap `5` calls | `declassify_constitution` + Exact-Cap & Zero-Use Enforcement |
+| Audited non-`Confined*` EA-04 accessors | `8` methods | `EA-04-2` + Ghost-Entry Enforcement |
 | Authorized manual `#[ignore]` probes | `2` entries | `GLOBAL_IGNORE_ALLOWLIST` bidirectional |
-| Layer 2 semantic exceptions | `6 / 8` (`6` Verified, `0` PendingAudit) | `allowlist_ratchet` FK-JOIN |
+| Layer 2 semantic exceptions | `6 / 8` (`6` Verified, `0` PendingAudit) | `allowlist_audit` FK-JOIN |
 <!-- END:AUTO_ALLOWLIST_SUMMARY -->
 
 ---
@@ -151,7 +152,7 @@ Significant design and code changes are evaluated across 13 perspectives under a
    - **(1) Security**: non-forgeable clearances/permits/`RuntimeId`, ACL/symlink/TOCTOU safety, constant-time checks, `INV-11` error atomicity, `EA-01..EA-05` closure.
    - **(2) Privacy**: two-zone `Public`/`Confined` separation, `INV-09` Zero-Touch 0-bit NI, `EA-04` full-capacity `Drop`/stack scrubbing, zero host-path or metadata leaks.
    - **(9) Environment-Independence & Portability**: 4 axes -- target/arch (`#![no_std]`, `wasm32`, 32/64-bit `alignof(u64)`), host context (zero locale/TZ/umask/privilege/non-ASCII-root assumptions), concurrency/load determinism, and hardware-profile independence; all environment-dependent logic confined strictly to `platform/{fs,crypto,net,process}`.
-   - **(12) License & IP Cleanliness (one-way ratchet)**: code `MIT OR Apache-2.0`, docs `CC BY 4.0`, zero copyleft, zero vendored proprietary data, `cargo deny`, `--check-copyleft`, 2-line path + SPDX headers.
+   - **(12) License & IP Cleanliness (one-way lock)**: code `MIT OR Apache-2.0`, docs `CC BY 4.0`, zero copyleft, zero vendored proprietary data, `cargo deny`, `--check-copyleft`, 2-line path + SPDX headers.
 2. **Tier 2 -- Long-Term Freeze Priority**:
    - **(4) Future-Proofing**: 4-axis version separation, `align(8)`/`reserved_tail` Prefix-Compat, PQ self-framing, `#[non_exhaustive]` errors.
    - **(10) Generality**: 100% domain-neutral `substrate/`, concrete Micro/Meso/Macro separation.

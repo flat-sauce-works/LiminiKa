@@ -30,7 +30,7 @@ use crate::shadow::control::{
     SHADOW_TELEMETRY_SSE_PATH, ShadowAblationStage, ShadowCompositeBoard, ShadowGatewayHandler,
     ShadowHandlerConfig,
 };
-use crate::shadow::verify::targets::{
+use crate::shadow::verify::runtime_target::{
     SharedMemorySink, compile_conformance_blueprint, contains_synthetic_canary, level1_cipher,
     new_conformance_runtime, synthetic_confined_root_spec, violation,
 };

@@ -335,6 +335,8 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "apps/liminika/kit/src/shadow/control/memory_session.rs",
             "apps/liminika/kit/src/shadow/verify/integrity_memory_checks.rs",
             "apps/liminika/kit/tests/memory_long_horizon_stress.rs",
+            "apps/liminika/kit/src/shadow/verify/targets.rs",
+            "apps/liminika/kit/tests/kit_five_facades_e2e.rs",
         ],
         ident_tombstones: words! {
             "ChaosOp", "ChaosOpKind", "DEFAULT_CHAOS_SCHEDULE_STEPS", "MAX_CHAOS_SCHEDULE_STEPS",

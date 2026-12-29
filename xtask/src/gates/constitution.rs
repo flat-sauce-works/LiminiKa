@@ -12,7 +12,7 @@
 //! 4. **Default Public Error Enum Enforcement**: automatically discovers every `pub enum` ending in
 //!    `Error`, `Reject`, or `Failure` across `substrate/`, `adapters/`, `platform/`, and `apps/`,
 //!    enforcing registration in `MONITORED_ERROR_ENUMS` and mandatory `#[non_exhaustive]` by
-//!    default (with Zero-Use Ratchet on any explicit exemptions).
+//!    default (with Static Zero-Use Enforcement on any explicit exemptions).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -49,7 +49,7 @@ const AFFINE_PERMIT_AND_WITNESS_TYPES: &[&str] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// Shared Rationale Comment & Exact-Cap Ratchet Primitives
+// Shared Rationale Comment & Exact-Cap Enforcement Primitives
 // ---------------------------------------------------------------------------
 
 /// Shared rationale comment checker used by `// SAFETY:` and `// CONFINEMENT:` constitution gates.
@@ -112,7 +112,7 @@ pub fn check_preceding_rationale_comment(
     }
 }
 
-/// Exact-Cap Ratchet helper for numeric security exception ceilings (`actual == cap`).
+/// Exact-Cap Enforcement helper for numeric security exception ceilings (`actual == cap`).
 /// Fails closed both when `actual > cap` (cap exceeded) and when `actual < cap` (stale surplus
 /// slack must be tightened immediately).
 pub fn audit_numeric_security_exact_cap(
@@ -127,7 +127,7 @@ pub fn audit_numeric_security_exact_cap(
         ))
     } else if actual < cap {
         Some(format!(
-            "{gate_label} (Exact-Cap Ratchet): {metric_label} dropped to {actual} below cap \
+            "{gate_label} (Exact-Cap Enforcement): {metric_label} dropped to {actual} below cap \
              ({cap}); tighten cap to {actual} with zero surplus slack"
         ))
     } else {
@@ -400,7 +400,7 @@ fn is_declassify_method_name(ident: &str) -> bool {
 }
 
 /// Shared production declassification call detector used by both `declassify_constitution` and the
-/// Static Zero-Use Ratchet in `gates/allowlist.rs`.
+/// Static Zero-Use Enforcement in `gates/allowlist.rs`.
 pub fn prod_source_has_declassify_call(parsed: &ParsedRustFile) -> bool {
     let code_only = parsed.prod_code();
     let prod_lines: Vec<&str> = parsed.prod_text().lines().collect();
@@ -540,7 +540,7 @@ pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<
     for &(allowed_file, allowed_fn) in ALLOWED_DECLASSIFY_DEFINITIONS {
         if !observed_defs.contains(&(allowed_file.to_string(), allowed_fn.to_string())) {
             violations.push(format!(
-                "Declassify constitution (Exact-Cap Ratchet): ALLOWED_DECLASSIFY_DEFINITIONS \
+                "Declassify constitution (Exact-Cap Enforcement): ALLOWED_DECLASSIFY_DEFINITIONS \
                  entry `({allowed_file}, {allowed_fn})` has 0 production definitions; remove stale \
                  allowlist entry"
             ));
@@ -779,7 +779,7 @@ fn is_error_enum_name(name: &str) -> bool {
 
 /// Pure checker auditing a slice of `(rel_path, &ParsedRustFile)` against default error-enum
 /// registration (`MONITORED_ERROR_ENUMS`) and mandatory `#[non_exhaustive]` enforcement (with
-/// Static Zero-Use Ratchet on exemptions).
+/// Static Zero-Use Enforcement on exemptions).
 pub fn audit_public_error_enums_default_enforcement(
     files: &[(&str, &ParsedRustFile)],
     monitored: &BTreeSet<(&str, &str)>,
@@ -836,7 +836,7 @@ pub fn audit_public_error_enums_default_enforcement(
     for &(f, n, _) in unmonitored_exempt {
         if !used_unmonitored.contains(&(f, n)) {
             violations.push(format!(
-                "Default error-enum gate (Zero-Use Ratchet): stale \
+                "Default error-enum gate (Zero-Use Enforcement): stale \
                  UNMONITORED_ERROR_ENUM_EXEMPTIONS entry `({f}, {n})`"
             ));
         }
@@ -844,7 +844,7 @@ pub fn audit_public_error_enums_default_enforcement(
     for &(f, n, _) in exhaustive_exempt {
         if !used_exhaustive.contains(&(f, n)) {
             violations.push(format!(
-                "Default error-enum gate (Zero-Use Ratchet): stale \
+                "Default error-enum gate (Zero-Use Enforcement): stale \
                  NON_EXHAUSTIVE_ERROR_ENUM_EXEMPTIONS entry `({f}, {n})`"
             ));
         }
@@ -1142,7 +1142,9 @@ mod tests {
         assert!(audit_numeric_security_exact_cap("Gate", "blocks", 18, 18).is_none());
         let slack_err = audit_numeric_security_exact_cap("Gate", "blocks", 18, 19)
             .expect("cap = actual + 1 must fail closed");
-        assert!(slack_err.contains("Exact-Cap Ratchet") && slack_err.contains("tighten cap to 18"));
+        assert!(
+            slack_err.contains("Exact-Cap Enforcement") && slack_err.contains("tighten cap to 18")
+        );
         let over_err = audit_numeric_security_exact_cap("Gate", "blocks", 19, 18)
             .expect("actual > cap must fail closed");
         assert!(over_err.contains("exceeding strict cap (18)"));
@@ -1326,8 +1328,8 @@ mod tests {
             "unexpected false positive in: {hits:?}"
         );
 
-        // Stale exemption fails closed under Zero-Use Ratchet.
-        let ratchet_hits = audit_public_error_enums_default_enforcement(
+        // Stale exemption fails closed under Zero-Use Enforcement.
+        let zero_use_hits = audit_public_error_enums_default_enforcement(
             &[("substrate/demo/src/lib.rs", &parsed)],
             &monitored,
             &[("substrate/demo/src/lib.rs", "GhostError", "stale")],
@@ -1337,9 +1339,9 @@ mod tests {
                 "already non_exhaustive",
             )],
         );
-        assert!(ratchet_hits.iter().any(|h| h.contains("GhostError")));
+        assert!(zero_use_hits.iter().any(|h| h.contains("GhostError")));
         assert!(
-            ratchet_hits
+            zero_use_hits
                 .iter()
                 .any(|h| h.contains("stale NON_EXHAUSTIVE"))
         );

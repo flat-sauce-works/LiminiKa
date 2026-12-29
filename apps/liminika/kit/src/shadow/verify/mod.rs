@@ -30,10 +30,10 @@ mod llama_matrix;
 /// (`VerifyTargetPort`, `0` float, `0` OS I/O, deterministic mock `StreamTransport`).
 #[cfg(feature = "llama")]
 pub mod llama_target;
+/// Built-in `Runtime` conformance target and shared helpers (`VerifyTargetPort`).
+pub mod runtime_target;
 /// Built-in `ShadowCompositeBoard` conformance target (`VerifyTargetPort`).
 pub mod shadow_target;
-/// Built-in `Runtime` conformance target and shared helpers (`VerifyTargetPort`).
-pub mod targets;
 
 use liminika_runtime::{
     FirstDivergenceCell, MAX_DDMIN_EVALUATIONS, RootDomain, TRACE_NO_SLOT, TraceProvenanceStatus,
@@ -51,8 +51,8 @@ pub use self::gateway_target::*;
 pub use self::integrity_target::*;
 #[cfg(feature = "llama")]
 pub use self::llama_target::*;
+pub use self::runtime_target::*;
 pub use self::shadow_target::*;
-pub use self::targets::*;
 
 /// Current Schema version emitted in conformance failure report JSON (`1`).
 pub const VERIFY_REPORT_SCHEMA_VERSION: u32 = 1;

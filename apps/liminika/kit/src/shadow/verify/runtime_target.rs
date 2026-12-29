@@ -1,4 +1,4 @@
-// name: apps/liminika/kit/src/shadow/verify/targets.rs
+// name: apps/liminika/kit/src/shadow/verify/runtime_target.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Built-in WASM-compatible Target 1 ([`RuntimeMirrorTarget`]) and shared conformance helpers for

@@ -997,12 +997,34 @@ impl TcpLoopbackConnector {
         self.config
     }
 
-    fn connect_inner(&self, endpoint: LoopbackEndpoint) -> Result<TcpLoopbackStream, NetError> {
+    fn connect_inner_within(
+        &self,
+        endpoint: LoopbackEndpoint,
+        deadline_override_ms: Option<u64>,
+    ) -> Result<TcpLoopbackStream, NetError> {
+        let effective_deadline_ms = match deadline_override_ms {
+            Some(0) => return Err(NetError::DeadlineExceeded),
+            Some(rem) => rem.min(self.config.turn_deadline_ms),
+            None => self.config.turn_deadline_ms,
+        };
+        if effective_deadline_ms == 0 {
+            return Err(NetError::DeadlineExceeded);
+        }
         let addr = endpoint_to_socket_addr(endpoint);
-        let connect_to = Duration::from_millis(self.config.connect_timeout_ms.max(1));
+        let connect_to = Duration::from_millis(
+            self.config
+                .connect_timeout_ms
+                .min(effective_deadline_ms)
+                .max(1),
+        );
         let stream = TcpStream::connect_timeout(&addr, connect_to)
             .map_err(|e| NetError::ConnectFailed(e.kind()))?;
-        let io_to = Some(Duration::from_millis(self.config.read_timeout_ms.max(1)));
+        let io_to = Some(Duration::from_millis(
+            self.config
+                .read_timeout_ms
+                .min(effective_deadline_ms)
+                .max(1),
+        ));
         stream
             .set_read_timeout(io_to)
             .map_err(|e| NetError::Io(e.kind()))?;
@@ -1017,45 +1039,86 @@ impl TcpLoopbackConnector {
     }
 
     /// Opens one configured loopback TCP connection by consuming a Clearance-minted
-    /// [`EgressPermit`] by value.
+    /// [`EgressPermit`] by value, clamping connect and I/O timeouts to `config.turn_deadline_ms`.
     ///
     /// # Errors
-    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
-    /// socket errors on connect failure.
+    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`,
+    /// [`NetError::DeadlineExceeded`] if `turn_deadline_ms == 0`, or socket errors on connect
+    /// failure.
     pub fn connect_with_permit(
         &self,
         endpoint: LoopbackEndpoint,
         permit: EgressPermit,
     ) -> Result<TcpLoopbackStream, NetError> {
+        self.connect_with_permit_within(endpoint, permit, None)
+    }
+
+    /// Opens one configured loopback TCP connection by consuming an [`EgressPermit`] by value
+    /// while clamping connect and socket I/O timeouts to `remaining_deadline_ms` (failing closed
+    /// immediately with [`NetError::DeadlineExceeded`] on `Some(0)`).
+    ///
+    /// # Errors
+    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`,
+    /// [`NetError::DeadlineExceeded`] on `Some(0)` or zero configured deadline, or socket errors
+    /// on connect failure.
+    pub fn connect_with_permit_within(
+        &self,
+        endpoint: LoopbackEndpoint,
+        permit: EgressPermit,
+        remaining_deadline_ms: Option<u64>,
+    ) -> Result<TcpLoopbackStream, NetError> {
         if permit.topology_crc32() == 0 {
             return Err(NetError::EgressDenied);
         }
-        self.connect_inner(endpoint)
+        self.connect_inner_within(endpoint, remaining_deadline_ms)
     }
 
     /// Opens one configured numeric-loopback TCP connection for confined primary requests by
-    /// consuming a [`LoopbackPrimaryPermit`] by value.
+    /// consuming a [`LoopbackPrimaryPermit`] by value, clamping timeouts to `turn_deadline_ms`.
     ///
     /// # Errors
-    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
-    /// socket errors on connect failure.
+    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`,
+    /// [`NetError::DeadlineExceeded`] if `turn_deadline_ms == 0`, or socket errors on connect
+    /// failure.
     pub fn connect_confined_primary(
         &self,
         endpoint: LoopbackEndpoint,
         permit: LoopbackPrimaryPermit,
     ) -> Result<TcpLoopbackStream, NetError> {
+        self.connect_confined_primary_within(endpoint, permit, None)
+    }
+
+    /// Opens one configured numeric-loopback TCP connection for confined primary requests by
+    /// consuming a [`LoopbackPrimaryPermit`] by value while clamping connect and socket I/O
+    /// timeouts to `remaining_deadline_ms` (failing closed immediately on `Some(0)`).
+    ///
+    /// # Errors
+    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`,
+    /// [`NetError::DeadlineExceeded`] on `Some(0)` or zero configured deadline, or socket errors
+    /// on connect failure.
+    pub fn connect_confined_primary_within(
+        &self,
+        endpoint: LoopbackEndpoint,
+        permit: LoopbackPrimaryPermit,
+        remaining_deadline_ms: Option<u64>,
+    ) -> Result<TcpLoopbackStream, NetError> {
         if permit.topology_crc32() == 0 {
             return Err(NetError::EgressDenied);
         }
-        self.connect_inner(endpoint)
+        self.connect_inner_within(endpoint, remaining_deadline_ms)
     }
 
     /// Opens one configured numeric-loopback TCP connection for post-turn confined local state
     /// cleanup by consuming a [`LoopbackCleanupPermit`] by value.
     ///
+    /// Uses an independent bounded `config.turn_deadline_ms` ceiling (never inheriting an
+    /// exhausted primary turn deadline) so post-turn local state erasure still runs even when
+    /// primary inference timed out, while clamping `connect_timeout_ms` to `turn_deadline_ms`.
+    ///
     /// # Errors
-    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
-    /// socket errors on connect failure.
+    /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`,
+    /// [`NetError::DeadlineExceeded`] if `turn_deadline_ms == 0`, or socket errors on connect
+    /// failure.
     pub fn connect_confined_cleanup(
         &self,
         endpoint: LoopbackEndpoint,
@@ -1064,7 +1127,7 @@ impl TcpLoopbackConnector {
         if permit.topology_crc32() == 0 {
             return Err(NetError::EgressDenied);
         }
-        self.connect_inner(endpoint)
+        self.connect_inner_within(endpoint, None)
     }
 }
 
@@ -1415,5 +1478,28 @@ mod tests {
         assert!(stopwatch.is_expired());
         let _ = done_tx.send(());
         server.join().expect("join server");
+    }
+
+    #[test]
+    fn connector_rejects_zero_deadline_and_clamps_timeouts_fail_closed() {
+        let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+        let conn = TcpLoopbackConnector::new(LoopbackTransportConfig {
+            connect_timeout_ms: 5_000,
+            read_timeout_ms: 5_000,
+            turn_deadline_ms: 100,
+        });
+        assert_eq!(
+            conn.connect_inner_within(ep, Some(0)).unwrap_err(),
+            NetError::DeadlineExceeded
+        );
+        let zero_cfg = TcpLoopbackConnector::new(LoopbackTransportConfig {
+            connect_timeout_ms: 2_000,
+            read_timeout_ms: 2_000,
+            turn_deadline_ms: 0,
+        });
+        assert_eq!(
+            zero_cfg.connect_inner_within(ep, None).unwrap_err(),
+            NetError::DeadlineExceeded
+        );
     }
 }

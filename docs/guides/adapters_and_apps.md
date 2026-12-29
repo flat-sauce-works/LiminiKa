@@ -8,7 +8,7 @@ LiminiKa separates its domain-agnostic pure substrate (`substrate/`), pure offic
         +--> apps/liminika/kit (`liminika-kit`)            # WASM-ready composite board, pluggable gateway & orthogonal R2 facades (default=["native","serve","llama"]; --no-default-features 10th WASM; 0 direct OS I/O, Law R2 = 0)
         +--> apps/liminika/llama (`liminika-llama`)        # 0-ext permit-gated loopback HTTP/SSE client wired over adapters/llm + platform/net (`0 platform/{fs,crypto,process}`)
         +--> adapters/shadow (`liminika-shadow`)           # Pure 0-ext, 0-float, 0-OS-I/O, WASM autonomous Shadow search core (width-4x4 tree, Sector 4-Tree, Box-Pareto, 3+1 lanes, 56 B telemetry)
-        +--> adapters/llm (`liminika-llm`)                 # Pure 0-ext, 0-OS-I/O, WASM LLM adapter (ConfinedText, StreamSketcher, BoundaryBudgetPacker, EventSink, pure wire + StreamArbiter)
+        +--> adapters/llm (`liminika-llm`)                 # Pure 0-ext, 0-OS-I/O, WASM LLM adapter (ConfinedText, StreamSketcher, BoundaryBudgetPacker, EventSink, pure wire + Public/Confined stream arbiters)
         +--> adapters/projection (`liminika-projection`)   # 0-dep WASM continuous geometry, PCA, null calibration, SimHash, Procrustes, Gram alignment
         +--> substrate/{abstraction,interpretation}/*      # Domain-agnostic pure substrate (0 LLM, 0 ext deps, 0 OS I/O, WASM-ready)
         +--> platform/{fs,crypto,net,process}              # 4 environment-isolation capability layers over `codec` only (FsSlotStore, 6 audited crypto crates, loopback net, verified process)

@@ -356,15 +356,15 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **Positive Witness**: [`whoami_csv_sid_parser_handles_cp932_commas_and_rejects_malformed_sids`](../../platform/process/src/acl.rs)
 - **Veto Witness**: [`real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn`](../../apps/liminika/cli/tests/permit_enforcement_e2e.rs)
 
-### <a id="cell-app-kit-facades-and-llm-wire-split"></a>`CELL-36` — App Kit Five-Facade R2 Wiring, Zero-Forgery Clearance & Pure LLM Wire Split
+### <a id="cell-app-kit-facades-and-llm-wire-split"></a>`CELL-36` — App Kit R2 Facade Wiring, Zero-Forgery Clearance & Pure LLM Wire Split
 
 - **Position**: MacroCell `MC-R2-1` (`3.1.0`) | Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-kit`
 - **RuleMask**: `0 OS-I/O in kit/src, Law R2=0, Copy KitError, 0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint`
-- **Boundary Duality**: Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; rejects internal-memory clearance forgery, mixed-slot seal blends, and endpoint parser drift
-- **Positive Witness**: [`facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e`](../../apps/liminika/kit/tests/kit_five_facades_e2e.rs)
+- **Boundary Duality**: Admits real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; rejects internal-memory clearance forgery, mixed-slot seal blends, and endpoint parser drift
+- **Positive Witness**: [`facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e`](../../apps/liminika/kit/tests/kit_facades_e2e.rs)
 - **Veto Witness**: [`loopback_endpoint_and_target_have_zero_differential_interpretation`](../../apps/liminika/llama/tests/wire_replay.rs)
 
-### <a id="cell-app-llama-wire-arbiter"></a>`CELL-37` — App Llama 3-Stage StreamArbiter & Zero-Leak Wire Confinement
+### <a id="cell-app-llama-wire-arbiter"></a>`CELL-37` — App Llama 3-Stage PublicStreamArbiter / ConfinedStreamArbiter & Zero-Leak Wire Confinement
 
 - **Position**: MacroCell `MC-R2-1` (`3.1.1`) | Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-llama`
 - **RuleMask**: `cache_prompt=false (confined), 0 canary leak`
