@@ -162,6 +162,38 @@ pub(crate) fn validate_user_prefill_stitching(
     Ok(())
 }
 
+/// Validates a model-generated partial prefix before concatenating it onto `base_user_prompt`
+/// (and optional `guided_prefill`) during `/completion` `AppendPartialPrefix` rewinds.
+///
+/// Rejects NUL, CR, non-tab/LF control characters, invisible controls, BiDi overrides, BOM,
+/// embedded chat-template control tokens, and boundary-crossing control tokens stitched across
+/// `base_user_prompt | guided_prefill | partial_prefix`.
+///
+/// # Errors
+/// Returns [`WireProtocolError::InvalidRequest`] if any forbidden control token or stitching
+/// boundary violation is detected.
+pub fn validate_appended_partial_prefix(
+    base_user_prompt: &str,
+    guided_prefill: Option<&str>,
+    partial_prefix: &str,
+) -> Result<(), WireProtocolError> {
+    if partial_prefix.is_empty() {
+        return Ok(());
+    }
+    if has_disallowed_control_or_bidi(partial_prefix, true)
+        || contains_forbidden_chat_control_token(partial_prefix)
+    {
+        return Err(WireProtocolError::InvalidRequest);
+    }
+    match guided_prefill {
+        Some(gp) if !gp.is_empty() => {
+            validate_user_prefill_stitching(base_user_prompt, gp)?;
+            validate_user_prefill_stitching(gp, partial_prefix)
+        }
+        _ => validate_user_prefill_stitching(base_user_prompt, partial_prefix),
+    }
+}
+
 /// Bounded, validated list of completion stop sequences (`<= MAX_STOP_SEQUENCES`, each
 /// `1..=MAX_STOP_SEQUENCE_BYTES` bytes, rejecting empty entries, NUL, CR, non-tab/LF ASCII/C1
 /// control bytes, invisible controls, BiDi overrides, and BOM).

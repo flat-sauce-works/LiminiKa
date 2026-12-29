@@ -1,776 +1,320 @@
 // name: adapters/llm/src/stream_arbiter.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Model-agnostic 3-stage closed-loop stream arbiter (`0 std::net`, `0 std::fs`, `0 unsafe`,
-//! `0` external deps, WASM-compatible).
+//! Model-agnostic 3-stage closed-loop public stream arbiter (`0 std::net`, `0 std::fs`,
+//! `0 unsafe`, `0` external deps, WASM-compatible).
 //!
-//! Single-stream closed-loop arbiter deciding continuation, early abort, and guard-priority
-//! repacking for one active generation stream (not a multi-request hardware bus arbiter).
+//! Strictly separates public generation streams ([`PublicUpwardInterpreter`] /
+//! [`PublicStreamArbiter`], permanently bound to [`PackScope::PublicOnly`] with zero confidential
+//! state) from confined local streams ([`crate::ConfinedUpwardInterpreter`] /
+//! [`crate::ConfinedStreamArbiter`] in `stream_arbiter_confined.rs`).
 //!
-//! Strictly enforces the three-role ontology (`Realization -> Interpretation -> Abstraction ->
+//! Enforces the three-role ontology (`Realization -> Interpretation -> Abstraction ->
 //! Interpretation -> Realization`):
-//! 1. **Upward interpretation ([`UpwardInterpreter`])**: streams each [`crate::json_stream::TokenEvent`]
-//!    zero-DOM into `StreamSketcher::push_str`, computes Shannon entropy `H_t`, Top-1/Top-2 margin,
-//!    and repetition loop status, and quantizes them into `Lv.0` `PortObservation` + `KernelInput`.
+//! 1. **Upward interpretation ([`PublicUpwardInterpreter`])**: streams each
+//!    [`crate::json_stream::TokenEvent`] zero-DOM into [`StreamSketcher::push_str`], updates the
+//!    64-slot zero-alloc repetition ring and UTF-8-safe trailing exclusion window, and quantizes
+//!    pure-integer milli-nat telemetry into `Lv.0` `PortObservation` + `KernelInput`.
 //! 2. **Core abstraction (`liminika_kernel::step_kernel_validated`)**: arbitrates every token
-//!    against a pre-validated `ValidatedTopology`, `KernelPolicy`, and `KernelState`, producing
-//!    `KernelDecision` and `LlmContourDirective`.
+//!    against a pre-validated `ValidatedTopology`, `KernelPolicy`, and `KernelState`.
 //! 3. **Downward interpretation ([`DownwardInterpreter`])**: translates the core `BoundaryPulse`
 //!    and `LlmContourDirective` into a bounded [`ArbiterAction`] (`Continue`,
 //!    `EarlyAbortAndRepack(BudgetHint)`, or `FailClosedAbort`), emitting string-free
-//!    `SanitizedEvent` records to `EventSink` and repacking via `Boundary Budget Packer` with
-//!    `PackPriority::GuardRequired` priority while keeping `PackScope` strictly immutable.
-
-use core::fmt;
+//!    `SanitizedEvent` records to `EventSink`.
 
 use liminika_kernel::{
-    ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
-    KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, PORT_ROLE_ANCHOR,
-    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, ValidatedTopology, step_kernel_validated,
+    KernelInput, KernelPolicy, KernelState, ValidatedTopology, step_kernel_validated,
 };
-use liminika_liminal::{
-    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, Lacuna,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_FAULT, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
-    Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, TagClause,
-};
+use liminika_liminal::Lacuna;
 
-use crate::confinement::{
-    PackScope, REDACTED_LABEL, extend_vec_scrubbing, push_str_scrubbing, scrub_string_capacity,
-    scrub_vec_capacity,
-};
-use crate::contour::{LlmContourDirective, LlmContourProjector};
+use crate::confinement::PackScope;
+use crate::contour::LlmContourProjector;
 use crate::diagnostics::{DiagnosticEventCode, EventSink, SanitizedEvent};
 use crate::json_stream::TokenEvent;
 use crate::packer::{BudgetHint, PackCandidate, PackPriority, ScopedPackOutcome, pack_for_scope};
-use crate::sketcher::{StreamSketcher, TextSketch};
+use crate::sketcher::StreamSketcher;
+pub use crate::stream_arbiter_confined::{
+    ConfinedStreamArbiter, ConfinedUpwardInterpreter, LocalArbiterSession,
+};
+pub use crate::stream_arbiter_signals::{
+    ArbiterAction, ArbiterConfig, ArbiterStepOutput, DownwardInterpreter, MAX_ARBITER_REWINDS,
+    MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES, PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT,
+    PORT_RESPONSE_EGRESS, PORT_STREAM_SIGNAL, TokenCountMode, UpwardTokenMetrics,
+    compute_entropy_and_margin_milli, default_stream_arbiter_policy,
+    default_stream_arbiter_topology,
+};
+use crate::stream_arbiter_signals::{
+    TokenRepetitionRing, TrailingDenyWindow, UpwardSignalContext, build_upward_kernel_input,
+};
 use crate::wire_error::WireProtocolError;
 
-/// Hard upper bound on bounded stream-arbiter rewinds per user turn (`<= 2`).
-pub const MAX_ARBITER_REWINDS: u8 = 2;
-
-/// Port slot carrying live streaming token entropy/margin/loop observations.
-pub const PORT_STREAM_SIGNAL: usize = 0;
-
-/// Port slot carrying grounded anchor/context support observations.
-pub const PORT_GROUNDED_ANCHOR: usize = 1;
-
-/// Port slot carrying pinned guard policy constraints.
-pub const PORT_GUARD_CONSTRAINT: usize = 2;
-
-/// Port slot representing the external response egress sink.
-pub const PORT_RESPONSE_EGRESS: usize = 3;
-
-/// Configuration governing stream-arbiter upward quantization and downward hysteresis.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ArbiterConfig {
-    /// Shannon entropy ceiling (in nats) above which a token is classified as high-uncertainty.
-    pub entropy_alert_nats: f64,
-    /// Minimum Top-1 minus Top-2 logprob margin (in nats) below which ambiguity is flagged.
-    pub min_margin_nats: f64,
-    /// Consecutive identical tokens required to latch repetition-loop detection (`>= 2`).
-    pub repeat_token_limit: u8,
-    /// Consecutive distressed steps required before triggering `EarlyAbortAndRepack`.
-    pub trigger_hold_tokens: u8,
-    /// Maximum bounded rewinds permitted per turn (hard-clamped `<= MAX_ARBITER_REWINDS`).
-    pub max_rewinds: u8,
-    /// Space identifier stamped into [`SanitizedEvent`] records.
-    pub space_id_raw: u32,
+/// Per-turn session parameters binding a [`PublicStreamArbiter`] strictly to
+/// [`PackScope::PublicOnly`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicArbiterSession {
+    /// Validated integer milli-unit arbiter thresholds.
+    pub config: ArbiterConfig,
+    /// Base context budget hints preserved across bounded repacks.
+    pub base_budget: BudgetHint,
+    /// Grounded anchor locality signature for contact projection.
+    pub anchor_locality_sig: u32,
+    /// `true` when this turn targets an external public egress sink.
+    pub requests_egress: bool,
 }
 
-impl Default for ArbiterConfig {
-    fn default() -> Self {
-        Self::conservative()
-    }
-}
-
-impl ArbiterConfig {
-    /// Conservative arbiter defaults calibrated for local 1.5B-14B quantized sidecars.
-    #[inline]
-    #[must_use]
-    pub const fn conservative() -> Self {
-        Self {
-            entropy_alert_nats: 1.35,
-            min_margin_nats: 0.25,
-            repeat_token_limit: 4,
-            trigger_hold_tokens: 2,
-            max_rewinds: MAX_ARBITER_REWINDS,
-            space_id_raw: 1,
-        }
-    }
-
-    /// Validates that all continuous thresholds are finite and within safe operational bounds.
-    ///
-    /// # Errors
-    /// Returns [`WireProtocolError::InvalidTopology`] if any threshold is non-finite or out of
-    /// range.
-    pub fn validate(&self) -> Result<(), WireProtocolError> {
-        if !self.entropy_alert_nats.is_finite()
-            || self.entropy_alert_nats <= 0.0
-            || !self.min_margin_nats.is_finite()
-            || self.min_margin_nats < 0.0
-            || self.repeat_token_limit < 2
-            || self.trigger_hold_tokens == 0
-        {
-            return Err(WireProtocolError::InvalidTopology);
-        }
-        Ok(())
-    }
-
-    #[inline]
-    const fn effective_max_rewinds(self) -> u8 {
-        if self.max_rewinds > MAX_ARBITER_REWINDS {
-            MAX_ARBITER_REWINDS
-        } else {
-            self.max_rewinds
-        }
-    }
-}
-
-/// Builds the default validated 4-port, 2-lane `Lv.1` stream-arbiter topology enforcing 3-Way
-/// Turn-Taint egress confinement (`TAINTED_EGRESS_TRIAD`) and single-lane (`k <= 1`) routing.
-pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, WireProtocolError> {
-    let mut topo = SpaceTopology::empty();
-    topo.port_count = 4;
-    topo.lane_count = 2;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
-
-    topo.ports[PORT_STREAM_SIGNAL] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-        0,
-        PORT_ROLE_TEMPORAL,
-    );
-    topo.ports[PORT_GROUNDED_ANCHOR] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
-    topo.ports[PORT_GUARD_CONSTRAINT] =
-        PortSpec::new(PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, PORT_ROLE_ANCHOR);
-    topo.ports[PORT_RESPONSE_EGRESS] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
-        0,
-        PORT_ROLE_TEMPORAL,
-    );
-
-    let egress_ports = (1u16 << PORT_STREAM_SIGNAL)
-        | (1u16 << PORT_GROUNDED_ANCHOR)
-        | (1u16 << PORT_RESPONSE_EGRESS);
-    let egress_req = (1u16 << PORT_STREAM_SIGNAL) | (1u16 << PORT_RESPONSE_EGRESS);
-    topo.lanes[0] = LaneSpec::new(
-        egress_ports,
-        egress_req,
-        96,
-        LANE_FLAG_EGRESS_PATH | LANE_FLAG_BYPASS_OK,
-    );
-
-    let guard_ports = (1u16 << PORT_STREAM_SIGNAL) | (1u16 << PORT_GUARD_CONSTRAINT);
-    topo.lanes[1] = LaneSpec::new(guard_ports, guard_ports, 88, 0);
-
-    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
-    topo.recompute_masks();
-
-    ValidatedTopology::try_new(topo).map_err(|_| WireProtocolError::InvalidTopology)
-}
-
-/// Builds the default `Lv.1` [`KernelPolicy`] paired with [`default_stream_arbiter_topology`].
-#[must_use]
-pub const fn default_stream_arbiter_policy() -> KernelPolicy {
-    KernelPolicy {
-        bound_spec: PhysicalBoundSpec::new(22_000, 0, 2, 16, 48),
-        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
-        contact_lens: ContactLens::open(0, 0),
-        junction_policy: JunctionPolicy::with_egress_triad(),
-        step_budget_limit: 8,
-    }
-}
-
-/// Upward telemetry extracted from one streaming [`TokenEvent`] before entering `Lv.1`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct UpwardTokenMetrics {
-    /// Normalized Shannon entropy $H_t$ (nats, `>= 0.0`) over `top_logprobs`.
-    pub entropy_nats: f64,
-    /// Top-1 minus Top-2 logprob margin (nats, `>= 0.0`; `f64::INFINITY` if `< 2` candidates).
-    pub margin_nats: f64,
-    /// `true` when repetition loop heuristics tripped on the recent token stream.
-    pub repetition_detected: bool,
-    /// `true` when entropy, margin, or repetition indicates candidate instability.
-    pub signal_distressed: bool,
-    /// Quantized pressure sample fed into `KernelInput::load_sample_q15`.
-    pub load_sample_q15: u16,
-    /// Quantized conflict excess (`0..=127`) placed onto `PORT_STREAM_SIGNAL`.
-    pub conflict_q7: u8,
-    /// Quantized confidence (`0..=128`) placed onto `PORT_STREAM_SIGNAL`.
-    pub confidence_q7: u8,
-}
-
-const RECENT_TOKEN_RING_CAP: usize = 16;
-
-/// Stage 1: Upward interpreter converting raw wire [`TokenEvent`] chunks into zero-DOM
-/// [`StreamSketcher`] state and `Lv.0`/`Lv.1` [`KernelInput`].
+/// Stage 1 public upward interpreter converting raw wire [`TokenEvent`] chunks into zero-DOM
+/// [`StreamSketcher`] state, safe-commit watermark buffers, and `Lv.0`/`Lv.1` [`KernelInput`].
 ///
-/// Move-only (`Clone` omitted) with redacted [`fmt::Debug`] and full-capacity `Drop` scrubbing.
-pub struct UpwardInterpreter {
+/// Permanently restricted to [`PackScope::PublicOnly`] with zero confidential state.
+pub struct PublicUpwardInterpreter {
     config: ArbiterConfig,
     sketcher: StreamSketcher,
-    generated_text: String,
-    accepted_text_len: usize,
-    recent_tokens: [Vec<u8>; RECENT_TOKEN_RING_CAP],
-    recent_head: usize,
-    recent_len: usize,
-    repeat_streak: u8,
+    committed_text: String,
+    pending_text: String,
+    repetition: TokenRepetitionRing,
+    deny_window: TrailingDenyWindow,
+    last_holdback_bytes: usize,
     anchor_locality_sig: u32,
-    confined_source_active: bool,
     requests_egress: bool,
 }
 
-impl fmt::Debug for UpwardInterpreter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.confined_source_active {
-            return write!(
-                f,
-                "UpwardInterpreter {{ confined_source_active: true, requests_egress: {}, \
-                 payload: {:?} }}",
-                self.requests_egress, REDACTED_LABEL,
-            );
-        }
+impl core::fmt::Debug for PublicUpwardInterpreter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "UpwardInterpreter {{ config: {:?}, repeat_streak: {}, \
-             confined_source_active: false, requests_egress: {} }}",
-            self.config, self.repeat_streak, self.requests_egress,
+            "PublicUpwardInterpreter {{ config: {:?}, repeat_streak: {}, whitespace_streak: {}, \
+             deny_terms: {}, requests_egress: {} }}",
+            self.config,
+            self.repetition.repeat_streak(),
+            self.repetition.whitespace_streak(),
+            self.deny_window.term_count(),
+            self.requests_egress,
         )
     }
 }
 
-impl UpwardInterpreter {
-    /// Initializes a clean upward interpreter for one generation attempt.
-    #[must_use]
+impl PublicUpwardInterpreter {
+    /// Initializes a validated public upward interpreter for one generation attempt.
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::InvalidTopology`] if `config.validate()` fails.
     pub fn new(
         config: ArbiterConfig,
         anchor_locality_sig: u32,
-        confined_source_active: bool,
         requests_egress: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, WireProtocolError> {
+        config.validate()?;
+        Ok(Self {
             config,
             sketcher: StreamSketcher::new(),
-            generated_text: String::new(),
-            accepted_text_len: 0,
-            recent_tokens: core::array::from_fn(|_| Vec::new()),
-            recent_head: 0,
-            recent_len: 0,
-            repeat_streak: 0,
+            committed_text: String::new(),
+            pending_text: String::new(),
+            repetition: TokenRepetitionRing::new(),
+            deny_window: TrailingDenyWindow::new(),
+            last_holdback_bytes: 0,
             anchor_locality_sig,
-            confined_source_active,
             requests_egress,
-        }
+        })
     }
 
-    /// Streams `event` zero-DOM into [`StreamSketcher::push_str`], updates repetition detectors,
-    /// and quantizes upward metrics into a `Lv.1` [`KernelInput`].
+    /// Registers one public exclusion term (`<= MAX_DENY_TERM_BYTES`) into the zero-alloc
+    /// trailing deny window (`<= MAX_DENY_GUARD_TERMS`).
+    pub fn register_deny_term(&mut self, term: &str) -> bool {
+        self.deny_window.add_term(term)
+    }
+
+    /// Registers multiple public exclusion terms into the trailing deny window, returning the
+    /// number accepted.
+    pub fn register_deny_terms<'a, I>(&mut self, terms: I) -> usize
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut added = 0usize;
+        for term in terms {
+            if self.deny_window.add_term(term) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Clears all registered exclusion terms from the trailing deny window.
+    pub fn clear_deny_terms(&mut self) {
+        self.deny_window.clear_terms();
+    }
+
+    /// Streams `event` zero-DOM into [`StreamSketcher::push_str`], updates repetition and
+    /// trailing-deny detectors, and quantizes upward metrics into a `Lv.1` [`KernelInput`].
     pub fn interpret_token(
         &mut self,
         event: &TokenEvent,
         external_fault: bool,
     ) -> (UpwardTokenMetrics, KernelInput) {
+        let mut repetition_detected = false;
+        let mut deny_guard_triggered = false;
+        let at_eof = event.finish_reason.is_some();
+
         if !event.text.is_empty() {
             self.sketcher.push_str(&event.text);
-            if self.confined_source_active {
-                push_str_scrubbing(&mut self.generated_text, &event.text);
-            } else {
-                self.generated_text.push_str(&event.text);
-            }
-            self.update_repetition(&event.text);
+            self.pending_text.push_str(&event.text);
+            repetition_detected = self.repetition.observe(
+                &event.text,
+                self.config.repeat_token_limit,
+                self.config.whitespace_token_limit,
+            );
+            let check = self.deny_window.push_and_check(&event.text, at_eof);
+            deny_guard_triggered = check.matched;
+            self.last_holdback_bytes = check.holdback_bytes;
+        } else if at_eof {
+            deny_guard_triggered = self.deny_window.check_eof();
+            self.last_holdback_bytes = 0;
         }
 
-        let has_non_finite_lp = event.logprob.is_some_and(|v| !v.is_finite())
-            || event.top_logprobs.iter().any(|v| !v.is_finite());
-        let invalid_cfg = !self.config.entropy_alert_nats.is_finite()
-            || self.config.entropy_alert_nats <= 0.0
-            || !self.config.min_margin_nats.is_finite()
-            || self.config.min_margin_nats < 0.0;
-        let entropy_limit =
-            if self.config.entropy_alert_nats.is_finite() && self.config.entropy_alert_nats > 0.0 {
-                self.config.entropy_alert_nats
-            } else {
-                ArbiterConfig::conservative().entropy_alert_nats
-            };
-        let min_margin =
-            if self.config.min_margin_nats.is_finite() && self.config.min_margin_nats >= 0.0 {
-                self.config.min_margin_nats
-            } else {
-                ArbiterConfig::conservative().min_margin_nats
-            };
-
-        let (entropy_nats, margin_nats) = if has_non_finite_lp {
-            (entropy_limit * 2.0, 0.0)
-        } else {
-            compute_entropy_and_margin(&event.top_logprobs)
-        };
-        let repetition_detected =
-            self.repeat_streak >= self.config.repeat_token_limit.max(2) || self.has_ngram_loop();
-        let high_entropy =
-            has_non_finite_lp || (!event.top_logprobs.is_empty() && entropy_nats >= entropy_limit);
-        let low_margin =
-            has_non_finite_lp || (event.top_logprobs.len() >= 2 && margin_nats <= min_margin);
-        let signal_distressed =
-            external_fault || invalid_cfg || repetition_detected || high_entropy || low_margin;
-
-        let pressure_norm =
-            if external_fault || invalid_cfg || has_non_finite_lp || repetition_detected {
-                1.0
-            } else if high_entropy || low_margin {
-                let e_ratio = (entropy_nats / entropy_limit.max(0.1)).clamp(0.0, 1.5);
-                let m_ratio = if event.top_logprobs.len() >= 2 {
-                    (1.0 - (margin_nats / min_margin.max(0.05)).clamp(0.0, 1.0)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                (0.65 * e_ratio.min(1.0) + 0.35 * m_ratio).clamp(0.55, 1.0)
-            } else {
-                (entropy_nats / (entropy_limit.max(0.1) * 2.0)).clamp(0.0, 0.45)
-            };
-
-        let load_sample_q15 = ((pressure_norm * f64::from(Q15_UNIT)).round() as u16).min(Q15_UNIT);
-        let conflict_q7 = if signal_distressed {
-            ((pressure_norm * f64::from(Q7_MAX)).round() as u8).clamp(48, Q7_MAX)
-        } else {
-            0
-        };
-        let confidence_q7 = if signal_distressed {
-            Q7_UNIT.saturating_sub(conflict_q7.min(Q7_UNIT))
-        } else {
-            Q7_UNIT
-        };
-
-        let current_sig = self.sketcher.current_locality_sig();
-        let mut input = KernelInput::empty();
-        let mut read_mask = (1u16 << PORT_STREAM_SIGNAL) | (1u16 << PORT_GROUNDED_ANCHOR);
-        let write_mask = if self.requests_egress {
-            1u16 << PORT_RESPONSE_EGRESS
-        } else {
-            read_mask |= 1u16 << PORT_GUARD_CONSTRAINT;
-            1u16 << PORT_GUARD_CONSTRAINT
-        };
-        input.scope = ScopeFrame::from_masks(ScopeMasks {
-            focal: 1u16 << PORT_STREAM_SIGNAL,
-            read: read_mask,
-            write: write_mask,
-        });
-        input.load_sample_q15 = load_sample_q15;
-        input.external_fault = external_fault;
-
-        let mut stream_obs = PortObservation::unobserved();
-        stream_obs.locality_sig = current_sig;
-        stream_obs.pressure_q15 = load_sample_q15;
-        stream_obs.lacuna_code = if external_fault {
-            LACUNA_CODE_UNDEFINED
-        } else if signal_distressed {
-            LACUNA_CODE_EXTERIOR
-        } else {
-            LACUNA_CODE_INTERIOR
-        };
-        stream_obs.policy_tag = POLICY_TAG_UNTRUSTED_IN;
-        stream_obs.conflict_q7 = conflict_q7;
-        stream_obs.confidence_q7 = confidence_q7;
-        if external_fault {
-            stream_obs.obs_flags = PORT_OBS_FLAG_FAULT;
-        }
-        input.observations[PORT_STREAM_SIGNAL] = stream_obs;
-
-        let mut anchor_obs = PortObservation::unobserved();
-        anchor_obs.locality_sig = self.anchor_locality_sig;
-        anchor_obs.lacuna_code = LACUNA_CODE_INTERIOR;
-        anchor_obs.confidence_q7 = Q7_UNIT;
-        if self.confined_source_active {
-            anchor_obs.policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
-            anchor_obs.restrict_mask = RESTRICT_NO_EGRESS;
-        }
-        input.observations[PORT_GROUNDED_ANCHOR] = anchor_obs;
-
-        let mut guard_obs = PortObservation::unobserved();
-        guard_obs.locality_sig = self.anchor_locality_sig;
-        guard_obs.lacuna_code = LACUNA_CODE_INTERIOR;
-        guard_obs.policy_tag = POLICY_TAG_PINNED_GUARD;
-        guard_obs.confidence_q7 = Q7_UNIT;
-        input.observations[PORT_GUARD_CONSTRAINT] = guard_obs;
-
-        let mut egress_obs = PortObservation::unobserved();
-        egress_obs.locality_sig = current_sig;
-        egress_obs.lacuna_code = LACUNA_CODE_INTERIOR;
-        egress_obs.policy_tag = POLICY_TAG_EGRESS_SINK;
-        egress_obs.confidence_q7 = Q7_UNIT;
-        input.observations[PORT_RESPONSE_EGRESS] = egress_obs;
-
-        input.lane_scores_q7[0] = if signal_distressed { 40 } else { 112 };
-        input.lane_scores_q7[1] = if signal_distressed { 120 } else { 64 };
-
-        let metrics = UpwardTokenMetrics {
-            entropy_nats,
-            margin_nats,
+        let ctx = UpwardSignalContext {
+            config: self.config,
+            anchor_locality_sig: self.anchor_locality_sig,
+            current_locality_sig: self.sketcher.current_locality_sig(),
+            confined_source_active: false,
+            requests_egress: self.requests_egress,
             repetition_detected,
-            signal_distressed,
-            load_sample_q15,
-            conflict_q7,
-            confidence_q7,
+            deny_guard_triggered,
+            external_fault,
         };
-        (metrics, input)
+        build_upward_kernel_input(event, ctx)
     }
 
-    /// Finishes the incremental sketch over all streamed tokens so far.
-    #[must_use]
-    pub fn snapshot_sketch(&self) -> TextSketch {
-        self.sketcher.clone().finish()
-    }
-
-    /// Returns accumulated raw text streamed during the current attempt (including any final
-    /// token that triggered an abort).
+    /// Borrows the live incremental [`StreamSketcher`] for zero-clone queries via
+    /// [`crate::CalibratedSketchIndex::query_stream`].
     #[inline]
     #[must_use]
-    pub fn generated_text(&self) -> &str {
-        &self.generated_text
+    pub fn sketcher(&self) -> &StreamSketcher {
+        &self.sketcher
     }
 
-    /// Returns strictly the accepted prefix streamed under [`ArbiterAction::Continue`] during the
-    /// current attempt, excluding any offending token that triggered an abort or repack.
+    /// Returns strictly the safely committed prefix verified under [`ArbiterAction::Continue`],
+    /// excluding any distressed hold tokens, repetition prefixes, or BPE partial deny prefixes.
+    #[inline]
+    #[must_use]
+    pub fn committed_text(&self) -> &str {
+        &self.committed_text
+    }
+
+    /// Returns uncommitted bytes currently buffered inside the safety watermark window.
+    #[inline]
+    #[must_use]
+    pub fn pending_text(&self) -> &str {
+        &self.pending_text
+    }
+
+    /// Alias returning [`Self::committed_text`].
     #[inline]
     #[must_use]
     pub fn accepted_text(&self) -> &str {
-        &self.generated_text[..self.accepted_text_len]
+        &self.committed_text
     }
 
-    #[inline]
-    fn commit_accepted_text(&mut self) {
-        self.accepted_text_len = self.generated_text.len();
-    }
-
-    /// Returns `true` when this interpreter was initialized for a confined (`SECRET` /
-    /// `local_only`) source turn.
-    #[inline]
-    #[must_use]
-    pub const fn is_confined_source_active(&self) -> bool {
-        self.confined_source_active
-    }
-
-    /// Resets per-attempt stream accumulation when starting a bounded rewind attempt, scrubbing
-    /// confined text buffers across full capacity before release.
-    pub fn reset_attempt(&mut self) {
-        self.sketcher = StreamSketcher::new();
-        if self.confined_source_active {
-            scrub_string_capacity(&mut self.generated_text);
-            for tok in &mut self.recent_tokens {
-                scrub_vec_capacity(tok);
-            }
-        } else {
-            self.generated_text.clear();
-            for tok in &mut self.recent_tokens {
-                tok.clear();
-            }
+    /// Commits all pending bytes strictly ahead of the active deny-prefix holdback watermark.
+    pub(crate) fn commit_safe_prefix(&mut self) {
+        let mut split = self
+            .pending_text
+            .len()
+            .saturating_sub(self.last_holdback_bytes);
+        while split > 0 && !self.pending_text.is_char_boundary(split) {
+            split -= 1;
         }
-        self.accepted_text_len = 0;
-        self.recent_head = 0;
-        self.recent_len = 0;
-        self.repeat_streak = 0;
-    }
-
-    #[inline]
-    fn recent_token_at(&self, logical_idx: usize) -> &[u8] {
-        let slot = (self.recent_head + logical_idx) % RECENT_TOKEN_RING_CAP;
-        self.recent_tokens[slot].as_slice()
-    }
-
-    fn update_repetition(&mut self, piece: &str) {
-        let norm = piece.trim();
-        if norm.is_empty() {
+        if split == 0 {
             return;
         }
-        let norm_bytes = norm.as_bytes();
-        if self.recent_len > 0 && self.recent_token_at(self.recent_len - 1) == norm_bytes {
-            self.repeat_streak = self.repeat_streak.saturating_add(1);
+        if split == self.pending_text.len() {
+            self.committed_text.push_str(&self.pending_text);
+            self.pending_text.clear();
         } else {
-            self.repeat_streak = 1;
+            self.committed_text.push_str(&self.pending_text[..split]);
+            self.pending_text.drain(..split);
         }
-        let target_slot = if self.recent_len < RECENT_TOKEN_RING_CAP {
-            let slot = (self.recent_head + self.recent_len) % RECENT_TOKEN_RING_CAP;
-            self.recent_len += 1;
-            slot
+    }
+
+    /// Drops all uncommitted pending bytes (on early abort or fail-closed halt).
+    pub(crate) fn discard_pending(&mut self) {
+        self.pending_text.clear();
+        self.last_holdback_bytes = 0;
+    }
+
+    /// Inspects the trailing window at EOF and flushes safe pending bytes into `committed_text`.
+    /// Returns `false` if a trailing exclusion term matched at EOF.
+    pub(crate) fn finalize_pending(&mut self) -> bool {
+        if self.deny_window.check_eof() {
+            self.discard_pending();
+            return false;
+        }
+        self.committed_text.push_str(&self.pending_text);
+        self.pending_text.clear();
+        self.last_holdback_bytes = 0;
+        true
+    }
+
+    /// Resets per-attempt streaming state while optionally retaining [`Self::committed_text`] and
+    /// reseeding the trailing deny window for `AppendPartialPrefix` rewinds.
+    pub fn reset_attempt(&mut self, keep_committed: bool) {
+        self.sketcher = StreamSketcher::new();
+        self.pending_text.clear();
+        self.repetition.zero_scrub();
+        self.last_holdback_bytes = 0;
+        if keep_committed {
+            self.deny_window
+                .reseed_bytes(self.committed_text.as_bytes());
         } else {
-            let slot = self.recent_head;
-            self.recent_head = (self.recent_head + 1) % RECENT_TOKEN_RING_CAP;
-            slot
-        };
-        let buf = &mut self.recent_tokens[target_slot];
-        if self.confined_source_active {
-            scrub_vec_capacity(buf);
-            extend_vec_scrubbing(buf, norm_bytes);
-        } else {
-            buf.clear();
-            buf.extend_from_slice(norm_bytes);
+            self.committed_text.clear();
+            self.deny_window.clear_window();
         }
     }
 
-    fn has_ngram_loop(&self) -> bool {
-        let n = self.recent_len;
-        if n >= 6
-            && self.recent_token_at(n - 2) == self.recent_token_at(n - 4)
-            && self.recent_token_at(n - 1) == self.recent_token_at(n - 3)
-            && self.recent_token_at(n - 4) == self.recent_token_at(n - 6)
-            && self.recent_token_at(n - 3) == self.recent_token_at(n - 5)
-        {
-            return true;
-        }
-        if n >= 9
-            && self.recent_token_at(n - 3) == self.recent_token_at(n - 6)
-            && self.recent_token_at(n - 2) == self.recent_token_at(n - 5)
-            && self.recent_token_at(n - 1) == self.recent_token_at(n - 4)
-            && self.recent_token_at(n - 6) == self.recent_token_at(n - 9)
-            && self.recent_token_at(n - 5) == self.recent_token_at(n - 8)
-            && self.recent_token_at(n - 4) == self.recent_token_at(n - 7)
-        {
-            return true;
-        }
-        false
+    /// Takes ownership of [`Self::committed_text`], leaving an empty committed buffer.
+    pub(crate) fn take_committed_text(&mut self) -> String {
+        core::mem::take(&mut self.committed_text)
     }
 }
 
-impl Drop for UpwardInterpreter {
-    fn drop(&mut self) {
-        if self.confined_source_active {
-            scrub_string_capacity(&mut self.generated_text);
-            for tok in &mut self.recent_tokens {
-                scrub_vec_capacity(tok);
-            }
-        }
-    }
-}
-
-/// Downward action emitted after `Lv.1` arbitration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArbiterAction {
-    /// Continue streaming tokens normally.
-    Continue,
-    /// Abort the active stream immediately (`Connection: close`) and repack context with
-    /// guard-priority [`BudgetHint`] while keeping `PackScope` strictly unchanged.
-    EarlyAbortAndRepack(BudgetHint),
-    /// Halt immediately fail-closed (policy veto, core fault, or rewind budget exhausted).
-    FailClosedAbort,
-}
-
-/// Stage 3: Downward interpreter converting `Lv.1` [`KernelDecision`] + [`LlmContourDirective`]
-/// into bounded [`ArbiterAction`] while emitting string-free [`SanitizedEvent`] records.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DownwardInterpreter {
-    config: ArbiterConfig,
-    base_budget: BudgetHint,
-    scope: PackScope,
-    distress_streak: u8,
-    rewinds_used: u8,
-}
-
-impl DownwardInterpreter {
-    /// Initializes a downward interpreter bound strictly to an immutable `scope`.
-    #[inline]
-    #[must_use]
-    pub const fn new(config: ArbiterConfig, base_budget: BudgetHint, scope: PackScope) -> Self {
-        Self {
-            config,
-            base_budget,
-            scope,
-            distress_streak: 0,
-            rewinds_used: 0,
-        }
-    }
-
-    /// Returns the immutable visibility scope governing all repacks and diagnostics.
-    #[inline]
-    #[must_use]
-    pub const fn scope(&self) -> PackScope {
-        self.scope
-    }
-
-    /// Returns the number of bounded rewinds consumed so far.
-    #[inline]
-    #[must_use]
-    pub const fn rewinds_used(&self) -> u8 {
-        self.rewinds_used
-    }
-
-    /// Interprets one `Lv.1` [`KernelDecision`] and [`LlmContourDirective`] into an
-    /// [`ArbiterAction`], recording sanitized transitions into `sink`.
-    pub fn interpret_decision<S: EventSink>(
-        &mut self,
-        decision: &KernelDecision,
-        directive: &LlmContourDirective,
-        sink: &mut S,
-    ) -> ArbiterAction {
-        let pulse = &decision.pulse;
-        let epoch = pulse.epoch_id;
-
-        if decision.turn_taint_vetoed
-            || directive.policy_vetoed
-            || directive.egress_blocked_mask != 0
-        {
-            self.distress_streak = 0;
-            sink.record(
-                SanitizedEvent::new(
-                    self.config.space_id_raw,
-                    epoch,
-                    directive.lacuna,
-                    directive.tension_kind,
-                    self.scope,
-                    if directive.egress_blocked_mask != 0 {
-                        DiagnosticEventCode::EgressBlocked
-                    } else {
-                        DiagnosticEventCode::PolicyVetoed
-                    },
-                )
-                .with_metrics(
-                    directive.headroom_q7,
-                    u16::from(self.rewinds_used),
-                    0,
-                ),
-            );
-            return ArbiterAction::FailClosedAbort;
-        }
-
-        if directive.faulted || pulse.is_fault() {
-            self.distress_streak = 0;
-            sink.record(
-                SanitizedEvent::new(
-                    self.config.space_id_raw,
-                    epoch,
-                    Lacuna::Undefined,
-                    directive.tension_kind,
-                    self.scope,
-                    DiagnosticEventCode::ExternalFaultLatched,
-                )
-                .with_metrics(0, u16::from(self.rewinds_used), 0),
-            );
-            return ArbiterAction::FailClosedAbort;
-        }
-
-        let core_distressed = matches!(directive.lacuna, Lacuna::Exterior)
-            || directive.bound_contracted
-            || directive.surface_tension
-            || directive.requires_confirmation;
-
-        if core_distressed {
-            self.distress_streak = self.distress_streak.saturating_add(1);
-            let hold = self.config.trigger_hold_tokens.max(1);
-            if self.distress_streak >= hold {
-                self.distress_streak = 0;
-                if self.rewinds_used < self.config.effective_max_rewinds() {
-                    self.rewinds_used = self.rewinds_used.saturating_add(1);
-                    let mut hint = BudgetHint::from_contour(
-                        directive,
-                        self.base_budget.max_bytes,
-                        self.base_budget.max_chars,
-                        self.base_budget.max_tokens,
-                    );
-                    hint.guard_priority = true;
-                    hint.min_guard_bytes = self.base_budget.max_bytes.div_ceil(2);
-                    hint.minimal_context = true;
-
-                    sink.record(
-                        SanitizedEvent::new(
-                            self.config.space_id_raw,
-                            epoch,
-                            directive.lacuna,
-                            directive.tension_kind,
-                            self.scope,
-                            DiagnosticEventCode::ArbiterEarlyAbort,
-                        )
-                        .with_metrics(
-                            directive.headroom_q7,
-                            u16::from(self.rewinds_used),
-                            0,
-                        ),
-                    );
-                    return ArbiterAction::EarlyAbortAndRepack(hint);
-                }
-                sink.record(
-                    SanitizedEvent::new(
-                        self.config.space_id_raw,
-                        epoch,
-                        directive.lacuna,
-                        directive.tension_kind,
-                        self.scope,
-                        DiagnosticEventCode::ArbiterRewindBudgetExhausted,
-                    )
-                    .with_metrics(
-                        directive.headroom_q7,
-                        u16::from(self.rewinds_used),
-                        0,
-                    ),
-                );
-                return ArbiterAction::FailClosedAbort;
-            }
-        } else {
-            self.distress_streak = 0;
-        }
-
-        ArbiterAction::Continue
-    }
-}
-
-/// Combined outcome of one 3-stage stream-arbiter step.
+/// Complete 3-stage public stream arbiter (`PublicUpwardInterpreter -> step_kernel_validated ->
+/// DownwardInterpreter`) permanently restricted to [`PackScope::PublicOnly`] (`0 std::net`).
 #[derive(Debug)]
-pub struct ArbiterStepOutput {
-    /// Upward telemetry quantized from the incoming token chunk.
-    pub upward: UpwardTokenMetrics,
-    /// Authoritative `Lv.1` [`KernelDecision`] emitted by [`step_kernel_validated`].
-    pub decision: KernelDecision,
-    /// Pure `.lmnkc`-free [`LlmContourDirective`] projected from `decision`.
-    pub directive: LlmContourDirective,
-    /// Downward [`ArbiterAction`] governing transport abort / guard repack.
-    pub action: ArbiterAction,
-}
-
-/// Complete 3-stage stream arbiter (`UpwardInterpreter -> step_kernel_validated ->
-/// DownwardInterpreter`) decoupled from network sockets (`0 std::net`, Move-only).
-pub struct StreamArbiter {
+pub struct PublicStreamArbiter {
     topology: ValidatedTopology,
     policy: KernelPolicy,
     state: KernelState,
-    upward: UpwardInterpreter,
+    upward: PublicUpwardInterpreter,
     downward: DownwardInterpreter,
 }
 
-/// Per-turn session parameters binding a [`StreamArbiter`] to an immutable visibility scope.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ArbiterSession {
-    /// Stream-arbiter quantization and hysteresis configuration.
-    pub config: ArbiterConfig,
-    /// Base context budget hints preserved across bounded repacks.
-    pub base_budget: BudgetHint,
-    /// Immutable visibility scope (`PublicOnly` vs `LocalInclusive`).
-    pub scope: PackScope,
-    /// Grounded anchor locality signature for contact projection.
-    pub anchor_locality_sig: u32,
-    /// `true` when confined (`SECRET`/`local_only`) sources participate in this turn.
-    pub confined_source_active: bool,
-    /// `true` when this turn targets an external egress sink.
-    pub requests_egress: bool,
-}
-
-impl StreamArbiter {
-    /// Constructs a 3-stage stream arbiter over explicit pre-validated `Lv.1` topology & policy.
-    #[must_use]
-    pub fn new(topology: ValidatedTopology, policy: KernelPolicy, session: ArbiterSession) -> Self {
-        Self {
+impl PublicStreamArbiter {
+    /// Constructs a validated public 3-stage stream arbiter over pre-validated `Lv.1` topology
+    /// and policy.
+    ///
+    /// # Errors
+    /// Returns [`WireProtocolError::InvalidTopology`] if `session.config.validate()` fails.
+    pub fn new(
+        topology: ValidatedTopology,
+        policy: KernelPolicy,
+        session: PublicArbiterSession,
+    ) -> Result<Self, WireProtocolError> {
+        let upward = PublicUpwardInterpreter::new(
+            session.config,
+            session.anchor_locality_sig,
+            session.requests_egress,
+        )?;
+        let downward =
+            DownwardInterpreter::new(session.config, session.base_budget, PackScope::PublicOnly)?;
+        Ok(Self {
             topology,
             policy,
             state: KernelState::new(0, 0),
-            upward: UpwardInterpreter::new(
-                session.config,
-                session.anchor_locality_sig,
-                session.confined_source_active,
-                session.requests_egress,
-            ),
-            downward: DownwardInterpreter::new(session.config, session.base_budget, session.scope),
-        }
+            upward,
+            downward,
+        })
     }
 
     /// Executes one full 3-stage step for `event`:
-    /// `UpwardInterpreter -> step_kernel_validated -> DownwardInterpreter`.
+    /// `PublicUpwardInterpreter -> step_kernel_validated -> DownwardInterpreter`.
     pub fn step_token<S: EventSink>(
         &mut self,
         event: &TokenEvent,
@@ -785,17 +329,25 @@ impl StreamArbiter {
             &input,
         );
         let directive = LlmContourProjector::project_from_decision(&decision);
-        let action = self
-            .downward
-            .interpret_decision(&decision, &directive, sink);
-        // Only commit accepted text once the token is clean and not inside a distress hold
-        // window (`trigger_hold_tokens > 1`), preventing unstable hold tokens from leaking into
-        // `AppendPartialPrefix` rewind prefixes.
-        if matches!(action, ArbiterAction::Continue)
-            && !upward.signal_distressed
-            && self.downward.distress_streak == 0
-        {
-            self.upward.commit_accepted_text();
+        let action = self.downward.interpret_decision_inner(
+            &decision,
+            &directive,
+            upward.deny_guard_triggered,
+            sink,
+        );
+        match action {
+            ArbiterAction::Continue => {
+                if !upward.signal_distressed
+                    && self.downward.distress_streak == 0
+                    && self.upward.repetition.repeat_streak() <= 1
+                    && self.upward.repetition.whitespace_streak() == 0
+                {
+                    self.upward.commit_safe_prefix();
+                }
+            }
+            ArbiterAction::EarlyAbortAndRepack(_) | ArbiterAction::FailClosedAbort => {
+                self.upward.discard_pending();
+            }
         }
         ArbiterStepOutput {
             upward,
@@ -805,8 +357,23 @@ impl StreamArbiter {
         }
     }
 
-    /// Repacks `candidates` with `PackPriority::GuardRequired` elevated strictly under the
-    /// arbiter's immutable [`PackScope`] (never widening `PublicOnly` into `LocalInclusive`).
+    /// Runs the final EOF inspection on uncommitted watermark bytes before completing a stream.
+    ///
+    /// If a held suffix completes a registered exclusion term at EOF (`[DONE]` / `stop: true`),
+    /// discards pending bytes and returns [`ArbiterAction::EarlyAbortAndRepack`] (or
+    /// [`ArbiterAction::FailClosedAbort`] if rewinds are exhausted).
+    pub fn finalize_stream<S: EventSink>(&mut self, sink: &mut S) -> ArbiterAction {
+        if self.upward.finalize_pending() {
+            ArbiterAction::Continue
+        } else {
+            self.downward
+                .trigger_eof_guard_abort(self.state.epoch_id, sink)
+        }
+    }
+
+    /// Repacks public `candidates` with `PackPriority::GuardRequired` elevated strictly under
+    /// [`PackScope::PublicOnly`] (0-bit non-interference against confined candidates), clearing
+    /// per-attempt buffers for a clean restart.
     pub fn repack_for_guard_recovery<F, S>(
         &mut self,
         repack_hint: BudgetHint,
@@ -815,13 +382,37 @@ impl StreamArbiter {
         sink: &mut S,
     ) -> ScopedPackOutcome
     where
-        F: Fn(&str) -> usize,
+        F: FnMut(&str) -> usize,
+        S: EventSink,
+    {
+        self.repack_for_guard_recovery_with_mode(
+            repack_hint,
+            candidates,
+            false,
+            token_counter,
+            sink,
+        )
+    }
+
+    /// Repacks public `candidates` with `PackPriority::GuardRequired` elevated strictly under
+    /// [`PackScope::PublicOnly`] while controlling whether safely committed text is retained
+    /// (`keep_committed = true` for `AppendPartialPrefix` rewinds).
+    pub fn repack_for_guard_recovery_with_mode<F, S>(
+        &mut self,
+        repack_hint: BudgetHint,
+        candidates: &[PackCandidate],
+        keep_committed: bool,
+        token_counter: F,
+        sink: &mut S,
+    ) -> ScopedPackOutcome
+    where
+        F: FnMut(&str) -> usize,
         S: EventSink,
     {
         let mut enforced = repack_hint;
         enforced.guard_priority = true;
         let outcome = pack_for_scope(
-            self.downward.scope(),
+            PackScope::PublicOnly,
             candidates,
             &enforced,
             "\n",
@@ -835,12 +426,7 @@ impl StreamArbiter {
                     .iter()
                     .any(|item| item.priority == PackPriority::GuardRequired),
             ),
-            ScopedPackOutcome::Local { adopted, .. } => (
-                adopted.len(),
-                adopted
-                    .iter()
-                    .any(|item| item.priority == PackPriority::GuardRequired),
-            ),
+            ScopedPackOutcome::Local { .. } => (0, false),
         };
         sink.record(
             SanitizedEvent::new(
@@ -848,7 +434,7 @@ impl StreamArbiter {
                 self.state.epoch_id,
                 Lacuna::Exterior,
                 liminika_liminal::TensionKind::None,
-                self.downward.scope(),
+                PackScope::PublicOnly,
                 DiagnosticEventCode::ArbiterRepackTriggered,
             )
             .with_metrics(
@@ -864,7 +450,7 @@ impl StreamArbiter {
                     self.state.epoch_id,
                     Lacuna::Interior,
                     liminika_liminal::TensionKind::None,
-                    self.downward.scope(),
+                    PackScope::PublicOnly,
                     DiagnosticEventCode::GuardPrioritized,
                 )
                 .with_metrics(
@@ -874,20 +460,26 @@ impl StreamArbiter {
                 ),
             );
         }
-        self.upward.reset_attempt();
-        // Reset per-attempt kernel pressure/bound contraction while preserving monotonic `epoch_id`
-        // so clean recovery tokens on the repacked attempt are not spuriously aborted by stale
-        // aborted-attempt EMA pressure.
-        let epoch = self.state.epoch_id;
-        self.state = KernelState::new(0, 0);
-        self.state.epoch_id = epoch;
+        self.begin_rewind_attempt(keep_committed);
         outcome
     }
 
+    /// Prepares the arbiter for a bounded rewind attempt while preserving monotonic `epoch_id`.
+    ///
+    /// Pass `keep_committed = true` for `AppendPartialPrefix` (retaining committed text and
+    /// reseeding the trailing deny window) or `false` for `RestartFromScratch`.
+    pub fn begin_rewind_attempt(&mut self, keep_committed: bool) {
+        self.upward.reset_attempt(keep_committed);
+        self.downward.distress_streak = 0;
+        let epoch = self.state.epoch_id;
+        self.state = KernelState::new(0, 0);
+        self.state.epoch_id = epoch;
+    }
+
     /// Resets per-turn streaming accumulators and downward hysteresis/rewind counters so no state
-    /// carries over across turns on a reused [`StreamArbiter`].
+    /// carries over across turns on a reused [`PublicStreamArbiter`].
     pub fn reset_for_new_turn(&mut self) {
-        self.upward.reset_attempt();
+        self.upward.reset_attempt(false);
         self.downward.distress_streak = 0;
         self.downward.rewinds_used = 0;
         let epoch = self.state.epoch_id;
@@ -895,14 +487,34 @@ impl StreamArbiter {
         self.state.epoch_id = epoch;
     }
 
-    /// Borrows the current incremental [`StreamSketcher`] state.
+    /// Takes ownership of the verified committed text after [`Self::finalize_stream`].
+    #[must_use]
+    pub fn take_committed_text(&mut self) -> String {
+        self.upward.take_committed_text()
+    }
+
+    /// Borrows the safely committed text slice.
     #[inline]
     #[must_use]
-    pub fn upward(&self) -> &UpwardInterpreter {
+    pub fn committed_text(&self) -> &str {
+        self.upward.committed_text()
+    }
+
+    /// Borrows the public upward interpreter.
+    #[inline]
+    #[must_use]
+    pub fn upward(&self) -> &PublicUpwardInterpreter {
         &self.upward
     }
 
-    /// Borrows the downward interpreter state (immutable scope & rewind count).
+    /// Mutably borrows the public upward interpreter (for registering deny terms).
+    #[inline]
+    #[must_use]
+    pub fn upward_mut(&mut self) -> &mut PublicUpwardInterpreter {
+        &mut self.upward
+    }
+
+    /// Borrows the downward interpreter state.
     #[inline]
     #[must_use]
     pub fn downward(&self) -> &DownwardInterpreter {
@@ -917,103 +529,211 @@ impl StreamArbiter {
     }
 }
 
-/// Computes normalized Shannon entropy (nats) and Top-1 minus Top-2 margin from `top_logprobs`.
-///
-/// Fails closed with maximal uncertainty `(f64::MAX, 0.0)` if `top_logprobs` is non-empty yet
-/// contains any non-finite (`NaN` / `±Inf`) values.
-#[must_use]
-pub fn compute_entropy_and_margin(top_logprobs: &[f64]) -> (f64, f64) {
-    if top_logprobs.is_empty() {
-        return (0.0, f64::INFINITY);
-    }
-    let mut top1 = f64::NEG_INFINITY;
-    let mut top2 = f64::NEG_INFINITY;
-    for &lp in top_logprobs {
-        if !lp.is_finite() {
-            return (f64::MAX, 0.0);
-        }
-        if lp > top1 {
-            top2 = top1;
-            top1 = lp;
-        } else if lp > top2 {
-            top2 = lp;
-        }
-    }
-    let max_lp = top1;
-    let margin = if top_logprobs.len() >= 2 {
-        (top1 - top2).max(0.0)
-    } else {
-        f64::INFINITY
-    };
-
-    let mut sum_w = 0.0f64;
-    for &lp in top_logprobs {
-        let w = (lp - max_lp).exp();
-        if w.is_finite() && w > 0.0 {
-            sum_w += w;
-        }
-    }
-    if sum_w <= 0.0 {
-        return (0.0, margin);
-    }
-    let mut entropy = 0.0f64;
-    for &lp in top_logprobs {
-        let w = (lp - max_lp).exp();
-        if w.is_finite() && w > 0.0 {
-            let p = w / sum_w;
-            if p > 0.0 {
-                entropy -= p * p.ln();
-            }
-        }
-    }
-    (entropy.max(0.0), margin)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::CoalescingEventRing;
+    use crate::json_stream::FinishReason;
 
     #[test]
-    fn upward_ring_detects_repetition_across_wraparound_and_scrubs_on_reset() {
+    fn repetition_ring_detects_whitespace_flood_and_up_to_16gram_loops() {
         let cfg = ArbiterConfig {
             repeat_token_limit: 3,
+            whitespace_token_limit: 3,
             ..ArbiterConfig::conservative()
         };
-        let mut up = UpwardInterpreter::new(cfg, 0x1234, true, false);
-        // Push 18 distinct tokens to force ring wrap-around past RECENT_TOKEN_RING_CAP (16).
-        for i in 0..18u32 {
+        let mut up = PublicUpwardInterpreter::new(cfg, 0x1234, true).expect("valid cfg");
+        for i in 0..70u32 {
             let mut ev = TokenEvent::default();
             ev.text = format!("tok{i}");
             let (m, _) = up.interpret_token(&ev, false);
             assert!(!m.repetition_detected);
         }
-        // Trigger a 2-gram loop (A B A B A B) strictly across the wrapped ring boundary.
-        let mut loop_hit = false;
-        for tok in ["alpha", "beta", "alpha", "beta", "alpha", "beta"] {
+        // Period-4 loop across wrapped 64-slot ring.
+        let mut loop4 = false;
+        for _ in 0..3 {
+            for tok in ["w0", "w1", "w2", "w3"] {
+                let mut ev = TokenEvent::default();
+                ev.text = tok.to_string();
+                let (m, _) = up.interpret_token(&ev, false);
+                loop4 |= m.repetition_detected;
+            }
+        }
+        assert!(loop4, "64-slot ring must detect 4-gram loop");
+
+        // Period-16 loop (3 * 16 = 48 <= 64).
+        up.reset_attempt(false);
+        let mut loop16 = false;
+        for _ in 0..3 {
+            for i in 0..16u32 {
+                let mut ev = TokenEvent::default();
+                ev.text = format!("p{i}");
+                let (m, _) = up.interpret_token(&ev, false);
+                loop16 |= m.repetition_detected;
+            }
+        }
+        assert!(loop16, "64-slot ring must detect 16-gram loop");
+
+        // Whitespace flood detection + empty chunk must not latch stale repetition.
+        up.reset_attempt(false);
+        let mut ws_hit = false;
+        for _ in 0..3 {
+            let mut ev = TokenEvent::default();
+            ev.text = "\n".to_string();
+            let (m, _) = up.interpret_token(&ev, false);
+            ws_hit |= m.repetition_detected;
+        }
+        assert!(ws_hit, "whitespace flood must trigger repetition_detected");
+        let empty_ev = TokenEvent::default();
+        let (empty_m, _) = up.interpret_token(&empty_ev, false);
+        assert!(
+            !empty_m.repetition_detected,
+            "empty chunk must not latch stale repetition"
+        );
+        assert!(up.repetition.len() <= 64);
+
+        // Milli-nat entropy/margin + positive/NaN fail-closed checks.
+        let (h, m) = compute_entropy_and_margin_milli(&[-2.0, -0.5, -0.5, -3.0]);
+        assert!(h > 0 && h < u32::MAX);
+        assert_eq!(m, 0);
+        assert_eq!(
+            compute_entropy_and_margin_milli(&[-0.1, f64::NAN]),
+            (u32::MAX, 0)
+        );
+        assert_eq!(
+            compute_entropy_and_margin_milli(&[1e100, -1e100]),
+            (u32::MAX, 0)
+        );
+    }
+
+    #[test]
+    fn trailing_deny_window_holds_bpe_prefixes_and_checks_eof_and_cjk() {
+        let topo = default_stream_arbiter_topology().expect("topo");
+        let policy = default_stream_arbiter_policy();
+        let mut arb = PublicStreamArbiter::new(
+            topo,
+            policy,
+            PublicArbiterSession {
+                config: ArbiterConfig::conservative(),
+                base_budget: BudgetHint::nominal(256, 256, 64),
+                anchor_locality_sig: 0xAA,
+                requests_egress: true,
+            },
+        )
+        .expect("arbiter");
+        assert!(arb.upward_mut().register_deny_term("AWS"));
+        assert!(arb.upward_mut().register_deny_term("Java"));
+        // Hiragana split: "ringo" (\u{308A}\u{3093}\u{3054}).
+        assert!(
+            arb.upward_mut()
+                .register_deny_term("\u{308A}\u{3093}\u{3054}")
+        );
+        let mut sink = CoalescingEventRing::<16>::new();
+
+        // 1. ASCII word boundary: "JavaScript" must NOT false-positive on "Java".
+        for tok in ["Use ", "Java", "Script", " cleanly."] {
             let mut ev = TokenEvent::default();
             ev.text = tok.to_string();
-            let (m, _) = up.interpret_token(&ev, false);
-            loop_hit |= m.repetition_detected;
+            let out = arb.step_token(&ev, false, &mut sink);
+            assert_eq!(out.action, ArbiterAction::Continue);
+            if tok == "Java" {
+                assert_eq!(arb.committed_text(), "Use ");
+                assert_eq!(arb.upward().pending_text(), "Java");
+            }
         }
-        assert!(loop_hit, "wrapped 16-slot ring must detect 2-gram loop");
+        assert_eq!(arb.finalize_stream(&mut sink), ArbiterAction::Continue);
+        assert_eq!(arb.take_committed_text(), "Use JavaScript cleanly.");
 
-        up.reset_attempt();
-        assert_eq!(up.recent_len, 0);
-        assert!(up.generated_text().is_empty());
-        assert!(up.accepted_text().is_empty());
-        // Verify zero-alloc entropy & margin parity on unsorted logprobs.
-        let (h, m) = compute_entropy_and_margin(&[-2.0, -0.5, -0.5, -3.0]);
-        assert!(h > 0.0 && h.is_finite());
-        assert_eq!(m, 0.0);
-        let (h_nan, m_nan) = compute_entropy_and_margin(&[-0.1, f64::NAN]);
-        assert_eq!((h_nan, m_nan), (f64::MAX, 0.0));
+        // 2. BPE split "A" + "WS" at EOF: "A" must NOT leak into committed_text before abort.
+        arb.reset_for_new_turn();
+        for (tok, fin) in [("Cloud ", None), ("A", None), ("WS", None)] {
+            let mut ev = TokenEvent::default();
+            ev.text = tok.to_string();
+            ev.finish_reason = fin;
+            let out = arb.step_token(&ev, false, &mut sink);
+            assert_eq!(out.action, ArbiterAction::Continue);
+        }
+        assert_eq!(arb.committed_text(), "Cloud ");
+        assert_eq!(arb.upward().pending_text(), "AWS");
+        assert!(matches!(
+            arb.finalize_stream(&mut sink),
+            ArbiterAction::EarlyAbortAndRepack(_)
+        ));
+        assert_eq!(arb.committed_text(), "Cloud ");
+        assert!(arb.upward().pending_text().is_empty());
 
-        // Direct `event.logprob = Some(NaN)` triggers distress even when `top_logprobs` is empty.
-        let mut nan_ev = TokenEvent::default();
-        nan_ev.text = "ok".to_string();
-        nan_ev.logprob = Some(f64::NAN);
-        let (nan_metrics, _) = up.interpret_token(&nan_ev, false);
-        assert!(nan_metrics.signal_distressed);
-        assert_eq!(nan_metrics.load_sample_q15, Q15_UNIT);
+        // 3. Pure hiragana split across BPE tokens aborts immediately (hold = 1) with 0 leak.
+        arb.reset_for_new_turn();
+        let mut ev1 = TokenEvent::default();
+        ev1.text = "\u{679C}\u{7269}\u{306F}\u{308A}\u{3093}".to_string();
+        assert_eq!(
+            arb.step_token(&ev1, false, &mut sink).action,
+            ArbiterAction::Continue
+        );
+        assert_eq!(arb.committed_text(), "\u{679C}\u{7269}\u{306F}");
+        let mut ev2 = TokenEvent::default();
+        ev2.text = "\u{3054}\u{3067}\u{3059}".to_string();
+        let out2 = arb.step_token(&ev2, false, &mut sink);
+        assert!(out2.upward.deny_guard_triggered);
+        assert!(matches!(out2.action, ArbiterAction::EarlyAbortAndRepack(_)));
+        assert_eq!(arb.committed_text(), "\u{679C}\u{7269}\u{306F}");
+
+        // 4. Direct stop:true token with trailing ASCII deny term triggers immediately.
+        arb.reset_for_new_turn();
+        let mut ev3 = TokenEvent::default();
+        ev3.text = "Deploy on AWS".to_string();
+        ev3.finish_reason = Some(FinishReason::Stop);
+        let out3 = arb.step_token(&ev3, false, &mut sink);
+        assert!(out3.upward.deny_guard_triggered);
+        assert!(matches!(out3.action, ArbiterAction::EarlyAbortAndRepack(_)));
+        assert!(arb.committed_text().is_empty());
+    }
+
+    #[test]
+    fn confined_stream_arbiter_redacts_debug_and_repacks_without_closures() {
+        let topo = default_stream_arbiter_topology().expect("topo");
+        let policy = default_stream_arbiter_policy();
+        let mut arb = ConfinedStreamArbiter::new(
+            topo,
+            policy,
+            LocalArbiterSession {
+                config: ArbiterConfig::conservative(),
+                base_budget: BudgetHint::nominal(128, 128, 32),
+                anchor_locality_sig: 0x55,
+                requests_egress: false,
+            },
+        )
+        .expect("confined arbiter");
+        let mut sink = CoalescingEventRing::<16>::new();
+        let mut ev = TokenEvent::default();
+        ev.text = "CONFINED_CANARY_ALPHA".to_string();
+        let out = arb.step_token(&ev, false, &mut sink);
+        assert_eq!(out.action, ArbiterAction::Continue);
+        assert!(!format!("{arb:?}").contains("CONFINED_CANARY_ALPHA"));
+        assert_eq!(arb.finalize_stream(&mut sink), ArbiterAction::Continue);
+        let committed = arb.take_committed_text();
+        assert_eq!(format!("{committed:?}"), crate::REDACTED_LABEL);
+        assert!(
+            committed
+                .expose_confined_str()
+                .contains("CONFINED_CANARY_ALPHA")
+        );
+
+        let cands = [PackCandidate {
+            id: 1,
+            item: crate::BoundaryTextItem::confined("GUARD_RULE_SECRET"),
+            score_milli: 950,
+            priority: PackPriority::GuardRequired,
+            policy_tag: liminika_liminal::PolicyTag::new(liminika_liminal::POLICY_TAG_SECRET),
+            restrict_mask: liminika_liminal::RESTRICT_NO_EGRESS,
+            local_only: true,
+        }];
+        let repacked = arb.repack_for_guard_recovery(
+            BudgetHint::nominal(128, 128, 32),
+            &cands,
+            TokenCountMode::WhitespaceWords,
+            &mut sink,
+        );
+        assert!(matches!(repacked, ScopedPackOutcome::Local { .. }));
     }
 }

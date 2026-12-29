@@ -358,6 +358,9 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "MemoryReleaseDepth", "PublicMemoryRefRing", "LMM2_MAGIC", "LMR2_MAGIC",
             "Lmm2Header", "Lmr2Header", "LoopbackInferencePermit", "LoopbackErasePermit",
             "ConfinedBearerToken", "MAX_BEARER_TOKEN_BYTES", "DataEncryptionKey",
+            "UpwardInterpreter", "ArbiterSession", "VRAM_NOMINAL_FREE_MIB",
+            "VRAM_CRITICAL_FREE_MIB", "derive_vram_headroom_q7", "host_vram_used_mib",
+            "host_vram_total_mib",
         },
         doc_tombstones: words! {
             "verify_chaos", "shadow_board", "verify_chaos_controls",

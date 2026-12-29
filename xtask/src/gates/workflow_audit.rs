@@ -577,13 +577,15 @@ const STANDING_SHADOW_RELEASE_TOKENS: &[&str] = &[
     "cargo test --locked --release -p liminika-llm --lib json_event",
     concat!(
         "cargo test --locked --release -p liminika-llama ",
-        "--test fault_injection_and_confinement --test loopback_socket --test wire_replay"
+        "--test fault_injection_and_confinement --test loopback_socket ",
+        "--test wire_replay --test stream_arbiter_stress"
     ),
     concat!(
         "cargo test --locked --release -p liminika-kit ",
         "--test verify_conformance_controls --test gateway_contract_and_tcp_e2e ",
         "--test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e ",
-        "--test app_sandbox_runtime_e2e"
+        "--test app_sandbox_runtime_e2e --test retained_long_horizon_stress ",
+        "--test integrity_verify_conformance"
     ),
     "cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e",
     concat!(

@@ -404,7 +404,7 @@ impl<'a> JsonCursor<'a> {
                 Ok(())
             }
             "stopped_limit" => {
-                stopped_limit = cur.parse_bool()?;
+                stopped_limit = cur.parse_optional_bool()?.unwrap_or(false);
                 Ok(())
             }
             "truncated" => {

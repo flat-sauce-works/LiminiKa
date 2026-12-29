@@ -131,6 +131,24 @@ pub(crate) fn project_shadow_plan_to_request(
     input: &ShadowLlamaTurnInput,
     shadow: &CompositeTurnOutcome,
 ) -> Result<(PublicCompletionRequest, Option<PublicStablePrefixHint>), KitError> {
+    let (wire_req, prefix_hint, _ir) = project_shadow_plan_to_request_with_ir(input, shadow)?;
+    Ok((wire_req, prefix_hint))
+}
+
+/// Projects `shadow` onto `input.request` and returns the constructed [`PublicMediationIr`]
+/// (when frame partitioning is active) for downstream `PublicStreamArbiter` deny-guard
+/// registration and non-destructive `DynamicTail`-only rewind lowering.
+pub(crate) fn project_shadow_plan_to_request_with_ir(
+    input: &ShadowLlamaTurnInput,
+    shadow: &CompositeTurnOutcome,
+) -> Result<
+    (
+        PublicCompletionRequest,
+        Option<PublicStablePrefixHint>,
+        Option<PublicMediationIr>,
+    ),
+    KitError,
+> {
     let mut wire_req = input.request.clone();
 
     if shadow.ablation_profile.stage == ShadowAblationStage::Passthrough
@@ -140,7 +158,7 @@ pub(crate) fn project_shadow_plan_to_request(
         // injection (`cache_prompt: false`, `n_keep: None`).
         wire_req.cache_prompt = false;
         wire_req.n_keep = None;
-        return Ok((wire_req, None));
+        return Ok((wire_req, None, None));
     }
 
     let ir = PublicMediationIr::from_llama_turn(input, shadow);
@@ -217,7 +235,7 @@ pub(crate) fn project_shadow_plan_to_request(
         None
     };
 
-    Ok((wire_req, prefix_hint))
+    Ok((wire_req, prefix_hint, Some(ir)))
 }
 
 #[cfg(test)]
@@ -330,7 +348,7 @@ mod tests {
             adopted: vec![PackedItemRef {
                 id: 99,
                 priority: PackPriority::GuardRequired,
-                score: 1.0,
+                score_milli: 1_000,
                 byte_len: 14,
                 char_len: 14,
                 token_len: 1,

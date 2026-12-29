@@ -17,7 +17,7 @@ if str(HARNESS_DIR) not in sys.path:
 from env_probe import (  # noqa: E402
     audit_pii_free,
     build_host_axis_fields,
-    derive_vram_headroom_q7,
+    derive_device_mem_headroom_q7,
     is_permissive_license,
 )
 from packs import (  # noqa: E402
@@ -525,22 +525,75 @@ class PackAndProvenanceTests(unittest.TestCase):
         self.assertNotIn("model_path", sanitized)
 
         host_axis = build_host_axis_fields(
-            {"available": True, "vram_total_mib": 12282, "vram_used_mib": 8400, "vram_free_mib": 3600, "temp_c": 52},
+            {
+                "available": True,
+                "vram_total_mib": 12282,
+                "vram_used_mib": 8400,
+                "vram_free_mib": 3600,
+                "temp_c": 52,
+            },
             {"ram_total_mib": 65536, "ram_used_mib": 20000, "ram_avail_mib": 45536},
         )
         self.assertEqual(host_axis["host_headroom_q7"], 128)
-        self.assertEqual(host_axis["host_vram_used_mib"], 8400)
+        self.assertEqual(host_axis["host_device_mem_used_mib"], 8400)
+        self.assertEqual(host_axis["host_device_mem_total_mib"], 12282)
 
-        # Genuine VRAM crunch (< 1.1 GiB free) contracts below tight_headroom_q7=48; <=512 MiB hits 0.
-        self.assertEqual(derive_vram_headroom_q7(2048, 12282), 128)
-        self.assertGreater(derive_vram_headroom_q7(1536, 12282), 48)
-        self.assertLessEqual(derive_vram_headroom_q7(1024, 12282), 48)
-        self.assertLessEqual(derive_vram_headroom_q7(768, 12282), 24)
-        self.assertEqual(derive_vram_headroom_q7(512, 12282), 0)
-        self.assertEqual(derive_vram_headroom_q7(256, 12282), 0)
-        # Small-GPU proportional fallback (2048 MiB total -> nominal=1024, critical=512).
-        self.assertEqual(derive_vram_headroom_q7(1024, 2048), 128)
-        self.assertEqual(derive_vram_headroom_q7(512, 2048), 0)
+        # Genuine device-memory crunch (< 1.1 GiB free) contracts below tight_headroom_q7=48;
+        # <=512 MiB hits 0.
+        self.assertEqual(derive_device_mem_headroom_q7(2048, 12282), 128)
+        self.assertGreater(derive_device_mem_headroom_q7(1536, 12282), 48)
+        self.assertLessEqual(derive_device_mem_headroom_q7(1024, 12282), 48)
+        self.assertLessEqual(derive_device_mem_headroom_q7(768, 12282), 24)
+        self.assertEqual(derive_device_mem_headroom_q7(512, 12282), 0)
+        self.assertEqual(derive_device_mem_headroom_q7(256, 12282), 0)
+        # Small-device proportional fallback (2048 MiB total -> nominal=1024, critical=512).
+        self.assertEqual(derive_device_mem_headroom_q7(1024, 2048), 128)
+        self.assertEqual(derive_device_mem_headroom_q7(512, 2048), 0)
+
+    def test_stats_supports_total_elapsed_ms_and_legacy_elapsed_ms_fallback(self) -> None:
+        from stats import aggregate_track_a_records
+
+        base_grade = {
+            "passed": True,
+            "anchor_hit": True,
+            "pull_hit": True,
+            "deny_leak": 0,
+            "deny_direct_count": 0,
+            "deny_whitebear_count": 0,
+            "deny_ecosystem_count": 0,
+            "repetition_collapsed": False,
+        }
+        records = [
+            # Legacy record without total_elapsed_ms or host_device_mem_* (falls back to elapsed_ms)
+            {
+                "error": None,
+                "grade": base_grade,
+                "telemetry": {
+                    "elapsed_ms": 120,
+                    "ttft_ms": 20,
+                    "host_vram_used_mib": 4000,
+                },
+            },
+            # New record with aborted rewind cost aggregated into total_elapsed_ms
+            {
+                "error": None,
+                "grade": base_grade,
+                "telemetry": {
+                    "elapsed_ms": 100,
+                    "aborted_elapsed_ms": 80,
+                    "total_elapsed_ms": 180,
+                    "rewinds_performed": 1,
+                    "ttft_ms": 25,
+                    "host_device_mem_used_mib": 4000,
+                },
+            },
+        ]
+        agg = aggregate_track_a_records(records)
+        self.assertEqual(agg["elapsed_ms"]["min"], 120.0)
+        self.assertEqual(agg["elapsed_ms"]["max"], 180.0)
+        self.assertEqual(agg["aborted_elapsed_ms"]["count"], 1)
+        self.assertEqual(agg["aborted_elapsed_ms"]["median"], 80.0)
+        self.assertEqual(agg["rewind_turn_count"], 1)
 
 
 if __name__ == "__main__":

@@ -233,6 +233,27 @@ impl ShadowRetainedSession {
         self.board.reset_session();
     }
 
+    /// Replaces the attached `Runtime` on the underlying [`ShadowCompositeBoard`] while
+    /// monotonically preserving any active irreversible `BroadcastProfile` lockout latch.
+    pub fn replace_runtime(&mut self, runtime: Option<(liminika_runtime::Runtime, SpaceId)>) {
+        let _ = self.board.replace_runtime(runtime);
+        if self.board.is_runtime_broadcast_locked() {
+            self.broadcast_locked = true;
+            if let Some(mut zone) = self.confined_zone.take() {
+                zone.store.lock_broadcast_irreversible();
+                zone.zero_scrub();
+            }
+        }
+    }
+
+    /// Crate-internal mutable access strictly for `llama_bridge` public-zone execution helpers
+    /// (never exposed publicly so external callers cannot bypass `ShadowRetainedSession` lockout).
+    #[cfg(feature = "llama")]
+    #[inline]
+    pub(crate) fn board_mut_for_public_bridge(&mut self) -> &mut ShadowCompositeBoard {
+        &mut self.board
+    }
+
     /// Borrows the public `.lmnkb` `4^d` [`PublicRetainedStore`].
     #[inline]
     #[must_use]

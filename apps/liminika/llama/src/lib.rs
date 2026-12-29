@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Public stream-arbitrated turn orchestration with `DynamicTail`-only rewind hooks.
+mod arbitration;
 /// Transport-agnostic sidecar client with KV taint latching, retries, and stream arbitration.
 pub mod client;
 /// Sanitized zero-secret error types (`LlamaClientError`, `WireProtocolError`, `HttpError`, `JsonError`).
@@ -30,8 +32,8 @@ pub use liminika_llm::{http, json_stream, stream_arbiter, wire, wire_error};
 
 pub use self::client::{
     CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, LoopbackAttemptPermit,
-    MAX_TRANSIENT_RETRIES, PublicArbitratedTurnInput, PublicTurnResult, SidecarClientConfig,
-    SsePostParams, StreamTransport, TransportObservation, TransportTurnTiming,
+    MAX_TRANSIENT_RETRIES, PublicArbitratedTurnInput, PublicRewindContext, PublicTurnResult,
+    SidecarClientConfig, SsePostParams, StreamTransport, TransportObservation, TransportTurnTiming,
 };
 pub use self::error::{HttpError, JsonError, LlamaClientError, WireProtocolError};
 pub use self::kv_prefix::PublicStablePrefixHint;
@@ -50,15 +52,18 @@ pub use liminika_llm::json_stream::{
     ServerTimings, TokenEvent, parse_sse_json_event,
 };
 pub use liminika_llm::stream_arbiter::{
-    ArbiterAction, ArbiterConfig, ArbiterSession, ArbiterStepOutput, DownwardInterpreter,
-    MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT, PORT_RESPONSE_EGRESS,
-    PORT_STREAM_SIGNAL, StreamArbiter, UpwardInterpreter, UpwardTokenMetrics,
-    compute_entropy_and_margin, default_stream_arbiter_policy, default_stream_arbiter_topology,
+    ArbiterAction, ArbiterConfig, ArbiterStepOutput, ConfinedStreamArbiter,
+    ConfinedUpwardInterpreter, DownwardInterpreter, LocalArbiterSession, MAX_ARBITER_REWINDS,
+    MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES, PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT,
+    PORT_RESPONSE_EGRESS, PORT_STREAM_SIGNAL, PublicArbiterSession, PublicStreamArbiter,
+    PublicUpwardInterpreter, TokenCountMode, UpwardTokenMetrics, compute_entropy_and_margin_milli,
+    default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 pub use liminika_llm::wire::{
     ConfinedOutboundBearerToken, ConfinedWireBody, GbnfGrammar, GuidedPrefill,
     LoopbackConfinedRequest, MAX_GRAMMAR_BYTES, MAX_GUIDED_PREFILL_BYTES, MAX_STOP_SEQUENCE_BYTES,
     MAX_STOP_SEQUENCES, MAX_TEMPERATURE_MILLI, PublicCompletionRequest, StopSequences,
+    validate_appended_partial_prefix,
 };
 pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
 pub use liminika_platform_net::{LoopbackEndpoint, LoopbackHost, LoopbackTransportConfig};

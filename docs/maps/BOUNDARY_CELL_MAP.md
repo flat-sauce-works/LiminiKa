@@ -4,7 +4,7 @@
 > Verified automatically for staleness, 4-layer `CircularLayer` FK-JOIN, Prefix-Free width-4 x depth-4 `MacroCell` 4-Tree (`15..=256` leaves), orthogonal contiguous IDs, 5-segment / 4-branch completeness, and paired positive+veto test JOIN integrity by `cargo xtask --check`.
 > Companion maps: [ARCHITECTURE_MAP.md](./ARCHITECTURE_MAP.md) (`docs/maps/ARCHITECTURE_MAP.md`) | [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) (`docs/maps/VERIFICATION_MAP.md`) | [EXCISION_MAP.md](./EXCISION_MAP.md) (`docs/maps/EXCISION_MAP.md`) | [ALLOWLIST_MAP.md](./ALLOWLIST_MAP.md) (`docs/maps/ALLOWLIST_MAP.md`).
 
-Summary: **39 / 256** curated architectural boundary cells across **10** `MacroCell` clusters rooted 1:1 on **4 / 4** `CircularLayer` rings (width-4 x depth-4 Prefix-Free 4-Tree projected in `FoldPath` lexicographic order; immutable orthogonal leaf IDs `CELL-01..CELL-39`), **78** distinct machine-checked test anchors (**39** positive + **39** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
+Summary: **40 / 256** curated architectural boundary cells across **10** `MacroCell` clusters rooted 1:1 on **4 / 4** `CircularLayer` rings (width-4 x depth-4 Prefix-Free 4-Tree projected in `FoldPath` lexicographic order; immutable orthogonal leaf IDs `CELL-01..CELL-40`), **80** distinct machine-checked test anchors (**40** positive + **40** mandatory veto controls), **5 / 5** circular ring segments covered, **4 / 4** deterministic Envelope branches covered.
 
 ## 1. MacroCell 4-Tree Occupancy (4 Circular Layers x Width 4 x Depth 4, Max 256 Leaves)
 
@@ -15,7 +15,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 | `MC-R0-1` | `1. System R0 (Abstraction)` | `1.1` | `3` | R0 Kernel Topology, Taint Triad & Affine Clearance | `3` | [`CELL-10`](#cell-r0-validated-topology), [`CELL-11`](#cell-r0-taint-triad-kernel), [`CELL-12`](#cell-r0-affine-verified-link-clearance-seal) |
 | `MC-R0-2` | `1. System R0 (Abstraction)` | `1.2` | `3` | R0 Core Container Framing & Authorized Scaling | `1` | [`CELL-13`](#cell-r0-container-vector-scale) |
 | `MC-R1-0` | `2. System R1 (Interpretation)` | `2.0` | `3` | R1 Specification & Cryptographic Codec Framing | `4` | [`CELL-14`](#cell-r1-four-root-domains), [`CELL-15`](#cell-r1-spec-detach-local), [`CELL-16`](#cell-r1-axiom-crypto-framing-gate-and-v1-envelopes), [`CELL-17`](#cell-r1-r2-port-codecs) |
-| `MC-R1-1` | `2. System R1 (Interpretation)` | `2.1` | `4` | R1 Runtime Confinement, Transactional Execution & Replay | `9` | [`CELL-18`](#cell-r1-frame-boundary-release), [`CELL-19`](#cell-r1-public-non-interference), [`CELL-20`](#cell-r1-confinement-biba-broadcast), [`CELL-21`](#cell-r1-ephemeral-overlay-commit), [`CELL-22`](#cell-r1-shadow-cas-zero-alloc), [`CELL-23`](#cell-r1-multiparent-dag-provenance-pin4), [`CELL-24`](#cell-r1-window-frame-zone-recall), [`CELL-25`](#cell-r1-trace-zone-zero-alloc), [`CELL-26`](#cell-r1-verify-replay-ddmin-map) |
+| `MC-R1-1` | `2. System R1 (Interpretation)` | `2.1` | `4` | R1 Runtime Confinement, Transactional Execution & Replay | `10` | [`CELL-18`](#cell-r1-frame-boundary-release), [`CELL-19`](#cell-r1-public-non-interference), [`CELL-20`](#cell-r1-confinement-biba-broadcast), [`CELL-21`](#cell-r1-ephemeral-overlay-commit), [`CELL-22`](#cell-r1-shadow-cas-zero-alloc), [`CELL-23`](#cell-r1-multiparent-dag-provenance-pin4), [`CELL-24`](#cell-r1-window-frame-zone-recall), [`CELL-25`](#cell-r1-trace-zone-zero-alloc), [`CELL-26`](#cell-r1-verify-replay-ddmin-map), [`CELL-40`](#cell-r1-folded-retained-archive-lmsn-and-0x0405-trace) |
 | `MC-R1-2` | `2. System R1 (Interpretation)` | `2.2` | `3` | R1 C-ABI Boundary Gate, Prefix-Compat & Manifest IR | `3` | [`CELL-27`](#cell-ffi-prefix-compat-atomicity), [`CELL-28`](#cell-ffi-public-eval-table), [`CELL-29`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) |
 | `MC-R1-3` | `2. System R1 (Interpretation)` | `2.3` | `3` | R1 Workload & Autonomous Search Adapters | `2` | [`CELL-30`](#cell-adapter-llm-confinement), [`CELL-31`](#cell-adapter-shadow-zone-tree-and-mirror-commit) |
 | `MC-R2-0` | `3. System R2 (Realization)` | `3.0` | `3` | R2 Platform Capability Layers (FS, Crypto, Net, Process) | `4` | [`CELL-32`](#cell-platform-fs-contract), [`CELL-33`](#cell-platform-crypto-sealing), [`CELL-34`](#cell-platform-net-loopback), [`CELL-35`](#cell-platform-process-acl-launcher) |
@@ -51,6 +51,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 | [`CELL-24`](#cell-r1-window-frame-zone-recall) | `MC-R1-1` | `2.1.2.0` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `rel_depth in -4..=4, Undefined precedes release, PublicRecall != ConfinedRecall` |
 | [`CELL-25`](#cell-r1-trace-zone-zero-alloc) | `MC-R1-1` | `2.1.2.1` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `64 B record, 2-zone IngressRing, Skip/Nominal 0-emit, 0 B abort, Public!=Confined` |
 | [`CELL-26`](#cell-r1-verify-replay-ddmin-map) | `MC-R1-1` | `2.1.2.2` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `L1 LMNK profile=3, L2 LMSR!=LMSL, parent-slot coords, bounded ddmin --map` |
+| [`CELL-40`](#cell-r1-folded-retained-archive-lmsn-and-0x0405-trace) | `MC-R1-1` | `2.1.3.0` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `4^d .lmnkb + LMSN dual AAD, 0x0405 public refs, chained 0x0403 replay + 2-tier ddmin` |
 | [`CELL-27`](#cell-ffi-prefix-compat-atomicity) | `MC-R1-2` | `2.2.0` | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `align <= 8, Case A/B Miri 0 UB, 0 B error delta` |
 | [`CELL-28`](#cell-ffi-public-eval-table) | `MC-R1-2` | `2.2.1` | `3. R0 <-> R1` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `0 alloc, 0 runtime dep, O(1) ALLOWED[max_in]` |
 | [`CELL-29`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) | `MC-R1-2` | `2.2.2` | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `18 exports, 36 PODs, 13 align(8) %8==0, 24 B ptr-free SectionView, 18 unsafe` |
@@ -274,6 +275,14 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 - **Boundary Duality**: Admits deterministic L1/L2 replay, parent-divergence pinpointing, and 0-bit NI ddmin maps; rejects same-KEK LMSL<->LMSR transplants, tampered snapshots, and unbounded shrinking
 - **Positive Witness**: [`verify_two_level_replay_first_divergence_parent_coord_and_lmsr_isolation`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
 - **Veto Witness**: [`verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
+
+### <a id="cell-r1-folded-retained-archive-lmsn-and-0x0405-trace"></a>`CELL-40` — R1 Folded 4^d Retained Archive (.lmnkb/LMSN), 0x0405 Trace Refs & Chained Replay
+
+- **Position**: MacroCell `MC-R1-1` (`2.1.3.0`) | Ring `3. R0 <-> R1` | Branch `LawEnvelope` | Axis `Interpret (R1)` | Domain `Trace` | Crate `liminika-runtime`
+- **RuleMask**: `4^d .lmnkb + LMSN dual AAD, 0x0405 public refs, chained 0x0403 replay + 2-tier ddmin`
+- **Boundary Duality**: Admits 10,240-turn 40-segment hash-chained replay with 0x0405 refs and two-tier ddmin; rejects 3-way LMSN/LMSL/LMSR cross-transplants, dual-AAD swaps, zero nonces, and PQ Exterior
+- **Positive Witness**: [`chained_10240_turn_replay_with_0x0405_retained_refs_and_step_5000_two_level_ddmin`](../../substrate/interpretation/runtime/tests/chained_segment_replay.rs)
+- **Veto Witness**: [`lmsn_three_way_cross_transplant_dual_aad_nonce_downgrade_and_pq_exterior`](../../substrate/interpretation/codec/src/retained_seal.rs)
 
 ### <a id="cell-ffi-prefix-compat-atomicity"></a>`CELL-27` — C-ABI 0x0000_0B00 Bidirectional Prefix-Compat & Error Atomicity
 

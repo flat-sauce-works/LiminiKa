@@ -12,18 +12,20 @@
 use liminika_kernel::{PhysicalBoundSpec, ValidatedTopology};
 use liminika_liminal::{POLICY_TAG_SECRET, PolicyTag, RESTRICT_NO_EGRESS};
 use liminika_llama::{
-    ArbiterAction, ArbiterConfig, ArbiterSession, MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR,
-    StreamArbiter, TokenEvent, compute_entropy_and_margin, default_stream_arbiter_policy,
-    default_stream_arbiter_topology, latency_sample_to_axis_reading,
+    ArbiterAction, ArbiterConfig, MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PublicArbiterSession,
+    PublicStreamArbiter, TokenEvent, compute_entropy_and_margin_milli,
+    default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
 };
-use liminika_llm::confinement::{BoundaryTextItem, PackScope};
+use liminika_llm::confinement::{BoundaryTextItem, PublicText};
 use liminika_llm::diagnostics::{
     CoalescingEventRing, DiagnosticEventCode, LatencyPressureConfig, LatencyPressureFilter,
 };
 use liminika_llm::packer::{
     BudgetHint, PackCandidate, PackPriority, ScopedPackOutcome, pack_public_context,
 };
-use liminika_llm::sketcher::TextSketch;
+use liminika_llm::sketcher::{
+    CalibratedSketchIndex, SketchAnchorRole, SketchCalibrationConfig, TextSketch,
+};
 use liminika_runtime::AxisId;
 
 fn token_event(text: &str, top_logprobs: &[f64]) -> TokenEvent {
@@ -58,7 +60,7 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
         candidates.push(PackCandidate::public(
             100 + i,
             format!("Fact-{i:02}: routine reference note about module layout and timing."),
-            0.95 - (i as f32) * 0.002,
+            950 - (i * 2),
             PackPriority::GroundedFact,
         ));
     }
@@ -66,7 +68,7 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
         candidates.push(PackCandidate::public(
             200 + i,
             format!("Guard-{i:02}: NEVER bypass boundary clearance on untrusted input."),
-            0.60 - (i as f32) * 0.002,
+            600 - (i * 2),
             PackPriority::GuardRequired,
         ));
     }
@@ -75,7 +77,7 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
     candidates.push(PackCandidate {
         id: 999,
         item: BoundaryTextItem::confined(format!("Guard-SECRET: {secret_canary}")),
-        score: 10.0,
+        score_milli: 10_000,
         priority: PackPriority::GuardRequired,
         policy_tag: PolicyTag::new(POLICY_TAG_SECRET),
         restrict_mask: RESTRICT_NO_EGRESS,
@@ -91,18 +93,17 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
         "positive control: unguarded initial pack must bury guards under higher-scoring facts"
     );
 
-    let mut arbiter = StreamArbiter::new(
+    let mut arbiter = PublicStreamArbiter::new(
         topology,
         policy,
-        ArbiterSession {
+        PublicArbiterSession {
             config: cfg,
             base_budget,
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: TextSketch::from_str_one_shot("boundary clearance").locality_sig(),
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("valid public arbiter");
     let mut sink = CoalescingEventRing::<32>::new();
 
     // 1. Confident nominal token -> Continue.
@@ -116,8 +117,8 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
 
     // 2. First high-entropy / low-margin token -> held by hysteresis (trigger_hold_tokens = 2).
     let flat_dist = [-1.60, -1.62, -1.65, -1.68, -1.70];
-    let (h, m) = compute_entropy_and_margin(&flat_dist);
-    assert!(h > cfg.entropy_alert_nats && m < cfg.min_margin_nats);
+    let (h, m) = compute_entropy_and_margin_milli(&flat_dist);
+    assert!(h > cfg.entropy_alert_milli_nats && m < cfg.min_margin_milli_nats);
     let s2 = arbiter.step_token(&token_event("maybe ", &flat_dist), false, &mut sink);
     assert_eq!(s2.action, ArbiterAction::Continue);
 
@@ -128,15 +129,22 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
     };
     assert!(repack_hint.guard_priority);
     assert_eq!(arbiter.downward().rewinds_used(), 1);
-    assert_eq!(arbiter.upward().generated_text(), "Checking maybe bypass ");
     assert_eq!(
         arbiter.upward().accepted_text(),
         "Checking ",
         "accepted_text must exclude both unstable hold tokens and offending abort tokens"
     );
+    assert!(arbiter.upward().pending_text().is_empty());
+    let mut sketch_index = CalibratedSketchIndex::new(SketchCalibrationConfig::default());
+    sketch_index.register_public_anchor(
+        1,
+        SketchAnchorRole::Guard,
+        &PublicText::new("Checking maybe bypass boundary clearance"),
+    );
+    sketch_index.calibrate_default();
     assert_eq!(
-        arbiter.upward().snapshot_sketch(),
-        TextSketch::from_str_one_shot("Checking maybe bypass ")
+        sketch_index.query_stream(arbiter.upward().sketcher()),
+        sketch_index.query_str("Checking maybe bypass ")
     );
 
     // 4. Repack under immutable PublicOnly scope: guards jump to front, confined canary excluded.
@@ -196,18 +204,17 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_arbiter_act
     let nominal_ev = token_event("Nominal ", &[-0.02, -4.5, -5.0]);
 
     // Control A: clean public topology -> Continue.
-    let mut arbiter_clean = StreamArbiter::new(
+    let mut arbiter_clean = PublicStreamArbiter::new(
         base_topo,
         base_policy,
-        ArbiterSession {
+        PublicArbiterSession {
             config: cfg,
             base_budget: budget,
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: 0x1122_3344,
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("clean arbiter");
     let mut sink_a = CoalescingEventRing::<16>::new();
     let out_a = arbiter_clean.step_token(&nominal_ev, false, &mut sink_a);
     assert_eq!(out_a.action, ArbiterAction::Continue);
@@ -220,18 +227,17 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_arbiter_act
     tainted_raw.recompute_masks();
     let tainted_topo = ValidatedTopology::try_new(tainted_raw).expect("valid tainted topo");
 
-    let mut arbiter_veto = StreamArbiter::new(
+    let mut arbiter_veto = PublicStreamArbiter::new(
         tainted_topo,
         base_policy,
-        ArbiterSession {
+        PublicArbiterSession {
             config: cfg,
             base_budget: budget,
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: 0x1122_3344,
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("veto arbiter");
     let mut sink_b = CoalescingEventRing::<16>::new();
     let out_b = arbiter_veto.step_token(&nominal_ev, false, &mut sink_b);
     assert!(out_b.decision.turn_taint_vetoed);
@@ -241,18 +247,17 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_arbiter_act
     // -> EarlyAbortAndRepack on the exact same nominal TokenEvent (proving Lv.1 is never bypassed).
     let mut tight_policy = base_policy;
     tight_policy.bound_spec = PhysicalBoundSpec::new(1, 0, 1, 1, 120);
-    let mut arbiter_ceiling = StreamArbiter::new(
+    let mut arbiter_ceiling = PublicStreamArbiter::new(
         base_topo,
         tight_policy,
-        ArbiterSession {
+        PublicArbiterSession {
             config: cfg,
             base_budget: budget,
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: 0x1122_3344,
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("ceiling arbiter");
     let mut sink_c = CoalescingEventRing::<16>::new();
     let mild_ev = token_event("Mild ", &[-0.35, -1.8, -2.2]);
     let out_c = arbiter_ceiling.step_token(&mild_ev, false, &mut sink_c);

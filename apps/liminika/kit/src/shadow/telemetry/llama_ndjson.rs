@@ -182,6 +182,8 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
             "\"effective_expand_width\":{},\"effective_expand_depth\":{},",
             "\"effective_max_nodes\":{},\"budget_contracted\":{},\"pressure_contracted\":{},",
             "\"attempts\":{},\"rewinds_performed\":{},",
+            "\"aborted_attempts\":{},\"aborted_elapsed_ms\":{},",
+            "\"aborted_events_emitted\":{},\"aborted_body_bytes\":{},\"total_elapsed_ms\":{},",
             "\"kv_tainted_by_confined\":{},\"cache_prompt_forced_off\":{},",
             "\"kv_prefix_reused\":{},\"top_candidates_observed\":{},",
             "\"http_status\":{},\"elapsed_ms\":{},\"events_emitted\":{},",
@@ -217,6 +219,11 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
         plan.pressure_contracted(),
         inf.attempts,
         inf.rewinds_performed,
+        inf.aborted_attempts,
+        inf.aborted_elapsed_ms,
+        inf.aborted_events_emitted,
+        inf.aborted_body_bytes,
+        inf.total_elapsed_ms,
         inf.kv_tainted_by_confined,
         inf.cache_prompt_forced_off,
         inf.kv_prefix_reused,
@@ -284,10 +291,10 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
     push_opt_bool(&mut out, host.map(|h| h.any_observed_pressure));
     out.push_str(",\"host_ceiling_or_fault\":");
     push_opt_bool(&mut out, host.map(|h| h.ceiling_or_fault));
-    out.push_str(",\"host_vram_used_mib\":");
-    push_opt_u32(&mut out, host.and_then(|h| h.vram_used_mib));
-    out.push_str(",\"host_vram_total_mib\":");
-    push_opt_u32(&mut out, host.and_then(|h| h.vram_total_mib));
+    out.push_str(",\"host_device_mem_used_mib\":");
+    push_opt_u32(&mut out, host.and_then(|h| h.device_mem_used_mib));
+    out.push_str(",\"host_device_mem_total_mib\":");
+    push_opt_u32(&mut out, host.and_then(|h| h.device_mem_total_mib));
     out.push_str(",\"host_temp_c\":");
     push_opt_u16(&mut out, host.and_then(|h| h.host_temp_c));
     out.push_str(",\"host_ram_used_mib\":");

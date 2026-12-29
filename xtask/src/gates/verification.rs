@@ -1163,19 +1163,24 @@ jobs:
             .expect("workspace root");
         let tree = RepoTree::scan(root).expect("scan repo tree");
 
-        // 1. Live MACRO_CELLS + BOUNDARY_CELLS passes cleanly, is sorted monotonically in
-        //    FoldPath lexicographic order (CELL-01..CELL-37), and every WORKSPACE_CRATES entry
-        //    agrees 1:1 with `classify_circular_path`.
+        // 1. Live MACRO_CELLS + BOUNDARY_CELLS passes cleanly, carries immutable contiguous
+        //    leaf IDs (`CELL-01..CELL-N`) orthogonal to prefix-free `FoldPath` coordinates, and
+        //    every WORKSPACE_CRATES entry agrees 1:1 with `classify_circular_path`.
         assert!(audit_macro_cell_tree(MACRO_CELLS, BOUNDARY_CELLS).is_empty());
         for (idx, cell) in BOUNDARY_CELLS.iter().enumerate() {
             assert_eq!(cell.id, format!("CELL-{:02}", idx + 1));
         }
-        for pair in BOUNDARY_CELLS.windows(2) {
+        let mut sorted_paths: Vec<&[u8]> = BOUNDARY_CELLS
+            .iter()
+            .map(|c| c.fold_path.active_coords())
+            .collect();
+        sorted_paths.sort_unstable();
+        for pair in sorted_paths.windows(2) {
             assert!(
-                pair[0].fold_path.active_coords() < pair[1].fold_path.active_coords(),
-                "reset BOUNDARY_CELLS must be strictly sorted by FoldPath: {} vs {}",
-                pair[0].fold_path.display_dotted(),
-                pair[1].fold_path.display_dotted()
+                pair[0] < pair[1],
+                "BOUNDARY_CELLS FoldPath coordinates must be strictly unique: {:?} vs {:?}",
+                pair[0],
+                pair[1]
             );
         }
         for spec in crate::envelope::WORKSPACE_CRATES {

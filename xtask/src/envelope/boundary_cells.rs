@@ -6,9 +6,9 @@
 //! [`CircularLayer`] rings (`0 = Envelope`, `1 = System R0`, `2 = System R1`, `3 = System R2`).
 //!
 //! Tracks strictly true architectural boundaries (`BOUNDARY_CELL_MIN_LEAVES..=MACRO_CELL_MAX_LEAVES`),
-//! never per-function noise. Leaf IDs (`CELL-01..CELL-39`) and `#cell-...` anchor slugs are
+//! never per-function noise. Leaf IDs (`CELL-01..CELL-40`) and `#cell-...` anchor slugs are
 //! permanently immutable audit coordinates orthogonal to their spatial [`CellFoldPath`], so future
-//! cells (`CELL-40+`) fold cleanly into any branch without renumbering existing cells.
+//! cells (`CELL-41+`) fold cleanly into any branch without renumbering existing cells.
 
 use crate::envelope::invariants::{CircularSegment, EnvelopeBranch};
 use crate::envelope::workspace::CircularLayer;
@@ -255,7 +255,9 @@ const F_SPEC_LIB: &str = "substrate/interpretation/spec/src/lib.rs";
 const F_CODEC_FRAM: &str = "substrate/interpretation/codec/src/framing.rs";
 const F_CODEC_PKG: &str = "substrate/interpretation/codec/src/package.rs";
 const F_CODEC_PIPE: &str = "substrate/interpretation/codec/src/seal/pipeline.rs";
+const F_CODEC_RSEAL: &str = "substrate/interpretation/codec/src/retained_seal.rs";
 const F_CODEC_SS: &str = "substrate/interpretation/codec/src/state_store.rs";
+const F_RT_CHAIN: &str = "substrate/interpretation/runtime/tests/chained_segment_replay.rs";
 const F_RT_ERR: &str = "substrate/interpretation/runtime/tests/runtime_error_matrix.rs";
 const F_RT_NI: &str = "substrate/interpretation/runtime/tests/side_channel_non_interference.rs";
 const F_RT_DST: &str = "substrate/interpretation/runtime/tests/whole_view_dst.rs";
@@ -286,7 +288,7 @@ const F_LLAMA_SA: &str = "apps/liminika/llama/tests/stream_arbiter_pipeline.rs";
 const F_LLAMA_FI: &str = "apps/liminika/llama/tests/fault_injection_and_confinement.rs";
 const F_LLAMA_WR: &str = "apps/liminika/llama/tests/wire_replay.rs";
 
-/// Curated true architectural boundary cells (`39` cells across all 4 circular layers,
+/// Curated true architectural boundary cells (`40` cells across all 4 circular layers,
 /// 5 ring segments, and 4 deterministic Envelope branches).
 pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     // --- Layer 0: Envelope (MC-ENV-0 @ 0.0) ---
@@ -745,5 +747,17 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         + (F_KIT_VC, "pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution"),
         - (F_KIT_VC, "pillar1_and_pillar4_broken_target_sensitivity_1_minimality_and_sanitized_reports"),
+    ),
+    cell!(
+        "CELL-40", "cell-r1-folded-retained-archive-lmsn-and-0x0405-trace",
+        "R1 Folded 4^d Retained Archive (.lmnkb/LMSN), 0x0405 Trace Refs & Chained Replay",
+        R0R1 / Law @ (SystemR1, 1, 3, 0), "Interpret (R1)", "Trace", "liminika-runtime",
+        "4^d .lmnkb + LMSN dual AAD, 0x0405 public refs, chained 0x0403 replay + 2-tier ddmin",
+        concat!(
+            "Admits 10,240-turn 40-segment hash-chained replay with 0x0405 refs and two-tier ddmin; ",
+            "rejects 3-way LMSN/LMSL/LMSR cross-transplants, dual-AAD swaps, zero nonces, and PQ Exterior"
+        ),
+        + (F_RT_CHAIN, "chained_10240_turn_replay_with_0x0405_retained_refs_and_step_5000_two_level_ddmin"),
+        - (F_CODEC_RSEAL, "lmsn_three_way_cross_transplant_dual_aad_nonce_downgrade_and_pq_exterior"),
     ),
 ];

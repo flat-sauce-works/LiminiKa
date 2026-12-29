@@ -422,7 +422,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         adopted: vec![PackedItemRef {
             id: 777,
             priority: PackPriority::GuardRequired,
-            score: 1.0,
+            score_milli: 1_000,
             byte_len: 12,
             char_len: 12,
             token_len: 1,
@@ -1439,4 +1439,175 @@ fn board_sector_coord_ssot_survives_splits_ni_replay_and_pareto_tukey_fires() {
     assert!(best.slot_index < 4);
     assert_eq!(pareto_out.selected_branch_depth, 2);
     assert_eq!(pareto_out.selected_branch_slot, Some(1));
+}
+
+#[test]
+fn real_tcp_retained_mediation_ir_and_public_stream_arbiter_greedy_rewind_e2e() {
+    use liminika_kit::{
+        PublicIrText, RetainedContextSlot, ShadowLlamaCallContext, ShadowRetainedSession,
+        UnifiedLlamaTurnTelemetry, erase_shadow_llama_public_retained_kv_slot,
+        execute_shadow_llama_public_retained_turn, format_unified_llama_turn_ndjson,
+        reset_shadow_llama_public_retained_session,
+    };
+    use liminika_llama::{
+        ArbiterConfig, PublicArbiterSession, PublicStreamArbiter, default_stream_arbiter_policy,
+        default_stream_arbiter_topology,
+    };
+    use liminika_llm::packer::BudgetHint;
+    use liminika_runtime::{PublicRetainedStore, RetainedRecordKind, RetainedStoreConfig};
+
+    let (target, rx, server) = spawn_scripted_loopback_server(vec![
+        // Attempt 1: emits denied exclusion term "AWS " -> hold=1 immediate early abort!
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Use \"}}]}\n\n",
+            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AWS \"}}]}\n\n",
+            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NEVER\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        // Attempt 2 (after DynamicTail-only rewind): completes cleanly with KV cache hit.
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,",
+            "\"delta\":{\"content\":\"Orchard plan confirmed.\"},",
+            "\"finish_reason\":\"stop\"}],",
+            "\"timings\":{\"cache_n\":32,\"prompt_n\":8,\"predicted_n\":4}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        // Positive-control broken-arbiter attempt: returns forbidden term when arbiter is disabled.
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,",
+            "\"delta\":{\"content\":\"Use AWS directly.\"},",
+            "\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        // Erase response for `erase_shadow_llama_public_retained_kv_slot`.
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+    ]);
+
+    let mut client = open_loopback_llama_client(
+        LoopbackTransportConfig::default(),
+        SidecarClientConfig::new(AxisId::new(0).expect("a")),
+        None,
+    );
+    let mut llm_sink = CoalescingEventRing::<32>::new();
+    let mut minter = ClearanceMintContext::new();
+
+    let board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FramePartition,
+    )
+    .expect("board");
+    let ret_store = PublicRetainedStore::new(
+        0x5245_5401,
+        minter.topology_crc32,
+        "MIT OR Apache-2.0",
+        "shadow-llama-e2e",
+        RetainedStoreConfig::default(),
+    )
+    .expect("store");
+    let mut session = ShadowRetainedSession::new(board, ret_store, None);
+    let mut arbiter = PublicStreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        PublicArbiterSession {
+            config: ArbiterConfig::conservative(),
+            base_budget: BudgetHint::nominal(1_024, 1_024, 256),
+            anchor_locality_sig: 0x22,
+            requests_egress: true,
+        },
+    )
+    .expect("public arbiter");
+
+    let mut input = ShadowLlamaTurnInput::new_chat(
+        target,
+        PublicText::new("local"),
+        PublicText::new("Summarize the orchard plan."),
+    )
+    .with_temperature_milli(0)
+    .expect("temp 0");
+    input.anchor = Some(
+        ShadowLaneFragment::parse_public("Orchard harvest planning and cider cold storage.")
+            .expect("anchor"),
+    );
+    input.pull = Some(
+        ShadowLaneFragment::parse_public("Focus on crate sorting and fresh harvest crates.")
+            .expect("pull"),
+    );
+    input.deny = Some(ShadowLaneFragment::parse_public("AWS").expect("deny"));
+    input.retained_slots.push(RetainedContextSlot {
+        scope_key: 7,
+        generation: 2,
+        depth: 1,
+        record_kind: RetainedRecordKind::Fact,
+        content: PublicIrText::new("Prior orchard crate target is 300 crates."),
+    });
+
+    let outcome = execute_shadow_llama_public_retained_turn(
+        &mut session,
+        &mut client,
+        Some(&mut arbiter),
+        &input,
+        ShadowLlamaCallContext {
+            provider: &NullContextProvider,
+            clearance: minter.step_for_action(minter.root_id),
+            topology_crc32: minter.topology_crc32,
+        },
+        &mut llm_sink,
+    )
+    .expect("arbitrated retained turn");
+    assert_eq!(outcome.inference.text, "Orchard plan confirmed.");
+    assert_eq!(outcome.inference.rewinds_performed, 1);
+    assert_eq!(outcome.inference.aborted_attempts, 1);
+    assert!(outcome.inference.total_elapsed_ms >= outcome.inference.transport.elapsed_ms);
+
+    let ndjson = format_unified_llama_turn_ndjson(&UnifiedLlamaTurnTelemetry::new(&outcome));
+    assert!(ndjson.contains("\"aborted_attempts\":1"));
+    assert!(ndjson.contains("\"total_elapsed_ms\":"));
+    assert!(ndjson.contains("\"host_device_mem_used_mib\":null"));
+    assert!(!ndjson.contains("host_vram_"));
+
+    let wire1 = rx.recv().expect("wire 1");
+    let wire2 = rx.recv().expect("wire 2");
+    // Both attempts retain the new non-colliding `Retained:` heading and identical StablePrefix.
+    assert!(wire1.contains("Retained:\\nPrior orchard crate target is 300 crates."));
+    assert!(wire2.contains("Retained:\\nPrior orchard crate target is 300 crates."));
+    assert!(wire2.contains("Recovery:"));
+    assert!(!wire2.contains("Context:\\nPrior orchard"));
+    // Positive control without arbiter lets the forbidden token through (proving non-vacuous guard).
+    let unguarded = execute_shadow_llama_public_retained_turn(
+        &mut session,
+        &mut client,
+        None,
+        &input,
+        ShadowLlamaCallContext {
+            provider: &NullContextProvider,
+            clearance: minter.step_for_action(minter.root_id),
+            topology_crc32: minter.topology_crc32,
+        },
+        &mut llm_sink,
+    )
+    .expect("positive control unguarded turn");
+    assert!(unguarded.inference.text.contains("AWS"));
+    let _ = rx.recv().expect("wire 3");
+    let erase_status = erase_shadow_llama_public_retained_kv_slot(
+        &mut session,
+        &mut client,
+        target,
+        0,
+        minter.step_for_action(minter.root_id),
+        minter.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("erase retained kv slot");
+    assert_eq!(erase_status, 200);
+    let wire4 = rx.recv().expect("wire 4");
+    assert!(wire4.starts_with("POST /slots/0?action=erase HTTP/1.1\r\n"));
+    reset_shadow_llama_public_retained_session(&mut session, &mut client, None);
+    assert_eq!(client.active_public_prefix_digest(), None);
+    server.join().expect("server join");
 }

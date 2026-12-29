@@ -262,8 +262,14 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     wrap("LoopbackConfinedRequest", "adapters/llm/src/wire.rs");
     wrap("ConfinedTurnResult", "apps/liminika/llama/src/client.rs");
     drop("ConfinedSessionState", "apps/liminika/llama/src/session.rs");
-    drop("UpwardInterpreter", "adapters/llm/src/stream_arbiter.rs");
-    wrap("StreamArbiter", "adapters/llm/src/stream_arbiter.rs");
+    drop(
+        "ConfinedUpwardInterpreter",
+        "adapters/llm/src/stream_arbiter_confined.rs",
+    );
+    wrap(
+        "ConfinedStreamArbiter",
+        "adapters/llm/src/stream_arbiter_confined.rs",
+    );
     drop("ConfinedShadowTree", "adapters/shadow/src/tree.rs");
     drop("ConfinedFrontier", "adapters/shadow/src/tree.rs");
     drop("ConfinedContinuationPlan", "adapters/shadow/src/decision.rs");
@@ -318,27 +324,6 @@ pub const EA04_AUDITED_NON_CONFINED_ACCESSORS: &[(&str, &str, &str)] = &[
         "platform/crypto/src/lib.rs",
         "SigningKeyPair",
         "sign_message",
-    ),
-    // Public/local stream output accessors on `UpwardInterpreter` (confined source scrubs on Drop).
-    (
-        "adapters/llm/src/stream_arbiter.rs",
-        "UpwardInterpreter",
-        "generated_text",
-    ),
-    (
-        "adapters/llm/src/stream_arbiter.rs",
-        "UpwardInterpreter",
-        "accepted_text",
-    ),
-    (
-        "adapters/llm/src/stream_arbiter.rs",
-        "UpwardInterpreter",
-        "recent_token_at",
-    ),
-    (
-        "adapters/llm/src/stream_arbiter.rs",
-        "StreamArbiter",
-        "repack_for_guard_recovery",
     ),
 ];
 
@@ -412,4 +397,5 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = words! {
     "ConfinedOutboundBearerToken", "ConfinedInboundBearerToken", "ConfinedSessionState",
     "ConfinedRetainedNode", "ConfinedExpansionBatch", "ConfinedRetainedStore",
     "confined_retained_store", "ConfinedRetainedZone", "confined_retained_zone",
+    "ConfinedUpwardInterpreter", "ConfinedStreamArbiter",
 };

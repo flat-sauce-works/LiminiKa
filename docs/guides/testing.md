@@ -140,13 +140,10 @@ cargo test --locked --release -p liminika-shadow --tests
 cargo test --locked --release -p liminika-platform-fs --lib
 cargo test --locked --release -p liminika-platform-net --lib
 cargo test --locked --release -p liminika-llm --lib json_event
-cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay
-cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test app_sandbox_runtime_e2e
+cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay --test stream_arbiter_stress
+cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance
 cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
 cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
-
-# Standalone --release integrity conformance & 10,000-turn pure-Rust retained-archive stress suites (also covered in debug by `cargo test --workspace`)
-cargo test --locked --release -p liminika-kit --test integrity_verify_conformance --test retained_long_horizon_stress
 
 # AVX2 + FMA SIMD auto-vectorization check (x86_64; unset RUSTFLAGS immediately after)
 RUSTFLAGS="-C target-feature=+avx2,+fma" \

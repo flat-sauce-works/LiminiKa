@@ -180,7 +180,8 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
                 "test --locked --release -p liminika-llama \
                  --test fault_injection_and_confinement \
                  --test loopback_socket \
-                 --test wire_replay",
+                 --test wire_replay \
+                 --test stream_arbiter_stress",
                 &[],
             )
         },
@@ -188,7 +189,7 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
 
     run_step(
         results,
-        "shadow --release [4/6]: kit conformance + gateway + llama E2E",
+        "shadow --release [4/6]: kit conformance + gateway + llama + retained E2E",
         || {
             run_cargo_line(
                 root,
@@ -197,7 +198,9 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
                  --test gateway_contract_and_tcp_e2e \
                  --test shadow_composite_gateway_e2e \
                  --test shadow_llama_composite_e2e \
-                 --test app_sandbox_runtime_e2e",
+                 --test app_sandbox_runtime_e2e \
+                 --test retained_long_horizon_stress \
+                 --test integrity_verify_conformance",
                 &[],
             )
         },

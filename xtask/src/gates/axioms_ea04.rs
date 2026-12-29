@@ -929,6 +929,31 @@ pub(crate) fn run_ea04_for_scope(
         }
     }
 
+    if filter_src_prefix.is_none() {
+        for &(acc_rel, acc_ty, acc_fn) in EA04_AUDITED_NON_CONFINED_ACCESSORS {
+            let found = tree.parsed_rust(repo_root, acc_rel).ok().is_some_and(|p| {
+                extract_prod_impl_blocks(&p.ir, &p.source)
+                    .iter()
+                    .any(|imp| {
+                        imp.target_type == acc_ty
+                            && (imp.body_open + 1..imp.body_close.saturating_sub(1)).any(|k| {
+                                p.ir.tokens[k].kind == TokKind::Ident
+                                    && p.ir.ident_text(p.ir.tokens[k], &p.source) == "fn"
+                                    && p.ir.tokens[k + 1].kind == TokKind::Ident
+                                    && p.ir.ident_text(p.ir.tokens[k + 1], &p.source) == acc_fn
+                            })
+                    })
+            });
+            if !found {
+                violations.push(format!(
+                    "Envelope Axiom EA-04-2 (ghost non-confined accessor): \
+                     EA04_AUDITED_NON_CONFINED_ACCESSORS entry ({acc_rel}, {acc_ty}::{acc_fn}) \
+                     no longer exists in production code; remove stale exemption"
+                ));
+            }
+        }
+    }
+
     let mut by_file: BTreeMap<&'static str, (Vec<&'static str>, Vec<&'static str>)> =
         BTreeMap::new();
     for spec in CONFINED_SECRET_TYPE_SPECS {

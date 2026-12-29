@@ -301,6 +301,30 @@ impl StreamSketcher {
         }
     }
 
+    /// Returns the number of flushed lexical features accumulated so far (`O(1)`, zero alloc).
+    #[inline]
+    #[must_use]
+    pub fn feature_count(&self) -> usize {
+        self.features.len()
+    }
+
+    /// Returns the script stratum (`STRATUM_LATIN` or `STRATUM_NON_ASCII`) of all characters
+    /// streamed so far (`O(1)`, zero alloc).
+    #[inline]
+    #[must_use]
+    pub const fn script_stratum(&self) -> u8 {
+        if self.non_ascii_alnum_chars > 0
+            && self.non_ascii_alnum_chars.saturating_mul(4)
+                >= self
+                    .ascii_alnum_chars
+                    .saturating_add(self.non_ascii_alnum_chars)
+        {
+            STRATUM_NON_ASCII
+        } else {
+            STRATUM_LATIN
+        }
+    }
+
     /// Returns the live 32-bit locality signature over all flushed features in $O(1)$ time with
     /// zero cloning or heap allocation (eliminating per-token $O(T^2)$ `BTreeMap` copies).
     #[inline]
@@ -648,6 +672,28 @@ pub struct SketchMatch {
     pub matched_atoms: u32,
 }
 
+impl SketchMatch {
+    /// Quantizes [`Self::score`] into deterministic integer milli-units (`round(score * 1000)`)
+    /// for integer-boundary APIs such as [`crate::packer::PackCandidate`].
+    ///
+    /// Non-finite or negative scores fail closed to `0`.
+    #[inline]
+    #[must_use]
+    pub fn score_milli(&self) -> u32 {
+        if !self.score.is_finite() || self.score <= 0.0 {
+            return 0;
+        }
+        let scaled = (f64::from(self.score) * 1_000.0).round();
+        if !scaled.is_finite() || scaled <= 0.0 {
+            0
+        } else if scaled >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            scaled as u32
+        }
+    }
+}
+
 /// Complete calibrated query outcome emitted by [`CalibratedSketchIndex::query_sketch`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SketchQueryOutcome {
@@ -796,15 +842,41 @@ impl CalibratedSketchIndex {
         self.query_sketch(&sketch)
     }
 
+    /// Queries the calibrated index directly against a live [`StreamSketcher`] without cloning
+    /// its feature map (eliminates per-token $O(T^2)$ map copies).
+    #[must_use]
+    pub fn query_stream(&self, sketcher: &StreamSketcher) -> SketchQueryOutcome {
+        self.query_feature_map(
+            &sketcher.features,
+            sketcher.script_stratum(),
+            sketcher.primary_atoms,
+            sketcher.current_locality_sig(),
+        )
+    }
+
     /// Queries the calibrated index with a precomputed [`TextSketch`] (such as from
     /// [`StreamSketcher::finish`]).
     #[must_use]
     pub fn query_sketch(&self, query: &TextSketch) -> SketchQueryOutcome {
-        let stratum = query.script_stratum();
+        self.query_feature_map(
+            &query.features,
+            query.script_stratum(),
+            query.primary_atoms,
+            query.locality_sig(),
+        )
+    }
+
+    fn query_feature_map(
+        &self,
+        features: &BTreeMap<u64, SketchFeature>,
+        stratum: u8,
+        primary_atoms: u32,
+        locality_sig: u32,
+    ) -> SketchQueryOutcome {
         let bound = self.null_floor.as_ref().map(|nf| nf.bound_for(stratum));
         let applied_floor = bound.map_or(self.config.min_floor, |b| b.floor);
 
-        if self.anchors.is_empty() || query.is_empty() {
+        if self.anchors.is_empty() || features.is_empty() {
             return SketchQueryOutcome {
                 lacuna: Lacuna::Unobserved,
                 coherence_excess_q7: 0,
@@ -812,7 +884,7 @@ impl CalibratedSketchIndex {
                 best_score: 0.0,
                 applied_null_floor: applied_floor,
                 query_stratum: stratum,
-                query_locality_sig: query.locality_sig(),
+                query_locality_sig: locality_sig,
                 matches: Vec::new(),
             };
         }
@@ -820,7 +892,8 @@ impl CalibratedSketchIndex {
         let mut best_score = 0.0_f32;
         let mut matches = Vec::new();
         for anchor in &self.anchors {
-            let (score, exact_hits, atom_hits) = self.score_against_anchor(query, anchor);
+            let (score, exact_hits, atom_hits) =
+                self.score_features_against_anchor(features, primary_atoms, anchor);
             if score > best_score {
                 best_score = score;
             }
@@ -857,7 +930,7 @@ impl CalibratedSketchIndex {
                 best_score,
                 applied_null_floor: applied_floor,
                 query_stratum: stratum,
-                query_locality_sig: query.locality_sig(),
+                query_locality_sig: locality_sig,
                 matches,
             };
         };
@@ -886,7 +959,7 @@ impl CalibratedSketchIndex {
             best_score,
             applied_null_floor: applied_floor,
             query_stratum: stratum,
-            query_locality_sig: query.locality_sig(),
+            query_locality_sig: locality_sig,
             matches,
         }
     }
@@ -924,7 +997,16 @@ impl CalibratedSketchIndex {
         query: &TextSketch,
         anchor: &IndexedPublicAnchor,
     ) -> (f32, u32, u32) {
-        if anchor.norm <= 1e-8 || query.features.is_empty() {
+        self.score_features_against_anchor(&query.features, query.primary_atoms, anchor)
+    }
+
+    fn score_features_against_anchor(
+        &self,
+        features: &BTreeMap<u64, SketchFeature>,
+        primary_atoms: u32,
+        anchor: &IndexedPublicAnchor,
+    ) -> (f32, u32, u32) {
+        if anchor.norm <= 1e-8 || features.is_empty() {
             return (0.0, 0, 0);
         }
         let mut q_norm_sq = 0.0_f64;
@@ -934,7 +1016,7 @@ impl CalibratedSketchIndex {
         let mut non_ascii_3gram_hits = 0u32;
         let default_idf = 1.0 + ((self.anchors.len() as f32) + 1.0).ln();
 
-        for (&h, qf) in &query.features {
+        for (&h, qf) in features {
             let idf = self.idf.get(&h).copied().unwrap_or(default_idf);
             let qw = f64::from(feature_weight(*qf, idf));
             q_norm_sq += qw * qw;
@@ -959,7 +1041,7 @@ impl CalibratedSketchIndex {
             return (0.0, 0, 0);
         }
         let mut score = ((dot as f32) / (q_norm * anchor.norm)).clamp(0.0, 1.0);
-        if query.primary_atoms >= 2 && exact_symbol_hits == 0 && matched_atoms < 2 {
+        if primary_atoms >= 2 && exact_symbol_hits == 0 && matched_atoms < 2 {
             score *= self.config.single_atom_dampening;
         }
         (score, exact_symbol_hits, matched_atoms)
@@ -1145,5 +1227,40 @@ mod tests {
         assert_eq!(q_canary.lacuna, Lacuna::Unobserved);
         assert!(q_canary.matches.is_empty());
         assert!(idx_with_secrets.anchor_text(1000).is_none());
+    }
+
+    #[test]
+    fn query_stream_matches_query_sketch_without_cloning_and_quantizes_score_milli() {
+        let mut idx = CalibratedSketchIndex::new(SketchCalibrationConfig::default());
+        idx.register_public_anchor(
+            7,
+            SketchAnchorRole::Fact,
+            &PublicText::new("Notation Table specifies beta_Q7 = 1/128 exactly."),
+        );
+        idx.calibrate_default();
+
+        let mut streamer = StreamSketcher::new();
+        assert_eq!(streamer.feature_count(), 0);
+        streamer.push_str("Notation Table ");
+        streamer.push_str("beta_Q7 ");
+        assert!(streamer.feature_count() > 0);
+        let live_out = idx.query_stream(&streamer);
+        let finished = streamer.finish();
+        let finished_out = idx.query_sketch(&finished);
+        assert_eq!(live_out, finished_out);
+        assert_eq!(live_out.lacuna, Lacuna::Interior);
+        assert_eq!(live_out.matches[0].id, 7);
+        assert!(live_out.matches[0].score_milli() > 0);
+
+        let nan_match = SketchMatch {
+            id: 1,
+            role: SketchAnchorRole::Fact,
+            score: f32::NAN,
+            excess_z: 0.0,
+            excess_q7: 0,
+            exact_symbol_hits: 0,
+            matched_atoms: 0,
+        };
+        assert_eq!(nan_match.score_milli(), 0);
     }
 }

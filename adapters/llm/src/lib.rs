@@ -59,9 +59,11 @@ pub mod runtime_adapter;
 pub mod sketcher;
 /// Clearance-gated deep RoPE phase steering (`DeepRopeSteerer`, `SteeredPhaseOutcome`).
 pub mod steerer;
-/// Model-agnostic 3-stage stream arbiter (`UpwardInterpreter -> step_kernel_validated ->
-/// DownwardInterpreter`) with bounded guard-priority repacking.
+/// Model-agnostic 3-stage stream arbiter (`PublicStreamArbiter` / `ConfinedStreamArbiter`) with
+/// zero-allocation repetition/deny-guard windows and bounded guard-priority repacking.
 pub mod stream_arbiter;
+mod stream_arbiter_confined;
+mod stream_arbiter_signals;
 /// Type-safe request boundaries (`PublicCompletionRequest`, `LoopbackConfinedRequest`,
 /// `ConfinedWireBody`, `ConfinedOutboundBearerToken`) and RFC 8259 JSON request encoder.
 pub mod wire;

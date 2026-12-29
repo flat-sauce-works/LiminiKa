@@ -25,7 +25,7 @@ use crate::wire_error::{HttpError, JsonError, LoopbackTarget, WireDialect, WireP
 
 pub use crate::wire_controls::{
     GbnfGrammar, GuidedPrefill, MAX_GRAMMAR_BYTES, MAX_GUIDED_PREFILL_BYTES,
-    MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, StopSequences,
+    MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, StopSequences, validate_appended_partial_prefix,
 };
 
 /// Hard upper bound for integer milli-unit sampling temperature (`2_000` = `2.000`).
