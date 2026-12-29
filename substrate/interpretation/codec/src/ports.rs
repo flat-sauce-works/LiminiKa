@@ -446,7 +446,7 @@ impl EgressPermit {
     /// zero `RESTRICT_NO_EGRESS`, `RESTRICT_LOCAL_ONLY`, `POLICY_TAG_LOCAL_ONLY`, or
     /// `POLICY_TAG_SECRET` bits.
     ///
-    /// Prevents forging an external egress permit out of an internal-memory `Action` clearance.
+    /// Prevents forging an external egress permit out of a local-state `Action` clearance.
     ///
     /// # Errors
     /// Returns [`NetError::EgressDenied`] whenever any invariant fails.
@@ -513,7 +513,7 @@ impl EgressPermit {
 /// Unlike [`EgressPermit`], this permit may be minted from a local confined `Action` clearance
 /// carrying `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or
 /// `RESTRICT_NO_EGRESS` (which block external egress while permitting local numeric-loopback
-/// sidecar execution), while failing closed on zero `topology_crc32` or malformed
+/// local peer execution), while failing closed on zero `topology_crc32` or malformed
 /// [`JunctionMatchInfo`]. It is a distinct Rust type and can never be substituted for
 /// [`EgressPermit`].
 ///

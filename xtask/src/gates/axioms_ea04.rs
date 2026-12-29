@@ -41,8 +41,8 @@ const TYPE_POSITION_SKIP_KEYWORDS: &[&str] = &[
 /// Field type reference `(line_number, bare_type_ident)` extracted from a struct/enum definition.
 pub type TypeFieldRef = (usize, String);
 
-/// Indexed production type definition `(rel_path, def_line, field_type_refs)`.
-pub type IndexedTypeDef = (String, usize, Vec<TypeFieldRef>);
+/// Indexed production type definition `(rel_path, def_line, is_copy, field_type_refs)`.
+pub type IndexedTypeDef = (String, usize, bool, Vec<TypeFieldRef>);
 
 /// Workspace-wide production type index keyed by bare type name.
 pub type WorkspaceTypeIndex = BTreeMap<String, Vec<IndexedTypeDef>>;
@@ -54,7 +54,13 @@ fn skip_ir_outer_attr(ir: &RustIr, pos: usize) -> Option<usize> {
     .flatten()
 }
 
-fn collect_type_idents_in_range(
+fn is_arrow_gt(ir: &RustIr, pos: usize) -> bool {
+    pos > 0
+        && ir.tokens[pos].kind == TokKind::Punct(b'>')
+        && ir.tokens[pos - 1].kind == TokKind::Punct(b'-')
+}
+
+pub(crate) fn collect_type_idents_in_range(
     ir: &RustIr,
     source: &str,
     mut pos: usize,
@@ -125,7 +131,9 @@ fn collect_named_fields_type_idents(
                     i += 1;
                 }
                 TokKind::Punct(b'>') => {
-                    angle = angle.saturating_sub(1);
+                    if !is_arrow_gt(ir, i) {
+                        angle = angle.saturating_sub(1);
+                    }
                     i += 1;
                 }
                 TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
@@ -199,6 +207,7 @@ pub(crate) fn extract_field_type_refs(
 pub(crate) struct ProdImplBlock {
     pub(crate) line: usize,
     pub(crate) trait_name: Option<String>,
+    pub(crate) trait_type_idents: Vec<String>,
     pub(crate) target_type: String,
     pub(crate) body_open: usize,
     pub(crate) body_close: usize,
@@ -236,7 +245,7 @@ pub(crate) fn extract_prod_impl_blocks(ir: &RustIr, source: &str) -> Vec<ProdImp
                 while k < n {
                     match ir.tokens[k].kind {
                         TokKind::Punct(b'<') => angle += 1,
-                        TokKind::Punct(b'>') => {
+                        TokKind::Punct(b'>') if !is_arrow_gt(ir, k) => {
                             angle = angle.saturating_sub(1);
                             if angle == 0 {
                                 k += 1;
@@ -256,7 +265,9 @@ pub(crate) fn extract_prod_impl_blocks(ir: &RustIr, source: &str) -> Vec<ProdImp
             while k < n {
                 match ir.tokens[k].kind {
                     TokKind::Punct(b'<') => angle += 1,
-                    TokKind::Punct(b'>') => angle = angle.saturating_sub(1),
+                    TokKind::Punct(b'>') if !is_arrow_gt(ir, k) => {
+                        angle = angle.saturating_sub(1);
+                    }
                     TokKind::OpenParen | TokKind::OpenBracket => {
                         k = ir.tokens[k].pair.map_or(k + 1, |p| p + 1);
                         continue;
@@ -294,7 +305,9 @@ pub(crate) fn extract_prod_impl_blocks(ir: &RustIr, source: &str) -> Vec<ProdImp
                 while p < end {
                     match ir.tokens[p].kind {
                         TokKind::Punct(b'<') => ang += 1,
-                        TokKind::Punct(b'>') => ang = ang.saturating_sub(1),
+                        TokKind::Punct(b'>') if !is_arrow_gt(ir, p) => {
+                            ang = ang.saturating_sub(1);
+                        }
                         TokKind::Ident if ang == 0 => {
                             best = Some(ir.ident_text(ir.tokens[p], source).to_string());
                         }
@@ -304,24 +317,30 @@ pub(crate) fn extract_prod_impl_blocks(ir: &RustIr, source: &str) -> Vec<ProdImp
                 }
                 best
             };
-            let (trait_name, target_type) = if let Some(fi) = for_idx {
+            let (trait_name, trait_type_idents, target_type) = if let Some(fi) = for_idx {
+                let mut t_refs = Vec::new();
+                collect_type_idents_in_range(ir, source, header_start, fi, &mut t_refs);
                 (
                     last_head_ident(header_start, fi),
+                    t_refs.into_iter().map(|(_, t)| t).collect(),
                     last_head_ident(fi + 1, header_end),
                 )
             } else {
-                (None, last_head_ident(header_start, header_end))
+                (None, Vec::new(), last_head_ident(header_start, header_end))
             };
             if let Some(target_type) = target_type {
                 out.push(ProdImplBlock {
                     line,
                     trait_name,
+                    trait_type_idents,
                     target_type,
                     body_open: bo,
                     body_close: bc,
                 });
             }
-            i = bc + 1;
+            // Advance inside `bo + 1` (never `bc + 1`) so nested `impl` blocks inside method
+            // bodies are also discovered and audited.
+            i = bo + 1;
             continue;
         }
         i += 1;
@@ -343,7 +362,10 @@ pub fn audit_axiom_ea04_1_error_closure(
             ));
             continue;
         };
-        let matching: Vec<_> = entries.iter().filter(|(f, _, _)| f == root_file).collect();
+        let matching: Vec<_> = entries
+            .iter()
+            .filter(|(f, _, _, _)| f == root_file)
+            .collect();
         if matching.is_empty() {
             violations.push(format!(
                 "Envelope Axiom EA-04-1 (transitive error closure): `{root_file}`: missing type \
@@ -354,7 +376,7 @@ pub fn audit_axiom_ea04_1_error_closure(
         let mut queue: VecDeque<(String, String, String, Vec<TypeFieldRef>)> = VecDeque::new();
         let mut visited: BTreeSet<String> = BTreeSet::new();
         visited.insert(root_name.to_string());
-        for (f, _, refs) in matching {
+        for (f, _, _, refs) in matching {
             queue.push_back((
                 root_name.to_string(),
                 f.clone(),
@@ -379,7 +401,7 @@ pub fn audit_axiom_ea04_1_error_closure(
                     && let Some(next_entries) = type_index.get(&ty_ref)
                 {
                     let next_chain = format!("{chain} -> {ty_ref}");
-                    for (nf, _, nrefs) in next_entries {
+                    for (nf, _, _, nrefs) in next_entries {
                         queue.push_back((
                             ty_ref.clone(),
                             nf.clone(),
@@ -435,6 +457,13 @@ pub fn audit_axiom_ea04_confined_registry(
     violations
 }
 
+fn is_move_only_secret(name: &str) -> bool {
+    name.starts_with("Confined")
+        || CONFINED_SECRET_TYPE_SPECS
+            .iter()
+            .any(|s| s.move_only && s.type_name == name)
+}
+
 fn is_copy_banned_secret(name: &str) -> bool {
     name.starts_with("Confined")
         || CONFINED_SECRET_TYPE_SPECS
@@ -449,9 +478,10 @@ fn is_sealed_secret_target(name: &str) -> bool {
             .any(|s| s.forbid_derives && s.move_only && s.type_name == name)
 }
 
-/// Checks Axiom EA-04-2 (forbidden derives, unconditional `Copy` ban, Move-only `Clone` ban,
-/// coercion ban, and raw-return / closure-escape bans on both `Confined*` and registered move-only
-/// secret types) on one production source file.
+/// Checks Axiom EA-04-2 (forbidden derives, unconditional `Copy` ban, Move-only `Clone` ban on
+/// all `Confined*` and registered move-only secret types, public raw-buffer field ban, forward &
+/// reverse `From`/`TryFrom` coercion ban, and raw-return / callback-escape bans across inherent
+/// AND trait `impl` blocks) on one production source file.
 pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for def in ir.extract_prod_type_defs(source) {
@@ -477,16 +507,21 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                 def.line, def.name
             ));
         }
-        if CONFINED_SECRET_TYPE_SPECS
-            .iter()
-            .any(|s| s.move_only && s.type_name == def.name)
-            && def.derives.iter().any(|t| t == "Clone")
-        {
+        if is_move_only_secret(&def.name) && def.derives.iter().any(|t| t == "Clone") {
             violations.push(format!(
                 "Envelope Axiom EA-04-2 (Move-only secret type): {rel_path}:{}: \
                  `#[derive(Clone)]` is forbidden on Move-only secret type `{}`",
                 def.line, def.name
             ));
+        }
+        if !def.is_enum && is_sealed_secret_target(&def.name) {
+            crate::gates::axioms_ea04_scrub::audit_sealed_pub_raw_fields(
+                ir,
+                source,
+                rel_path,
+                &def,
+                &mut violations,
+            );
         }
     }
 
@@ -498,15 +533,26 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                 imp.line, imp.target_type
             ));
         }
-        if imp.trait_name.as_deref() == Some("Clone")
-            && CONFINED_SECRET_TYPE_SPECS
-                .iter()
-                .any(|s| s.move_only && s.type_name == imp.target_type)
-        {
+        if imp.trait_name.as_deref() == Some("Clone") && is_move_only_secret(&imp.target_type) {
             violations.push(format!(
                 "Envelope Axiom EA-04-2 (Move-only secret type): {rel_path}:{}: manual `impl \
                  Clone for {}` is forbidden",
                 imp.line, imp.target_type
+            ));
+        }
+        if matches!(imp.trait_name.as_deref(), Some("From" | "TryFrom"))
+            && !is_sealed_secret_target(&imp.target_type)
+            && let Some(src_secret) = imp
+                .trait_type_idents
+                .iter()
+                .find(|t| is_sealed_secret_target(t))
+        {
+            violations.push(format!(
+                "Envelope Axiom EA-04-2 (reverse secret conversion ban): {rel_path}:{}: \
+                 `impl {}<{src_secret}> for {}` escapes sealed secret boundary",
+                imp.line,
+                imp.trait_name.as_deref().unwrap_or(""),
+                imp.target_type
             ));
         }
         if is_sealed_secret_target(&imp.target_type)
@@ -533,7 +579,7 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                 imp.target_type
             ));
         }
-        if imp.trait_name.is_none() && is_sealed_secret_target(&imp.target_type) {
+        if is_sealed_secret_target(&imp.target_type) {
             audit_sealed_impl_methods(source, ir, rel_path, &imp, &mut violations);
         }
     }
@@ -629,7 +675,8 @@ fn audit_sealed_impl_methods(
                     }
                 }
                 let ret_end = where_pos.unwrap_or(fn_body_open);
-                if is_unrestricted_pub_fn && !allowed {
+                let is_externally_callable = is_unrestricted_pub_fn || imp.trait_name.is_some();
+                if is_externally_callable && !allowed {
                     let mut sig_idents = Vec::new();
                     collect_type_idents_in_range(ir, source, k + 2, close_p, &mut sig_idents);
                     if let Some(wp) = where_pos {
@@ -641,9 +688,15 @@ fn audit_sealed_impl_methods(
                             &mut sig_idents,
                         );
                     }
-                    let has_fn_trait = sig_idents
-                        .iter()
-                        .any(|(_, t)| matches!(t.as_str(), "Fn" | "FnOnce" | "FnMut"));
+                    let has_fn_ptr_param = (k + 2..close_p.saturating_sub(1)).any(|idx| {
+                        ir.tokens[idx].kind == TokKind::Ident
+                            && &source[ir.tokens[idx].start..ir.tokens[idx].end] == "fn"
+                            && ir.tokens[idx + 1].kind == TokKind::OpenParen
+                    });
+                    let has_fn_trait = has_fn_ptr_param
+                        || sig_idents
+                            .iter()
+                            .any(|(_, t)| matches!(t.as_str(), "Fn" | "FnOnce" | "FnMut"));
                     let has_raw_param_slice = has_byte_slice_or_array_in(k + 2, close_p)
                         || where_pos
                             .is_some_and(|wp| has_byte_slice_or_array_in(wp + 1, fn_body_open));
@@ -757,12 +810,14 @@ fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceInd
                     {
                         auto_error_structs.push((rel.to_string(), def.name.clone()));
                     }
-                    if def.is_unrestricted_pub && def.name.starts_with("Confined") {
+                    if def.name.starts_with("Confined") {
                         confined_pub_defs.push((rel.to_string(), def.line, def.name.clone()));
                     }
+                    let is_copy = def.derives.iter().any(|d| d == "Copy");
                     index.entry(def.name.clone()).or_default().push((
                         rel.to_string(),
                         def.line,
+                        is_copy,
                         refs,
                     ));
                 }
@@ -900,6 +955,7 @@ pub(crate) fn run_ea04_for_scope(
                     rel,
                     &drops,
                     &wrappers,
+                    Some(&type_index),
                 ));
             }
             Err(e) => violations.push(format!("Envelope Axiom EA-04-3: {e}")),
@@ -919,9 +975,10 @@ mod tests {
             let mut idx: WorkspaceTypeIndex = BTreeMap::new();
             for def in ir.extract_prod_type_defs(src) {
                 let refs = extract_field_type_refs(&ir, src, &def);
+                let is_copy = def.derives.iter().any(|d| d == "Copy");
                 idx.entry(def.name)
                     .or_default()
-                    .push((rel.to_string(), def.line, refs));
+                    .push((rel.to_string(), def.line, is_copy, refs));
             }
             idx
         };
@@ -1083,7 +1140,8 @@ mod tests {
                 &RustIr::parse(good_drop),
                 "apps/liminika/llama/src/ok.rs",
                 &["ConfinedText"],
-                &["ConfinedTurnResult"]
+                &["ConfinedTurnResult"],
+                None,
             )
             .is_empty()
         );
@@ -1097,6 +1155,7 @@ mod tests {
             "apps/liminika/llama/src/bad.rs",
             &["ConfinedText", "MissingDrop"],
             &["BadWrapper"],
+            None,
         );
         for needle in [
             "non-vacuous Drop scrub",

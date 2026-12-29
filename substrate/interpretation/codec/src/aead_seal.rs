@@ -118,7 +118,8 @@ pub(crate) fn wrap_dek_xchacha20(
     if *kw_nonce == [0u8; 24] {
         return Err(SealCryptoReject::Crypto(CryptoError::InvalidNonce));
     }
-    let mut kw_ct = ScrubBytesGuard::new(*dek.as_bytes());
+    let mut kw_ct = ScrubBytesGuard::zeroed();
+    kw_ct.copy_from_slice(dek.as_bytes());
     let mut kw_tag = [0u8; AEAD_TAG_BYTES];
     let kw_tag_len = aead
         .seal_in_place(

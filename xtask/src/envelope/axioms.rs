@@ -239,7 +239,7 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     drop("OverlayTransientState", "substrate/interpretation/runtime/src/overlay.rs");
     drop("OverlayPool", "substrate/interpretation/runtime/src/overlay.rs");
     drop("ConfinedShadowArena", "substrate/interpretation/runtime/src/shadow_tx/arena.rs");
-    wrap("ConfinedShadowTurnOutcome", "substrate/interpretation/runtime/src/shadow_tx/mod.rs");
+    drop("ConfinedShadowTurnOutcome", "substrate/interpretation/runtime/src/shadow_tx/mod.rs");
     drop("ConfinedRecallIndex", "substrate/interpretation/runtime/src/recall.rs");
     drop("ConfinedRecallBatch", "substrate/interpretation/runtime/src/recall.rs");
     drop("ConfinedTraceStore", "substrate/interpretation/runtime/src/trace.rs");
@@ -307,8 +307,18 @@ pub const EA04_AUDITED_NON_CONFINED_ACCESSORS: &[(&str, &str, &str)] = &[
         "BoundaryTextItem",
         "as_public_str",
     ),
-    // Scoped Zeroizing seed export callback enforcing owner-only file persistence.
+    // Scoped Zeroizing seed export callback and public verifying-key/signature trait outputs.
     ("platform/crypto/src/lib.rs", "SigningKeyPair", "save_via"),
+    (
+        "platform/crypto/src/lib.rs",
+        "SigningKeyPair",
+        "verifying_key_bytes",
+    ),
+    (
+        "platform/crypto/src/lib.rs",
+        "SigningKeyPair",
+        "sign_message",
+    ),
     // Public/local stream output accessors on `UpwardInterpreter` (confined source scrubs on Drop).
     (
         "adapters/llm/src/stream_arbiter.rs",

@@ -4,6 +4,7 @@
 //! libFuzzer target exercising `.lmnk 1.0` parsing, detachment, and archive/OS path guards.
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use liminika_platform_fs::validate_windows_style_output_path;
@@ -29,11 +30,11 @@ fn exercise_lmnk_document(text: &str) {
             );
         }
 
-        // `detach_local()` must strip all local elements and remain strictly idempotent.
+        // `detach_local()` must strip all confined elements and remain strictly idempotent.
         let detached = doc.detach_local();
         assert!(
             !detached.has_local_elements(),
-            "detach_local() must strip all local_only spaces and state paths"
+            "detach_local() must strip all zone = confined spaces and state paths"
         );
         assert_eq!(
             detached.detach_local(),
@@ -127,12 +128,12 @@ fn exercise_lmnk_document(text: &str) {
 fn synthesize_structured_lmnk(data: &[u8]) -> String {
     let b = |idx: usize| data.get(idx).copied().unwrap_or(0);
     let domains = ["state", "contact", "trace", "verify"];
-    let modes = ["nominal", "strict", "residual"];
+    let modes = ["strict", "residual"];
     let d0 = domains[usize::from(b(0)) & 0x01]; // active root
     let d1 = domains[usize::from(b(1)) & 0x03];
     let d2 = domains[usize::from(b(2)) & 0x03];
-    let mode_mid = modes[usize::from(b(3)) % modes.len()];
-    let bypass_mid = if (b(4) & 1) == 0 { "allow" } else { "deny" };
+    let mode_mid = modes[usize::from(b(3)) & 0x01];
+    let bypass_mid = if (b(4) & 1) == 0 { "true" } else { "false" };
     let temporal_mid = if (b(4) & 2) == 0 {
         "temporal"
     } else {
@@ -181,6 +182,7 @@ fn synthesize_structured_lmnk(data: &[u8]) -> String {
          }}\n\
          space root_b {{\n\
          \x20   domain = {d1}\n\
+         \x20   port p0 {{ role = anchor }}\n\
          \x20   port p1 {{ role = temporal }}\n\
          }}\n\
          space mid {{\n\

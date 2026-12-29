@@ -366,6 +366,14 @@ pub fn check_unsafe_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
                 if ALLOWED_FUZZ_UNSAFE_FILES.contains(&rel) {
                     violations.extend(scan_ffi_unsafe_constitution_parsed(&parsed, rel).0);
                 } else {
+                    if iso_dir == "fuzz/fuzz_targets"
+                        && !has_unconditional_forbid_unsafe_parsed(&parsed)
+                    {
+                        violations.push(format!(
+                            "Unsafe constitution: non-FFI fuzz target `{rel}` must declare \
+                             unconditional `#![forbid(unsafe_code)]`"
+                        ));
+                    }
                     violations.extend(scan_forbidden_unsafe_idents(
                         parsed.full_code(),
                         rel,
@@ -1372,5 +1380,18 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn non_ffi_fuzz_forbid_unsafe_detector_catches_missing_and_accepts_present() {
+        let missing =
+            "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nfuzz_target!(|_: &[u8]| {});\n";
+        let present = "#![no_main]\n#![forbid(unsafe_code)]\nuse libfuzzer_sys::fuzz_target;\n";
+        assert!(!has_unconditional_forbid_unsafe_parsed(
+            &ParsedRustFile::from_source(missing.to_string())
+        ));
+        assert!(has_unconditional_forbid_unsafe_parsed(
+            &ParsedRustFile::from_source(present.to_string())
+        ));
     }
 }

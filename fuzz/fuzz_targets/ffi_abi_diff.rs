@@ -476,7 +476,7 @@ fuzz_target!(|data: &[u8]| {
     };
     assert_eq!(find_st, LMNK_OK);
 
-    // 6. Adversarial misaligned pointer check (provenance-preserving).
+    // 5. Adversarial misaligned pointer check (provenance-preserving).
     let mut raw_align = Aligned64([0u8; 128]);
     // SAFETY: Offset `+1` stays strictly in-bounds of `raw_align.0`.
     let mis = unsafe { raw_align.0.as_mut_ptr().add(1).cast::<LmnkAbiInfo>() };

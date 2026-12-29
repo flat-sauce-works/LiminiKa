@@ -637,7 +637,7 @@ impl LmsnHeader {
     }
 }
 
-fn build_lmsn_kw_aad(
+pub(crate) fn build_lmsn_kw_aad(
     format_version: u16,
     seal_scheme_id: u16,
     domain_tag: u64,
@@ -652,11 +652,30 @@ fn build_lmsn_kw_aad(
     aad
 }
 
-fn build_lmsn_payload_aad(header_raw: &[u8; LMSN_HEADER_BYTES]) -> [u8; LMSN_PAYLOAD_AAD_BYTES] {
+pub(crate) fn build_lmsn_payload_aad(
+    header_raw: &[u8; LMSN_HEADER_BYTES],
+) -> [u8; LMSN_PAYLOAD_AAD_BYTES] {
     let mut aad = [0u8; LMSN_PAYLOAD_AAD_BYTES];
     aad[0..25].copy_from_slice(DOMAIN_RETAINED_LMSN_PAYLOAD_AAD);
     aad[25..LMSN_PAYLOAD_AAD_BYTES].copy_from_slice(header_raw);
     aad
+}
+
+pub(crate) const fn map_lmsn_framing_reject(rej: FramingReject) -> RetainedStoreError {
+    match rej {
+        FramingReject::UnsupportedVersion(v) => RetainedStoreError::UnsupportedFormatVersion(v),
+        FramingReject::SchemeDowngrade {
+            min_required,
+            found,
+        } => RetainedStoreError::SealSchemeDowngrade {
+            min_required,
+            found,
+        },
+        FramingReject::UnsupportedScheme(s) => RetainedStoreError::UnsupportedSealScheme(s),
+        FramingReject::Malformed
+        | FramingReject::MissingRequired
+        | FramingReject::KeySchemeMismatch { .. } => RetainedStoreError::MalformedEnvelope,
+    }
 }
 
 /// Canonical 32-byte BLAKE3 content digest identifying one persisted folded retained node.
@@ -673,26 +692,41 @@ impl RetainedNodeDigest {
 }
 
 /// Borrowed move-only descriptor passed to [`seal_confined_retained_node`] (non-`Copy`,
-/// zero-scrubbed on `Drop`).
+/// zero-scrubbed on `Drop`; members are crate-private to prevent unrestricted raw-byte exposure).
 pub struct ConfinedRetainedSealInput<'a> {
-    /// Caller domain discriminator bound into `LMSN` header and both AADs.
-    pub domain_tag: u64,
-    /// Spatial binding BLAKE3 digest bound into `LMSN` header and both AADs.
-    pub space_binding_blake3: [u8; 32],
-    /// Hierarchy depth (`0 = leaf`, `1..=MAX_RETAINED_STORE_DEPTH = rollup`).
-    pub depth: u8,
-    /// Minimum logical epoch covered by this node (`min_epoch <= max_epoch`).
-    pub min_epoch: u64,
-    /// Maximum logical epoch covered by this node.
-    pub max_epoch: u64,
-    /// Optional `0..=4` distinct non-zero child node BLAKE3 digests (`child_count == 0` on
-    /// leaves).
-    pub child_digests: &'a [[u8; 32]],
-    /// Opaque confined records stored in this node (strictly empty on internal rollup nodes).
-    pub records: &'a [(RetainedRecordMeta, &'a [u8])],
+    pub(crate) domain_tag: u64,
+    pub(crate) space_binding_blake3: [u8; 32],
+    pub(crate) depth: u8,
+    pub(crate) min_epoch: u64,
+    pub(crate) max_epoch: u64,
+    pub(crate) child_digests: &'a [[u8; 32]],
+    pub(crate) records: &'a [(RetainedRecordMeta, &'a [u8])],
 }
 
-impl ConfinedRetainedSealInput<'_> {
+impl<'a> ConfinedRetainedSealInput<'a> {
+    /// Constructs a move-only confined sealing descriptor bound to `(domain_tag,
+    /// space_binding_blake3)` over inclusive `epoch_bounds = (min_epoch, max_epoch)`.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        domain_tag: u64,
+        space_binding_blake3: [u8; 32],
+        depth: u8,
+        epoch_bounds: (u64, u64),
+        child_digests: &'a [[u8; 32]],
+        records: &'a [(RetainedRecordMeta, &'a [u8])],
+    ) -> Self {
+        Self {
+            domain_tag,
+            space_binding_blake3,
+            depth,
+            min_epoch: epoch_bounds.0,
+            max_epoch: epoch_bounds.1,
+            child_digests,
+            records,
+        }
+    }
+
     /// Zero-scrubs owned binding metadata on drop (`0 unsafe`, `black_box(&mut ...)` + `SeqCst`).
     pub fn zero_scrub(&mut self) {
         scrub_slot_in_place(&mut self.domain_tag, 0);
@@ -745,6 +779,12 @@ pub struct ConfinedRetainedNode {
     child_count: u8,
     child_digests: [[u8; 32]; 4],
     records: Vec<ConfinedRecordSlot>,
+}
+
+pub(crate) enum RecordFilterAction {
+    Keep,
+    FilteredOut,
+    OutOfEpoch,
 }
 
 impl ConfinedRetainedNode {
@@ -832,6 +872,37 @@ impl ConfinedRetainedNode {
 
     pub(crate) fn total_payload_bytes(&self) -> usize {
         self.records.iter().map(|r| r.payload.len()).sum()
+    }
+
+    /// Physically removes and immediately scrubs every revoked, superseded, or out-of-epoch
+    /// [`ConfinedRecordSlot`] from `self.records`, returning `(active, filtered_out, kept_bytes)`.
+    pub(crate) fn filter_and_scrub_records<F>(&mut self, mut decide: F) -> (usize, usize, usize)
+    where
+        F: FnMut(&RetainedRecordMeta) -> RecordFilterAction,
+    {
+        let raw_slots = core::mem::take(&mut self.records);
+        let mut kept = Vec::with_capacity(raw_slots.len());
+        let mut active = 0usize;
+        let mut filtered_out = 0usize;
+        let mut kept_bytes = 0usize;
+        for mut slot in raw_slots {
+            match decide(&slot.meta) {
+                RecordFilterAction::Keep => {
+                    active = active.saturating_add(1);
+                    kept_bytes = kept_bytes.saturating_add(slot.payload.len());
+                    kept.push(slot);
+                }
+                RecordFilterAction::FilteredOut => {
+                    filtered_out = filtered_out.saturating_add(1);
+                    slot.zero_scrub();
+                }
+                RecordFilterAction::OutOfEpoch => {
+                    slot.zero_scrub();
+                }
+            }
+        }
+        self.records = kept;
+        (active, filtered_out, kept_bytes)
     }
 
     /// Deterministically zeroes all sensitive payloads, child digests, and headers across full
@@ -994,20 +1065,7 @@ pub fn unseal_confined_retained_node(
             tag_bytes: LMSN_TAG_BYTES,
         },
     )
-    .map_err(|rej| match rej {
-        FramingReject::UnsupportedVersion(v) => RetainedStoreError::UnsupportedFormatVersion(v),
-        FramingReject::SchemeDowngrade {
-            min_required,
-            found,
-        } => RetainedStoreError::SealSchemeDowngrade {
-            min_required,
-            found,
-        },
-        FramingReject::UnsupportedScheme(s) => RetainedStoreError::UnsupportedSealScheme(s),
-        FramingReject::Malformed
-        | FramingReject::MissingRequired
-        | FramingReject::KeySchemeMismatch { .. } => RetainedStoreError::MalformedEnvelope,
-    })?
+    .map_err(map_lmsn_framing_reject)?
     .into_inner();
     let header = LmsnHeader::decode(frame.header)?;
     if header.domain_tag != expected_domain_tag {
@@ -1051,7 +1109,11 @@ pub fn unseal_confined_retained_node(
         inner[16], inner[17], inner[18], inner[19], inner[20], inner[21], inner[22], inner[23],
     ]);
     let rec_stream_len = u32::from_le_bytes([inner[24], inner[25], inner[26], inner[27]]) as usize;
-    if schema != LMSN_INNER_SCHEMA_V1 || inner[28..40] != [0u8; 12] || usize::from(child_count) > 4
+    let inner_kind = u16::from_le_bytes([inner[28], inner[29]]);
+    if schema != LMSN_INNER_SCHEMA_V1
+        || inner_kind != crate::retained_checkpoint::LMSN_INNER_KIND_NODE
+        || inner[30..40] != [0u8; 10]
+        || usize::from(child_count) > 4
     {
         return Err(RetainedStoreError::MalformedPayload);
     }
@@ -1101,7 +1163,7 @@ pub fn unseal_confined_retained_node(
         digest_port,
     )?;
 
-    let child_digests = child_digests_guard.0;
+    let child_digests = core::mem::take(&mut child_digests_guard.0);
     Ok(ConfinedRetainedNode {
         domain_tag: header.domain_tag,
         space_binding_blake3: header.space_binding_blake3,
@@ -1268,15 +1330,8 @@ mod tests {
             kind: RetainedRecordKind::Constraint,
             payload_digest,
         };
-        let seal_in = ConfinedRetainedSealInput {
-            domain_tag: domain_a,
-            space_binding_blake3: space_a,
-            depth: 0,
-            min_epoch: 10,
-            max_epoch: 10,
-            child_digests: &[],
-            records: &[(meta, payload.as_slice())],
-        };
+        let recs = [(meta, payload.as_slice())];
+        let seal_in = ConfinedRetainedSealInput::new(domain_a, space_a, 0, (10, 10), &[], &recs);
 
         let lmsn = seal_confined_retained_node(&seal_in, &kek_m, &cipher, &nonces).expect("lmsn");
         assert_eq!(
@@ -1287,12 +1342,14 @@ mod tests {
         // Reject internal rollup node carrying inline records or duplicate child digests.
         assert_eq!(
             seal_confined_retained_node(
-                &ConfinedRetainedSealInput {
-                    depth: 1,
-                    child_digests: &[[0x11u8; 32]],
-                    records: &[(meta, payload.as_slice())],
-                    ..seal_in
-                },
+                &ConfinedRetainedSealInput::new(
+                    domain_a,
+                    space_a,
+                    1,
+                    (10, 10),
+                    &[[0x11u8; 32]],
+                    &recs,
+                ),
                 &kek_m,
                 &cipher,
                 &nonces,
@@ -1302,12 +1359,14 @@ mod tests {
         );
         assert_eq!(
             seal_confined_retained_node(
-                &ConfinedRetainedSealInput {
-                    depth: 1,
-                    child_digests: &[[0x11u8; 32], [0x11u8; 32]],
-                    records: &[],
-                    ..seal_in
-                },
+                &ConfinedRetainedSealInput::new(
+                    domain_a,
+                    space_a,
+                    1,
+                    (10, 10),
+                    &[[0x11u8; 32], [0x11u8; 32]],
+                    &[],
+                ),
                 &kek_m,
                 &cipher,
                 &nonces,

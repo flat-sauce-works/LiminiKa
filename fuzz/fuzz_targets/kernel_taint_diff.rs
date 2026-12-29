@@ -4,6 +4,7 @@
 //! Differential libFuzzer target verifying Turn-Taint TCAM, policy veto, and kernel determinism.
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 

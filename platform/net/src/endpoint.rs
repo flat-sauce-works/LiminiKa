@@ -193,7 +193,7 @@ impl LoopbackEndpoint {
         self.port
     }
 
-    /// Formats the canonical HTTP/1.1 `Host` header value (`127.0.0.1:8080` or `[::1]:8080`).
+    /// Formats the canonical `host:port` authority value (`127.0.0.1:8080` or `[::1]:8080`).
     #[must_use]
     pub fn host_header_value(self) -> String {
         match self.host.ipv4_octets() {

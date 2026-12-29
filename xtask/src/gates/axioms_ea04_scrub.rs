@@ -5,13 +5,118 @@
 //! (`PublicOnly` match-arm and `public_*` function isolation) flat sibling module.
 
 use crate::envelope::{
+    CONFINED_SECRET_TYPE_SPECS, EA04_ALLOWED_SCALAR_LEAF_TYPES, EA04_CANONICAL_SCRUB_PRIMITIVES,
     EA04_PUBLIC_FN_PREFIXES, EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS, EA04_SCRUB_CALLEE_NAMES,
+    SecretScrubDuty,
 };
-use crate::gates::axioms_ea04::{extract_field_type_refs, extract_prod_impl_blocks};
+use crate::gates::axioms_ea04::{
+    WorkspaceTypeIndex, collect_type_idents_in_range, extract_field_type_refs,
+    extract_prod_impl_blocks,
+};
+use crate::scanner::rust_ir::TypeDefSpan;
 use crate::scanner::{RustIr, TokKind};
 
+/// Rejects unrestricted `pub` raw-buffer fields (`[u8...]`, `String`, `Vec`, `str`, `Cow`,
+/// `PathBuf`, `OsString`, `CStr`, `CString`, `Box`) on sealed secret-bearing structs.
+pub(crate) fn audit_sealed_pub_raw_fields(
+    ir: &RustIr,
+    source: &str,
+    rel_path: &str,
+    def: &TypeDefSpan,
+    violations: &mut Vec<String>,
+) {
+    let (Some(bo), Some(bc)) = (def.body_open_tok, def.body_close_tok) else {
+        return;
+    };
+    let check_type_range = |start: usize, end: usize, field_line: usize, out: &mut Vec<String>| {
+        let mut idents = Vec::new();
+        collect_type_idents_in_range(ir, source, start, end, &mut idents);
+        let has_byte_arr_or_slice = (start..end.saturating_sub(2)).any(|idx| {
+            ir.tokens[idx].kind == TokKind::OpenBracket
+                && ir.tokens[idx + 1].kind == TokKind::Ident
+                && ir.ident_text(ir.tokens[idx + 1], source) == "u8"
+                && matches!(
+                    ir.tokens[idx + 2].kind,
+                    TokKind::CloseBracket | TokKind::Punct(b';')
+                )
+        });
+        let bad_ident = idents.iter().find(|(_, t)| {
+            matches!(
+                t.as_str(),
+                "str"
+                    | "String"
+                    | "Vec"
+                    | "Cow"
+                    | "Box"
+                    | "PathBuf"
+                    | "OsString"
+                    | "CStr"
+                    | "CString"
+            )
+        });
+        if has_byte_arr_or_slice || bad_ident.is_some() {
+            let what = bad_ident.map(|(_, t)| t.as_str()).unwrap_or("[u8]");
+            out.push(format!(
+                "Envelope Axiom EA-04-2 (public raw secret field ban): {rel_path}:{field_line}: \
+                 sealed secret type `{}` exposes unrestricted `pub` raw `{what}` field",
+                def.name
+            ));
+        }
+    };
+
+    let mut i = bo + 1;
+    let is_tuple = ir.tokens[bo].kind == TokKind::OpenParen;
+    while i < bc {
+        if ir.tokens[i].kind == TokKind::Punct(b'#')
+            && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
+        {
+            i = ir.tokens[i + 1].pair.map_or(i + 2, |c| c + 1);
+            continue;
+        }
+        let field_start = i;
+        let is_unrestricted_pub = ir.tokens[i].kind == TokKind::Ident
+            && &source[ir.tokens[i].start..ir.tokens[i].end] == "pub"
+            && ir.tokens.get(i + 1).map(|t| t.kind) != Some(TokKind::OpenParen);
+        let field_line = ir.tokens[field_start].line;
+        let mut type_start = if is_tuple {
+            if is_unrestricted_pub { i + 1 } else { i }
+        } else {
+            bc
+        };
+        let mut angle = 0usize;
+        while i < bc {
+            match ir.tokens[i].kind {
+                TokKind::Punct(b'<') => {
+                    angle += 1;
+                    i += 1;
+                }
+                TokKind::Punct(b'>') => {
+                    if !(i > 0 && ir.tokens[i - 1].kind == TokKind::Punct(b'-')) {
+                        angle = angle.saturating_sub(1);
+                    }
+                    i += 1;
+                }
+                TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                    i = ir.tokens[i].pair.map_or(i + 1, |p| p + 1);
+                }
+                TokKind::Punct(b':') if !is_tuple && angle == 0 && type_start == bc => {
+                    type_start = i + 1;
+                    i += 1;
+                }
+                TokKind::Punct(b',') if angle == 0 => break,
+                _ => i += 1,
+            }
+        }
+        if is_unrestricted_pub && type_start < i {
+            check_type_range(type_start, i, field_line, violations);
+        }
+        i += 1;
+    }
+}
+
 /// Verifies Stage (a) of Axiom EA-04-3: canonical shared scrub primitive definitions themselves
-/// take `&mut`, invoke `black_box(...)`, and emit a `compiler_fence(...SeqCst)`.
+/// take `&mut`, invoke `black_box` over `&mut` (or the `&mut` parameter) strictly BEFORE emitting
+/// `compiler_fence(...SeqCst)`.
 pub fn audit_axiom_ea04_3_scrub_primitives(
     source: &str,
     ir: &RustIr,
@@ -51,30 +156,73 @@ pub fn audit_axiom_ea04_3_scrub_primitives(
                     continue;
                 };
                 found = true;
-                let has_mut_param = ((p + 1)..close_p).any(|idx| {
-                    ir.tokens[idx].kind == TokKind::Punct(b'&')
+                let mut mut_param_names: Vec<&str> = Vec::new();
+                for idx in (p + 1)..close_p {
+                    if ir.tokens[idx].kind == TokKind::Punct(b'&')
                         && idx + 1 < close_p
                         && ir.tokens[idx + 1].kind == TokKind::Ident
                         && &source[ir.tokens[idx + 1].start..ir.tokens[idx + 1].end] == "mut"
-                });
-                let mut saw_black_box = false;
-                let mut saw_fence = false;
-                let mut saw_seq_cst = false;
+                        && idx >= p + 3
+                        && ir.tokens[idx - 1].kind == TokKind::Punct(b':')
+                        && ir.tokens[idx - 2].kind == TokKind::Ident
+                    {
+                        mut_param_names.push(ir.ident_text(ir.tokens[idx - 2], source));
+                    }
+                }
+                let has_mut_param = !mut_param_names.is_empty();
+                let mut first_mut_bb_idx: Option<usize> = None;
+                let mut fence_seq_cst_idx: Option<usize> = None;
                 for idx in (bo + 1)..bc {
                     if ir.tokens[idx].kind == TokKind::Ident {
                         match ir.ident_text(ir.tokens[idx], source) {
-                            "black_box" => saw_black_box = true,
-                            "compiler_fence" => saw_fence = true,
-                            "SeqCst" => saw_seq_cst = true,
+                            "black_box"
+                                if idx + 1 < bc
+                                    && ir.tokens[idx + 1].kind == TokKind::OpenParen =>
+                            {
+                                if let Some(cp) = ir.tokens[idx + 1].pair {
+                                    let a0 = idx + 2;
+                                    let a1 = cp.min(bc);
+                                    let is_mut_ref = a0 + 1 < a1
+                                        && ir.tokens[a0].kind == TokKind::Punct(b'&')
+                                        && ir.tokens[a0 + 1].kind == TokKind::Ident
+                                        && &source[ir.tokens[a0 + 1].start..ir.tokens[a0 + 1].end]
+                                            == "mut";
+                                    let is_mut_param = a0 + 1 == a1
+                                        && ir.tokens[a0].kind == TokKind::Ident
+                                        && mut_param_names
+                                            .contains(&ir.ident_text(ir.tokens[a0], source));
+                                    if (is_mut_ref || is_mut_param) && first_mut_bb_idx.is_none() {
+                                        first_mut_bb_idx = Some(idx);
+                                    }
+                                }
+                            }
+                            "compiler_fence"
+                                if idx + 1 < bc
+                                    && ir.tokens[idx + 1].kind == TokKind::OpenParen =>
+                            {
+                                if let Some(cp) = ir.tokens[idx + 1].pair {
+                                    let has_seq = ((idx + 2)..cp.min(bc)).any(|t| {
+                                        ir.tokens[t].kind == TokKind::Ident
+                                            && ir.ident_text(ir.tokens[t], source) == "SeqCst"
+                                    });
+                                    if has_seq {
+                                        fence_seq_cst_idx = Some(idx);
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
                 }
-                if !has_mut_param || !saw_black_box || !saw_fence || !saw_seq_cst {
+                let order_ok = matches!(
+                    (first_mut_bb_idx, fence_seq_cst_idx),
+                    (Some(bb), Some(fc)) if bb < fc
+                );
+                if !has_mut_param || !order_ok {
                     violations.push(format!(
                         "Envelope Axiom EA-04-3 (canonical scrub primitive): {rel_path}:{}: \
-                         `fn {prim}` must accept `&mut` and contain both `black_box` and \
-                         `compiler_fence(Ordering::SeqCst)`",
+                         `fn {prim}` must accept `&mut` and invoke `black_box(&mut ...)` strictly \
+                         before `compiler_fence(Ordering::SeqCst)`",
                         tok.line
                     ));
                 }
@@ -92,9 +240,9 @@ pub fn audit_axiom_ea04_3_scrub_primitives(
     violations
 }
 
-/// Scans a token range inside a `Drop` / `zero_scrub` / `scrub` body and rejects `let _ = ...
-/// black_box(<arg>)` calls that pass by value or immutable reference instead of `&mut` or a
-/// mutable slice/parameter (prevents DSE regressions like `black_box(self.len)`).
+/// Scans every `black_box(<arg>)` invocation inside a `Drop` / `zero_scrub` / `scrub` body
+/// (regardless of statement form: `let _ =`, assignment, bare call, tuple, etc.) and rejects any
+/// argument that is not `&mut`, a known `&mut` parameter, or a mutable slice accessor.
 fn scan_scrub_range_for_by_value_black_box(
     ir: &RustIr,
     source: &str,
@@ -104,65 +252,54 @@ fn scan_scrub_range_for_by_value_black_box(
     violations: &mut Vec<String>,
 ) {
     let end = range.end.min(ir.tokens.len());
-    let mut k = range.start;
-    while k + 3 < end {
-        if ir.tokens[k].kind == TokKind::Ident
-            && &source[ir.tokens[k].start..ir.tokens[k].end] == "let"
-            && ir.tokens[k + 1].kind == TokKind::Ident
-            && &source[ir.tokens[k + 1].start..ir.tokens[k + 1].end] == "_"
-            && ir.tokens[k + 2].kind == TokKind::Punct(b'=')
+    let mut p = range.start;
+    while p + 1 < end {
+        if ir.tokens[p].kind == TokKind::Ident
+            && ir.ident_text(ir.tokens[p], source) == "black_box"
+            && ir.tokens[p + 1].kind == TokKind::OpenParen
+            && let Some(close_p) = ir.tokens[p + 1].pair
         {
-            let mut p = k + 3;
-            while p + 1 < end
-                && ir.tokens[p].kind != TokKind::Punct(b';')
-                && ir.tokens[p].kind != TokKind::OpenParen
-            {
-                if ir.tokens[p].kind == TokKind::Ident
-                    && ir.ident_text(ir.tokens[p], source) == "black_box"
-                    && ir.tokens[p + 1].kind == TokKind::OpenParen
-                    && let Some(close_p) = ir.tokens[p + 1].pair
-                {
-                    let arg_start = p + 2;
-                    let arg_end = close_p.min(end);
-                    let is_mut_ref = arg_start + 1 < arg_end
-                        && ir.tokens[arg_start].kind == TokKind::Punct(b'&')
-                        && ir.tokens[arg_start + 1].kind == TokKind::Ident
-                        && &source[ir.tokens[arg_start + 1].start..ir.tokens[arg_start + 1].end]
-                            == "mut";
-                    let is_known_mut_ident = arg_start + 1 == arg_end
-                        && ir.tokens[arg_start].kind == TokKind::Ident
-                        && matches!(
-                            ir.ident_text(ir.tokens[arg_start], source),
-                            "buf" | "slot" | "slice" | "dst"
-                        );
-                    let calls_mut_accessor = (arg_start..arg_end).any(|idx| {
-                        ir.tokens[idx].kind == TokKind::Ident
-                            && matches!(
-                                ir.ident_text(ir.tokens[idx], source),
-                                "as_mut_slice" | "as_mut_array" | "as_mut" | "as_bytes_mut"
-                            )
-                    });
-                    if !is_mut_ref && !is_known_mut_ident && !calls_mut_accessor {
-                        violations.push(format!(
-                            "Envelope Axiom EA-04-3 (by-value black_box DSE): {rel_path}:{}: \
-                             `{scope}` passes non-`&mut` argument to `black_box(...)`; use \
-                             `scrub_slot_in_place` / `scrub_slice_in_place` / `black_box(&mut ...)`",
-                            ir.tokens[p].line
-                        ));
-                    }
-                    k = close_p + 1;
-                    break;
-                }
-                p += 1;
+            let arg_start = p + 2;
+            let arg_end = close_p.min(end);
+            let is_mut_ref = arg_start + 1 < arg_end
+                && ir.tokens[arg_start].kind == TokKind::Punct(b'&')
+                && ir.tokens[arg_start + 1].kind == TokKind::Ident
+                && &source[ir.tokens[arg_start + 1].start..ir.tokens[arg_start + 1].end] == "mut";
+            let is_known_mut_ident = arg_start + 1 == arg_end
+                && ir.tokens[arg_start].kind == TokKind::Ident
+                && matches!(
+                    ir.ident_text(ir.tokens[arg_start], source),
+                    "buf" | "slot" | "slice" | "dst"
+                );
+            let calls_mut_accessor = (arg_start..arg_end).any(|idx| {
+                ir.tokens[idx].kind == TokKind::Ident
+                    && matches!(
+                        ir.ident_text(ir.tokens[idx], source),
+                        "as_mut_slice" | "as_mut_array" | "as_mut" | "as_bytes_mut"
+                    )
+            });
+            if !is_mut_ref && !is_known_mut_ident && !calls_mut_accessor {
+                violations.push(format!(
+                    "Envelope Axiom EA-04-3 (by-value black_box DSE): {rel_path}:{}: `{scope}` \
+                     passes non-`&mut` argument to `black_box(...)`; use `scrub_slot_in_place` / \
+                     `scrub_slice_in_place` / `black_box(&mut ...)`",
+                    ir.tokens[p].line
+                ));
             }
+            p = close_p + 1;
+            continue;
         }
-        k += 1;
+        p += 1;
     }
 }
 
 /// Checks Stage (b) of Axiom EA-04-3 across all production `impl Drop` and `fn zero_scrub`/`scrub`
-/// bodies in `rel_path` to reject by-value or immutable `black_box(...)` DSE patterns.
+/// bodies in `rel_path` to reject by-value or immutable `black_box(...)` DSE patterns (the
+/// canonical primitives file itself is verified by [`audit_axiom_ea04_3_scrub_primitives`]).
 pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
+    if rel_path == EA04_CANONICAL_SCRUB_PRIMITIVES.0 {
+        return Vec::new();
+    }
     let mut violations = Vec::new();
     for imp in extract_prod_impl_blocks(ir, source) {
         if imp.trait_name.as_deref() == Some("Drop") {
@@ -221,14 +358,92 @@ pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &st
     violations
 }
 
+fn has_unguarded_array_field(ir: &RustIr, source: &str, def: &TypeDefSpan) -> Option<usize> {
+    let (Some(bo), Some(bc)) = (def.body_open_tok, def.body_close_tok) else {
+        return None;
+    };
+    let mut i = bo + 1;
+    let mut in_guarded_generic = 0usize;
+    let mut guarded_depth = 0usize;
+    while i < bc {
+        if ir.tokens[i].kind == TokKind::Punct(b'#')
+            && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
+        {
+            i = ir.tokens[i + 1].pair.map_or(i + 2, |c| c + 1);
+            continue;
+        }
+        if ir.tokens[i].kind == TokKind::Ident
+            && matches!(
+                ir.ident_text(ir.tokens[i], source),
+                "Zeroizing" | "ScrubBytesGuard" | "ScrubVecGuard"
+            )
+            && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::Punct(b'<'))
+        {
+            in_guarded_generic += 1;
+        }
+        match ir.tokens[i].kind {
+            TokKind::Punct(b'<') if in_guarded_generic > 0 => guarded_depth += 1,
+            TokKind::Punct(b'>') if guarded_depth > 0 => {
+                if !(i > 0 && ir.tokens[i - 1].kind == TokKind::Punct(b'-')) {
+                    guarded_depth -= 1;
+                    if guarded_depth == 0 {
+                        in_guarded_generic = in_guarded_generic.saturating_sub(1);
+                    }
+                }
+            }
+            TokKind::OpenBracket if guarded_depth == 0 => return Some(ir.tokens[i].line),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_known_scrubbed_field_type(ty: &str) -> bool {
+    matches!(ty, "Zeroizing" | "ScrubBytesGuard" | "ScrubVecGuard")
+        || CONFINED_SECRET_TYPE_SPECS.iter().any(|s| {
+            s.type_name == ty
+                && matches!(
+                    s.scrub,
+                    SecretScrubDuty::DropScrub(_) | SecretScrubDuty::VerifiedWrapper(_)
+                )
+        })
+}
+
+fn is_allowed_non_secret_wrapper_field(ty: &str, type_index: Option<&WorkspaceTypeIndex>) -> bool {
+    if EA04_ALLOWED_SCALAR_LEAF_TYPES.contains(&ty)
+        || ty.starts_with("Public")
+        || matches!(
+            ty,
+            "VerifyingPublicKey"
+                | "StopSequences"
+                | "GbnfGrammar"
+                | "GuidedPrefill"
+                | "ValidatedTopology"
+                | "LoopbackTarget"
+        )
+    {
+        return true;
+    }
+    let Some(idx) = type_index else {
+        return true;
+    };
+    let Some(entries) = idx.get(ty) else {
+        return true;
+    };
+    entries.iter().all(|&(_, _, is_copy, _)| is_copy)
+}
+
 /// Checks Axiom EA-04-3 (non-vacuous `impl Drop` scrub duty on raw secret buffers and
-/// verified-wrapper bare-buffer prohibition on composite secret types) on one source file.
+/// verified-wrapper bare-buffer / bare-array / unguarded-struct prohibition on composite secret
+/// types) on one source file.
 pub fn audit_axiom_ea04_3_drop_scrub(
     source: &str,
     ir: &RustIr,
     rel_path: &str,
     drop_types: &[&str],
     wrapper_types: &[&str],
+    type_index: Option<&WorkspaceTypeIndex>,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     let impls = extract_prod_impl_blocks(ir, source);
@@ -281,15 +496,46 @@ pub fn audit_axiom_ea04_3_drop_scrub(
                 ));
                 continue;
             };
+            if let Some(arr_line) = has_unguarded_array_field(ir, source, def) {
+                violations.push(format!(
+                    "Envelope Axiom EA-04-3 (verified scrub wrapper): {rel_path}:{arr_line}: \
+                     composite secret wrapper `{wty}` carries bare unguarded array `[T; N]` \
+                     outside `Zeroizing`/`ScrubBytesGuard`"
+                ));
+            }
             for (lineno, field_ty) in extract_field_type_refs(ir, source, def) {
                 if matches!(
                     field_ty.as_str(),
-                    "String" | "Vec" | "PathBuf" | "OsString" | "Box"
+                    "String"
+                        | "Vec"
+                        | "PathBuf"
+                        | "OsString"
+                        | "Box"
+                        | "BTreeMap"
+                        | "BTreeSet"
+                        | "VecDeque"
+                        | "HashMap"
+                        | "HashSet"
+                        | "Cow"
+                        | "Arc"
+                        | "Rc"
+                        | "Cell"
+                        | "RefCell"
+                        | "Mutex"
+                        | "RwLock"
                 ) {
                     violations.push(format!(
                         "Envelope Axiom EA-04-3 (verified scrub wrapper): {rel_path}:{lineno}: \
                          composite secret wrapper `{wty}` carries bare unguarded `{field_ty}` \
                          instead of a scrub-enforced secret wrapper"
+                    ));
+                } else if !is_known_scrubbed_field_type(&field_ty)
+                    && !is_allowed_non_secret_wrapper_field(&field_ty, type_index)
+                {
+                    violations.push(format!(
+                        "Envelope Axiom EA-04-3 (verified scrub wrapper): {rel_path}:{lineno}: \
+                         composite secret wrapper `{wty}` carries non-`Drop`, non-`Copy` field \
+                         type `{field_ty}` (implement `Drop` scrub or wrap secret)"
                     ));
                 }
             }
@@ -321,8 +567,9 @@ fn scan_public_only_forbidden_idents(
     }
 }
 
-/// Checks Axiom EA-04-4 (`PublicOnly` match-arm RHS and `public_*` / `append_public_*` function
-/// body isolation) on one production source file.
+/// Checks Axiom EA-04-4 (`PublicOnly` match-arm RHS, `use ...::PublicOnly` / `if s == PublicOnly`
+/// branches, and `public_*` / `append_public_*` function body isolation) on one production source
+/// file.
 pub fn audit_axiom_ea04_4_public_isolation(
     source: &str,
     ir: &RustIr,
@@ -331,20 +578,45 @@ pub fn audit_axiom_ea04_4_public_isolation(
     let mut violations = Vec::new();
     let n = ir.tokens.len();
 
+    let imports_public_only = (0..n.saturating_sub(2)).any(|idx| {
+        !ir.is_in_cfg_test(ir.tokens[idx].start)
+            && ir.tokens[idx].kind == TokKind::Ident
+            && matches!(
+                ir.ident_text(ir.tokens[idx], source),
+                "TelemetryScope" | "PackScope"
+            )
+            && ir.tokens[idx + 1].kind == TokKind::DoubleColon
+            && ((ir.tokens[idx + 2].kind == TokKind::Ident
+                && ir.ident_text(ir.tokens[idx + 2], source) == "PublicOnly")
+                || ir.tokens[idx + 2].kind == TokKind::Punct(b'*')
+                || ir.tokens[idx + 2].kind == TokKind::OpenBrace)
+            && idx > 0
+            && (0..idx).rev().take(8).any(|b| {
+                ir.tokens[b].kind == TokKind::Ident
+                    && &source[ir.tokens[b].start..ir.tokens[b].end] == "use"
+            })
+    });
+
     let mut i = 0usize;
-    while i + 2 < n {
+    while i < n {
         let tok = ir.tokens[i];
         if ir.is_in_cfg_test(tok.start) {
             i += 1;
             continue;
         }
-        if tok.kind == TokKind::Ident
+        let is_qualified = i + 2 < n
+            && tok.kind == TokKind::Ident
             && matches!(ir.ident_text(tok, source), "TelemetryScope" | "PackScope")
             && ir.tokens[i + 1].kind == TokKind::DoubleColon
             && ir.tokens[i + 2].kind == TokKind::Ident
-            && ir.ident_text(ir.tokens[i + 2], source) == "PublicOnly"
-        {
-            let mut k = i + 3;
+            && ir.ident_text(ir.tokens[i + 2], source) == "PublicOnly";
+        let is_unqualified = imports_public_only
+            && tok.kind == TokKind::Ident
+            && ir.ident_text(tok, source) == "PublicOnly"
+            && !(i > 0 && ir.tokens[i - 1].kind == TokKind::DoubleColon);
+        if is_qualified || is_unqualified {
+            let after = if is_qualified { i + 3 } else { i + 1 };
+            let mut k = after;
             let mut arrow_rhs = None;
             while k + 1 < n {
                 match ir.tokens[k].kind {
@@ -387,6 +659,43 @@ pub fn audit_axiom_ea04_4_public_isolation(
                     "`PublicOnly` match arm",
                     &mut violations,
                 );
+            } else if i >= 2
+                && ((ir.tokens[i - 1].kind == TokKind::Punct(b'=')
+                    && ir.tokens[i - 2].kind == TokKind::Punct(b'='))
+                    || (after + 1 < n
+                        && ir.tokens[after].kind == TokKind::Punct(b'=')
+                        && ir.tokens[after + 1].kind == TokKind::Punct(b'=')))
+            {
+                // Detect `if s == TelemetryScope::PublicOnly { ... }` / `if PublicOnly == s { ... }`
+                let mut b = after;
+                while b < n
+                    && ir.tokens[b].kind != TokKind::OpenBrace
+                    && ir.tokens[b].kind != TokKind::Punct(b';')
+                {
+                    if matches!(ir.tokens[b].kind, TokKind::OpenParen | TokKind::OpenBracket) {
+                        b = ir.tokens[b].pair.map_or(b + 1, |p| p + 1);
+                    } else {
+                        b += 1;
+                    }
+                }
+                if b < n
+                    && ir.tokens[b].kind == TokKind::OpenBrace
+                    && let Some(close_b) = ir.tokens[b].pair
+                {
+                    scan_public_only_forbidden_idents(
+                        ir,
+                        source,
+                        (b + 1)..close_b,
+                        rel_path,
+                        "PublicOnly branch isolation",
+                        "`if ... == PublicOnly` branch",
+                        &mut violations,
+                    );
+                }
+            }
+            if is_qualified {
+                i += 3;
+                continue;
             }
         }
         i += 1;
@@ -438,4 +747,135 @@ pub fn audit_axiom_ea04_4_public_isolation(
         j += 1;
     }
     violations
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::gates::axioms_ea04::{
+        WorkspaceTypeIndex, audit_axiom_ea04_2_secret_types, extract_field_type_refs,
+    };
+
+    #[test]
+    fn hardened_ea04_closes_dse_wrapper_reverse_from_trait_pub_fnptr_nested_and_public_only_gaps() {
+        // 1. EA-04-3 primitive ordering: fence before black_box(&mut) or missing &mut fails closed.
+        let bad_order = "pub fn scrub_slot_in_place<T: Copy>(slot: &mut T, z: T) {\n\
+             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);\n\
+             *slot = core::hint::black_box(z);\n\
+             let _ = core::hint::black_box(slot);\n}\n";
+        assert!(
+            !audit_axiom_ea04_3_scrub_primitives(
+                bad_order,
+                &RustIr::parse(bad_order),
+                "substrate/abstraction/liminal/src/axiom.rs",
+                &["scrub_slot_in_place"]
+            )
+            .is_empty()
+        );
+        let bad_val_only = "pub fn scrub_slot_in_place<T: Copy>(slot: &mut T, z: T) {\n\
+             *slot = core::hint::black_box(z);\n\
+             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);\n}\n";
+        assert!(
+            !audit_axiom_ea04_3_scrub_primitives(
+                bad_val_only,
+                &RustIr::parse(bad_val_only),
+                "substrate/abstraction/liminal/src/axiom.rs",
+                &["scrub_slot_in_place"]
+            )
+            .is_empty()
+        );
+
+        // 2. EA-04-3 DSE catches non-`let _ =` forms: assignment, bare call, tuple.
+        let dse_src = "impl Drop for S { fn drop(&mut self) {\n\
+             self.len = core::hint::black_box(0);\n\
+             core::hint::black_box(self.len);\n\
+             let _t = (core::hint::black_box(self.len),);\n}\n}\n";
+        let dse_hits =
+            audit_axiom_ea04_3_black_box_dse(dse_src, &RustIr::parse(dse_src), "a/src/dse.rs");
+        assert_eq!(dse_hits.len(), 3, "expected 3 DSE hits, got {dse_hits:?}");
+
+        // 3. VerifiedWrapper catches bare `[u8; 32]`, `BTreeMap`, `VecDeque`, `Cow`, `Arc`,
+        //    and non-`Drop` non-`Copy` struct fields while allowing `Zeroizing<[u8; 32]>`.
+        let wrap_src = "pub struct Unscrubbed { x: u64 }\n\
+             pub struct BadWrapArr { raw: [u8; 32], inner: ConfinedText }\n\
+             pub struct BadWrapMap { m: std::collections::BTreeMap<u64, u8>, inner: ConfinedText }\n\
+             pub struct BadWrapStruct { u: Option<Unscrubbed>, inner: ConfinedText }\n\
+             pub struct GoodWrap { k: Zeroizing<[u8; 32]>, n: u8 }\n";
+        let wrap_ir = RustIr::parse(wrap_src);
+        let mut idx: WorkspaceTypeIndex = BTreeMap::new();
+        for def in wrap_ir.extract_prod_type_defs(wrap_src) {
+            let refs = extract_field_type_refs(&wrap_ir, wrap_src, &def);
+            let is_copy = def.derives.iter().any(|d| d == "Copy");
+            idx.entry(def.name).or_default().push((
+                "a/src/w.rs".to_string(),
+                def.line,
+                is_copy,
+                refs,
+            ));
+        }
+        assert!(
+            audit_axiom_ea04_3_drop_scrub(
+                wrap_src,
+                &wrap_ir,
+                "a/src/w.rs",
+                &[],
+                &["GoodWrap"],
+                Some(&idx),
+            )
+            .is_empty()
+        );
+        let wrap_hits = audit_axiom_ea04_3_drop_scrub(
+            wrap_src,
+            &wrap_ir,
+            "a/src/w.rs",
+            &[],
+            &["BadWrapArr", "BadWrapMap", "BadWrapStruct"],
+            Some(&idx),
+        );
+        assert!(wrap_hits.iter().any(|h| h.contains("bare unguarded array")));
+        assert!(wrap_hits.iter().any(|h| h.contains("BTreeMap")));
+        assert!(wrap_hits.iter().any(|h| h.contains("Unscrubbed")));
+
+        // 4. EA-04-2 closes reverse `From`/`TryFrom`, custom traits, `pub` raw fields, `fn(&[u8])`
+        //    function-pointer callbacks, nested `impl` inside fn body, `->` in impl header, and
+        //    private `Confined*` `Clone` derive.
+        let sec_src = "#[derive(Clone)]\nstruct ConfinedPrivate { raw: Vec<u8> }\n\
+             pub struct ConfinedPubField { pub raw: Vec<u8>, pub key: [u8; 32] }\n\
+             impl From<ConfinedText> for Vec<u8> { fn from(_: ConfinedText) -> Self { Vec::new() } }\n\
+             impl CustomLeak for ConfinedText { fn leak(&self) -> &[u8] { &[] } }\n\
+             impl<F: Fn() -> usize> ConfinedText {\n\
+                 pub fn leak_fnptr(&self, cb: fn(&[u8])) { cb(&[]); }\n\
+                 pub fn hide_nested(&self) {\n\
+                     impl HiddenLeak for ConfinedText { fn sneaky(&self) -> &str { \"\" } }\n\
+                 }\n\
+             }\n";
+        let sec_hits =
+            audit_axiom_ea04_2_secret_types(sec_src, &RustIr::parse(sec_src), "a/src/sec.rs");
+        for needle in [
+            "ConfinedPrivate",
+            "public raw secret field ban",
+            "reverse secret conversion ban",
+            "ConfinedText::leak",
+            "ConfinedText::leak_fnptr",
+            "ConfinedText::sneaky",
+        ] {
+            assert!(
+                sec_hits.iter().any(|h| h.contains(needle)),
+                "missing `{needle}` in {sec_hits:?}"
+            );
+        }
+
+        // 5. EA-04-4 catches `use TelemetryScope::PublicOnly;` and `if s == TelemetryScope::PublicOnly`.
+        let pub_src = "use crate::TelemetryScope::PublicOnly;\n\
+             fn f(s: TelemetryScope) -> usize {\n\
+                 if s == TelemetryScope::PublicOnly { return self.local_plane.len(); }\n\
+                 match s { PublicOnly => self.confined_zone.len(), _ => 0 }\n\
+             }\n";
+        let pub_hits =
+            audit_axiom_ea04_4_public_isolation(pub_src, &RustIr::parse(pub_src), "a/src/p.rs");
+        assert!(pub_hits.iter().any(|h| h.contains("local_plane")));
+        assert!(pub_hits.iter().any(|h| h.contains("confined_zone")));
+    }
 }

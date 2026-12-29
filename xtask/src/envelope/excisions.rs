@@ -288,6 +288,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "HostPhysicalClock", "LlmKernelBridge", "RuntimeBridgeError", "BridgeError",
             "CryptoPortError", "NetPortError", "PackageSignaturePort", "platform_bridge",
             "host_bridge.rs", "bridge_llama_parser.rs", "ProvisionalLink", "SyntheticPair",
+            "bypass = allow", "bypass = deny", "mode = nominal",
         },
         replacement: concat!(
             "Five-tier workspace (substrate/adapters/platform/apps/archive), TopologyGraph, ",

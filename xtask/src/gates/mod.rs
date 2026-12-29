@@ -22,6 +22,7 @@ mod excisions;
 mod integrity_audit;
 mod passport;
 mod purity;
+mod purity_metadata;
 mod tree_audit;
 mod verification;
 mod wire_audit;

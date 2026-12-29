@@ -273,7 +273,7 @@ pub struct ContextInjectionQuery {
 pub struct InjectedContextFrame {
     /// Opaque 32-bit `Pathless` provenance digest folded into [`RouteLineage`].
     pub frame_digest: u32,
-    /// Updated observation signal after injecting external knowledge/memory.
+    /// Updated observation signal after injecting external state or context.
     pub resolved_signal: ObservationSignal,
     /// Additional pure-integer evaluation cost incurred by this injection.
     pub added_cost: u32,
@@ -281,8 +281,8 @@ pub struct InjectedContextFrame {
     pub scope_overlay: ScopeMasks,
 }
 
-/// Synchronous, WASM-compatible, zero-OS-I/O port allowing external memory or knowledge layers
-/// to resolve [`Lacuna::Unobserved`] gaps on demand during tree expansion.
+/// Synchronous, WASM-compatible, zero-OS-I/O port allowing external context or retained-state
+/// providers to resolve [`Lacuna::Unobserved`] gaps on demand during tree expansion.
 pub trait ContextProvider: Send + Sync {
     /// Resolves an [`Lacuna::Unobserved`] information gap, returning `Some(InjectedContextFrame)`
     /// when external context is available or `None` to leave the candidate `Unobserved`.

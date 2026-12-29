@@ -145,4 +145,56 @@ space root {
             .iter()
             .any(|d| d.kind == SpecDiagnosticKind::EgressLaneMissingRequiredSink)
     );
+
+    // 12. Structured `.lmnk 1.0` generator syntax reachability regression (guards against dead
+    //     legacy syntax drift in fuzzers: `mode = strict|residual`, `bypass = true|false`).
+    for (mode, bypass, port_spec, mid_zone) in [
+        (
+            "strict",
+            "true",
+            "parents = root_a:p0 | root_b:1",
+            "    zone = public\n",
+        ),
+        (
+            "residual",
+            "false",
+            "parents = root_a | root_b:p1",
+            "    zone = confined\n    state = \"state/mid.lmnkl\"\n",
+        ),
+    ] {
+        let synth = format!(
+            "lmnk 1.0\n\
+             space root_a {{\n\
+             \x20   domain = state\n\
+             \x20   cadence = 60s\n\
+             \x20   port p0 {{ role = anchor }}\n\
+             }}\n\
+             space root_b {{\n\
+             \x20   domain = contact\n\
+             \x20   port p0 {{ role = anchor }}\n\
+             \x20   port p1 {{ role = temporal }}\n\
+             }}\n\
+             space mid {{\n\
+             \x20   domain = trace\n\
+             \x20   {port_spec}\n\
+             \x20   required_parents = root_a | root_b\n\
+             \x20   observes = root_a\n\
+             {mid_zone}\
+             \x20   mode = {mode}\n\
+             \x20   bypass = {bypass}\n\
+             \x20   temporal = temporal\n\
+             \x20   port p0 {{ role = subspace }}\n\
+             }}\n\
+             space leaf {{\n\
+             \x20   domain = trace\n\
+             \x20   parents = mid:p0 | root_a:p0\n\
+             \x20   zone = confined\n\
+             \x20   state = \"state/leaf.lmnkl\"\n\
+             }}\n"
+        );
+        let parsed = parse_and_validate_lmnk(&synth)
+            .expect("structured `.lmnk 1.0` generator template must parse and validate");
+        let detached = parsed.detach_local();
+        assert!(!detached.has_local_elements());
+    }
 }

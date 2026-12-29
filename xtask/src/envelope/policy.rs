@@ -619,7 +619,8 @@ pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
 
 /// Lowercase dangerous, secret, temporary, container, or compiled artifact extensions strictly
 /// forbidden inside the non-ignored repository tree (checked across both final and compound
-/// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`).
+/// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`; includes legacy `.lmr2` solely as
+/// a defensive block against accidental commits of retired binary files).
 pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = words! {
     "a", "bak", "bearer", "bin", "bk", "ckpt", "corrupt", "crt", "dll", "dylib", "exe", "ggml",
     "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmr2",

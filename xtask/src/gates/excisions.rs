@@ -480,7 +480,16 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
             if !rel.starts_with("xtask/") {
                 violations.extend(scan_ident_tombstones_in_code(EXCISIONS, code, rel));
             }
-            let doc_lines = extract_rust_doc_and_test_fn_lines(&parsed.source, code);
+            let doc_lines = if rel.starts_with("fuzz/") {
+                parsed
+                    .source
+                    .lines()
+                    .enumerate()
+                    .map(|(i, l)| (i + 1, l.to_string()))
+                    .collect()
+            } else {
+                extract_rust_doc_and_test_fn_lines(&parsed.source, code)
+            };
             violations.extend(scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, rel));
         } else if is_c_surface {
             let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {

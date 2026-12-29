@@ -29,7 +29,7 @@ pub struct TraceSlot {
     pub locality_sig: u32,
     /// Underlying `Lv.1` consumptive [`EnergyTrace`] (`4` bytes).
     pub trace: EnergyTrace,
-    /// Effective 8-bit [`PolicyTag`] carried by this memory record.
+    /// Effective 8-bit [`PolicyTag`] carried by this trace record.
     pub policy_tag: PolicyTag,
     /// Static and confinement restriction bits (`RESTRICT_*`, including `RESTRICT_PINNED`).
     pub restrict_mask: u8,
@@ -374,7 +374,7 @@ pub const fn trace_slots_recall_and_consume(
     })
 }
 
-/// Fixed-capacity `#![no_std]` / `0 alloc` long-term consumptive decay memory bank.
+/// Fixed-capacity `#![no_std]` / `0 alloc` long-term consumptive decay trace bank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceBank<const N: usize> {
     slots: [TraceSlot; N],

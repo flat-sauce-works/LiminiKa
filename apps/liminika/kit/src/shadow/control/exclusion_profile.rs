@@ -126,7 +126,7 @@ const JAPANESE_DECLARATIVE_SUFFIXES: &[&str] = &[
 ];
 
 /// Deterministic compact exclusion boundary derived strictly from a validated public `Deny`
-/// fragment (`0` dependence on `Pull`, preserving `StablePrefix` KV invariance).
+/// fragment (`0` dependence on `Pull`, preserving `StablePrefix` cache invariance).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExclusionBoundaryProfile {
     compact_text: String,

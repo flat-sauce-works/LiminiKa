@@ -221,7 +221,7 @@ pub struct PublicHostAxisSnapshot {
 pub const VRAM_NOMINAL_FREE_MIB: u32 = 2_048;
 
 /// Physical safety-margin critical free-memory floor (`512 MiB`) at or below which accelerator
-/// memory headroom drops to `0` to prevent driver/WDDM spill thrashing.
+/// memory headroom drops to `0` to prevent host-memory paging thrashing.
 pub const VRAM_CRITICAL_FREE_MIB: u32 = 512;
 
 /// Pure-integer physical safety-margin projection mapping anonymous free/total accelerator memory

@@ -214,9 +214,21 @@ pub fn encode_lmnkl_with_port(
     if state.has_confidential_markers() {
         meta_to_encode.origin_flags |= STATE_META_FLAG_EVER_CONFIDENTIAL;
     }
-    let meta_bytes = ScrubBytesGuard::new(encode_space_state_meta(&meta_to_encode));
-    let pulse_bytes = ScrubBytesGuard::new(encode_pulse_le(&meta_to_encode.last_pulse));
-    let kstate_bytes = ScrubBytesGuard::new(encode_kernel_state(&state.kernel_state));
+    let mut raw_meta = encode_space_state_meta(&meta_to_encode);
+    let mut meta_bytes = ScrubBytesGuard::zeroed();
+    meta_bytes.copy_from_slice(&raw_meta);
+    crate::state_store::scrub_bytes(&mut raw_meta);
+
+    let mut raw_pulse = encode_pulse_le(&meta_to_encode.last_pulse);
+    let mut pulse_bytes = ScrubBytesGuard::zeroed();
+    pulse_bytes.copy_from_slice(&raw_pulse);
+    crate::state_store::scrub_bytes(&mut raw_pulse);
+
+    let mut raw_kstate = encode_kernel_state(&state.kernel_state);
+    let mut kstate_bytes = ScrubBytesGuard::zeroed();
+    kstate_bytes.copy_from_slice(&raw_kstate);
+    crate::state_store::scrub_bytes(&mut raw_kstate);
+
     let trace_bytes = ScrubVecGuard::new(encode_trace_bank(&state.trace_bank));
     let bound_bytes = ScrubVecGuard::new(encode_bound_bank(&state.bound_bank));
 

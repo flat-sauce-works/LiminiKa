@@ -206,7 +206,7 @@ pub struct EmergentBranchSlot {
 }
 
 /// First-class bounded public retained context entry carried on [`PublicMediationIr`] and lowered
-/// exclusively into `DynamicTail` (preserving `StablePrefix` KV invariance across turns).
+/// exclusively into `DynamicTail` (preserving `StablePrefix` cache invariance across turns).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedContextSlot {
     /// Logical scope key identifying the retained lineage.
@@ -222,14 +222,15 @@ pub struct RetainedContextSlot {
 }
 
 /// Validates and normalizes retained slot text fail-closed: rejects empty/whitespace-only text,
-/// `> MAX_IR_RETAINED_BYTES`, NUL, disallowed ASCII/Unicode control characters, BiDi override
+/// `> MAX_IR_RETAINED_BYTES`, NUL, disallowed ASCII/Unicode control characters (including leading
+/// or trailing `\x0B`, `\x0C`, `\u{0085}`, `\u{2028}`, `\u{2029}` before trimming), BiDi override
 /// controls, and BOM (`\u{FEFF}`), and normalizes CRLF/CR line endings to LF (`\n`).
 pub(crate) fn sanitize_retained_slot_text(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_IR_RETAINED_BYTES {
+    if raw.is_empty() || UndirectedFragment::parse_bytes(raw.as_bytes()).is_err() {
         return None;
     }
-    if UndirectedFragment::parse_bytes(trimmed.as_bytes()).is_err() {
+    let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    if trimmed.is_empty() || trimmed.len() > MAX_IR_RETAINED_BYTES {
         return None;
     }
     Some(normalize_crlf_to_lf(trimmed.to_string()))
@@ -329,13 +330,38 @@ impl PublicMediationIr {
                     EffectiveLaneKind::Pull | EffectiveLaneKind::Mediate => {}
                 }
             }
+        }
+
+        // Complete fail-closed excision boundary: combines every admitted `StablePrefix` Deny
+        // fragment plus any remaining mounted/turn Deny fragments not admitted by partition so
+        // `Pull`, retained slots, and selected branches all enforce the full Deny boundary.
+        let mut effective_excision_deny: Option<String> = deny_boundary.clone();
+        let mounted_deny_cap = input.mounted_denies.len().min(MAX_MOUNT_FRAGMENTS_PER_LANE);
+        for (idx, frag) in input
+            .mounted_denies
+            .iter()
+            .take(mounted_deny_cap)
+            .enumerate()
+        {
+            if !deny_used[idx] {
+                append_section_opt(&mut effective_excision_deny, frag.as_str());
+            }
+        }
+        if let Some(turn_deny) = input.deny
+            && !deny_used[mounted_deny_cap]
+        {
+            append_section_opt(&mut effective_excision_deny, turn_deny.as_str());
+        }
+        let active_deny = effective_excision_deny.as_deref();
+
+        if let Some(ref plan) = shadow.partition {
             for placed in plan.dynamic_tail() {
                 match placed.lane {
                     EffectiveLaneKind::Pull => {
                         if let Some(frag) =
                             pull_pool.take_matching(placed.content_digest64, &mut pull_used)
                         {
-                            let body = if let Some(deny) = deny_boundary.as_deref() {
+                            let body = if let Some(deny) = active_deny {
                                 let (cleaned, excised) = excise_denied_spans(frag.as_str(), deny);
                                 excised_span_count = excised_span_count.saturating_add(excised);
                                 cleaned
@@ -353,30 +379,10 @@ impl PublicMediationIr {
             }
         }
 
-        // Active Deny boundary for branch and retained-slot excision: prefer admitted partition
-        // Deny boundary, falling back to combined persistent mounted_denies + turn-scoped deny
-        // when partition is inactive (e.g., Stage 1 or non-partitioned turns).
-        let fallback_deny: Option<String> = if deny_boundary.is_none() {
-            let mut combined: Option<String> = None;
-            for frag in input
-                .mounted_denies
-                .iter()
-                .take(MAX_MOUNT_FRAGMENTS_PER_LANE)
-            {
-                append_section_opt(&mut combined, frag.as_str());
-            }
-            if let Some(turn_deny) = input.deny {
-                append_section_opt(&mut combined, turn_deny.as_str());
-            }
-            combined
-        } else {
-            None
-        };
-        let active_deny = deny_boundary.as_deref().or(fallback_deny.as_deref());
-
         // Admit bounded first-class retained slots into DynamicTail while filtering tombstones,
         // rejecting control/BiDi/BOM payloads, normalizing CRLF -> LF, excising active Deny spans,
-        // and enforcing strict count and byte ceilings.
+        // and enforcing strict count and byte ceilings (counting excised spans only for admitted
+        // slots so dropped over-budget slots cannot perturb mediation regime classification).
         let mut retained_slots = Vec::new();
         let mut retained_bytes_used = 0usize;
         for slot in input.retained_slots {
@@ -390,12 +396,10 @@ impl PublicMediationIr {
             let Some(sanitized) = sanitize_retained_slot_text(slot.content.as_str()) else {
                 continue;
             };
-            let cleaned = if let Some(deny) = active_deny {
-                let (c, excised) = excise_denied_spans(&sanitized, deny);
-                excised_span_count = excised_span_count.saturating_add(excised);
-                c
+            let (cleaned, slot_excised) = if let Some(deny) = active_deny {
+                excise_denied_spans(&sanitized, deny)
             } else {
-                sanitized
+                (sanitized, 0)
             };
             if cleaned.is_empty() {
                 continue;
@@ -406,6 +410,7 @@ impl PublicMediationIr {
                 continue;
             }
             retained_bytes_used = next_bytes;
+            excised_span_count = excised_span_count.saturating_add(slot_excised);
             retained_slots.push(RetainedContextSlot {
                 scope_key: slot.scope_key,
                 generation: slot.generation,
@@ -532,7 +537,7 @@ impl PublicMediationIr {
     }
 
     /// Borrows the admitted bounded public retained context slots (lowered strictly into
-    /// `DynamicTail` so `StablePrefix` KV reuse stays invariant).
+    /// `DynamicTail` so `StablePrefix` prefix reuse stays invariant).
     #[inline]
     #[must_use]
     pub fn retained_slots(&self) -> &[RetainedContextSlot] {
@@ -1189,5 +1194,132 @@ mod tests {
                 .iter()
                 .all(|s| !s.content.as_str().contains("secret_ban_term"))
         );
+    }
+
+    #[test]
+    fn mediation_ir_applies_unadmitted_deny_to_pull_guards_overbudget_excision_and_rejects_ctrl() {
+        // 1. Control characters (\x0B, \x0C, \u{0085}, \u{2028}, \u{FEFF}) at edges MUST fail
+        //    closed before whitespace trimming.
+        for bad in [
+            "\x0Bhello",
+            "hello\x0C",
+            "\u{0085}hello",
+            "hello\u{2028}",
+            "\u{FEFF}hello",
+        ] {
+            assert!(
+                sanitize_retained_slot_text(bad).is_none(),
+                "expected reject for {bad:?}"
+            );
+        }
+        assert_eq!(
+            sanitize_retained_slot_text("  hello\r\nworld  ").as_deref(),
+            Some("hello\nworld")
+        );
+
+        // 2. Partition active with Deny absent from StablePrefix (and partial Deny admission):
+        //    Pull must still excise against all supplied Deny fragments.
+        let turn_a = ShadowLaneFragment::parse_public("anchor_alpha").expect("a");
+        let turn_p = ShadowLaneFragment::parse_public("keep_me ban_first ban_second").expect("p");
+        let deny_1 = ShadowLaneFragment::parse_public("ban_first").expect("d1");
+        let deny_2 = ShadowLaneFragment::parse_public("ban_second").expect("d2");
+
+        let mut board = ShadowCompositeBoard::new(
+            ExpansionPolicy::DEFAULT,
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("board");
+        let outcome_no_deny = board
+            .step_public(
+                &CompositeTurnRequest {
+                    ablation_stage: Some(ShadowAblationStage::FramePartition),
+                    anchor_fragment: Some(turn_a.fragment()),
+                    pull_fragment: Some(turn_p.fragment()),
+                    ..CompositeTurnRequest::default()
+                },
+                &NullContextProvider,
+            )
+            .expect("step without mounted deny");
+        assert!(outcome_no_deny.partition.is_some());
+        let ir_fallback = PublicMediationIr::build(
+            &PublicMediationInput {
+                anchor: Some(&turn_a),
+                pull: Some(&turn_p),
+                mounted_denies: core::slice::from_ref(&deny_1),
+                deny: Some(&deny_2),
+                ..PublicMediationInput::default()
+            },
+            &outcome_no_deny,
+        );
+        assert!(ir_fallback.deny_boundary().is_none());
+        let pull_txt = ir_fallback.pull_pressure().expect("pull");
+        assert!(pull_txt.contains("keep_me"));
+        assert!(!pull_txt.contains("ban_first"));
+        assert!(!pull_txt.contains("ban_second"));
+
+        // Partial admission: only deny_1 admitted into partition; deny_2 supplied only in input.
+        board
+            .mount_fragment(MountLaneKind::Deny, deny_1.fragment())
+            .expect("mount d1");
+        let outcome_partial = board
+            .step_public(
+                &CompositeTurnRequest {
+                    ablation_stage: Some(ShadowAblationStage::FramePartition),
+                    anchor_fragment: Some(turn_a.fragment()),
+                    pull_fragment: Some(turn_p.fragment()),
+                    ..CompositeTurnRequest::default()
+                },
+                &NullContextProvider,
+            )
+            .expect("step partial deny");
+        let ir_partial = PublicMediationIr::build(
+            &PublicMediationInput {
+                anchor: Some(&turn_a),
+                pull: Some(&turn_p),
+                mounted_denies: core::slice::from_ref(&deny_1),
+                deny: Some(&deny_2),
+                ..PublicMediationInput::default()
+            },
+            &outcome_partial,
+        );
+        assert_eq!(ir_partial.deny_boundary(), Some("ban_first"));
+        let partial_pull = ir_partial.pull_pressure().expect("partial pull");
+        assert!(!partial_pull.contains("ban_first"));
+        assert!(!partial_pull.contains("ban_second"));
+
+        // 3. Over-budget dropped retained slot MUST NOT inflate excised_span_count or trigger
+        //    DirectTension on an otherwise clean turn.
+        let mut clean_board =
+            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Passthrough)
+                .expect("clean board");
+        let clean_outcome = clean_board
+            .step_public(&CompositeTurnRequest::default(), &NullContextProvider)
+            .expect("clean step");
+        let fill_slot = RetainedContextSlot {
+            scope_key: 1,
+            generation: 1,
+            depth: 0,
+            record_kind: RetainedRecordKind::Fact,
+            content: PublicIrText::new("a".repeat(MAX_IR_RETAINED_BYTES - 8)),
+        };
+        let dropped_slot = RetainedContextSlot {
+            scope_key: 1,
+            generation: 2,
+            depth: 0,
+            record_kind: RetainedRecordKind::Fact,
+            content: PublicIrText::new(format!("ban_first {}", "b".repeat(64))),
+        };
+        let ir_budget = PublicMediationIr::build(
+            &PublicMediationInput {
+                deny: Some(&deny_1),
+                retained_slots: &[fill_slot, dropped_slot],
+                ..PublicMediationInput::default()
+            },
+            &clean_outcome,
+        );
+        assert_eq!(ir_budget.retained_slots().len(), 1);
+        assert_eq!(ir_budget.dropped_over_budget(), 1);
+        assert_eq!(ir_budget.excised_span_count(), 0);
+        assert!(ir_budget.mediate_slot().is_none());
     }
 }

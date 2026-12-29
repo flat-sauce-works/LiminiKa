@@ -4,6 +4,7 @@
 //! libFuzzer target exercising `.lmnkp` 4-element Store-ZIP verification and key-first signing.
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use std::sync::LazyLock;
 

@@ -310,15 +310,14 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
         payload_digest,
     };
     let lmsn = seal_confined_retained_node(
-        &ConfinedRetainedSealInput {
+        &ConfinedRetainedSealInput::new(
             domain_tag,
-            space_binding_blake3: space_bind,
-            depth: 0,
-            min_epoch: 1,
-            max_epoch: 1,
-            child_digests: &[],
-            records: &[(rec_meta, b"confined-retained-payload")],
-        },
+            space_bind,
+            0,
+            (1, 1),
+            &[],
+            &[(rec_meta, b"confined-retained-payload")],
+        ),
         &kek_b,
         backend,
         &nonces,
@@ -671,15 +670,14 @@ pub(crate) fn check_trace_0x0405_and_confined_retained_ni<B: IntegrityTargetBack
         payload_digest: c_dig,
     };
     let mut conf_lmsn = seal_confined_retained_node(
-        &ConfinedRetainedSealInput {
-            domain_tag: 0x0909,
-            space_binding_blake3: [0xEEu8; 32],
-            depth: 0,
-            min_epoch: 9,
-            max_epoch: 9,
-            child_digests: &[],
-            records: &[(c_meta, canary_bytes)],
-        },
+        &ConfinedRetainedSealInput::new(
+            0x0909,
+            [0xEEu8; 32],
+            0,
+            (9, 9),
+            &[],
+            &[(c_meta, canary_bytes)],
+        ),
         &conf_kek,
         backend,
         &nonces,
