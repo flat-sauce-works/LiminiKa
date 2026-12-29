@@ -204,7 +204,7 @@ pub fn reject_symlink_or_reparse_at(path: &Path, depth: usize) -> Result<(), Pat
 
 /// Outcome of [`validate_confined_relative_path_checked`] exposing the validated target path and
 /// fresh (uncached) filesystem existence state observed during the single top-down walk.
-pub(crate) struct ConfinedPathCheck {
+pub(crate) struct ScopedPathCheck {
     pub(crate) path: PathBuf,
     pub(crate) target_exists: bool,
     pub(crate) parent_exists: bool,
@@ -380,7 +380,7 @@ fn check_dir_case_folding_collision(dir: &Path, segment: &str) -> Result<(), Pat
 pub(crate) fn validate_confined_relative_path_checked(
     root: &Path,
     relative: &str,
-) -> Result<ConfinedPathCheck, PathGuardError> {
+) -> Result<ScopedPathCheck, PathGuardError> {
     validate_archive_relative_path(relative)?;
     let (mut cur, mut cur_meta) =
         validate_and_probe_confined_root(root, relative.len().saturating_add(1))?;
@@ -438,7 +438,7 @@ pub(crate) fn validate_confined_relative_path_checked(
         }
     }
 
-    Ok(ConfinedPathCheck {
+    Ok(ScopedPathCheck {
         path: cur,
         target_exists,
         parent_exists: parent_exists_for_leaf,

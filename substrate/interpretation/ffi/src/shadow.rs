@@ -19,11 +19,10 @@
 //! - Safe Rust guarantees zeroization of these logical stack buffers before return; register
 //!   spills emitted by the optimizing backend remain an inherent compiler-level boundary.
 
-use core::sync::atomic::{Ordering, compiler_fence};
-
 use liminika_liminal::{
     ConfinedShadowFrame, PublicShadowFrame, SHADOW_MAX_BRANCHES, SHADOW_NO_SELECTION,
     SHADOW_ZONE_CONFINED, SHADOW_ZONE_PUBLIC_ONLY, ShadowBranch, ShadowError, scrub_bytes_in_place,
+    scrub_slice_in_place,
 };
 
 use crate::types::{
@@ -61,9 +60,7 @@ impl Drop for ShadowEvalScratch {
     fn drop(&mut self) {
         scrub_bytes_in_place(&mut self.params_bytes);
         scrub_bytes_in_place(&mut self.verdict_bytes);
-        self.branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
-        let _ = core::hint::black_box(&mut self.branches);
-        compiler_fence(Ordering::SeqCst);
+        scrub_slice_in_place(&mut self.branches, ShadowBranch::inactive());
     }
 }
 

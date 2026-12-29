@@ -16,8 +16,6 @@
 //! }
 //! ```
 
-use core::hint::black_box;
-use core::sync::atomic::{Ordering, compiler_fence};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -34,7 +32,10 @@ use crate::retained_store::{
     RetainedNodeRef, RetainedRecordInput, RetainedStoreConfig, ScopeWatermark,
     confined_retained_blob_key, update_watermarks_from_meta,
 };
-use crate::state_store::{ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
+use crate::state_store::{
+    ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_string_capacity, scrub_vec_capacity,
+    scrub_vec_full_capacity,
+};
 
 struct ConfinedExpandState<'a> {
     store: &'a dyn LocalBlobStore,
@@ -48,8 +49,8 @@ struct ConfinedExpandState<'a> {
 }
 
 /// One-hop verified inspection of an internal confined `LMSN` rollup node (`depth >= 1`) enabling
-/// bounded `O(d)` drill-down without exposing any confined plaintext payloads.
-#[derive(Clone, Copy)]
+/// bounded `O(d)` drill-down without exposing any confined plaintext payloads (non-`Copy`,
+/// zero-scrubbed on `Drop`).
 pub struct ConfinedRollupInspection {
     /// Hierarchy depth (`1..=8`).
     pub depth: u8,
@@ -73,11 +74,29 @@ impl ConfinedRollupInspection {
             None
         }
     }
+
+    /// Zero-scrubs all child digests and scalar headers in place (`black_box(&mut ...)` +
+    /// `SeqCst`).
+    pub fn zero_scrub(&mut self) {
+        scrub_slot_in_place(&mut self.depth, 0);
+        scrub_slot_in_place(&mut self.min_epoch, 0);
+        scrub_slot_in_place(&mut self.max_epoch, 0);
+        scrub_slot_in_place(&mut self.child_count, 0);
+        for d in &mut self.child_digests {
+            scrub_bytes(d);
+        }
+    }
 }
 
 impl fmt::Debug for ConfinedRollupInspection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ConfinedRollupInspection([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedRollupInspection {
+    fn drop(&mut self) {
+        self.zero_scrub();
     }
 }
 
@@ -110,27 +129,20 @@ impl ConfinedExpansionBatch {
         self.nodes.get(index)
     }
 
-    /// Returns the scalar expansion summary counts.
+    /// Borrows the scalar expansion summary counts.
     #[inline(always)]
     #[must_use]
-    pub const fn summary(&self) -> ConfinedExpansionSummary {
-        self.summary
+    pub const fn summary(&self) -> &ConfinedExpansionSummary {
+        &self.summary
     }
 
-    /// Deterministically zeroes every owned [`ConfinedRetainedNode`] in place.
+    /// Deterministically zeroes every owned [`ConfinedRetainedNode`] and summary scalar in place.
     pub fn zero_scrub(&mut self) {
         for node in &mut self.nodes {
             node.zero_scrub();
         }
         self.nodes.clear();
-        self.summary = ConfinedExpansionSummary {
-            leaf_nodes_opened: 0,
-            active_records: 0,
-            filtered_out_count: 0,
-            total_payload_bytes: 0,
-        };
-        let _ = black_box(&mut self.summary);
-        compiler_fence(Ordering::SeqCst);
+        self.summary.zero_scrub();
     }
 }
 
@@ -376,8 +388,28 @@ impl ConfinedRetainedStore {
             return Ok(0);
         }
 
-        let mut next_frontier = self.frontier.clone();
-        let mut staged_blobs: Vec<(String, Vec<u8>, RetainedNodeRef)> = Vec::new();
+        struct FlushStagingGuard {
+            frontier: Vec<Vec<RetainedNodeRef>>,
+            blobs: Vec<(String, Vec<u8>, RetainedNodeRef)>,
+        }
+        impl Drop for FlushStagingGuard {
+            fn drop(&mut self) {
+                for level in &mut self.frontier {
+                    scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
+                }
+                for (key, bytes, node_ref) in &mut self.blobs {
+                    scrub_string_capacity(key);
+                    scrub_vec_capacity(bytes);
+                    scrub_slot_in_place(node_ref, RetainedNodeRef::ZEROED);
+                }
+                self.blobs.clear();
+            }
+        }
+
+        let mut staging = FlushStagingGuard {
+            frontier: self.frontier.clone(),
+            blobs: Vec::new(),
+        };
         let mut next_total_nodes = self.total_nodes_stored;
 
         if next_total_nodes >= self.config.max_stored_nodes {
@@ -393,6 +425,9 @@ impl ConfinedRetainedStore {
             records: &borrowed,
         };
         let leaf_sealed = seal_confined_retained_node(&leaf_seal_in, kek, aead, nonce_source)?;
+        drop(leaf_seal_in);
+        let leaf_record_count = borrowed.len() as u32;
+        drop(borrowed);
         let leaf_digest = compute_opaque_payload_digest(digest_port, &leaf_sealed)?;
         let leaf_ref = RetainedNodeRef {
             depth: 0,
@@ -400,28 +435,28 @@ impl ConfinedRetainedStore {
             max_epoch,
             domain_tag: self.domain_tag,
             node_blake3: leaf_digest,
-            record_count: borrowed.len() as u32,
+            record_count: leaf_record_count,
         };
-        staged_blobs.push((
+        staging.blobs.push((
             confined_retained_blob_key(&leaf_digest),
             leaf_sealed,
             leaf_ref,
         ));
-        next_frontier[0].push(leaf_ref);
+        staging.frontier[0].push(leaf_ref);
         next_total_nodes = next_total_nodes.saturating_add(1);
 
         let mut depth = 0usize;
         while depth < usize::from(MAX_RETAINED_STORE_DEPTH)
-            && next_frontier[depth].len() >= RETAINED_STORE_WIDTH
+            && staging.frontier[depth].len() >= RETAINED_STORE_WIDTH
         {
             if next_total_nodes >= self.config.max_stored_nodes {
                 return Err(RetainedStoreError::LimitExceeded);
             }
             let children: [RetainedNodeRef; RETAINED_STORE_WIDTH] = [
-                next_frontier[depth][0],
-                next_frontier[depth][1],
-                next_frontier[depth][2],
-                next_frontier[depth][3],
+                staging.frontier[depth][0],
+                staging.frontier[depth][1],
+                staging.frontier[depth][2],
+                staging.frontier[depth][3],
             ];
             let child_digests: [[u8; 32]; RETAINED_STORE_WIDTH] = [
                 children[0].node_blake3,
@@ -454,15 +489,17 @@ impl ConfinedRetainedStore {
                 node_blake3,
                 record_count: total_records,
             };
-            staged_blobs.push((confined_retained_blob_key(&node_blake3), sealed, parent_ref));
-            next_frontier[depth].drain(0..RETAINED_STORE_WIDTH);
-            next_frontier[depth + 1].push(parent_ref);
+            staging
+                .blobs
+                .push((confined_retained_blob_key(&node_blake3), sealed, parent_ref));
+            staging.frontier[depth].drain(0..RETAINED_STORE_WIDTH);
+            staging.frontier[depth + 1].push(parent_ref);
             next_total_nodes = next_total_nodes.saturating_add(1);
             depth += 1;
         }
 
-        let mut written_keys: Vec<&str> = Vec::with_capacity(staged_blobs.len());
-        for (key, bytes, _) in &staged_blobs {
+        let mut written_keys: Vec<&str> = Vec::with_capacity(staging.blobs.len());
+        for (key, bytes, _) in &staging.blobs {
             if let Err(err) = store.put_blob(key, bytes) {
                 for written in written_keys.iter().rev() {
                     let _ = store.delete_blob(written);
@@ -472,10 +509,17 @@ impl ConfinedRetainedStore {
             written_keys.push(key.as_str());
         }
 
-        let created = staged_blobs.len();
+        let created = staging.blobs.len();
         self.scrub_active_leaf_only();
-        for (key, _, _) in staged_blobs {
+        let next_frontier = core::mem::take(&mut staging.frontier);
+        let committed_blobs = core::mem::take(&mut staging.blobs);
+        for (key, mut bytes, mut node_ref) in committed_blobs {
+            scrub_vec_capacity(&mut bytes);
+            scrub_slot_in_place(&mut node_ref, RetainedNodeRef::ZEROED);
             self.persisted_blob_keys.push(key);
+        }
+        for level in &mut self.frontier {
+            scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
         }
         self.frontier = next_frontier;
         self.leaf_index.push(leaf_ref);
@@ -616,7 +660,7 @@ impl ConfinedRetainedStore {
             epoch_filter,
             internal_nodes_visited: 0,
             cumulative_bytes: 0,
-            opened_leaves: Vec::new(),
+            opened_leaves: Vec::with_capacity(self.config.max_expand_nodes_per_turn),
         };
         for &digest in target_digests {
             self.expand_confined_recursive(digest, None, &mut state)?;
@@ -818,38 +862,34 @@ impl ConfinedRetainedStore {
             slot.zero_scrub();
         }
         self.active_leaf.clear();
-        compiler_fence(Ordering::SeqCst);
     }
 
-    /// Deterministically zeroes all confined RAM buffers, node references, keys, and scalar state
-    /// (`black_box(&mut ...)` + `SeqCst` compiler fence).
+    /// Deterministically zeroes all confined RAM buffers, node references, keys, watermarks,
+    /// binding metadata, and scalar state across full capacity (`black_box(&mut ...)` + `SeqCst`).
     pub fn zero_scrub(&mut self) {
         self.scrub_active_leaf_only();
+        scrub_slot_in_place(&mut self.domain_tag, 0);
+        scrub_bytes(&mut self.space_binding_blake3);
         for level in &mut self.frontier {
-            for r in level.iter_mut() {
-                scrub_bytes(&mut r.node_blake3);
-                r.min_epoch = 0;
-                r.max_epoch = 0;
-                let _ = black_box(&mut r.min_epoch);
-                let _ = black_box(&mut r.max_epoch);
-            }
-            level.clear();
+            scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
         }
-        for r in &mut self.leaf_index {
-            scrub_bytes(&mut r.node_blake3);
-        }
-        self.leaf_index.clear();
+        scrub_vec_full_capacity(&mut self.leaf_index, RetainedNodeRef::ZEROED);
         for key in &mut self.persisted_blob_keys {
-            let mut bytes = core::mem::take(key).into_bytes();
-            scrub_vec_capacity(&mut bytes);
+            scrub_string_capacity(key);
         }
         self.persisted_blob_keys.clear();
+        for wm in self.scope_watermarks.values_mut() {
+            scrub_slot_in_place(
+                wm,
+                ScopeWatermark {
+                    latest_generation: 0,
+                    revoked: false,
+                },
+            );
+        }
         self.scope_watermarks.clear();
-        self.total_nodes_stored = 0;
-        self.total_records_appended = 0;
-        let _ = black_box(&mut self.total_nodes_stored);
-        let _ = black_box(&mut self.total_records_appended);
-        compiler_fence(Ordering::SeqCst);
+        scrub_slot_in_place(&mut self.total_nodes_stored, 0);
+        scrub_slot_in_place(&mut self.total_records_appended, 0);
     }
 }
 
@@ -861,7 +901,6 @@ impl fmt::Debug for ConfinedRetainedStore {
 
 impl Drop for ConfinedRetainedStore {
     fn drop(&mut self) {
-        scrub_bytes(&mut self.space_binding_blake3);
         self.zero_scrub();
     }
 }
@@ -875,7 +914,7 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::base_artifact::BaseArtifactError;

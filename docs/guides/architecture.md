@@ -141,10 +141,11 @@ LiminiKa organizes boundary control across three explicit structural granulariti
 | **`BoundaryPulse`** | `Lv.0 liminal` | Fixed 64-byte (`align(64)`) summary frame emitted at the end of every `step_kernel()` call for parent folding or telemetry. |
 | **`ContactLens`** | `Lv.1 kernel` | Parameter-free 16-byte bitmask selector projecting observed port signals and `locality_sig` bands into ephemeral 16-bit channel descriptors. |
 | **`ChannelFace` / `junction`** | `Lv.1 kernel` | Validated channel descriptor (`ChannelFace`) and pairwise overlap-resolution contract (`VerifiedLink`, `match_verified`) governing clearance minting. |
-| **`TraceBank` / `BoundBank`** | `Lv.2 core` | Two fixed-capacity, `#![no_std]`, zero-alloc state banks for decaying memory traces and multi-axis physical load bounds. |
+| **`TraceBank` / `BoundBank`** | `Lv.2 core` | Two fixed-capacity, `#![no_std]`, zero-alloc state banks for decaying trace slots and multi-axis physical load bounds. |
+| **`PublicRetainedStore` / `ConfinedRetainedStore`** | `Lv.3 codec` | Domain-agnostic `4^d` opaque folded persistent archives backed by content-addressed `.lmnkb` (`0x0500`/`0x0501`) and orthogonal `LMSN` AEAD frames with structural generation/revocation watermarks and 3-depth `Release`. |
 | **`Calibration` (`.lmnkc`)** | `adapters/llm` | Disposable compiled model calibration cache storing base-prior PCA, OOD null envelopes, neutral references, and SimHash hyperplanes keyed by model fingerprint. |
 | **`ArtifactProvenance` (`.lmnkb`)** | `Lv.3 codec` | Covered policy-neutral provenance metadata (`SECTION_KIND_PROVENANCE = 4`, `< 0xFF00`) authenticated inside standalone portable `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`) containers, reporting two-axis `IntegrityState` x `ParentChainState` separately from caller `ArtifactAdmissionPolicy`. |
-| **`replay_level1_segments` / `ddmin_minimize_level1_segments`** | `Lv.3 runtime` | Continuous multi-segment Level-1 offline replay (`0x0404` `TraceSegmentChainMeta`) with explicit `lru_capacity`, `CriticalChannel` overflow fail-closed enforcement, and two-level segment-then-step `ddmin` minimization. |
+| **`replay_level1_segments` / `ddmin_minimize_level1_segments`** | `Lv.3 runtime` | Continuous multi-segment Level-1 offline replay (`0x0404` `TraceSegmentChainMeta` + optional `0x0405` `TraceRetainedRefEntry`) with explicit `lru_capacity`, `CriticalChannel` overflow fail-closed enforcement, and two-level segment-then-step `ddmin` minimization. |
 | **`cadence` / `DecayUnitSec`** | `.lmnk 1.0` / `codec` | Per-space discrete wall-clock interval (`<u32><s\|m\|h\|d>`, normalized to `<u32>s`; `0s` disables) converting dormant absence time into integer decay ticks for `TraceBank`. |
 
 ---

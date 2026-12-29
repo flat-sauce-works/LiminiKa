@@ -213,41 +213,46 @@ impl PublicCompletionRequest {
 /// - Intentionally omits `Clone`, `Deref`, `AsRef`, `PartialEq`, `Eq`, `Hash`, and raw `&str`
 ///   getters so callers cannot log, copy, or declassify the token outside `encode_http_post_frame`.
 /// - [`core::fmt::Debug`] and [`core::fmt::Display`] always emit constant `"[REDACTED]"`.
-/// - [`Drop`] overwrites full heap capacity with zeroes via safe Rust (`scrub_string_capacity`).
+/// - [`Drop`] overwrites the fixed stack token array and length with zeroes via safe Rust
+///   ([`liminika_liminal::scrub_bytes_in_place`] + [`liminika_liminal::scrub_slot_in_place`]).
 ///
 /// ```compile_fail,E0277
-/// use liminika_llm::wire::ConfinedBearerToken;
+/// use liminika_llm::wire::ConfinedOutboundBearerToken;
 ///
 /// fn assert_clone<T: Clone>() {}
 /// fn reject_clone() {
-///     assert_clone::<ConfinedBearerToken>();
+///     assert_clone::<ConfinedOutboundBearerToken>();
 /// }
 /// ```
 ///
 /// ```compile_fail,E0308
-/// use liminika_llm::wire::ConfinedBearerToken;
+/// use liminika_llm::wire::ConfinedOutboundBearerToken;
 ///
 /// fn log_token(_s: &str) {}
-/// fn reject_borrow(tok: ConfinedBearerToken) {
+/// fn reject_borrow(tok: ConfinedOutboundBearerToken) {
 ///     log_token(&tok);
 /// }
 /// ```
-/// Maximum permitted byte length of a [`ConfinedBearerToken`] (`256 B`, matching gateway parity).
-pub const MAX_BEARER_TOKEN_BYTES: usize = 256;
+/// Maximum permitted byte length of a [`ConfinedOutboundBearerToken`] (`256 B`, matching gateway
+/// parity).
+pub const MAX_OUTBOUND_BEARER_TOKEN_BYTES: usize = 256;
 
-/// Fixed-stack sealed bearer authentication token (`<= 256 B`, `0` heap copy, `EA-04` scrubbed).
-pub struct ConfinedBearerToken {
-    bytes: [u8; MAX_BEARER_TOKEN_BYTES],
+/// Fixed-stack sealed outbound sidecar bearer authentication token (`<= 256 B`, `0` heap copy,
+/// `EA-04` scrubbed).
+pub struct ConfinedOutboundBearerToken {
+    bytes: [u8; MAX_OUTBOUND_BEARER_TOKEN_BYTES],
     len: usize,
 }
 
-impl ConfinedBearerToken {
-    /// Validates and seals a bearer authentication token (`1..=MAX_BEARER_TOKEN_BYTES` visible
-    /// ASCII bytes `0x21..=0x7E`), scrubbing any caller-owned `String` buffer unconditionally.
+impl ConfinedOutboundBearerToken {
+    /// Validates and seals an outbound bearer authentication token
+    /// (`1..=MAX_OUTBOUND_BEARER_TOKEN_BYTES` visible ASCII bytes `0x21..=0x7E`), scrubbing any
+    /// caller-owned `String` buffer unconditionally.
     ///
     /// # Errors
     /// Returns [`WireProtocolError::Http`] with [`HttpError::HeaderInjection`] if the token is
-    /// empty, exceeds [`MAX_BEARER_TOKEN_BYTES`], or contains any byte outside `0x21..=0x7E`.
+    /// empty, exceeds [`MAX_OUTBOUND_BEARER_TOKEN_BYTES`], or contains any byte outside
+    /// `0x21..=0x7E`.
     pub fn new(raw: impl Into<String>) -> Result<Self, WireProtocolError> {
         let mut token = raw.into();
         let res = Self::from_str_checked(&token);
@@ -255,21 +260,22 @@ impl ConfinedBearerToken {
         res
     }
 
-    /// Validates and seals a bearer token directly from a `&str` without allocating a temporary
-    /// heap `String` copy.
+    /// Validates and seals an outbound bearer token directly from a `&str` without allocating a
+    /// temporary heap `String` copy.
     ///
     /// # Errors
     /// Returns [`WireProtocolError::Http`] with [`HttpError::HeaderInjection`] if the token is
-    /// empty, exceeds [`MAX_BEARER_TOKEN_BYTES`], or contains any byte outside `0x21..=0x7E`.
+    /// empty, exceeds [`MAX_OUTBOUND_BEARER_TOKEN_BYTES`], or contains any byte outside
+    /// `0x21..=0x7E`.
     pub fn from_str_checked(raw: &str) -> Result<Self, WireProtocolError> {
         let raw_bytes = raw.as_bytes();
         if raw_bytes.is_empty()
-            || raw_bytes.len() > MAX_BEARER_TOKEN_BYTES
+            || raw_bytes.len() > MAX_OUTBOUND_BEARER_TOKEN_BYTES
             || !raw_bytes.iter().all(|&b| (0x21..=0x7E).contains(&b))
         {
             return Err(WireProtocolError::Http(HttpError::HeaderInjection));
         }
-        let mut bytes = [0u8; MAX_BEARER_TOKEN_BYTES];
+        let mut bytes = [0u8; MAX_OUTBOUND_BEARER_TOKEN_BYTES];
         bytes[..raw_bytes.len()].copy_from_slice(raw_bytes);
         Ok(Self {
             bytes,
@@ -278,12 +284,12 @@ impl ConfinedBearerToken {
     }
 
     /// Constant-time verification of a raw candidate token slice over fixed
-    /// [`MAX_BEARER_TOKEN_BYTES`] iterations (no early-exit timing side channel).
+    /// [`MAX_OUTBOUND_BEARER_TOKEN_BYTES`] iterations (no early-exit timing side channel).
     #[must_use]
     pub fn verify_raw_token(&self, candidate: &[u8]) -> bool {
         let mut diff = usize::from(candidate.len() != self.len);
         let mut i = 0usize;
-        while i < MAX_BEARER_TOKEN_BYTES {
+        while i < MAX_OUTBOUND_BEARER_TOKEN_BYTES {
             let expected_byte = self.bytes[i];
             let cand_byte = if i < candidate.len() { candidate[i] } else { 0 };
             let in_range = usize::from(i < self.len);
@@ -307,20 +313,20 @@ impl ConfinedBearerToken {
     }
 }
 
-impl Drop for ConfinedBearerToken {
+impl Drop for ConfinedOutboundBearerToken {
     fn drop(&mut self) {
         liminika_liminal::scrub_bytes_in_place(&mut self.bytes);
-        self.len = core::hint::black_box(0);
+        liminika_liminal::scrub_slot_in_place(&mut self.len, 0);
     }
 }
 
-impl fmt::Debug for ConfinedBearerToken {
+impl fmt::Debug for ConfinedOutboundBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED_LABEL)
     }
 }
 
-impl fmt::Display for ConfinedBearerToken {
+impl fmt::Display for ConfinedOutboundBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED_LABEL)
     }
@@ -394,6 +400,7 @@ impl ConfinedWireBody {
 impl Drop for ConfinedWireBody {
     fn drop(&mut self) {
         scrub_vec_capacity(&mut self.bytes);
+        liminika_liminal::scrub_slot_in_place(&mut self.zero_realloc_verified, false);
     }
 }
 
@@ -925,7 +932,7 @@ pub(crate) fn encode_http_post_frame(
     target: LoopbackTarget,
     path: &str,
     content_type: &str,
-    auth: Option<&ConfinedBearerToken>,
+    auth: Option<&ConfinedOutboundBearerToken>,
     body: &[u8],
 ) -> Result<ConfinedWireBody, WireProtocolError> {
     if path.is_empty()
@@ -940,7 +947,7 @@ pub(crate) fn encode_http_post_frame(
         return Err(WireProtocolError::Http(HttpError::HeaderInjection));
     }
     let len_str = body.len().to_string();
-    let auth_len = auth.map_or(0, ConfinedBearerToken::auth_header_line_len);
+    let auth_len = auth.map_or(0, ConfinedOutboundBearerToken::auth_header_line_len);
     let exact_len = "POST ".len()
         + path.len()
         + " HTTP/1.1\r\nHost: ".len()

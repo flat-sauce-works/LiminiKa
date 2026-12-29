@@ -4,10 +4,11 @@
 //! Internal shared two-tier DEK-wrap + 4 KiB zero-padded bucket AEAD core (`0 unsafe`,
 //! `0 float`, `0 std::fs`, `0` external deps, WASM-compatible).
 //!
-//! Shared exclusively by orthogonal sealed formats [`crate::replay_codec`] (`LMSR`) and
-//! [`crate::retained_seal`] (`LMSN`). Callers supply format-specific headers, four-byte tags, and
-//! disjoint domain-separated AADs so ciphertexts remain non-transplantable across formats,
-//! domains, and spaces even under an identical [`SlotKek`].
+//! Shared exclusively by all three orthogonal sealed formats: [`crate::seal`] (`LMSL`),
+//! [`crate::replay_codec`] (`LMSR`), and [`crate::retained_seal`] (`LMSN`). Callers supply
+//! format-specific headers, four-byte tags, and disjoint domain-separated AADs so ciphertexts
+//! remain non-transplantable across formats, domains, and spaces even under an identical
+//! [`SlotKek`].
 
 use crate::framing::{AeadCipherPort, AeadScheme};
 use crate::ports::{CryptoError, SlotKek, TempNonceSource, ct_is_zero_32};

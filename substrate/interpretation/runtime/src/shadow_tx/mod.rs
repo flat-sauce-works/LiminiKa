@@ -105,11 +105,11 @@ impl ConfinedShadowTurnOutcome {
         }
     }
 
-    /// Returns the redacted `Lv.0` confined-zone convergence verdict.
+    /// Borrows the redacted `Lv.0` confined-zone convergence verdict.
     #[inline(always)]
     #[must_use]
-    pub const fn verdict(&self) -> ConfinedShadowVerdict {
-        self.verdict
+    pub const fn verdict(&self) -> &ConfinedShadowVerdict {
+        &self.verdict
     }
 
     /// Borrows the committed winning [`StepOutcome`] when [`Self::lifecycle`] is

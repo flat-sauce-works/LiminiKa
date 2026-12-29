@@ -19,10 +19,10 @@ use liminika_platform_fs::{
 };
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
-use liminika_runtime::{IntegrityError, TempNonceSource as _, scrub_bytes, scrub_vec_capacity};
+use liminika_runtime::{IntegrityError, ScrubBytesGuard, ScrubVecGuard, TempNonceSource as _};
 
 use crate::error::KitError;
-use crate::gateway::security::ConfinedBearerToken;
+use crate::gateway::security::ConfinedInboundBearerToken;
 
 /// Exact ASCII byte length of a freshly generated 256-bit OS-CSPRNG hex Bearer secret (`64` bytes).
 pub const GENERATED_BEARER_SECRET_BYTES: usize = 64;
@@ -30,24 +30,8 @@ pub const GENERATED_BEARER_SECRET_BYTES: usize = 64;
 /// Hard maximum file size accepted when loading an existing Bearer credential file (`512` bytes).
 pub const MAX_BEARER_FILE_BYTES: u64 = 512;
 
-struct ScrubVecGuard(Vec<u8>);
-
-impl Drop for ScrubVecGuard {
-    fn drop(&mut self) {
-        scrub_vec_capacity(&mut self.0);
-    }
-}
-
-struct ScrubArray32Guard([u8; 32]);
-
-impl Drop for ScrubArray32Guard {
-    fn drop(&mut self) {
-        scrub_bytes(&mut self.0);
-    }
-}
-
 /// Loads an existing owner-only regular Bearer credential file from `path` into a Move-only
-/// `EA-04` [`ConfinedBearerToken`].
+/// `EA-04` [`ConfinedInboundBearerToken`].
 ///
 /// Rejects missing files (`KitError::Io(NotFound)`), symlinks/reparse points, non-regular files,
 /// overly permissive permissions (Unix non-`0o600` / Windows non-owner-only ACL), oversized files,
@@ -55,15 +39,15 @@ impl Drop for ScrubArray32Guard {
 ///
 /// # Errors
 /// Returns [`KitError`] fail-closed while scrubbing all temporary buffers across full capacity.
-pub fn load_owner_only_bearer_file(path: &Path) -> Result<ConfinedBearerToken, KitError> {
-    let mut raw = ScrubVecGuard(Vec::new());
+pub fn load_owner_only_bearer_file(path: &Path) -> Result<ConfinedInboundBearerToken, KitError> {
+    let mut raw = ScrubVecGuard::new(Vec::new());
     #[cfg(windows)]
     let read_res = {
         let acl_enforcer = WindowsSystem32AclEnforcer::new();
-        read_secret_seed_into(path, MAX_BEARER_FILE_BYTES, &mut raw.0, &acl_enforcer)
+        read_secret_seed_into(path, MAX_BEARER_FILE_BYTES, &mut raw, &acl_enforcer)
     };
     #[cfg(not(windows))]
-    let read_res = read_secret_seed_into(path, MAX_BEARER_FILE_BYTES, &mut raw.0);
+    let read_res = read_secret_seed_into(path, MAX_BEARER_FILE_BYTES, &mut raw);
 
     if let Err(err) = read_res {
         return Err(KitError::from_local_storage(err));
@@ -71,20 +55,20 @@ pub fn load_owner_only_bearer_file(path: &Path) -> Result<ConfinedBearerToken, K
 
     // Permit at most one trailing LF or CRLF on operator-maintained credential files while still
     // rejecting internal whitespace, extra lines, or control characters in `from_bytes`.
-    if raw.0.last() == Some(&b'\n') {
-        raw.0.pop();
-        if raw.0.last() == Some(&b'\r') {
-            raw.0.pop();
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
         }
     }
 
-    let owned = std::mem::take(&mut raw.0);
-    ConfinedBearerToken::from_bytes(owned).map_err(KitError::Gateway)
+    let owned = raw.into_inner();
+    ConfinedInboundBearerToken::from_bytes(owned).map_err(KitError::Gateway)
 }
 
 /// Generates a fresh 256-bit OS-CSPRNG Bearer secret (`64` lowercase ASCII hex bytes), atomically
 /// persists it to `path` with owner-only ACL enforcement, and returns it as a Move-only `EA-04`
-/// [`ConfinedBearerToken`].
+/// [`ConfinedInboundBearerToken`].
 ///
 /// Refuses to overwrite an existing file unless `force == true` (`KitError::AlreadyExists`),
 /// unconditionally rejects symlinks/reparse points and directories, and scrubs every intermediate
@@ -96,35 +80,35 @@ pub fn load_owner_only_bearer_file(path: &Path) -> Result<ConfinedBearerToken, K
 pub fn generate_owner_only_bearer_file(
     path: &Path,
     force: bool,
-) -> Result<ConfinedBearerToken, KitError> {
+) -> Result<ConfinedInboundBearerToken, KitError> {
     validate_local_output_path(path)?;
     ensure_local_output_creatable(path, force)?;
 
     let nonce_src = OsNonceSource::new();
-    let entropy = ScrubArray32Guard(
+    let entropy = ScrubBytesGuard::new(
         nonce_src
             .next_random_32()
             .map_err(|_| KitError::Integrity(IntegrityError::RngFailed))?,
     );
 
-    let mut secret_bytes = ScrubVecGuard(Vec::with_capacity(GENERATED_BEARER_SECRET_BYTES));
-    encode_hex_lowercase_into(&entropy.0, &mut secret_bytes.0);
+    let mut secret_bytes = ScrubVecGuard::new(Vec::with_capacity(GENERATED_BEARER_SECRET_BYTES));
+    encode_hex_lowercase_into(entropy.as_slice(), &mut secret_bytes);
     drop(entropy);
 
     #[cfg(windows)]
     let write_res = {
         let acl_enforcer = WindowsSystem32AclEnforcer::new();
-        write_atomic_secret_seed_checked(path, &secret_bytes.0, force, &nonce_src, &acl_enforcer)
+        write_atomic_secret_seed_checked(path, &secret_bytes, force, &nonce_src, &acl_enforcer)
     };
     #[cfg(not(windows))]
-    let write_res = write_atomic_secret_seed_checked(path, &secret_bytes.0, force, &nonce_src);
+    let write_res = write_atomic_secret_seed_checked(path, &secret_bytes, force, &nonce_src);
 
     if let Err(err) = write_res {
         return Err(KitError::from_local_storage(err));
     }
 
-    let owned = std::mem::take(&mut secret_bytes.0);
-    ConfinedBearerToken::from_bytes(owned).map_err(KitError::Gateway)
+    let owned = secret_bytes.into_inner();
+    ConfinedInboundBearerToken::from_bytes(owned).map_err(KitError::Gateway)
 }
 
 /// Verifies that two local credential/output paths pass Local OS Path Guard & ancestor-reparse

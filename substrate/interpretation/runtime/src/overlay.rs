@@ -26,9 +26,9 @@
 //!   carrying zero `UNTRUSTED_IN` and zero `RESTRICT_EPHEMERAL`, and keeps the promoted record
 //!   strictly `local_only`.
 
-use core::hint::black_box;
 use std::fmt;
 
+use liminika_codec::scrub_vec_full_capacity;
 use liminika_core::{BoundBank, TraceBank, TraceDeposit};
 use liminika_kernel::{
     ContactLens, EnergyTrace, JunctionMatchInfo, JunctionPolicy, KernelInput, KernelPolicy,
@@ -37,7 +37,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_OBSERVED, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, scrub_bytes_in_place,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, scrub_slot_in_place,
 };
 
 use crate::confinement::{BibaIntegrityPin, ProvenanceMismatch, ProvenancePin4, ProvenanceStatus};
@@ -414,37 +414,25 @@ impl OverlayTransientState {
     }
 
     /// Explicitly overwrites every transient state bank, pulse, and scalar with zero/empty values
-    /// through `core::hint::black_box` and `scrub_bytes_in_place` so discarded or expired overlays
-    /// leave zero RAM residue.
+    /// via [`scrub_slot_in_place`] (`black_box(&mut ...)` + `SeqCst` compiler fence) so discarded
+    /// or expired overlays leave zero RAM residue.
     fn zero_scrub(&mut self) {
-        self.anchor_space = SpaceId(0);
-        self.biba_pin = BibaIntegrityPin::zeroed();
-        self.energy = EnergyTrace::empty();
-        self.decay_shift = 0;
-        self.kernel_state = KernelState::new(0, 0);
-        self.trace_bank = TraceBank::empty();
+        scrub_slot_in_place(&mut self.anchor_space, SpaceId(0));
+        scrub_slot_in_place(&mut self.biba_pin, BibaIntegrityPin::zeroed());
+        scrub_slot_in_place(&mut self.energy, EnergyTrace::empty());
+        scrub_slot_in_place(&mut self.decay_shift, 0);
+        scrub_slot_in_place(&mut self.kernel_state, KernelState::new(0, 0));
+        scrub_slot_in_place(&mut self.trace_bank, TraceBank::empty());
         if let Some(clean) = BoundBank::new(
             [PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40); RUNTIME_BOUND_AXES],
             [0; RUNTIME_BOUND_AXES],
         ) {
-            self.bound_bank = clean;
+            scrub_slot_in_place(&mut self.bound_bank, clean);
         }
-        self.last_pulse = BoundaryPulse::zeroed();
-        self.observed_prior_epoch = LogicalEpoch::ZERO;
-        self.step_count = 0;
-        self.locality_sig = 0;
-        let _ = black_box(&self.anchor_space);
-        let _ = black_box(&self.biba_pin);
-        let _ = black_box(&self.energy);
-        let _ = black_box(&self.kernel_state);
-        let _ = black_box(&self.bound_bank);
-        let _ = black_box(&self.last_pulse);
-        let _ = black_box(&self.trace_bank);
-        let _ = black_box(&self.observed_prior_epoch);
-        let _ = black_box(&self.step_count);
-        let _ = black_box(&self.locality_sig);
-        let mut barrier = [0u8; 8];
-        scrub_bytes_in_place(&mut barrier);
+        scrub_slot_in_place(&mut self.last_pulse, BoundaryPulse::zeroed());
+        scrub_slot_in_place(&mut self.observed_prior_epoch, LogicalEpoch::ZERO);
+        scrub_slot_in_place(&mut self.step_count, 0);
+        scrub_slot_in_place(&mut self.locality_sig, 0);
     }
 }
 
@@ -524,21 +512,16 @@ impl fmt::Debug for OverlayPool {
 
 impl OverlayPool {
     fn scrub_promoted_records(&mut self) {
-        for rec in &mut self.promoted {
-            *rec = PromotedOverlayRecord {
-                anchor_space: SpaceId(0),
-                locality_sig: 0,
-                promoted_at_epoch: LogicalEpoch::ZERO,
-                is_local_only: true,
-                restrict_mask: 0,
-                step_count: 0,
-                last_pulse: BoundaryPulse::zeroed(),
-            };
-        }
-        let _ = black_box(self.promoted.as_slice());
-        self.promoted.clear();
-        let mut barrier = [0u8; 8];
-        scrub_bytes_in_place(&mut barrier);
+        let zero_rec = PromotedOverlayRecord {
+            anchor_space: SpaceId(0),
+            locality_sig: 0,
+            promoted_at_epoch: LogicalEpoch::ZERO,
+            is_local_only: true,
+            restrict_mask: 0,
+            step_count: 0,
+            last_pulse: BoundaryPulse::zeroed(),
+        };
+        scrub_vec_full_capacity(&mut self.promoted, zero_rec);
     }
 }
 
@@ -546,10 +529,12 @@ impl Drop for OverlayPool {
     fn drop(&mut self) {
         for slot in self.slots.iter_mut() {
             let _ = slot.delete_state();
+            scrub_slot_in_place(&mut slot.generation, 0);
         }
         self.scrub_promoted_records();
-        let mut barrier = [0u8; 8];
-        scrub_bytes_in_place(&mut barrier);
+        scrub_slot_in_place(&mut self.active_count, 0);
+        scrub_slot_in_place(&mut self.deleted_count, 0);
+        scrub_slot_in_place(&mut self.expired_count, 0);
     }
 }
 
@@ -919,20 +904,22 @@ impl OverlayPool {
         let mut scrubbed = false;
         for rec in &mut self.promoted {
             if rec.anchor_space == anchor_space {
-                *rec = PromotedOverlayRecord {
-                    anchor_space: SpaceId(0),
-                    locality_sig: 0,
-                    promoted_at_epoch: LogicalEpoch::ZERO,
-                    is_local_only: true,
-                    restrict_mask: 0,
-                    step_count: 0,
-                    last_pulse: BoundaryPulse::zeroed(),
-                };
+                scrub_slot_in_place(
+                    rec,
+                    PromotedOverlayRecord {
+                        anchor_space: SpaceId(0),
+                        locality_sig: 0,
+                        promoted_at_epoch: LogicalEpoch::ZERO,
+                        is_local_only: true,
+                        restrict_mask: 0,
+                        step_count: 0,
+                        last_pulse: BoundaryPulse::zeroed(),
+                    },
+                );
                 scrubbed = true;
             }
         }
         if scrubbed {
-            let _ = black_box(self.promoted.as_slice());
             self.promoted.retain(|rec| {
                 !(rec.anchor_space == SpaceId(0)
                     && rec.locality_sig == 0
@@ -940,8 +927,6 @@ impl OverlayPool {
                     && rec.restrict_mask == 0
                     && rec.step_count == 0)
             });
-            let mut barrier = [0u8; 8];
-            scrub_bytes_in_place(&mut barrier);
         }
     }
 

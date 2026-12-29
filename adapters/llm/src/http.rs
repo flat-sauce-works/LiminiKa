@@ -20,11 +20,11 @@
 
 use std::io::{Read, Write};
 
-use liminika_liminal::scrub_bytes_in_place;
+use liminika_liminal::ScrubBytesGuard;
 
 use crate::confinement::{extend_vec_scrubbing, scrub_vec_capacity};
 use crate::json_stream::{TokenEvent, parse_sse_json_event};
-use crate::wire::{ConfinedBearerToken, encode_http_post_frame};
+use crate::wire::{ConfinedOutboundBearerToken, encode_http_post_frame};
 use crate::wire_error::{HttpError, LoopbackTarget, WireDialect, WireProtocolError};
 
 /// Hard ceiling for incoming HTTP response header blocks (`16 KiB`).
@@ -123,22 +123,6 @@ impl Drop for ScrubBytes {
     }
 }
 
-/// Safe-Rust RAII guard scrubbing a fixed-size stack byte buffer to zero on [`Drop`] (`0 unsafe`).
-struct ScrubStack<const N: usize>([u8; N]);
-
-impl<const N: usize> ScrubStack<N> {
-    #[inline]
-    const fn zeroed() -> Self {
-        Self([0u8; N])
-    }
-}
-
-impl<const N: usize> Drop for ScrubStack<N> {
-    fn drop(&mut self) {
-        scrub_bytes_in_place(&mut self.0);
-    }
-}
-
 fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         match reader.read(buf) {
@@ -200,7 +184,7 @@ pub fn write_http_post_request_with_auth<W: Write>(
     target: LoopbackTarget,
     path: &str,
     content_type: &str,
-    auth: Option<&ConfinedBearerToken>,
+    auth: Option<&ConfinedOutboundBearerToken>,
     body: &[u8],
 ) -> Result<(), WireProtocolError> {
     let frame = encode_http_post_frame(target, path, content_type, auth, body)?;
@@ -216,7 +200,7 @@ pub fn write_http_post_empty_with_auth<W: Write>(
     writer: &mut W,
     target: LoopbackTarget,
     path: &str,
-    auth: Option<&ConfinedBearerToken>,
+    auth: Option<&ConfinedOutboundBearerToken>,
 ) -> Result<(), WireProtocolError> {
     write_http_post_request_with_auth(writer, target, path, "application/json", auth, &[])
 }
@@ -236,13 +220,13 @@ pub fn read_http_control_status<R: Read>(reader: &mut R) -> Result<u16, WireProt
         let mut body_reader =
             BodyStreamReader::new(reader, remainder, head.framing, MAX_HTTP_HEADER_BYTES);
         let mut collected = ScrubBytes::with_capacity(128);
-        let mut chunk = ScrubStack::<512>::zeroed();
+        let mut chunk = ScrubBytesGuard::<512>::zeroed();
         loop {
-            let n = body_reader.read_decoded_chunk(&mut chunk.0)?;
+            let n = body_reader.read_decoded_chunk(chunk.as_mut_array())?;
             if n == 0 {
                 break;
             }
-            extend_vec_scrubbing(&mut collected.0, &chunk.0[..n]);
+            extend_vec_scrubbing(&mut collected.0, &chunk.as_slice()[..n]);
         }
         if !collected.0.is_empty() && core::str::from_utf8(&collected.0).is_err() {
             return Err(WireProtocolError::Http(HttpError::InvalidUtf8));
@@ -293,16 +277,16 @@ where
     let close_delimited = head.framing == BodyFraming::CloseDelimited;
     let mut stop_close_delimited = false;
     let mut saw_unassigned_slot = false;
-    let mut raw_buf = ScrubStack::<1024>::zeroed();
+    let mut raw_buf = ScrubBytesGuard::<1024>::zeroed();
     loop {
         let n = body_reader
-            .read_decoded_chunk(&mut raw_buf.0)
+            .read_decoded_chunk(raw_buf.as_mut_array())
             .map_err(E::from)?;
         if n == 0 {
             break;
         }
         summary.body_bytes = body_reader.total_body_bytes();
-        let control = sse.push_bytes(&raw_buf.0[..n], &mut |ev| {
+        let control = sse.push_bytes(&raw_buf.as_slice()[..n], &mut |ev| {
             let is_done = ev.is_done_marker;
             let has_finish = ev.finish_reason.is_some();
             if has_finish || is_done {
@@ -368,7 +352,7 @@ fn read_response_head<R: Read>(
     reader: &mut R,
 ) -> Result<(ParsedHead, ScrubBytes), WireProtocolError> {
     let mut buf = ScrubBytes::with_capacity(512);
-    let mut chunk = ScrubStack::<512>::zeroed();
+    let mut chunk = ScrubBytesGuard::<512>::zeroed();
     let header_end = loop {
         if let Some(pos) = find_header_end(&buf.0) {
             break pos;
@@ -378,13 +362,13 @@ fn read_response_head<R: Read>(
                 bytes: buf.0.len(),
             }));
         }
-        let n = read_retry_eintr(reader, &mut chunk.0)?;
+        let n = read_retry_eintr(reader, chunk.as_mut_array())?;
         if n == 0 {
             return Err(WireProtocolError::Http(HttpError::MalformedHeader {
                 offset: buf.0.len(),
             }));
         }
-        buf.extend_scrubbing(&chunk.0[..n]);
+        buf.extend_scrubbing(&chunk.as_slice()[..n]);
         if buf.0.len() > MAX_HTTP_HEADER_BYTES && find_header_end(&buf.0).is_none() {
             return Err(WireProtocolError::Http(HttpError::HeaderTooLarge {
                 bytes: buf.0.len(),
@@ -517,7 +501,7 @@ struct PrefixedReader<'a, R: Read> {
     inner: &'a mut R,
     prefix: ScrubBytes,
     prefix_pos: usize,
-    read_buf: ScrubStack<1024>,
+    read_buf: ScrubBytesGuard<1024>,
     buf_pos: usize,
     buf_len: usize,
 }
@@ -528,7 +512,7 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
             inner,
             prefix,
             prefix_pos: 0,
-            read_buf: ScrubStack::<1024>::zeroed(),
+            read_buf: ScrubBytesGuard::<1024>::zeroed(),
             buf_pos: 0,
             buf_len: 0,
         }
@@ -545,19 +529,19 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
         if self.buf_pos < self.buf_len {
             let avail = self.buf_len - self.buf_pos;
             let n = avail.min(out.len());
-            out[..n].copy_from_slice(&self.read_buf.0[self.buf_pos..self.buf_pos + n]);
+            out[..n].copy_from_slice(&self.read_buf.as_slice()[self.buf_pos..self.buf_pos + n]);
             self.buf_pos += n;
             return Ok(n);
         }
-        if out.len() >= self.read_buf.0.len() {
+        if out.len() >= self.read_buf.as_slice().len() {
             return Ok(read_retry_eintr(self.inner, out)?);
         }
-        let n = read_retry_eintr(self.inner, &mut self.read_buf.0)?;
+        let n = read_retry_eintr(self.inner, self.read_buf.as_mut_array())?;
         if n == 0 {
             return Ok(0);
         }
         let take = n.min(out.len());
-        out[..take].copy_from_slice(&self.read_buf.0[..take]);
+        out[..take].copy_from_slice(&self.read_buf.as_slice()[..take]);
         self.buf_pos = take;
         self.buf_len = n;
         Ok(take)
@@ -570,17 +554,17 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
             return Ok(Some(b));
         }
         if self.buf_pos < self.buf_len {
-            let b = self.read_buf.0[self.buf_pos];
+            let b = self.read_buf.as_slice()[self.buf_pos];
             self.buf_pos += 1;
             return Ok(Some(b));
         }
-        let n = read_retry_eintr(self.inner, &mut self.read_buf.0)?;
+        let n = read_retry_eintr(self.inner, self.read_buf.as_mut_array())?;
         if n == 0 {
             return Ok(None);
         }
         self.buf_pos = 1;
         self.buf_len = n;
-        Ok(Some(self.read_buf.0[0]))
+        Ok(Some(self.read_buf.as_slice()[0]))
     }
 }
 

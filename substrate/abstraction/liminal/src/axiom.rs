@@ -610,9 +610,83 @@ impl<T> Clearance<Commit, T> {
 /// ```
 #[inline]
 pub fn scrub_bytes_in_place(buf: &mut [u8]) {
-    buf.fill(0);
+    buf.fill(core::hint::black_box(0u8));
     let _ = core::hint::black_box(buf);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites a single `Copy` value in place with `zero_val` using a `black_box(&mut ...)`
+/// barrier and trailing `SeqCst` compiler fence (`#![no_std]`, `0 unsafe`, `0 alloc`).
+#[inline]
+pub fn scrub_slot_in_place<T: Copy>(slot: &mut T, zero_val: T) {
+    *slot = core::hint::black_box(zero_val);
+    let _ = core::hint::black_box(slot);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites every element of a mutable `Copy` slice in place with `zero_val` using
+/// `black_box(&mut ...)` barriers and a trailing `SeqCst` compiler fence (`#![no_std]`,
+/// `0 unsafe`, `0 alloc`).
+#[inline]
+pub fn scrub_slice_in_place<T: Copy>(buf: &mut [T], zero_val: T) {
+    for slot in buf.iter_mut() {
+        *slot = core::hint::black_box(zero_val);
+        let _ = core::hint::black_box(slot);
+    }
+    let _ = core::hint::black_box(buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites the inner payload of `Option<T>` with `Some(zero_val)` before transitioning to
+/// `None` so clearing an `Option` cannot leave residual payload bytes behind its discriminant
+/// (`#![no_std]`, `0 unsafe`, `0 alloc`).
+#[inline]
+pub fn scrub_option_in_place<T: Copy>(slot: &mut Option<T>, zero_val: T) {
+    *slot = Some(core::hint::black_box(zero_val));
+    let _ = core::hint::black_box(&mut *slot);
+    *slot = None;
+    let _ = core::hint::black_box(slot);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Zero-`unsafe`, `#![no_std]` RAII guard wrapping a fixed-size `[u8; N]` stack buffer that
+/// unconditionally zeroes every byte on drop via [`scrub_bytes_in_place`].
+pub struct ScrubBytesGuard<const N: usize>([u8; N]);
+
+impl<const N: usize> ScrubBytesGuard<N> {
+    /// Wraps an existing byte array in a drop-scrubbing guard.
+    #[inline]
+    #[must_use]
+    pub const fn new(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+
+    /// Constructs a zero-initialized drop-scrubbing byte array guard.
+    #[inline]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+
+    /// Borrows the guarded byte array immutably.
+    #[inline]
+    #[must_use]
+    pub const fn as_slice(&self) -> &[u8; N] {
+        &self.0
+    }
+
+    /// Borrows the guarded byte array mutably.
+    #[inline]
+    #[must_use]
+    pub const fn as_mut_array(&mut self) -> &mut [u8; N] {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> Drop for ScrubBytesGuard<N> {
+    fn drop(&mut self) {
+        scrub_bytes_in_place(&mut self.0);
+    }
 }
 
 const _: () = {

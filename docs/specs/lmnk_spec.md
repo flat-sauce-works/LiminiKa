@@ -123,7 +123,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 ### 4.1 Four-Root-Domain Selection & Multi-Parent Upward `LOCAL_ONLY` Propagation
 
 Use the four empirically frozen root domains as follows:
-- **`state` vs. `contact` (Active)**: Choose `state` (default) for internal memory, decaying traces, or `timeless` reference anchors; choose `contact` for spaces that interface with external sidecars, egress sinks, or process boundaries gated by `Clearance<Action|Commit>`.
+- **`state` vs. `contact` (Active)**: Choose `state` (default) for internal working state, decaying traces, or `timeless` reference anchors; choose `contact` for spaces that interface with external sidecars, egress sinks, or process boundaries gated by `Clearance<Action|Commit>`.
 - **`trace` vs. `verify` (Passive)**: Choose `trace` for passive runtime observation (`ShadowTraceRecord` / Level-1 skeletons); choose `verify` for passive offline Replay, `FirstDivergenceCell` auditing, and bounded `ddmin --map` shrinking. Active spaces can never cite Passive spaces (`Active-only-cites-Active`).
 
 When a `zone = confined` child attaches beneath one or more `zone = public` parents in a multi-parent DAG, `LOCAL_ONLY` / `NO_EGRESS` taint propagates strictly **upward** along parent edges while sibling `public` branches stay eligible for `PublicOnly` observation:

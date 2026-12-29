@@ -6,12 +6,15 @@
 //! zone-separated [`PublicShadowArena`] / [`ConfinedShadowArena`] (`0 unsafe`, `0 float`,
 //! WASM-compatible).
 
-use core::hint::black_box;
+use core::sync::atomic::{Ordering, compiler_fence};
 use std::fmt;
 
 use liminika_codec::IngressSkeletonEntry;
-use liminika_kernel::{KernelDecision, StepBudget};
-use liminika_liminal::{BoundaryPulse, LogicalEpoch, PolicyTag, SHADOW_MAX_BRANCHES, TemporalKind};
+use liminika_kernel::{JunctionResolution, KernelDecision, LaneSelection, StepBudget};
+use liminika_liminal::{
+    BoundaryPulse, LogicalEpoch, PolicyTag, SHADOW_MAX_BRANCHES, TemporalKind,
+    scrub_option_in_place, scrub_slot_in_place,
+};
 
 use crate::clock::MonotonicWallClock;
 use crate::observer_index::SpaceEpochHeader;
@@ -156,15 +159,13 @@ pub(crate) struct StagedSpaceEntry {
 
 impl StagedSpaceEntry {
     pub(crate) fn zero_scrub(&mut self) {
-        self.space_id = SpaceId(0);
-        self.partition = ResidencyPartition::Public;
-        // `self.state` (`DormantSpaceState`) performs deterministic zero-scrubbing in `Drop`
-        // when the owning `Option`/`Vec` element is cleared immediately after this call.
-        self.lru_tick = 0;
-        self.was_resident_before_turn = false;
-        self.evicted_mid_turn = false;
-        self.executed_in_turn = false;
-        let _ = black_box(&mut self.lru_tick);
+        scrub_slot_in_place(&mut self.space_id, SpaceId(0));
+        scrub_slot_in_place(&mut self.partition, ResidencyPartition::Public);
+        self.state.zero_scrub();
+        scrub_slot_in_place(&mut self.lru_tick, 0);
+        scrub_slot_in_place(&mut self.was_resident_before_turn, false);
+        scrub_slot_in_place(&mut self.evicted_mid_turn, false);
+        scrub_slot_in_place(&mut self.executed_in_turn, false);
     }
 }
 
@@ -183,15 +184,16 @@ pub(crate) struct StagedEviction {
 
 impl StagedEviction {
     pub(crate) fn zero_scrub(&mut self) {
-        self.victim_id = SpaceId(0);
-        self.partition = ResidencyPartition::Public;
-        self.exec_slot = None;
-        self.flush_prior_committed = false;
+        scrub_slot_in_place(&mut self.victim_id, SpaceId(0));
+        scrub_slot_in_place(&mut self.partition, ResidencyPartition::Public);
+        scrub_option_in_place(&mut self.exec_slot, ExecutorSlotId(0));
+        scrub_slot_in_place(&mut self.flush_prior_committed, false);
         if let Some(ref mut st) = self.uncommitted_state {
             st.zero_scrub();
         }
         self.uncommitted_state = None;
-        let _ = black_box(&mut self.victim_id);
+        let _ = core::hint::black_box(&mut self.uncommitted_state);
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -218,6 +220,23 @@ pub(crate) struct SingleSpaceExec {
     pub(crate) absence_ticks: u32,
     pub(crate) timeless_links_consulted: usize,
     pub(crate) trace_deposited: bool,
+}
+
+impl SingleSpaceExec {
+    fn zero_scrub(&mut self) {
+        scrub_slot_in_place(&mut self.decision.pulse, BoundaryPulse::zeroed());
+        scrub_slot_in_place(&mut self.decision.lane, LaneSelection::empty());
+        self.decision.junctions = JunctionResolution::empty();
+        let _ = core::hint::black_box(&mut self.decision.junctions);
+        scrub_slot_in_place(&mut self.decision.turn_taint_vetoed, false);
+        scrub_slot_in_place(&mut self.decision.early_nominal_return, false);
+        scrub_slot_in_place(&mut self.decision.emitted_residual_q7, 0);
+        scrub_slot_in_place(&mut self.decision.budget_remaining, 0);
+        scrub_slot_in_place(&mut self.macro_spread_q7, 0);
+        scrub_slot_in_place(&mut self.absence_ticks, 0);
+        scrub_slot_in_place(&mut self.timeless_links_consulted, 0);
+        scrub_slot_in_place(&mut self.trace_deposited, false);
+    }
 }
 
 /// Reusable staging buffer holding every speculative mutation for one turn or one width-4 `Shadow`
@@ -353,16 +372,79 @@ impl StagedTurnDelta {
     /// Deterministically zeroes every staged state, pulse, header, telemetry update, and spare
     /// buffer capacity. When `release_heap` is `true`, shrinks all internal `Vec`s to `0` capacity.
     pub(crate) fn zero_scrub(&mut self, release_heap: bool) {
-        self.lifecycle = TxLifecycleState::Disabled;
-        self.dormant_skipped = 0;
-        self.eviction_count = 0;
+        scrub_slot_in_place(&mut self.lifecycle, TxLifecycleState::Disabled);
+        scrub_slot_in_place(
+            &mut self.precondition,
+            CasPrecondition {
+                public_base_crc32: 0,
+                macro_epoch: LogicalEpoch::ZERO,
+                broadcast_locked: false,
+                focus_space_epoch: LogicalEpoch::ZERO,
+            },
+        );
+        scrub_slot_in_place(&mut self.is_confined, false);
+        scrub_slot_in_place(
+            &mut self.staged_clock,
+            MonotonicWallClock::new(crate::clock::WallClockSec::new(0)),
+        );
+        scrub_slot_in_place(&mut self.physical_sec_epoch, 0);
+        scrub_slot_in_place(&mut self.turn_macro_epoch, LogicalEpoch::ZERO);
+        scrub_slot_in_place(&mut self.staged_budget, StepBudget::new(0));
+        scrub_slot_in_place(&mut self.sim_public_lru_clock, 0);
+        scrub_slot_in_place(&mut self.sim_confined_lru_clock, 0);
+        scrub_slot_in_place(&mut self.dormant_skipped, 0);
+        scrub_slot_in_place(&mut self.eviction_count, 0);
+        if let Some(ref mut exec) = self.focus_exec {
+            exec.zero_scrub();
+        }
         self.focus_exec = None;
+        let _ = core::hint::black_box(&mut self.focus_exec);
         if let Some(ref mut sp) = self.inline_space {
             sp.zero_scrub();
         }
         self.inline_space = None;
+        let _ = core::hint::black_box(&mut self.inline_space);
         for sp in &mut self.extra_spaces {
             sp.zero_scrub();
+        }
+        if self.extra_spaces.capacity() > self.extra_spaces.len()
+            && let Some(zeroed_bounds) = liminika_core::BoundBank::new(
+                [liminika_kernel::PhysicalBoundSpec::new(1, 0, 1, 1, 1);
+                    liminika_codec::RUNTIME_BOUND_AXES],
+                [0; liminika_codec::RUNTIME_BOUND_AXES],
+            )
+        {
+            let zero_entry = StagedSpaceEntry {
+                space_id: SpaceId(0),
+                partition: ResidencyPartition::Public,
+                state: DormantSpaceState {
+                    meta: crate::state_store::SpaceStateMeta {
+                        schema_version: 0,
+                        logical_epoch_id: LogicalEpoch::ZERO,
+                        last_active_unix_sec: crate::clock::WallClockSec::new(0),
+                        decay_unit_sec: crate::clock::DecayUnitSec::DISABLED,
+                        topology_crc32: 0,
+                        phase_window_bits: 0,
+                        origin_flags: 0,
+                        last_seen_parent_epochs: [LogicalEpoch::ZERO;
+                            liminika_codec::MAX_LAYER_PARENTS],
+                        bound_axis_count: 0,
+                        last_pulse: BoundaryPulse::zeroed(),
+                    },
+                    kernel_state: liminika_kernel::KernelState::default(),
+                    trace_bank: liminika_core::TraceBank::empty(),
+                    bound_bank: zeroed_bounds,
+                },
+                lru_tick: 0,
+                was_resident_before_turn: false,
+                evicted_mid_turn: false,
+                executed_in_turn: false,
+            };
+            let cap = self.extra_spaces.capacity();
+            self.extra_spaces.resize(cap, zero_entry);
+            for sp in &mut self.extra_spaces {
+                sp.zero_scrub();
+            }
         }
         self.extra_spaces.clear();
         if release_heap {
@@ -372,8 +454,25 @@ impl StagedTurnDelta {
             ev.zero_scrub();
         }
         self.inline_eviction = None;
+        let _ = core::hint::black_box(&mut self.inline_eviction);
         for ev in &mut self.extra_evictions {
             ev.zero_scrub();
+        }
+        if self.extra_evictions.capacity() > self.extra_evictions.len() {
+            let cap = self.extra_evictions.capacity();
+            self.extra_evictions.resize(
+                cap,
+                StagedEviction {
+                    victim_id: SpaceId(0),
+                    partition: ResidencyPartition::Public,
+                    exec_slot: None,
+                    flush_prior_committed: false,
+                    uncommitted_state: None,
+                },
+            );
+            for ev in &mut self.extra_evictions {
+                ev.zero_scrub();
+            }
         }
         self.extra_evictions.clear();
         if release_heap {
@@ -401,8 +500,7 @@ impl StagedTurnDelta {
             .zero_scrub_with(SpaceId(0), release_heap);
         self.pending_parent_epochs
             .zero_scrub_with((SpaceId(0), LogicalEpoch::ZERO), release_heap);
-        self.staged_ingress = black_box(IngressSkeletonEntry::empty());
-        let _ = black_box(&mut self.physical_sec_epoch);
+        scrub_slot_in_place(&mut self.staged_ingress, IngressSkeletonEntry::empty());
     }
 
     pub(crate) fn push_space(&mut self, entry: StagedSpaceEntry) -> usize {

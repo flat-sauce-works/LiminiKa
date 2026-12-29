@@ -20,8 +20,6 @@
 //! }
 //! ```
 
-use core::hint::black_box;
-use core::sync::atomic::{Ordering, compiler_fence};
 use std::fmt;
 
 use liminika_core::{BLAKE3_DIGEST_BYTES, HashScheme};
@@ -39,7 +37,7 @@ use crate::framing::{
 };
 use crate::path_policy::PathGuardError;
 use crate::ports::{CryptoError, SlotKek, StorageError, TempNonceSource, ct_eq_32};
-use crate::state_store::{ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
+use crate::state_store::{ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_vec_capacity};
 
 /// Independent 4-byte format tag for confined folded retained nodes (`b"LMSN"`), strictly
 /// disjoint from `LMSL` and `LMSR`.
@@ -456,7 +454,7 @@ pub(crate) fn decode_opaque_records_stream(
         return Err(RetainedStoreError::MalformedPayload);
     }
     let mut cursor = 0usize;
-    let mut out = Vec::with_capacity(expected_count.min(64));
+    let mut out = Vec::with_capacity(expected_count);
     for _ in 0..expected_count {
         let (meta, payload_slice, next_cursor) =
             parse_one_record_frame(bytes, cursor, digest_port)?;
@@ -488,7 +486,7 @@ fn decode_confined_records_stream(
         return Err(RetainedStoreError::MalformedPayload);
     }
     let mut cursor = 0usize;
-    let mut out = Vec::with_capacity(expected_count.min(64));
+    let mut out = Vec::with_capacity(expected_count);
     for _ in 0..expected_count {
         let (meta, payload_slice, next_cursor) =
             parse_one_record_frame(bytes, cursor, digest_port)?;
@@ -674,8 +672,8 @@ impl RetainedNodeDigest {
     }
 }
 
-/// Borrowed descriptor passed to [`seal_confined_retained_node`].
-#[derive(Clone, Copy)]
+/// Borrowed move-only descriptor passed to [`seal_confined_retained_node`] (non-`Copy`,
+/// zero-scrubbed on `Drop`).
 pub struct ConfinedRetainedSealInput<'a> {
     /// Caller domain discriminator bound into `LMSN` header and both AADs.
     pub domain_tag: u64,
@@ -694,6 +692,29 @@ pub struct ConfinedRetainedSealInput<'a> {
     pub records: &'a [(RetainedRecordMeta, &'a [u8])],
 }
 
+impl ConfinedRetainedSealInput<'_> {
+    /// Zero-scrubs owned binding metadata on drop (`0 unsafe`, `black_box(&mut ...)` + `SeqCst`).
+    pub fn zero_scrub(&mut self) {
+        scrub_slot_in_place(&mut self.domain_tag, 0);
+        scrub_bytes(&mut self.space_binding_blake3);
+        scrub_slot_in_place(&mut self.depth, 0);
+        scrub_slot_in_place(&mut self.min_epoch, 0);
+        scrub_slot_in_place(&mut self.max_epoch, 0);
+    }
+}
+
+impl fmt::Debug for ConfinedRetainedSealInput<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfinedRetainedSealInput([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedRetainedSealInput<'_> {
+    fn drop(&mut self) {
+        self.zero_scrub();
+    }
+}
+
 pub(crate) struct ConfinedRecordSlot {
     pub(crate) meta: RetainedRecordMeta,
     pub(crate) payload: Vec<u8>,
@@ -702,9 +723,7 @@ pub(crate) struct ConfinedRecordSlot {
 impl ConfinedRecordSlot {
     pub(crate) fn zero_scrub(&mut self) {
         scrub_vec_capacity(&mut self.payload);
-        self.meta = RetainedRecordMeta::ZEROED;
-        let _ = black_box(&mut self.meta);
-        compiler_fence(Ordering::SeqCst);
+        scrub_slot_in_place(&mut self.meta, RetainedRecordMeta::ZEROED);
     }
 }
 
@@ -826,17 +845,11 @@ impl ConfinedRetainedNode {
         for d in &mut self.child_digests {
             scrub_bytes(d);
         }
-        self.domain_tag = 0;
-        self.depth = 0;
-        self.min_epoch = 0;
-        self.max_epoch = 0;
-        self.child_count = 0;
-        let _ = black_box(&mut self.domain_tag);
-        let _ = black_box(&mut self.depth);
-        let _ = black_box(&mut self.min_epoch);
-        let _ = black_box(&mut self.max_epoch);
-        let _ = black_box(&mut self.child_count);
-        compiler_fence(Ordering::SeqCst);
+        scrub_slot_in_place(&mut self.domain_tag, 0);
+        scrub_slot_in_place(&mut self.depth, 0);
+        scrub_slot_in_place(&mut self.min_epoch, 0);
+        scrub_slot_in_place(&mut self.max_epoch, 0);
+        scrub_slot_in_place(&mut self.child_count, 0);
     }
 }
 
@@ -1060,13 +1073,26 @@ pub fn unseal_confined_retained_node(
         return Err(RetainedStoreError::MalformedPayload);
     }
 
-    let mut child_digests = [[0u8; 32]; 4];
+    struct ChildDigestsGuard([[u8; 32]; 4]);
+    impl Drop for ChildDigestsGuard {
+        fn drop(&mut self) {
+            for d in &mut self.0 {
+                scrub_bytes(d);
+            }
+        }
+    }
+
+    let mut child_digests_guard = ChildDigestsGuard([[0u8; 32]; 4]);
     let mut cursor = LMSN_INNER_HEADER_BYTES;
-    for dst in child_digests.iter_mut().take(usize::from(child_count)) {
+    for dst in child_digests_guard
+        .0
+        .iter_mut()
+        .take(usize::from(child_count))
+    {
         dst.copy_from_slice(&inner[cursor..cursor + BLAKE3_DIGEST_BYTES]);
         cursor += BLAKE3_DIGEST_BYTES;
     }
-    validate_distinct_nonzero_digests(&child_digests[..usize::from(child_count)])?;
+    validate_distinct_nonzero_digests(&child_digests_guard.0[..usize::from(child_count)])?;
 
     let records = decode_confined_records_stream(
         &inner[cursor..],
@@ -1075,6 +1101,7 @@ pub fn unseal_confined_retained_node(
         digest_port,
     )?;
 
+    let child_digests = child_digests_guard.0;
     Ok(ConfinedRetainedNode {
         domain_tag: header.domain_tag,
         space_binding_blake3: header.space_binding_blake3,

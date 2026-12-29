@@ -236,6 +236,18 @@ pub struct RetainedNodeRef {
     pub record_count: u32,
 }
 
+impl RetainedNodeRef {
+    /// All-zero sentinel reference used for deterministic `EA-04` scrubbing.
+    pub const ZEROED: Self = Self {
+        depth: 0,
+        min_epoch: 0,
+        max_epoch: 0,
+        domain_tag: 0,
+        node_blake3: [0u8; 32],
+        record_count: 0,
+    };
+}
+
 /// Borrowed input describing one opaque record appended to a retained store.
 #[derive(Debug, Clone, Copy)]
 pub struct RetainedRecordInput<'a> {
@@ -292,8 +304,7 @@ pub struct PublicRetainedExpansion {
 }
 
 /// Summary produced by an atomic confined `LMSN` expansion (`0` raw bytes leaked outside
-/// [`crate::retained_seal::ConfinedRetainedNode`]).
-#[derive(Clone, Copy)]
+/// [`crate::retained_seal::ConfinedRetainedNode`]; non-`Copy`, zero-scrubbed on `Drop`).
 pub struct ConfinedExpansionSummary {
     /// Number of decrypted `LMSN` leaf nodes opened.
     pub leaf_nodes_opened: usize,
@@ -305,9 +316,25 @@ pub struct ConfinedExpansionSummary {
     pub total_payload_bytes: usize,
 }
 
+impl ConfinedExpansionSummary {
+    /// Zero-scrubs all expansion summary counts in place (`black_box(&mut ...)` + `SeqCst`).
+    pub fn zero_scrub(&mut self) {
+        crate::state_store::scrub_slot_in_place(&mut self.leaf_nodes_opened, 0);
+        crate::state_store::scrub_slot_in_place(&mut self.active_records, 0);
+        crate::state_store::scrub_slot_in_place(&mut self.filtered_out_count, 0);
+        crate::state_store::scrub_slot_in_place(&mut self.total_payload_bytes, 0);
+    }
+}
+
 impl std::fmt::Debug for ConfinedExpansionSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ConfinedExpansionSummary([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedExpansionSummary {
+    fn drop(&mut self) {
+        self.zero_scrub();
     }
 }
 

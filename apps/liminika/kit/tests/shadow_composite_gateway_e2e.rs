@@ -17,7 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use liminika_kit::{
-    ColdTelemetrySink, CompositeBranchInput, CompositeTurnRequest, ConfinedBearerToken,
+    ColdTelemetrySink, CompositeBranchInput, CompositeTurnRequest, ConfinedInboundBearerToken,
     DEFAULT_COMPOSITE_PARTITION_BUDGET, DEFAULT_MEMORY_TELEMETRY_SINK_CAP, ExpectedLoopbackHost,
     Http1Config, InboundSecurityPolicy, KitError, MAX_MEMORY_TELEMETRY_SINK_CAP, MemoryGatewayPort,
     MemoryNdjsonTelemetrySink, SHADOW_HEALTH_PATH, SHADOW_STATE_PATH, SHADOW_STEP_PATH,
@@ -444,7 +444,7 @@ fn composite_board_six_ablation_stages_and_ndjson_sink_contract() {
 
 fn build_shadow_gateway_policy(port_num: u16) -> InboundSecurityPolicy {
     let host = ExpectedLoopbackHost::ipv4_loopback(port_num).expect("host");
-    let token = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
+    let token = ConfinedInboundBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
     InboundSecurityPolicy::new(host, token, 16 * 1024).expect("policy")
 }
 
@@ -872,7 +872,7 @@ fn shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
         max_requests: Some(0),
         ..ShadowServeConfig::default()
     };
-    let tok_zero = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("tok");
+    let tok_zero = ConfinedInboundBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("tok");
     assert_eq!(
         serve_shadow_loopback("127.0.0.1:0", tok_zero, zero_cfg, None, |_| Ok(())).unwrap_err(),
         KitError::Gateway(liminika_kit::GatewayError::InvalidConfig)
@@ -880,7 +880,7 @@ fn shadow_serve_runner_bounded_requests_and_bind_validation_e2e() {
 
     // Bounded real-TCP serve run: bind :0 -> on_ready channel -> 2 requests -> automatic clean exit.
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<ExpectedLoopbackHost>();
-    let tok = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("tok");
+    let tok = ConfinedInboundBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("tok");
     let cfg = ShadowServeConfig {
         max_requests: Some(2),
         max_concurrent_connections: 2,
@@ -994,7 +994,7 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
     // surrogate pair succeeds over POST /v1/shadow/step, while decoded NUL/BiDi/ZWSP/BOM, lone
     // surrogates, and `"-0"` for unsigned fields fail closed with 400.
     let expected = ExpectedLoopbackHost::ipv4_loopback(18082).expect("host");
-    let token = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
+    let token = ConfinedInboundBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
     let policy = InboundSecurityPolicy::new(expected, token, 64 * 1024).expect("policy");
     let board =
         ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
@@ -1099,7 +1099,7 @@ fn unicode_escape_json_security_atomicity_halt_commit_and_no_phantom_anchor() {
 fn concurrent_max_requests_drain_shutdown_preserves_inflight_finite_sse_stream() {
     use std::sync::mpsc;
 
-    let token = ConfinedBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
+    let token = ConfinedInboundBearerToken::from_str_checked(SHADOW_TEST_BEARER).expect("token");
     let cfg = ShadowServeConfig {
         max_requests: Some(3),
         ..ShadowServeConfig::conservative()

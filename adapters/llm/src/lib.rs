@@ -63,7 +63,7 @@ pub mod steerer;
 /// DownwardInterpreter`) with bounded guard-priority repacking.
 pub mod stream_arbiter;
 /// Type-safe request boundaries (`PublicCompletionRequest`, `LoopbackConfinedRequest`,
-/// `ConfinedWireBody`, `ConfinedBearerToken`) and RFC 8259 JSON request encoder.
+/// `ConfinedWireBody`, `ConfinedOutboundBearerToken`) and RFC 8259 JSON request encoder.
 pub mod wire;
 mod wire_controls;
 /// Pure `R1` zero-secret protocol errors, wire dialects, and numeric loopback target validation.

@@ -220,19 +220,26 @@ macro_rules! secret_specs {
 /// Canonical unified table of secret-bearing types governed by Axiom EA-04 and
 /// `declassify_constitution`.
 pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! {
+    drop("ConfinedShadowFrame", "substrate/abstraction/liminal/src/shadow.rs");
+    drop("ConfinedShadowVerdict", "substrate/abstraction/liminal/src/shadow.rs");
     custom("DormantSpaceState", false, false,
         SecretScrubDuty::DropScrub("substrate/interpretation/codec/src/state_store.rs"));
     drop("SlotKek", "substrate/interpretation/codec/src/ports.rs");
     wrap("SlotKeyRing", "substrate/interpretation/codec/src/ports.rs");
+    drop("SealDek", "substrate/interpretation/codec/src/aead_seal.rs");
     drop("SealedExportLease", "substrate/interpretation/codec/src/seal/mod.rs");
     drop("ConfinedReplaySnapshot", "substrate/interpretation/codec/src/replay_codec.rs");
+    drop("ConfinedRetainedSealInput", "substrate/interpretation/codec/src/retained_seal.rs");
+    drop("ConfinedRecordSlot", "substrate/interpretation/codec/src/retained_seal.rs");
     drop("ConfinedRetainedNode", "substrate/interpretation/codec/src/retained_seal.rs");
+    drop("ConfinedExpansionSummary", "substrate/interpretation/codec/src/retained_store.rs");
+    drop("ConfinedRollupInspection", "substrate/interpretation/codec/src/confined_retained_store.rs");
     drop("ConfinedExpansionBatch", "substrate/interpretation/codec/src/confined_retained_store.rs");
     drop("ConfinedRetainedStore", "substrate/interpretation/codec/src/confined_retained_store.rs");
     drop("OverlayTransientState", "substrate/interpretation/runtime/src/overlay.rs");
     drop("OverlayPool", "substrate/interpretation/runtime/src/overlay.rs");
     drop("ConfinedShadowArena", "substrate/interpretation/runtime/src/shadow_tx/arena.rs");
-    custom("ConfinedShadowTurnOutcome", true, true, SecretScrubDuty::None);
+    wrap("ConfinedShadowTurnOutcome", "substrate/interpretation/runtime/src/shadow_tx/mod.rs");
     drop("ConfinedRecallIndex", "substrate/interpretation/runtime/src/recall.rs");
     drop("ConfinedRecallBatch", "substrate/interpretation/runtime/src/recall.rs");
     drop("ConfinedTraceStore", "substrate/interpretation/runtime/src/trace.rs");
@@ -250,10 +257,11 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     custom("SidecarTurnInput", true, false,
         SecretScrubDuty::DropScrub("adapters/llm/src/runtime_adapter/mod.rs"));
     wrap("SigningKeyPair", "platform/crypto/src/lib.rs");
-    drop("ConfinedBearerToken", "adapters/llm/src/wire.rs");
+    drop("ConfinedOutboundBearerToken", "adapters/llm/src/wire.rs");
     drop("ConfinedWireBody", "adapters/llm/src/wire.rs");
     wrap("LoopbackConfinedRequest", "adapters/llm/src/wire.rs");
     wrap("ConfinedTurnResult", "apps/liminika/llama/src/client.rs");
+    drop("ConfinedSessionState", "apps/liminika/llama/src/session.rs");
     drop("UpwardInterpreter", "adapters/llm/src/stream_arbiter.rs");
     wrap("StreamArbiter", "adapters/llm/src/stream_arbiter.rs");
     drop("ConfinedShadowTree", "adapters/shadow/src/tree.rs");
@@ -262,17 +270,90 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     drop("ConfinedSectorTree", "adapters/shadow/src/sector.rs");
     custom("ConfinedSectorView", true, true, SecretScrubDuty::None);
     drop("ConfinedFoldLog", "adapters/shadow/src/sector.rs");
-    drop("ConfinedBearerToken", "apps/liminika/kit/src/gateway/security.rs");
+    drop("ConfinedInboundBearerToken", "apps/liminika/kit/src/gateway/security.rs");
     drop("ConfinedByteBuffer", "apps/liminika/kit/src/gateway/security.rs");
     drop("ConfinedRetainedZone", "apps/liminika/kit/src/shadow/control/retained_session.rs");
 };
+
+/// Minimal audited boundary accessors permitted exclusively on non-`Confined*` secret-bearing
+/// types (`(rel_path, type_name, fn_name)`). `Confined*` types receive zero entries here and are
+/// governed solely by `ALLOWED_DECLASSIFY_DEFINITIONS`.
+pub const EA04_AUDITED_NON_CONFINED_ACCESSORS: &[(&str, &str, &str)] = &[
+    // Crate-internal AEAD key material reference inside `liminika-codec`.
+    (
+        "substrate/interpretation/codec/src/ports.rs",
+        "SlotKek",
+        "as_bytes",
+    ),
+    (
+        "substrate/interpretation/codec/src/aead_seal.rs",
+        "SealDek",
+        "as_bytes",
+    ),
+    // Encrypted Recovery-only export ciphertext and public Pathless binding digest.
+    (
+        "substrate/interpretation/codec/src/seal/mod.rs",
+        "SealedExportLease",
+        "as_bytes",
+    ),
+    (
+        "substrate/interpretation/codec/src/seal/mod.rs",
+        "SealedExportLease",
+        "space_binding_blake3",
+    ),
+    // Strictly public-variant projection returning `None` for `BoundaryTextItem::Confined`.
+    (
+        "adapters/llm/src/confinement.rs",
+        "BoundaryTextItem",
+        "as_public_str",
+    ),
+    // Scoped Zeroizing seed export callback enforcing owner-only file persistence.
+    ("platform/crypto/src/lib.rs", "SigningKeyPair", "save_via"),
+    // Public/local stream output accessors on `UpwardInterpreter` (confined source scrubs on Drop).
+    (
+        "adapters/llm/src/stream_arbiter.rs",
+        "UpwardInterpreter",
+        "generated_text",
+    ),
+    (
+        "adapters/llm/src/stream_arbiter.rs",
+        "UpwardInterpreter",
+        "accepted_text",
+    ),
+    (
+        "adapters/llm/src/stream_arbiter.rs",
+        "UpwardInterpreter",
+        "recent_token_at",
+    ),
+    (
+        "adapters/llm/src/stream_arbiter.rs",
+        "StreamArbiter",
+        "repack_for_guard_recovery",
+    ),
+];
+
+/// Canonical `#![no_std]` scrub primitives whose own definitions must statically contain both
+/// `black_box(&mut ...)` / mutable-param barrier and a trailing `SeqCst` compiler fence.
+pub const EA04_CANONICAL_SCRUB_PRIMITIVES: (&str, &[&str]) = (
+    "substrate/abstraction/liminal/src/axiom.rs",
+    &[
+        "scrub_bytes_in_place",
+        "scrub_slot_in_place",
+        "scrub_slice_in_place",
+        "scrub_option_in_place",
+    ],
+);
 
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
 /// (empty `Drop` or `.clear()`-only fails closed under Axiom EA-04-3).
 pub const EA04_SCRUB_CALLEE_NAMES: &[&str] = &[
     "scrub_bytes_in_place",
+    "scrub_slot_in_place",
+    "scrub_slice_in_place",
+    "scrub_option_in_place",
     "scrub_bytes",
     "scrub_vec_capacity",
+    "scrub_vec_full_capacity",
     "scrub_string_capacity",
     "zero_scrub",
     "zeroize",
@@ -290,7 +371,7 @@ pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
 ];
 
 /// Function name prefixes audited for strict `PublicOnly` isolation under Axiom EA-04-4
-/// (covering composite, shadow, and gateway public entrypoints alongside `public_*` prefixes).
+/// (covering composite, shadow, retained, and gateway public entrypoints alongside `public_*`).
 pub const EA04_PUBLIC_FN_PREFIXES: &[&str] = &[
     "public_",
     "pack_public_",
@@ -301,6 +382,10 @@ pub const EA04_PUBLIC_FN_PREFIXES: &[&str] = &[
     "decide_public_",
     "execute_shadow_llama_public_",
     "from_public_",
+    "append_public_",
+    "build_public_",
+    "flush_public_",
+    "expand_public_",
 ];
 
 /// Confined/local-plane state identifiers strictly forbidden inside `PublicOnly` match-arm RHS
@@ -310,10 +395,11 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = words! {
     "inclusive_deviation_epoch", "expose_confined_str", "expose_for_local_scope",
     "confined_latency_filter", "confined_shadow_arena", "confined_recall_index",
     "confined_trace_store", "confined_ingress_ring", "confined_sector_tree",
-    "confined_fold_log", "confined_shadow_tree", "confined_frontier",
-    "confined_bearer_token", "confined_byte_buffer", "ConfinedShadowTree", "ConfinedFrontier",
-    "ConfinedSectorTree", "ConfinedFoldLog", "ConfinedContinuationPlan", "ConfinedTurnResult",
-    "ConfinedWireBody", "ConfinedBearerToken", "ConfinedRetainedNode", "ConfinedExpansionBatch",
-    "ConfinedRetainedStore", "confined_retained_store", "ConfinedRetainedZone",
-    "confined_retained_zone",
+    "confined_fold_log", "confined_shadow_tree", "confined_frontier", "confined_zone",
+    "confined_session", "confined_bearer_token", "confined_byte_buffer", "ConfinedShadowFrame",
+    "ConfinedShadowVerdict", "ConfinedShadowTree", "ConfinedFrontier", "ConfinedSectorTree",
+    "ConfinedFoldLog", "ConfinedContinuationPlan", "ConfinedTurnResult", "ConfinedWireBody",
+    "ConfinedOutboundBearerToken", "ConfinedInboundBearerToken", "ConfinedSessionState",
+    "ConfinedRetainedNode", "ConfinedExpansionBatch", "ConfinedRetainedStore",
+    "confined_retained_store", "ConfinedRetainedZone", "confined_retained_zone",
 };

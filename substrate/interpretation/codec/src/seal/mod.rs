@@ -289,7 +289,7 @@ impl SealedExportLease {
 impl Drop for SealedExportLease {
     fn drop(&mut self) {
         scrub_vec_capacity(&mut self.capsule_bytes);
-        self.save_seq = 0;
+        crate::state_store::scrub_slot_in_place(&mut self.save_seq, 0);
         crate::state_store::scrub_bytes(&mut self.space_binding_blake3);
     }
 }

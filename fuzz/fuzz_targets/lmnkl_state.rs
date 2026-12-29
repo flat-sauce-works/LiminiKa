@@ -1,6 +1,8 @@
 // name: fuzz/fuzz_targets/lmnkl_state.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! libFuzzer target exercising `.lmnkl` state decoding and `LMSL` Per-File Slot Seal framing.
+
 #![no_main]
 
 use std::sync::LazyLock;

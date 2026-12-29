@@ -1,6 +1,8 @@
 // name: fuzz/fuzz_targets/lmnkp_package.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! libFuzzer target exercising `.lmnkp` 4-element Store-ZIP verification and key-first signing.
+
 #![no_main]
 
 use std::sync::LazyLock;

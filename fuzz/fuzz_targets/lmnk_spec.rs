@@ -1,6 +1,8 @@
 // name: fuzz/fuzz_targets/lmnk_spec.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! libFuzzer target exercising `.lmnk 1.0` parsing, detachment, and archive/OS path guards.
+
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

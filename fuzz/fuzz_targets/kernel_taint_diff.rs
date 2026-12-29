@@ -1,6 +1,8 @@
 // name: fuzz/fuzz_targets/kernel_taint_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! Differential libFuzzer target verifying Turn-Taint TCAM, policy veto, and kernel determinism.
+
 #![no_main]
 
 use std::collections::BTreeSet;

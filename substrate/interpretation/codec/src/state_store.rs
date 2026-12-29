@@ -17,7 +17,11 @@ use liminika_kernel::KernelState;
 use liminika_liminal::{
     BoundaryPulse, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TRACE_BANK_CAPACITY, restrict_blocks_egress,
-    scrub_bytes_in_place,
+};
+
+pub use liminika_liminal::{
+    ScrubBytesGuard, scrub_bytes_in_place, scrub_option_in_place, scrub_slice_in_place,
+    scrub_slot_in_place,
 };
 
 use crate::RUNTIME_BOUND_AXES;
@@ -99,30 +103,49 @@ pub fn scrub_string_capacity(s: &mut String) {
     scrub_vec_capacity(&mut bytes);
 }
 
+/// Overwrites the full allocated capacity of `buf` (`0..buf.capacity()`) with `zero_val` via
+/// [`scrub_slice_in_place`] (`0 unsafe`, `black_box(&mut ...)` + `SeqCst` compiler fence) and
+/// clears its length.
+pub fn scrub_vec_full_capacity<T: Copy>(buf: &mut Vec<T>, zero_val: T) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, zero_val);
+        scrub_slice_in_place(buf.as_mut_slice(), zero_val);
+    }
+    buf.clear();
+}
+
 /// Zero-`unsafe` RAII guard wrapping an owned `Vec<u8>` that unconditionally scrubs its full
 /// allocated capacity (`0..cap`) on drop unless explicitly moved out via [`Self::into_inner`].
-pub(crate) struct ScrubVecGuard(Vec<u8>);
+pub struct ScrubVecGuard(Vec<u8>);
 
 impl ScrubVecGuard {
+    /// Wraps an existing byte vector in a drop-scrubbing guard.
     #[inline]
-    pub(crate) fn new(buf: Vec<u8>) -> Self {
+    #[must_use]
+    pub fn new(buf: Vec<u8>) -> Self {
         Self(buf)
     }
 
+    /// Clones `src` into a new drop-scrubbing byte vector guard.
     #[inline]
-    pub(crate) fn from_slice(src: &[u8]) -> Self {
+    #[must_use]
+    pub fn from_slice(src: &[u8]) -> Self {
         Self(src.to_vec())
     }
 
+    /// Allocates a zero-initialized `len`-byte drop-scrubbing vector guard.
     #[inline]
-    pub(crate) fn zeroed(len: usize) -> Self {
+    #[must_use]
+    pub fn zeroed(len: usize) -> Self {
         Self(vec![0u8; len])
     }
 
     /// Consumes the guard and transfers ownership of the inner `Vec<u8>` without scrubbing
     /// (caller assumes responsibility for scrubbing via an owning `Drop` type).
     #[inline]
-    pub(crate) fn into_inner(mut self) -> Vec<u8> {
+    #[must_use]
+    pub fn into_inner(mut self) -> Vec<u8> {
         core::mem::take(&mut self.0)
     }
 }
@@ -146,38 +169,6 @@ impl core::ops::DerefMut for ScrubVecGuard {
 impl Drop for ScrubVecGuard {
     fn drop(&mut self) {
         scrub_vec_capacity(&mut self.0);
-    }
-}
-
-/// Zero-`unsafe` RAII guard wrapping a fixed-size `[u8; N]` stack buffer that unconditionally
-/// zeroes every byte on drop.
-pub(crate) struct ScrubBytesGuard<const N: usize>([u8; N]);
-
-impl<const N: usize> ScrubBytesGuard<N> {
-    #[inline]
-    pub(crate) const fn new(bytes: [u8; N]) -> Self {
-        Self(bytes)
-    }
-
-    #[inline]
-    pub(crate) const fn zeroed() -> Self {
-        Self([0u8; N])
-    }
-
-    #[inline]
-    pub(crate) const fn as_slice(&self) -> &[u8; N] {
-        &self.0
-    }
-
-    #[inline]
-    pub(crate) const fn as_mut_array(&mut self) -> &mut [u8; N] {
-        &mut self.0
-    }
-}
-
-impl<const N: usize> Drop for ScrubBytesGuard<N> {
-    fn drop(&mut self) {
-        scrub_bytes(&mut self.0);
     }
 }
 
@@ -234,33 +225,32 @@ impl fmt::Debug for DormantSpaceState {
 }
 
 impl DormantSpaceState {
-    /// Overwrites every member of this dormant snapshot with zeroed defaults and passes the result
-    /// through [`core::hint::black_box`] to discourage dead-store elimination (`0 unsafe`).
+    /// Overwrites every member of this dormant snapshot with zeroed defaults via
+    /// [`scrub_slot_in_place`] (`black_box(&mut ...)` + `SeqCst` compiler fence, `0 unsafe`).
     pub fn zero_scrub(&mut self) {
-        self.meta = SpaceStateMeta {
-            schema_version: 0,
-            logical_epoch_id: LogicalEpoch::ZERO,
-            last_active_unix_sec: WallClockSec::new(0),
-            decay_unit_sec: DecayUnitSec::DISABLED,
-            topology_crc32: 0,
-            phase_window_bits: 0,
-            origin_flags: 0,
-            last_seen_parent_epochs: [LogicalEpoch::ZERO; MAX_LAYER_PARENTS],
-            bound_axis_count: 0,
-            last_pulse: BoundaryPulse::zeroed(),
-        };
-        self.kernel_state = KernelState::default();
-        self.trace_bank = TraceBank::empty();
+        scrub_slot_in_place(
+            &mut self.meta,
+            SpaceStateMeta {
+                schema_version: 0,
+                logical_epoch_id: LogicalEpoch::ZERO,
+                last_active_unix_sec: WallClockSec::new(0),
+                decay_unit_sec: DecayUnitSec::DISABLED,
+                topology_crc32: 0,
+                phase_window_bits: 0,
+                origin_flags: 0,
+                last_seen_parent_epochs: [LogicalEpoch::ZERO; MAX_LAYER_PARENTS],
+                bound_axis_count: 0,
+                last_pulse: BoundaryPulse::zeroed(),
+            },
+        );
+        scrub_slot_in_place(&mut self.kernel_state, KernelState::default());
+        scrub_slot_in_place(&mut self.trace_bank, TraceBank::empty());
         if let Some(zeroed_bounds) = BoundBank::new(
             [liminika_kernel::PhysicalBoundSpec::new(1, 0, 1, 1, 1); RUNTIME_BOUND_AXES],
             [0; RUNTIME_BOUND_AXES],
         ) {
-            self.bound_bank = zeroed_bounds;
+            scrub_slot_in_place(&mut self.bound_bank, zeroed_bounds);
         }
-        let _ = core::hint::black_box(&mut self.meta);
-        let _ = core::hint::black_box(&mut self.kernel_state);
-        let _ = core::hint::black_box(&mut self.trace_bank);
-        let _ = core::hint::black_box(&mut self.bound_bank);
     }
 
     /// Applies `ticks` (capped at [`MAX_ABSENCE_TICKS`]) of absence decay across

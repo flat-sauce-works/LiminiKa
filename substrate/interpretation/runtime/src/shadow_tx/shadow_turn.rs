@@ -24,6 +24,7 @@ use liminika_liminal::{
     SHADOW_BRANCH_FLAG_BYPASS_OK, SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED,
     SHADOW_BRANCH_FLAG_VETOED, SHADOW_MAX_BRANCHES, ScopeFrame, ScopeMasks, ShadowBranch,
     ShadowError, ShadowStatus, TemporalKind, pack_pulse_state, restrict_blocks_egress,
+    scrub_slice_in_place,
 };
 
 use crate::clock::WallClockSec;
@@ -57,7 +58,7 @@ struct ShadowVerdictTrace {
     selected_branch_tag: u32,
     trace_flags: u8,
     clock_drift: bool,
-    confined_zone: bool,
+    is_confined: bool,
 }
 
 struct StagedShadowBranches {
@@ -476,7 +477,7 @@ impl Runtime {
             },
             trace_flags,
             clock_drift,
-            confined_zone: false,
+            is_confined: false,
         });
         let lifecycle = if committed.is_some() {
             TxLifecycleState::Active
@@ -523,11 +524,11 @@ impl Runtime {
             }
         };
         if active_mask == 0 {
-            let frame =
-                ConfinedShadowFrame::try_new([ShadowBranch::inactive(); SHADOW_MAX_BRANCHES], 0, 0)
-                    .map_err(RuntimeError::Shadow)?;
+            let empty_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
+            let verdict = ConfinedShadowFrame::eval_ref(&empty_branches, 0, 0)
+                .map_err(RuntimeError::Shadow)?;
             return Ok(ConfinedShadowTurnOutcome::new(
-                frame.select_best(),
+                verdict,
                 None,
                 TxLifecycleState::Disabled,
             ));
@@ -536,50 +537,49 @@ impl Runtime {
         let eval_res = {
             let mut gate = ShadowTxGate::new(self, true);
             match Self::stage_shadow_branches(&mut gate, &req, true) {
-                Ok(staged) => {
-                    let (shadow_branches, branch_focus_ids, branch_faulted) =
-                        (staged.branches, staged.focus_ids, staged.faulted);
-                    match ConfinedShadowFrame::try_new(
-                        shadow_branches,
+                Ok(mut staged) => {
+                    let (branch_focus_ids, branch_faulted) = (staged.focus_ids, staged.faulted);
+                    let res = match ConfinedShadowFrame::eval_ref(
+                        &staged.branches,
                         active_mask,
                         req.required_mask,
                     )
                     .map_err(RuntimeError::Shadow)
                     {
-                        Ok(frame) => {
-                            let verdict = frame.select_best();
+                        Ok(verdict) => {
                             if let Some(winner_slot) = verdict.selected_slot() {
                                 let w = winner_slot as usize;
                                 gate.commit_slot(w, branch_focus_ids[w], hook, req.hop_budget, true)
                                     .map(|outcome| {
-                                        (
-                                            verdict,
-                                            branch_focus_ids[w],
-                                            Some(outcome),
-                                            shadow_branches,
-                                            branch_faulted,
-                                        )
+                                        (verdict, branch_focus_ids[w], Some(outcome), 0u8)
                                     })
                                     .map_err(|err| (branch_focus_ids[w], err))
                             } else {
                                 let fallback_idx = active_mask.trailing_zeros() as usize;
+                                let disabled_flags = disabled_shadow_trace_flags(
+                                    verdict.status(),
+                                    &staged.branches,
+                                    &branch_faulted,
+                                    active_mask,
+                                );
                                 Ok((
                                     verdict,
                                     branch_focus_ids[fallback_idx],
                                     None,
-                                    shadow_branches,
-                                    branch_faulted,
+                                    disabled_flags,
                                 ))
                             }
                         }
                         Err(err) => Err((first_focus, err)),
-                    }
+                    };
+                    scrub_slice_in_place(&mut staged.branches, ShadowBranch::inactive());
+                    res
                 }
                 Err(err) => Err((first_focus, err)),
             }
         };
 
-        let (verdict, winner_focus, committed, shadow_branches, branch_faulted) = match eval_res {
+        let (verdict, winner_focus, committed, disabled_trace_flags) = match eval_res {
             Ok(v) => v,
             Err((fallback, err)) => {
                 let target = error_trace_focus_id(&req, fallback, &err);
@@ -595,16 +595,7 @@ impl Runtime {
                 (out.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT) != 0,
             )
         } else {
-            (
-                disabled_shadow_trace_flags(
-                    verdict.status(),
-                    &shadow_branches,
-                    &branch_faulted,
-                    active_mask,
-                ),
-                0,
-                false,
-            )
+            (disabled_trace_flags, 0, false)
         };
 
         self.record_shadow_verdict_trace(ShadowVerdictTrace {
@@ -626,7 +617,7 @@ impl Runtime {
             },
             trace_flags,
             clock_drift,
-            confined_zone: true,
+            is_confined: true,
         });
         let lifecycle = if committed.is_some() {
             TxLifecycleState::Active
@@ -654,7 +645,7 @@ impl Runtime {
             .observer_index
             .local_epoch(
                 trace.space_id,
-                if trace.confined_zone {
+                if trace.is_confined {
                     TelemetryScope::LocalInclusive
                 } else {
                     TelemetryScope::PublicOnly
@@ -686,7 +677,7 @@ impl Runtime {
         rec.diverged_parent_slot = TRACE_NO_SLOT;
         rec.trace_flags = trace.trace_flags;
 
-        let mut facet_mask = if trace.confined_zone {
+        let mut facet_mask = if trace.is_confined {
             BoundaryFacet::CONFINEMENT.root_bit()
         } else {
             0
@@ -718,7 +709,7 @@ impl Runtime {
             primary = BoundaryFacet::INTEGRITY;
         }
         rec.set_boundary_facet(primary, facet_mask);
-        if trace.confined_zone {
+        if trace.is_confined {
             self.emit_confined_trace(rec);
         } else {
             self.emit_public_trace(rec);

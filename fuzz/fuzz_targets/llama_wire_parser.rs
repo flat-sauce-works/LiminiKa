@@ -1,6 +1,8 @@
 // name: fuzz/fuzz_targets/llama_wire_parser.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! libFuzzer target exercising zero-DOM HTTP/chunked/SSE/JSON wire parsing and drop scrubbing.
+
 #![no_main]
 #![forbid(unsafe_code)]
 

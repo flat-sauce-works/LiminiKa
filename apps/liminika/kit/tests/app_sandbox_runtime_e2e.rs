@@ -1451,7 +1451,7 @@ fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recove
             &mut self,
             _endpoint: LoopbackEndpoint,
             _slot_id: u32,
-            _auth: Option<&liminika_llm::wire::ConfinedBearerToken>,
+            _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
             _permit: LoopbackCleanupPermit,
         ) -> Result<u16, LlamaClientError> {
             Ok(200)
@@ -1461,7 +1461,7 @@ fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recove
             &mut self,
             _endpoint: LoopbackEndpoint,
             _slot_id: u32,
-            _auth: Option<&liminika_llm::wire::ConfinedBearerToken>,
+            _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
             _permit: EgressPermit,
         ) -> Result<u16, LlamaClientError> {
             Ok(200)

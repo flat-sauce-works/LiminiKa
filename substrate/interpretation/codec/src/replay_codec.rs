@@ -203,13 +203,7 @@ impl LmsrHeader {
 }
 
 fn scrub_trace_records_vec(records: &mut Vec<ShadowTraceRecord>) {
-    let cap = records.capacity();
-    records.resize(cap, ShadowTraceRecord::empty());
-    for rec in records.iter_mut() {
-        *rec = ShadowTraceRecord::empty();
-        core::hint::black_box(&mut *rec);
-    }
-    records.clear();
+    crate::state_store::scrub_vec_full_capacity(records, ShadowTraceRecord::empty());
 }
 
 /// Move-only, redacted, zero-scrubbing Level-2 decrypted replay snapshot (`EA-04`).
@@ -287,7 +281,7 @@ impl ConfinedReplaySnapshot {
         scrub_trace_records_vec(&mut self.confined_records);
         scrub_vec_capacity(&mut self.opaque_payload);
         scrub_bytes(&mut self.level1_blake3);
-        self.public_base_crc32 = 0;
+        crate::state_store::scrub_slot_in_place(&mut self.public_base_crc32, 0);
     }
 }
 

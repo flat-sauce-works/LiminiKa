@@ -12,7 +12,9 @@ use liminika_llama::{
     TcpLoopbackTransport, loopback_target_to_endpoint,
 };
 use liminika_llm::diagnostics::EventSink;
-use liminika_llm::wire::{ConfinedBearerToken, LoopbackConfinedRequest, PublicCompletionRequest};
+use liminika_llm::wire::{
+    ConfinedOutboundBearerToken, LoopbackConfinedRequest, PublicCompletionRequest,
+};
 use liminika_llm::wire_error::LoopbackTarget;
 use liminika_platform_net::{LoopbackTransportConfig, TcpLoopbackConnector};
 use liminika_platform_process::{VerifiedChild, VerifiedProcessLauncher};
@@ -99,12 +101,12 @@ pub fn probe_verified_loopback_target(
 }
 
 /// Constructs a loopback [`LlamaSidecarClient`] configured with `transport_config`,
-/// `client_config`, and optional Move-only [`ConfinedBearerToken`].
+/// `client_config`, and optional Move-only [`ConfinedOutboundBearerToken`].
 #[must_use]
 pub fn open_loopback_llama_client(
     transport_config: LoopbackTransportConfig,
     client_config: SidecarClientConfig,
-    auth_token: Option<ConfinedBearerToken>,
+    auth_token: Option<ConfinedOutboundBearerToken>,
 ) -> LlamaSidecarClient<TcpLoopbackTransport> {
     let client =
         LlamaSidecarClient::new(TcpLoopbackTransport::new(transport_config), client_config);

@@ -39,11 +39,11 @@
 //! ```
 
 use core::fmt;
-use core::hint::black_box;
 use core::mem::{align_of, size_of};
-use core::sync::atomic::{Ordering, compiler_fence};
 
-use liminika_liminal::{Lacuna, MAX_PATH_DEPTH, SHADOW_MAX_BRANCHES};
+use liminika_liminal::{
+    Lacuna, MAX_PATH_DEPTH, SHADOW_MAX_BRANCHES, scrub_slice_in_place, scrub_slot_in_place,
+};
 
 use crate::error::ShadowSearchError;
 use crate::lineage::RouteLineage;
@@ -306,19 +306,12 @@ fn alloc_boxed_sector_nodes() -> Box<[SectorNode]> {
 
 #[inline]
 fn scrub_slot<T: Copy>(slot: &mut T, zero_val: T) {
-    *slot = black_box(zero_val);
-    let _ = black_box(&mut *slot);
-    compiler_fence(Ordering::SeqCst);
+    scrub_slot_in_place(slot, zero_val);
 }
 
 #[inline]
 fn zero_scrub<T: Copy>(buf: &mut [T], zero_val: T) {
-    for slot in buf.iter_mut() {
-        *slot = black_box(zero_val);
-        let _ = black_box(&mut *slot);
-    }
-    let _ = black_box(buf);
-    compiler_fence(Ordering::SeqCst);
+    scrub_slice_in_place(buf, zero_val);
 }
 
 fn find_free_node_idx(nodes: &[SectorNode]) -> Option<u16> {

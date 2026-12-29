@@ -129,9 +129,9 @@ pub const FIX_EXCLUDED_DIRS: &[&str] = words! {
 
 /// Binary or platform-CRLF extensions skipped during LF and text scans.
 pub const BINARY_OR_NON_LF_EXTS: &[&str] = words! {
-    "lmnkb", "lmnkc", "lmnkl", "lmnkp", "safetensors", "gguf", "bin", "spv", "png", "jpg", "jpeg",
-    "gif", "ico", "pdf", "zip", "tar", "gz", "wasm", "a", "lib", "so", "dll", "dylib", "exe", "o",
-    "obj", "pdb", "bat", "cmd",
+    "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmsr", "lmsn", "safetensors", "gguf", "bin", "spv",
+    "png", "jpg", "jpeg", "gif", "ico", "pdf", "zip", "tar", "gz", "wasm", "a", "lib", "so",
+    "dll", "dylib", "exe", "o", "obj", "pdb", "bat", "cmd",
 };
 
 /// File extensions requiring `// name: <rel>` + `// SPDX-License-Identifier:` headers.
@@ -188,7 +188,8 @@ pub const DOMAIN_LLM_BANNED_WORDS: &[&str] = words! {
     "rotary", "persona", "personas", "vocab", "gguf", "ggml", "safetensors", "candle", "llm",
     "llms", "attention", "transformer", "transformers", "embedding", "embeddings", "cka", "rank1",
     "lora", "finetune", "finetuning", "perplexity", "chatml", "cuda", "cublas", "vram", "tensor",
-    "tensors", "onnx", "pytorch", "huggingface", "softmax", "bpe",
+    "tensors", "onnx", "pytorch", "huggingface", "softmax", "bpe", "chatbot", "copilot", "ollama",
+    "vllm", "llamacpp", "openai", "anthropic", "mcp",
 };
 
 /// (b) Network / Web / RPC / P2P vocabulary banned across domain-agnostic `substrate/*`.
@@ -202,6 +203,7 @@ pub const DOMAIN_NET_BANNED_WORDS: &[&str] = words! {
 pub const DOMAIN_DB_BANNED_WORDS: &[&str] = words! {
     "sql", "sqlite", "postgres", "postgresql", "mysql", "mariadb", "redis", "mongodb", "rocksdb",
     "lmdb", "duckdb", "nosql", "parquet", "cassandra", "dynamodb", "clickhouse", "leveldb",
+    "vectordb", "qdrant", "milvus", "pinecone", "chromadb",
 };
 
 /// (d) GUI / desktop / game / media vocabulary banned across domain-agnostic `substrate/*`.

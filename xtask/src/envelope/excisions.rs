@@ -315,7 +315,8 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         offset_or_scope: concat!(
             "kit/src/{shadow_board,verify_chaos} -> kit/src/shadow/{control,telemetry,verify}, ",
             "cli/src/verify_chaos.rs -> verify_conformance.rs, colorless ProbeOp/VerifyFailureReport/",
-            "LaneMountTable/ShadowGatewayHandler/ConfinedBearerToken/MemoryNdjsonTelemetrySink"
+            "LaneMountTable/ShadowGatewayHandler/ConfinedOutboundBearerToken/",
+            "ConfinedInboundBearerToken/MemoryNdjsonTelemetrySink"
         ),
         excised_in: "v0.11.0-dev (Shadow Three-Mode & Colorless Naming Unification)",
         disposition: ExcisionDisposition::Renamed,
@@ -355,6 +356,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "MemoryContextSlot", "ShadowMemorySession", "ConfinedMemoryZone",
             "MemoryReleaseDepth", "PublicMemoryRefRing", "LMM2_MAGIC", "LMR2_MAGIC",
             "Lmm2Header", "Lmr2Header", "LoopbackInferencePermit", "LoopbackErasePermit",
+            "ConfinedBearerToken", "MAX_BEARER_TOKEN_BYTES", "DataEncryptionKey",
         },
         doc_tombstones: words! {
             "verify_chaos", "shadow_board", "verify_chaos_controls",
@@ -364,15 +366,17 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "ExpectedLoopbackHost::ipv4_localhost", "CHAOS_OK", "CHAOS_FAIL", "verify_chaos.rs",
             "LMM2", "LMR2", "LMNK-V2", "PublicMemoryPyramid", "ConfinedMemoryPyramid",
             "ShadowMemorySession", "memory_pyramid.rs", "aead_envelope.rs",
+            "ConfinedBearerToken",
         },
         replacement: concat!(
             "apps/liminika/kit/src/shadow/{control,telemetry,verify}, ",
             "apps/liminika/cli/src/verify_conformance.rs (--conformance), ",
             "ProbeOp/VerifyFailureReport/LaneMountTable/ShadowGatewayHandler/ShadowServeConfig/",
-            "serve_shadow_loopback/ConfinedBearerToken/MemoryNdjsonTelemetrySink/",
-            "ExpectedLoopbackHost::ipv4_loopback, retained_store/confined_retained_store/",
-            "retained_seal/aead_seal/retained_trace/retained_session, LMSL/LMSR/LMSN, ",
-            "LMNK-V1-*, LoopbackPrimaryPermit/LoopbackCleanupPermit"
+            "serve_shadow_loopback/ConfinedOutboundBearerToken/ConfinedInboundBearerToken/",
+            "MemoryNdjsonTelemetrySink/ExpectedLoopbackHost::ipv4_loopback, ",
+            "retained_store/confined_retained_store/retained_seal/aead_seal/retained_trace/",
+            "retained_session, LMSL/LMSR/LMSN, LMNK-V1-*, ",
+            "LoopbackPrimaryPermit/LoopbackCleanupPermit, SealDek"
         ),
         rationale: concat!(
             "Unified Shadow into three symmetric modes (control/telemetry/verify) and replaced ",

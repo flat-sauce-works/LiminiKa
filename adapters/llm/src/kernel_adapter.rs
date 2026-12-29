@@ -87,6 +87,13 @@ impl Drop for ShortTextEntry {
     fn drop(&mut self) {
         scrub_string_capacity(&mut self.text);
         scrub_f32_vec_capacity(&mut self.residual);
+        liminika_liminal::scrub_slot_in_place(&mut self.id, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.locality_sig, 0);
+        liminika_liminal::scrub_slot_in_place(
+            &mut self.created_epoch,
+            liminika_liminal::LogicalEpoch::ZERO,
+        );
+        liminika_liminal::scrub_slot_in_place(&mut self.is_secret, false);
     }
 }
 
@@ -256,9 +263,12 @@ pub struct LlmTurnInput {
 impl Drop for LlmTurnInput {
     fn drop(&mut self) {
         scrub_string_capacity(&mut self.prompt_text);
-        self.pooled_q.fill(0.0);
-        let _ = core::hint::black_box(self.pooled_q.as_slice());
-        self.pooled_q.clear();
+        scrub_f32_vec_capacity(&mut self.pooled_q);
+        liminika_liminal::scrub_slot_in_place(&mut self.vram_load_q15, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.latency_load_q15, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.reads_secret, false);
+        liminika_liminal::scrub_slot_in_place(&mut self.requests_egress, false);
+        liminika_liminal::scrub_slot_in_place(&mut self.external_fault, false);
     }
 }
 

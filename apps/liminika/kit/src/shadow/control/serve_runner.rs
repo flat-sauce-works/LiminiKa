@@ -20,7 +20,7 @@ use liminika_shadow::ExpansionPolicy;
 
 use crate::error::KitError;
 use crate::gateway::{
-    ConfinedBearerToken, DEFAULT_MAX_BODY_BYTES, ExpectedLoopbackHost, GatewayError,
+    ConfinedInboundBearerToken, DEFAULT_MAX_BODY_BYTES, ExpectedLoopbackHost, GatewayError,
     GatewayHandler, GatewayRequest, GatewayResponder, GatewayServerStats, HARD_MAX_BODY_BYTES,
     Http1Config, InboundGatewayPort as _, InboundSecurityPolicy, InboundStream,
     LoopbackGatewayPort, serve_gateway_threaded,
@@ -189,7 +189,7 @@ impl GatewayHandler for BoundedShadowHandler {
 /// callback failure, or sink flush failure.
 pub fn serve_shadow_loopback<F>(
     bind_addr: &str,
-    bearer_token: ConfinedBearerToken,
+    bearer_token: ConfinedInboundBearerToken,
     config: ShadowServeConfig,
     cold_sink: Option<Box<dyn ColdTelemetrySink>>,
     on_ready: F,

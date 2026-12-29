@@ -6,7 +6,7 @@
 //!
 //! Structured as three orthogonal layers:
 //! 1. [`security`]: Reusable pre-body security boundary ([`InboundSecurityPolicy`],
-//!    [`ExpectedLoopbackHost`], `EA-04` [`ConfinedBearerToken`], [`ConfinedByteBuffer`]) usable
+//!    [`ExpectedLoopbackHost`], `EA-04` [`ConfinedInboundBearerToken`], [`ConfinedByteBuffer`]) usable
 //!    with external HTTP frameworks or WASM hosts.
 //! 2. [`port`]: Colorless [`InboundGatewayPort`] / [`InboundStream`] abstraction with in-memory
 //!    [`MemoryGatewayPort`] (WASM) and physical `LoopbackGatewayPort` (`feature = "serve"`).
@@ -320,15 +320,16 @@ mod tests {
 
     fn sample_policy(port: u16) -> InboundSecurityPolicy {
         let host = ExpectedLoopbackHost::ipv4_loopback(port).expect("valid host");
-        let token = ConfinedBearerToken::from_str_checked("tok-alpha-9911").expect("valid token");
+        let token =
+            ConfinedInboundBearerToken::from_str_checked("tok-alpha-9911").expect("valid token");
         InboundSecurityPolicy::new(host, token, 64).expect("valid policy")
     }
 
     #[test]
     fn independent_security_boundary_works_standalone_for_external_adapters_and_ipv6() {
         let v6_host = ExpectedLoopbackHost::ipv6_loopback(9090).expect("v6 host");
-        let tok = ConfinedBearerToken::from_str_checked("secret-v6-token").expect("tok");
-        assert_eq!(format!("{tok:?}"), "ConfinedBearerToken([REDACTED])");
+        let tok = ConfinedInboundBearerToken::from_str_checked("secret-v6-token").expect("tok");
+        assert_eq!(format!("{tok:?}"), "ConfinedInboundBearerToken([REDACTED])");
         let policy = InboundSecurityPolicy::new(v6_host, tok, 32).expect("policy");
         assert_eq!(policy.expected_host(), v6_host);
         assert_eq!(policy.max_body_bytes(), 32);
@@ -390,18 +391,18 @@ mod tests {
 
         // Token and policy constructors fail closed on invalid input.
         assert_eq!(
-            ConfinedBearerToken::from_str_checked("").unwrap_err(),
+            ConfinedInboundBearerToken::from_str_checked("").unwrap_err(),
             GatewayError::InvalidBearerToken
         );
         assert_eq!(
-            ConfinedBearerToken::from_str_checked("bad\r\ntok").unwrap_err(),
+            ConfinedInboundBearerToken::from_str_checked("bad\r\ntok").unwrap_err(),
             GatewayError::InvalidBearerToken
         );
         assert_eq!(
             ExpectedLoopbackHost::ipv4_loopback(0),
             Err(GatewayError::InvalidEndpoint)
         );
-        let tok2 = ConfinedBearerToken::from_str_checked("ok-tok").expect("ok");
+        let tok2 = ConfinedInboundBearerToken::from_str_checked("ok-tok").expect("ok");
         assert_eq!(
             InboundSecurityPolicy::new(v6_host, tok2, HARD_MAX_BODY_BYTES + 1).unwrap_err(),
             GatewayError::InvalidConfig

@@ -15,10 +15,10 @@
 //!   [`TopologyGraph`] + [`DynamicSpaceTable`] never mutates `.lmnkl` persistence or resident RAM
 //!   states.
 
-use core::hint::black_box;
 use std::fmt;
 
-use liminika_liminal::scrub_bytes_in_place;
+use liminika_codec::scrub_vec_full_capacity;
+use liminika_liminal::scrub_slot_in_place;
 
 use crate::observer_index::ObserverIndex;
 use crate::pager::count_matching_bands;
@@ -432,23 +432,8 @@ impl ConfinedRecallBatch {
             reserved: 0,
         };
         scrub_vec_full_capacity(&mut self.entries, zero);
-        let mut barrier = [0u8; 8];
-        scrub_bytes_in_place(&mut barrier);
+        self.entries.shrink_to_fit();
     }
-}
-
-fn scrub_vec_full_capacity<T: Copy>(buf: &mut Vec<T>, zero: T) {
-    let cap = buf.capacity();
-    buf.clear();
-    if cap > 0 {
-        buf.resize(cap, zero);
-        for slot in buf.iter_mut() {
-            *slot = zero;
-            let _ = black_box(&*slot);
-        }
-        buf.clear();
-    }
-    buf.shrink_to_fit();
 }
 
 /// Move-only, `EA-04`-sealed disposable recall index strictly for confined (`local_only` /
@@ -513,10 +498,11 @@ impl ConfinedRecallIndex {
     /// (`0 unsafe`).
     pub fn zero_scrub(&mut self) {
         scrub_vec_full_capacity(&mut self.entries, RecallRecord::zeroed());
+        self.entries.shrink_to_fit();
         scrub_vec_full_capacity(&mut self.confined_ids, SpaceId(0));
+        self.confined_ids.shrink_to_fit();
         scrub_vec_full_capacity(&mut self.confined_slots, 0);
-        let mut barrier = [0u8; 8];
-        scrub_bytes_in_place(&mut barrier);
+        self.confined_slots.shrink_to_fit();
     }
 
     pub(crate) fn upsert(
@@ -579,8 +565,7 @@ impl ConfinedRecallIndex {
         }
         // Strictly zero-overwrite the displaced tail slot BEFORE `pop()` so zero duplicate bits
         // remain in `len..capacity`.
-        self.entries[last_idx] = RecallRecord::zeroed();
-        let _ = black_box(&self.entries[last_idx]);
+        scrub_slot_in_place(&mut self.entries[last_idx], RecallRecord::zeroed());
         let _ = self.entries.pop();
         if let Some(ci) = conf_idx {
             self.confined_slots[ci] = NO_RECALL_SLOT;

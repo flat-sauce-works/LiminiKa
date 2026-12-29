@@ -1,6 +1,8 @@
 // name: fuzz/fuzz_targets/lmnkc_container.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! libFuzzer target exercising `LMNK` containers, `.lmnkb`, `LMSR`, `LMSN`, and trace codecs.
+
 #![no_main]
 
 use std::sync::LazyLock;
