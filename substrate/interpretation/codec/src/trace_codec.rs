@@ -9,7 +9,7 @@
 //!   `0xFF01`) Level-1 skeleton trace & ingress codec (`0x0400` / `0x0401` / `0x0402` / optional
 //!   `0x0403`).
 //!
-//! Level-2 independent-magic `LMR2` AEAD replay snapshots live in [`crate::replay_codec`] and
+//! Level-2 independent-magic `LMSR` AEAD replay snapshots live in [`crate::replay_codec`] and
 //! width-4 public shadow ingress (`0x0403`) lives in [`crate::trace_shadow_codec`]; both are
 //! re-exported here for backwards-compatible module paths.
 
@@ -42,10 +42,10 @@ pub const SECTION_TRACE_INGRESS_SKELETON: u16 = 0x0402;
 /// Layer-local `Trace` section ID `0x0404`: `48 B` `align(8)` [`TraceSegmentChainMeta`] hash-chain
 /// descriptor (covered by `0xFF01`/`0xFF02`, strictly ascending after `0x0403`).
 pub const SECTION_TRACE_SEGMENT_CHAIN: u16 = 0x0404;
-/// Layer-local `Trace` section ID `0x0405`: optional `K * 48 B` `align(8)` [`TraceMemoryRefEntry`]
-/// array recording public cold memory nodes traversed during this segment (omitted when empty;
-/// strictly ascending after `0x0404`, covered by `0xFF01`/`0xFF02`).
-pub const SECTION_TRACE_MEMORY_REFS: u16 = 0x0405;
+/// Layer-local `Trace` section ID `0x0405`: optional `K * 48 B` `align(8)`
+/// [`TraceRetainedRefEntry`] array recording public cold retained nodes traversed during this
+/// segment (omitted when empty; strictly ascending after `0x0404`, covered by `0xFF01`/`0xFF02`).
+pub const SECTION_TRACE_RETAINED_REFS: u16 = 0x0405;
 
 /// Exact wire byte size of [`ShadowTraceRecord`] (`64 B`, naturally 8-byte aligned).
 pub const SHADOW_TRACE_RECORD_BYTES: usize = 64;
@@ -55,8 +55,8 @@ pub const TRACE_HEADER_BYTES: usize = 64;
 pub const INGRESS_SKELETON_ENTRY_BYTES: usize = 32;
 /// Exact wire byte size of naturally 8-byte-aligned [`TraceSegmentChainMeta`] (`48 B`).
 pub const TRACE_SEGMENT_CHAIN_BYTES: usize = 48;
-/// Exact wire byte size of naturally 8-byte-aligned [`TraceMemoryRefEntry`] (`48 B`).
-pub const TRACE_MEMORY_REF_ENTRY_BYTES: usize = 48;
+/// Exact wire byte size of naturally 8-byte-aligned [`TraceRetainedRefEntry`] (`48 B`).
+pub const TRACE_RETAINED_REF_ENTRY_BYTES: usize = 48;
 /// Sentinel slot value indicating no branch or no diverged parent (`0xFF`).
 pub const TRACE_NO_SLOT: u8 = 0xFF;
 
@@ -65,18 +65,18 @@ pub const TRACE_HEADER_SCHEMA_V1: u16 = 1;
 /// `TraceHeader` header flag bit `0` (`@40`): public ingress ring wrapped around (`dropped_count > 0`),
 /// indicating retained ingress entries no longer cover step `0` from genesis.
 pub const TRACE_HEADER_FLAG_INGRESS_WRAPPED: u8 = 1 << 0;
-/// `TraceHeader` header flag bit `1` (`@40`): public `0x0405` memory-reference ring saturated
+/// `TraceHeader` header flag bit `1` (`@40`): public `0x0405` retained-reference ring saturated
 /// (`> 1,024` refs in one segment), signaling fail-closed truncation during replay verification.
-pub const TRACE_HEADER_FLAG_MEMORY_REFS_SATURATED: u8 = 1 << 1;
+pub const TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED: u8 = 1 << 1;
 /// Bitmask of all defined `TraceHeader` `@40` flags (`0x03`).
 pub const TRACE_HEADER_KNOWN_FLAGS: u8 =
-    TRACE_HEADER_FLAG_INGRESS_WRAPPED | TRACE_HEADER_FLAG_MEMORY_REFS_SATURATED;
+    TRACE_HEADER_FLAG_INGRESS_WRAPPED | TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED;
 /// Hard ceiling on records carried in one Level-1 trace bundle (`4,096`).
 pub const MAX_LEVEL1_TRACE_RECORDS: usize = 4_096;
 /// Hard ceiling on ingress skeleton entries carried in one Level-1 trace bundle (`4,096`).
 pub const MAX_LEVEL1_INGRESS_ENTRIES: usize = 4_096;
-/// Hard ceiling on `0x0405` memory references carried in one Level-1 trace segment (`1,024`).
-pub const MAX_LEVEL1_MEMORY_REFS: usize = 1_024;
+/// Hard ceiling on `0x0405` retained references carried in one Level-1 trace segment (`1,024`).
+pub const MAX_LEVEL1_RETAINED_REFS: usize = 1_024;
 
 /// `ShadowTraceRecord::trace_flags` bit `0`: egress request was blocked fail-closed.
 pub const TRACE_FLAG_EGRESS_BLOCKED: u8 = 1 << 0;
@@ -111,13 +111,13 @@ pub enum TraceCodecError {
     Crypto(CryptoError),
     /// Backing [`crate::ports::LocalBlobStore`] path guard, limit, or I/O failure.
     Storage(StorageError),
-    /// Level-2 `LMR2` outer envelope failed magic, size, bucket alignment, or reserved-byte checks.
+    /// Level-2 `LMSR` outer seal failed magic, size, bucket alignment, or reserved-byte checks.
     MalformedEnvelope,
-    /// Level-2 `LMR2` format version is unsupported.
+    /// Level-2 `LMSR` format version is unsupported.
     UnsupportedFormatVersion(u16),
-    /// Level-2 `LMR2` seal scheme is unsupported (`Lacuna::Exterior` future PQ or fork band).
+    /// Level-2 `LMSR` seal scheme is unsupported (`Lacuna::Exterior` future PQ or fork band).
     UnsupportedSealScheme(u16),
-    /// Level-2 `LMR2` seal scheme fell below the caller's `min_seal_scheme` floor.
+    /// Level-2 `LMSR` seal scheme fell below the caller's `min_seal_scheme` floor.
     SealSchemeDowngrade {
         /// Minimum acceptable scheme identifier configured by caller policy.
         min_required: u16,
@@ -146,20 +146,20 @@ impl fmt::Display for TraceCodecError {
             Self::Integrity(e) => write!(f, "trace container integrity error: {e}"),
             Self::Crypto(e) => write!(f, "trace codec crypto error: {e}"),
             Self::Storage(e) => write!(f, "trace blob storage error: {e}"),
-            Self::MalformedEnvelope => f.write_str("malformed LMR2 replay snapshot envelope"),
+            Self::MalformedEnvelope => f.write_str("malformed LMSR replay snapshot frame"),
             Self::UnsupportedFormatVersion(v) => {
-                write!(f, "unsupported LMR2 format version {v}")
+                write!(f, "unsupported LMSR format version {v}")
             }
-            Self::UnsupportedSealScheme(s) => write!(f, "unsupported LMR2 seal scheme {s}"),
+            Self::UnsupportedSealScheme(s) => write!(f, "unsupported LMSR seal scheme {s}"),
             Self::SealSchemeDowngrade {
                 min_required,
                 found,
             } => write!(
                 f,
-                "LMR2 seal scheme downgrade rejected: found {found} < min {min_required}"
+                "LMSR seal scheme downgrade rejected: found {found} < min {min_required}"
             ),
-            Self::KeyUnwrapFailed => f.write_str("LMR2 DEK unwrap failed"),
-            Self::AuthenticationFailed => f.write_str("LMR2 payload authentication failed"),
+            Self::KeyUnwrapFailed => f.write_str("LMSR DEK unwrap failed"),
+            Self::AuthenticationFailed => f.write_str("LMSR payload authentication failed"),
             Self::LimitExceeded => f.write_str("trace or replay payload ceiling exceeded"),
             Self::MissingBlob => f.write_str("requested Level-2 replay blob does not exist"),
             Self::BindingMismatch => {
@@ -767,13 +767,13 @@ impl TraceSegmentChainMeta {
 /// Current [`TraceSegmentChainMeta`] binary schema version (`1`).
 pub const TRACE_SEGMENT_CHAIN_SCHEMA_V1: u16 = 1;
 
-/// Naturally 8-byte-aligned `48 B` public memory reference entry (`SECTION_TRACE_MEMORY_REFS =
-/// 0x0405`, zero raw bytes, zero confined entries) binding a Level-1 trace step to an immutable
-/// cold `.lmnkb` memory node digest.
+/// Naturally 8-byte-aligned `48 B` public retained-node reference entry
+/// (`SECTION_TRACE_RETAINED_REFS = 0x0405`, zero raw bytes, zero confined entries) binding a
+/// Level-1 trace step to an immutable cold `.lmnkb` retained node digest.
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TraceMemoryRefEntry {
-    /// Global public step index at which this memory node was traversed (`@0..8`).
+pub struct TraceRetainedRefEntry {
+    /// Global public step index at which this retained node was traversed (`@0..8`).
     pub step_index: u64,
     /// Caller domain discriminator of the referenced `.lmnkb` node (`@8..16`).
     pub domain_tag: u64,
@@ -782,14 +782,14 @@ pub struct TraceMemoryRefEntry {
 }
 
 const _: () = {
-    assert!(size_of::<TraceMemoryRefEntry>() == TRACE_MEMORY_REF_ENTRY_BYTES);
-    assert!(align_of::<TraceMemoryRefEntry>() == 8);
-    assert!(offset_of!(TraceMemoryRefEntry, step_index) == 0);
-    assert!(offset_of!(TraceMemoryRefEntry, domain_tag) == 8);
-    assert!(offset_of!(TraceMemoryRefEntry, node_blake3) == 16);
+    assert!(size_of::<TraceRetainedRefEntry>() == TRACE_RETAINED_REF_ENTRY_BYTES);
+    assert!(align_of::<TraceRetainedRefEntry>() == 8);
+    assert!(offset_of!(TraceRetainedRefEntry, step_index) == 0);
+    assert!(offset_of!(TraceRetainedRefEntry, domain_tag) == 8);
+    assert!(offset_of!(TraceRetainedRefEntry, node_blake3) == 16);
 };
 
-impl TraceMemoryRefEntry {
+impl TraceRetainedRefEntry {
     /// Inert all-zero placeholder for fixed-capacity ring pre-allocation.
     #[inline(always)]
     #[must_use]
@@ -817,9 +817,9 @@ impl TraceMemoryRefEntry {
     ///
     /// # Errors
     /// Returns [`TraceCodecError::MalformedRecord`] when validation fails.
-    pub fn to_le_bytes(&self) -> Result<[u8; TRACE_MEMORY_REF_ENTRY_BYTES], TraceCodecError> {
+    pub fn to_le_bytes(&self) -> Result<[u8; TRACE_RETAINED_REF_ENTRY_BYTES], TraceCodecError> {
         self.validate()?;
-        let mut out = [0u8; TRACE_MEMORY_REF_ENTRY_BYTES];
+        let mut out = [0u8; TRACE_RETAINED_REF_ENTRY_BYTES];
         out[0..8].copy_from_slice(&self.step_index.to_le_bytes());
         out[8..16].copy_from_slice(&self.domain_tag.to_le_bytes());
         out[16..48].copy_from_slice(&self.node_blake3);
@@ -831,7 +831,7 @@ impl TraceMemoryRefEntry {
     /// # Errors
     /// Returns [`TraceCodecError::MalformedRecord`] on short slice or all-zero digest.
     pub fn from_le_bytes(raw: &[u8]) -> Result<Self, TraceCodecError> {
-        if raw.len() != TRACE_MEMORY_REF_ENTRY_BYTES {
+        if raw.len() != TRACE_RETAINED_REF_ENTRY_BYTES {
             return Err(TraceCodecError::MalformedRecord);
         }
         let mut node_blake3 = [0u8; 32];
@@ -851,7 +851,7 @@ impl TraceMemoryRefEntry {
 }
 
 /// Complete hash-chained Level-1 trace segment bundling [`Level1ShadowTraceBundle`] (`0x0400..=0x0403`),
-/// its covered [`TraceSegmentChainMeta`] (`0x0404`), and optional public [`TraceMemoryRefEntry`]
+/// its covered [`TraceSegmentChainMeta`] (`0x0404`), and optional public [`TraceRetainedRefEntry`]
 /// entries (`0x0405`, omitted on wire when empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Level1ChainedSegmentBundle {
@@ -859,8 +859,8 @@ pub struct Level1ChainedSegmentBundle {
     pub shadow: Level1ShadowTraceBundle,
     /// Hash-chain continuity descriptor (`0x0404`).
     pub chain: TraceSegmentChainMeta,
-    /// Optional public cold memory node references (`0x0405`; omitted on wire when empty).
-    pub memory_refs: Vec<TraceMemoryRefEntry>,
+    /// Optional public cold retained-node references (`0x0405`; omitted on wire when empty).
+    pub retained_refs: Vec<TraceRetainedRefEntry>,
 }
 
 struct Level1EncodeExtra<'a> {
@@ -868,7 +868,7 @@ struct Level1EncodeExtra<'a> {
     decay_unit_sec: u32,
     header_flags: u8,
     chain: Option<&'a TraceSegmentChainMeta>,
-    memory_refs: &'a [TraceMemoryRefEntry],
+    retained_refs: &'a [TraceRetainedRefEntry],
 }
 
 /// Encodes a public [`Level1TraceBundle`] (`0x0400..=0x0402`, zero `PublicShadow` entries) into
@@ -889,7 +889,7 @@ pub fn encode_level1_trace_container(
             decay_unit_sec: 0,
             header_flags: 0,
             chain: None,
-            memory_refs: &[],
+            retained_refs: &[],
         },
         digest_port,
         None,
@@ -913,7 +913,7 @@ pub fn encode_level1_trace_container_signed(
             decay_unit_sec: 0,
             header_flags: 0,
             chain: None,
-            memory_refs: &[],
+            retained_refs: &[],
         },
         digest_port,
         signing_key,
@@ -941,7 +941,7 @@ pub fn encode_level1_shadow_trace_container(
             decay_unit_sec: bundle.decay_unit_sec,
             header_flags: bundle.header_flags,
             chain: None,
-            memory_refs: &[],
+            retained_refs: &[],
         },
         digest_port,
         None,
@@ -966,7 +966,7 @@ pub fn encode_level1_shadow_trace_container_signed(
             decay_unit_sec: bundle.decay_unit_sec,
             header_flags: bundle.header_flags,
             chain: None,
-            memory_refs: &[],
+            retained_refs: &[],
         },
         digest_port,
         signing_key,
@@ -975,7 +975,7 @@ pub fn encode_level1_shadow_trace_container_signed(
 
 /// Encodes and optionally signs (`0xFF02`) a hash-chained [`Level1ChainedSegmentBundle`]
 /// (`0x0400..=0x0403` + `0x0404` [`TraceSegmentChainMeta`] + optional `0x0405`
-/// [`TraceMemoryRefEntry`] array), returning `(sealed_bytes, blake3)`.
+/// [`TraceRetainedRefEntry`] array), returning `(sealed_bytes, blake3)`.
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] on ceiling overflow, invalid chain metadata, invalid records or
@@ -992,7 +992,7 @@ pub fn encode_level1_chained_segment_container_signed_with_digest(
             decay_unit_sec: bundle.shadow.decay_unit_sec,
             header_flags: bundle.shadow.header_flags,
             chain: Some(&bundle.chain),
-            memory_refs: &bundle.memory_refs,
+            retained_refs: &bundle.retained_refs,
         },
         digest_port,
         signing_key,
@@ -1019,14 +1019,17 @@ fn encode_level1_sections(
     let decay_unit_sec = extra.decay_unit_sec;
     let header_flags = extra.header_flags;
     let chain = extra.chain;
-    let memory_refs = extra.memory_refs;
+    let retained_refs = extra.retained_refs;
     if (header_flags & !TRACE_HEADER_KNOWN_FLAGS) != 0 {
+        return Err(TraceCodecError::InvalidContainer);
+    }
+    if chain.is_none() && (header_flags & TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED) != 0 {
         return Err(TraceCodecError::InvalidContainer);
     }
     if bundle.records.len() > MAX_LEVEL1_TRACE_RECORDS
         || bundle.ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES
         || shadow_ingress.len() > MAX_LEVEL1_INGRESS_ENTRIES
-        || memory_refs.len() > MAX_LEVEL1_MEMORY_REFS
+        || retained_refs.len() > MAX_LEVEL1_RETAINED_REFS
     {
         return Err(TraceCodecError::LimitExceeded);
     }
@@ -1062,16 +1065,17 @@ fn encode_level1_sections(
     for sh in shadow_ingress {
         shadow_bytes.extend_from_slice(&sh.to_le_bytes()?);
     }
-    let mut mem_ref_bytes = Vec::with_capacity(memory_refs.len() * TRACE_MEMORY_REF_ENTRY_BYTES);
+    let mut ret_ref_bytes =
+        Vec::with_capacity(retained_refs.len() * TRACE_RETAINED_REF_ENTRY_BYTES);
     let mut prev_ref_step: Option<u64> = None;
-    for mref in memory_refs {
+    for rref in retained_refs {
         if let Some(prev) = prev_ref_step
-            && mref.step_index < prev
+            && rref.step_index < prev
         {
             return Err(TraceCodecError::MalformedRecord);
         }
-        prev_ref_step = Some(mref.step_index);
-        mem_ref_bytes.extend_from_slice(&mref.to_le_bytes()?);
+        prev_ref_step = Some(rref.step_index);
+        ret_ref_bytes.extend_from_slice(&rref.to_le_bytes()?);
     }
 
     let mut sections: Vec<SectionInput<'_>> = Vec::with_capacity(6);
@@ -1108,11 +1112,11 @@ fn encode_level1_sections(
             payload: chain_bytes,
         });
     }
-    if !mem_ref_bytes.is_empty() {
+    if !ret_ref_bytes.is_empty() {
         sections.push(SectionInput {
-            kind: SECTION_TRACE_MEMORY_REFS,
+            kind: SECTION_TRACE_RETAINED_REFS,
             flags: 0,
-            payload: &mem_ref_bytes,
+            payload: &ret_ref_bytes,
         });
     }
 
@@ -1199,18 +1203,21 @@ pub fn decode_level1_shadow_trace_container_with_policy(
     sig_port: &dyn SignatureVerifierPort,
 ) -> Result<(Level1ShadowTraceBundle, [u8; 32]), TraceCodecError> {
     let decoded = decode_level1_inner(bytes, policy, digest_port, sig_port)?;
-    if decoded.chain.is_some() || !decoded.memory_refs.is_empty() {
+    if decoded.chain.is_some()
+        || !decoded.retained_refs.is_empty()
+        || (decoded.shadow.header_flags & TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED) != 0
+    {
         return Err(TraceCodecError::InvalidContainer);
     }
     Ok((decoded.shadow, decoded.digest))
 }
 
 /// Verifies and decodes a BLAKE3-sealed hash-chained Level-1 segment container (`0x0400..=0x0403`
-/// + mandatory `0x0404` [`TraceSegmentChainMeta`] + optional `0x0405` memory refs).
+/// + mandatory `0x0404` [`TraceSegmentChainMeta`] + optional `0x0405` retained refs).
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] on integrity failure, missing/malformed `0x0404` chain metadata,
-/// malformed `0x0405` memory references, profile/flag mismatch, or broken `0x0402`<->`0x0403`
+/// malformed `0x0405` retained references, profile/flag mismatch, or broken `0x0402`<->`0x0403`
 /// bijection.
 pub fn decode_level1_chained_segment_container(
     bytes: &[u8],
@@ -1226,7 +1233,7 @@ pub fn decode_level1_chained_segment_container(
 
 /// Verifies under `policy` (including `0xFF02` signatures) and decodes a hash-chained Level-1
 /// segment container (`0x0400..=0x0403` + mandatory `0x0404` [`TraceSegmentChainMeta`] + optional
-/// `0x0405` memory refs).
+/// `0x0405` retained refs).
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] on integrity/signature failure, missing/malformed `0x0404`,
@@ -1243,7 +1250,7 @@ pub fn decode_level1_chained_segment_container_with_policy(
         Level1ChainedSegmentBundle {
             shadow: decoded.shadow,
             chain,
-            memory_refs: decoded.memory_refs,
+            retained_refs: decoded.retained_refs,
         },
         decoded.digest,
     ))
@@ -1252,7 +1259,7 @@ pub fn decode_level1_chained_segment_container_with_policy(
 struct DecodedLevel1Inner {
     shadow: Level1ShadowTraceBundle,
     chain: Option<TraceSegmentChainMeta>,
-    memory_refs: Vec<TraceMemoryRefEntry>,
+    retained_refs: Vec<TraceRetainedRefEntry>,
     digest: [u8; 32],
 }
 
@@ -1283,7 +1290,7 @@ fn decode_level1_inner(
     let mut ing_slice: Option<&[u8]> = None;
     let mut shadow_slice: Option<&[u8]> = None;
     let mut chain_slice: Option<&[u8]> = None;
-    let mut mem_ref_slice: Option<&[u8]> = None;
+    let mut ret_ref_slice: Option<&[u8]> = None;
     for i in 0..view.section_count() {
         let Some((entry, payload)) = view.section_at(i) else {
             return Err(TraceCodecError::InvalidContainer);
@@ -1294,7 +1301,7 @@ fn decode_level1_inner(
             SECTION_TRACE_INGRESS_SKELETON => ing_slice = Some(payload),
             SECTION_TRACE_SHADOW_INGRESS => shadow_slice = Some(payload),
             SECTION_TRACE_SEGMENT_CHAIN => chain_slice = Some(payload),
-            SECTION_TRACE_MEMORY_REFS => mem_ref_slice = Some(payload),
+            SECTION_TRACE_RETAINED_REFS => ret_ref_slice = Some(payload),
             SECTION_KIND_CONTENT_HASH | SECTION_KIND_SIGNATURE => {}
             _ => return Err(TraceCodecError::InvalidContainer),
         }
@@ -1305,20 +1312,20 @@ fn decode_level1_inner(
         None => None,
     };
 
-    let memory_refs = match mem_ref_slice {
+    let retained_refs = match ret_ref_slice {
         None => Vec::new(),
         Some(slice) => {
-            if slice.is_empty() || !slice.len().is_multiple_of(TRACE_MEMORY_REF_ENTRY_BYTES) {
+            if slice.is_empty() || !slice.len().is_multiple_of(TRACE_RETAINED_REF_ENTRY_BYTES) {
                 return Err(TraceCodecError::InvalidContainer);
             }
-            let count = slice.len() / TRACE_MEMORY_REF_ENTRY_BYTES;
-            if count > MAX_LEVEL1_MEMORY_REFS {
+            let count = slice.len() / TRACE_RETAINED_REF_ENTRY_BYTES;
+            if count > MAX_LEVEL1_RETAINED_REFS {
                 return Err(TraceCodecError::LimitExceeded);
             }
             let mut out = Vec::with_capacity(count);
             let mut prev_step: Option<u64> = None;
-            for chunk in slice.as_chunks::<TRACE_MEMORY_REF_ENTRY_BYTES>().0 {
-                let entry = TraceMemoryRefEntry::from_le_bytes(chunk)?;
+            for chunk in slice.as_chunks::<TRACE_RETAINED_REF_ENTRY_BYTES>().0 {
+                let entry = TraceRetainedRefEntry::from_le_bytes(chunk)?;
                 if let Some(prev) = prev_step
                     && entry.step_index < prev
                 {
@@ -1422,7 +1429,7 @@ fn decode_level1_inner(
             header_flags,
         },
         chain: chain_meta,
-        memory_refs,
+        retained_refs,
         digest: report
             .computed_blake3()
             .ok_or(TraceCodecError::InvalidContainer)?,
@@ -1620,6 +1627,30 @@ mod tests {
         .expect("seal forged L1");
         assert_eq!(
             decode_level1_trace_container(&forged_l1, &cipher).unwrap_err(),
+            TraceCodecError::InvalidContainer
+        );
+
+        // Single-segment container with TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED must fail closed.
+        let mut sat_hdr = [0u8; TRACE_HEADER_BYTES];
+        sat_hdr[0..2].copy_from_slice(&TRACE_HEADER_SCHEMA_V1.to_le_bytes());
+        sat_hdr[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        sat_hdr[40] = TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED;
+        let sat_l1 = seal_container_sections_with_port(
+            CONTAINER_PROFILE_TRACE,
+            CONTAINER_FLAG_SNAPSHOT,
+            0x1234_5678,
+            CONTAINER_DOMAIN_TAG_CORE,
+            &[SectionInput {
+                kind: SECTION_TRACE_HEADER,
+                flags: 0,
+                payload: &sat_hdr,
+            }],
+            &cipher,
+            None,
+        )
+        .expect("seal sat_flag L1");
+        assert_eq!(
+            decode_level1_shadow_trace_container(&sat_l1, &cipher).unwrap_err(),
             TraceCodecError::InvalidContainer
         );
 

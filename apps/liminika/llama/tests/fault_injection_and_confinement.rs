@@ -137,7 +137,7 @@ impl StreamTransport for MockScriptTransport {
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
         _auth: Option<&ConfinedBearerToken>,
-        _permit: liminika_runtime::LoopbackErasePermit,
+        _permit: liminika_runtime::LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError> {
         self.erase_calls.push(slot_id);
         self.erase_statuses.pop_front().unwrap_or(Ok(404))

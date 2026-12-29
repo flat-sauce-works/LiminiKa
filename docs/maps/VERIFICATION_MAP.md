@@ -39,7 +39,7 @@ Summary: **23** load-bearing invariants, **168** machine-checked anchors, **0** 
 
 | ID | Invariant | Cadence | Unit/Integ | DST | Fuzz | Miri | C-ABI | CI/Static |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `INV-01` `[dag-zero-dep]` | Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
+| `INV-01` `[dag-zero-dep]` | Unidirectional 5-Tier (R0/R1/R2) Workspace DAG & Core Zero-Ext Purity | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-02` `[permissive-no-copyleft]` | Strict Permissive Licensing & Copyleft Prohibition | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-03` `[frozen-archives]` | Frozen Archive Immutability (11 files across 5 paths) | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-04` `[no-std-zero-float-wasm]` | `#![no_std]`, Zero-Float, Zero-std::fs, and 10-Crate WASM Portability | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |

@@ -8,8 +8,8 @@
 //! Strictly depends one-way on modality-agnostic [`crate::shadow::control::mediation_ir`] so
 //! `PublicMediationIr` compiles and runs in non-LLM WASM profiles (`--no-default-features`),
 //! while LLM lowering adds bracket-free headings (`Anchor:`,
-//! `Exclude (do not use, blend, or mention; omit silently):`, `Memory:`, `Focus:`, `Rule:`,
-//! `Branch d.s:`) and places bounded [`crate::shadow::control::mediation_ir::MemoryContextSlot`]
+//! `Exclude (do not use, blend, or mention; omit silently):`, `Context:`, `Focus:`, `Rule:`,
+//! `Branch d.s:`) and places bounded [`crate::shadow::control::mediation_ir::RetainedContextSlot`]
 //! entries strictly in `DynamicTail` so `StablePrefix` KV cache reuse stays invariant.
 //!
 //! # `INV-09` Compile-Time Confinement
@@ -39,7 +39,7 @@ use crate::shadow::control::mediation_ir::{
 
 pub(crate) const LABEL_ANCHOR: &str = "Anchor:";
 pub(crate) const LABEL_EXCLUSION: &str = "Exclude (do not use, blend, or mention; omit silently):";
-pub(crate) const LABEL_MEMORY: &str = "Memory:";
+pub(crate) const LABEL_RETAINED_CONTEXT: &str = "Context:";
 pub(crate) const LABEL_PULL: &str = "Focus:";
 pub(crate) const LABEL_SYNTHESIS_CONSTRAINED: &str = concat!(
     "Rule: Combine Anchor and Focus only. Interpret ambiguous terms solely via Focus; ",
@@ -65,7 +65,7 @@ pub struct LlmLoweringOutput {
     /// Deterministic KV-cache-stable system prefix (`base_system` + `Anchor:` + compressed
     /// `Exclude (do not use, blend, or mention; omit silently):`).
     pub stable_prefix: String,
-    /// Per-turn dynamic tail (`Memory:` + `Focus:` + concise `Rule:` directive + `Branch d.s:`
+    /// Per-turn dynamic tail (`Context:` + `Focus:` + concise `Rule:` directive + `Branch d.s:`
     /// slots).
     pub dynamic_tail: String,
 }
@@ -95,7 +95,7 @@ impl PublicMediationIr {
                 input.depth2_branch_contexts[2].as_ref(),
                 input.depth2_branch_contexts[3].as_ref(),
             ],
-            memory_slots: &input.memory_slots,
+            retained_slots: &input.retained_slots,
         };
         Self::build(&ir_in, shadow)
     }
@@ -129,7 +129,7 @@ pub fn lower_mediation_ir_for_llm(ir: &PublicMediationIr) -> LlmLoweringOutput {
 }
 
 /// Lowers the invariant `StablePrefix` (`base_system` + `Anchor:` + compressed `Exclude`) into a
-/// deterministic, KV-cache-stable, bracket-free string (strictly invariant to `memory_slots`).
+/// deterministic, KV-cache-stable, bracket-free string (strictly invariant to `retained_slots`).
 #[must_use]
 pub fn lower_stable_prefix(ir: &PublicMediationIr) -> String {
     let mut out = String::new();
@@ -150,18 +150,18 @@ pub fn lower_stable_prefix(ir: &PublicMediationIr) -> String {
     out
 }
 
-/// Lowers the per-turn `DynamicTail` (`Memory:` + `Focus:` + compact `Rule:` directive + ranked
+/// Lowers the per-turn `DynamicTail` (`Context:` + `Focus:` + compact `Rule:` directive + ranked
 /// `Stage 3..=5` `Branch d.s:` slots) with zero bracket meta-tags and zero opaque numeric tags.
 #[must_use]
 pub fn lower_dynamic_tail(ir: &PublicMediationIr) -> String {
     let mut out = String::new();
-    if !ir.memory_slots().is_empty() {
-        let mut mem_block = String::from(LABEL_MEMORY);
-        for slot in ir.memory_slots() {
-            mem_block.push('\n');
-            mem_block.push_str(slot.content.as_str());
+    if !ir.retained_slots().is_empty() {
+        let mut ctx_block = String::from(LABEL_RETAINED_CONTEXT);
+        for slot in ir.retained_slots() {
+            ctx_block.push('\n');
+            ctx_block.push_str(slot.content.as_str());
         }
-        append_block(&mut out, &mem_block);
+        append_block(&mut out, &ctx_block);
     }
     if let Some(pull) = ir.pull_pressure() {
         let block = format!("{LABEL_PULL}\n{pull}");
@@ -209,7 +209,7 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::shadow::control::mediation_ir::{
-        MemoryContextSlot, PublicIrText, ShadowLaneFragment,
+        PublicIrText, RetainedContextSlot, ShadowLaneFragment,
     };
 
     #[test]
@@ -226,7 +226,7 @@ mod tests {
         for s in [
             LABEL_ANCHOR,
             LABEL_EXCLUSION,
-            LABEL_MEMORY,
+            LABEL_RETAINED_CONTEXT,
             LABEL_PULL,
             LABEL_SYNTHESIS_CONSTRAINED,
             LABEL_SYNTHESIS_TENSION,
@@ -238,9 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn ir_lowers_four_lanes_and_memory_into_dynamic_tail_preserving_stable_prefix() {
+    fn ir_lowers_four_lanes_and_retained_context_into_dynamic_tail_preserving_stable_prefix() {
         use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
-        use liminika_runtime::MemoryRecordKind;
+        use liminika_runtime::RetainedRecordKind;
         use liminika_shadow::{ExpansionPolicy, NullContextProvider};
 
         use crate::shadow::control::{
@@ -293,11 +293,11 @@ mod tests {
         let ir_without_mem = PublicMediationIr::from_llama_turn(&input, &outcome);
         let lowered_without = ir_without_mem.lower_for_llm();
 
-        input.memory_slots.push(MemoryContextSlot {
+        input.retained_slots.push(RetainedContextSlot {
             scope_key: 10,
             generation: 5,
             depth: 1,
-            record_kind: MemoryRecordKind::Fact,
+            record_kind: RetainedRecordKind::Fact,
             content: PublicIrText::new("Prior orchard quota is 250 crates."),
         });
         let ir = PublicMediationIr::from_llama_turn(&input, &outcome);
@@ -307,14 +307,14 @@ mod tests {
         assert_eq!(slot.regime, MediationRegime::ConstrainedSynthesis);
 
         let lowered = ir.lower_for_llm();
-        // Memory slots MUST leave StablePrefix byte-identical for KV cache reuse.
+        // Retained slots MUST leave StablePrefix byte-identical for KV cache reuse.
         assert_eq!(lowered.stable_prefix, lowered_without.stable_prefix);
         assert_eq!(lowered.stable_prefix, ir.lower_stable_prefix());
         assert_eq!(lowered.dynamic_tail, ir.lower_dynamic_tail());
         assert!(lowered.stable_prefix.contains(LABEL_ANCHOR));
         assert!(lowered.stable_prefix.contains(LABEL_EXCLUSION));
-        assert!(!lowered.stable_prefix.contains(LABEL_MEMORY));
-        assert!(lowered.dynamic_tail.contains(LABEL_MEMORY));
+        assert!(!lowered.stable_prefix.contains(LABEL_RETAINED_CONTEXT));
+        assert!(lowered.dynamic_tail.contains(LABEL_RETAINED_CONTEXT));
         assert!(
             lowered
                 .dynamic_tail

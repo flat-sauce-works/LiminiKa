@@ -7,7 +7,7 @@
 //! Enforces strict portability (`CONTAINER_FLAG_LOCAL == 0`), arbitrary caller `domain_tag: u64`
 //! (`0` core neutral or open fork/companion band), strictly ascending section ordering
 //! (`prev_kind < cur_kind`), mandatory hash- and signature-covered `SECTION_KIND_PROVENANCE = 4`
-//! (`< 0xFF00`), unified `Lv.2` `LMNK-V2-*` tamper-evidence over [`DigestPort`] /
+//! (`< 0xFF00`), unified `Lv.2` `LMNK-V1-*` tamper-evidence over [`DigestPort`] /
 //! [`SignatureVerifierPort`], and clean separation between cryptographic verification facts
 //! ([`IntegrityState`] x [`ParentChainState`]) and caller admission policies
 //! ([`ArtifactAdmissionPolicy`]).
@@ -32,7 +32,7 @@ use crate::provenance::{
     ArtifactVerificationFacts, IntegrityState, KeyTrust, ParentChainState,
 };
 
-const KEY_FINGERPRINT_DOMAIN: &[u8] = b"LMNK-V2-KEY-FP\0";
+const KEY_FINGERPRINT_DOMAIN: &[u8] = b"LMNK-V1-KEY-FP\0";
 
 /// Structured fail-closed error returned by `.lmnkb` base artifact encoding and verification
 /// (`Copy`, zero `String`; satisfies `EA-04` `NoRawStringInSecurityError`).
@@ -160,7 +160,7 @@ pub struct VerifiedBaseArtifact {
     pub integrity_state: IntegrityState,
     /// Axis 2 parent content-digest chain linkage state.
     pub parent_chain_state: ParentChainState,
-    /// Underlying canonical `LMNK-V2-*` integrity report.
+    /// Underlying canonical `LMNK-V1-*` integrity report.
     pub integrity_report: IntegrityReport,
     payload_sections: Vec<(u16, Vec<u8>)>,
 }
@@ -291,7 +291,7 @@ fn resolve_parent_chain_state(
 
 /// Encodes a portable standalone `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`,
 /// `CONTAINER_FLAG_PORTABLE_PACKAGE`, `CONTAINER_FLAG_LOCAL == 0`) container sealed via canonical
-/// `LMNK-V2-*` BLAKE3 (`0xFF01`) and optional Ed25519 signature (`0xFF02`).
+/// `LMNK-V1-*` BLAKE3 (`0xFF01`) and optional Ed25519 signature (`0xFF02`).
 ///
 /// Automatically inserts `SECTION_KIND_PROVENANCE = 4` in strict ascending section order among
 /// `payload_sections` and enforces `provenance.domain_tag == domain_tag`.

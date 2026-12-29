@@ -44,9 +44,7 @@ pub mod broker;
 pub mod confinement;
 /// `R1` release lifecycle, dynamic 4-lane overflow folding, and `FrameBoundary<Src, Dst>` gluing.
 pub mod frame_boundary;
-/// Fixed-capacity `0`-alloc public-zone `0x0405` memory reference ring (`PublicMemoryRefRing`).
-pub mod memory_trace;
-/// Two-tier B x C hybrid space-epoch and multi-observer temporal index (`liminika-runtime` only).
+/// Two-tier dense-header + sparse-warm-pool hybrid space-epoch and observer index.
 pub mod observer_index;
 /// Bounded `local_only` ephemeral overlay pool over immutable `TopologyGraph` (`INV-23`).
 pub mod overlay;
@@ -54,6 +52,8 @@ pub mod overlay;
 pub mod pager;
 /// Zone-separated disposable dormant-space recall indices (`PublicRecallIndex`, `ConfinedRecallIndex`).
 pub mod recall;
+/// Fixed-capacity `0`-alloc public-zone `0x0405` retained-node reference ring.
+pub mod retained_trace;
 /// Single unified runtime execution gateway (`Runtime`).
 pub mod runtime;
 /// Monotonic Tree-Borrows CAS transaction engine, zero-alloc `InlineList`, and width-4 `Shadow`.
@@ -75,24 +75,24 @@ pub mod window_frame;
 
 pub use liminika_codec::{
     EXT_BASE, EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES,
-    base_artifact, blueprint, clock, confined_memory_pyramid, framing, integrity_codec,
-    memory_pyramid, memory_seal, package, path_policy, ports, provenance, seal, spec_compiler,
-    state_io, state_store, trace_codec,
+    base_artifact, blueprint, clock, confined_retained_store, framing, integrity_codec, package,
+    path_policy, ports, provenance, retained_seal, retained_store, seal, spec_compiler, state_io,
+    state_store, trace_codec,
 };
 
 pub use liminika_codec::LMNK_SPEC_MAX_IDENT_LEN;
 pub use liminika_codec::base_artifact::*;
 pub use liminika_codec::blueprint::*;
 pub use liminika_codec::clock::*;
-pub use liminika_codec::confined_memory_pyramid::*;
+pub use liminika_codec::confined_retained_store::*;
 pub use liminika_codec::framing::*;
 pub use liminika_codec::integrity_codec::*;
-pub use liminika_codec::memory_pyramid::*;
-pub use liminika_codec::memory_seal::*;
 pub use liminika_codec::package::*;
 pub use liminika_codec::path_policy::*;
 pub use liminika_codec::ports::*;
 pub use liminika_codec::provenance::*;
+pub use liminika_codec::retained_seal::*;
+pub use liminika_codec::retained_store::*;
 pub use liminika_codec::seal::*;
 pub use liminika_codec::spec_compiler::*;
 pub use liminika_codec::state_io::*;
@@ -117,11 +117,11 @@ pub use liminika_liminal::{
 pub use self::broker::*;
 pub use self::confinement::*;
 pub use self::frame_boundary::*;
-pub use self::memory_trace::*;
 pub use self::observer_index::*;
 pub use self::overlay::*;
 pub use self::pager::*;
 pub use self::recall::*;
+pub use self::retained_trace::*;
 pub use self::runtime::*;
 pub use self::shadow_tx::*;
 pub use self::telemetry::*;

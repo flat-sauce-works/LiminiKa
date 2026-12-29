@@ -7,11 +7,11 @@
 //!
 //! Separates spatially isolated four-lane pressure and mediation state (`Anchor`, `Deny`, `Pull`,
 //! auto-derived `Mediate` synthesis regime, compressed [`ExclusionBoundaryProfile`], first-class
-//! bounded [`MemoryContextSlot`] long-term memory entries, and ranked `Stage 3..=5` branch slots)
+//! bounded [`RetainedContextSlot`] retained context entries, and ranked `Stage 3..=5` branch slots)
 //! from optional target-modality lowering.
 //!
 //! # `INV-09` Compile-Time Confinement
-//! Confined turn plans and confined long-term memory nodes cannot construct or populate
+//! Confined turn plans and confined retained nodes cannot construct or populate
 //! [`PublicMediationIr`]:
 //!
 //! ```compile_fail,E0308
@@ -24,21 +24,21 @@
 //! ```
 //!
 //! ```compile_fail,E0308
-//! use liminika_kit::MemoryContextSlot;
-//! use liminika_runtime::{ConfinedMemoryNode, MemoryRecordKind};
+//! use liminika_kit::RetainedContextSlot;
+//! use liminika_runtime::{ConfinedRetainedNode, RetainedRecordKind};
 //!
-//! fn reject_confined_memory_slot(node: ConfinedMemoryNode) {
-//!     let _ = MemoryContextSlot {
+//! fn reject_confined_retained_slot(node: ConfinedRetainedNode) {
+//!     let _ = RetainedContextSlot {
 //!         scope_key: 1,
 //!         generation: 1,
 //!         depth: 0,
-//!         record_kind: MemoryRecordKind::Fact,
+//!         record_kind: RetainedRecordKind::Fact,
 //!         content: node,
 //!     };
 //! }
 //! ```
 
-use liminika_runtime::{LACUNA_CODE_EXTERIOR, MemoryRecordKind};
+use liminika_runtime::{LACUNA_CODE_EXTERIOR, RetainedRecordKind};
 use liminika_shadow::{
     ContinuationAction, EffectiveLaneKind, MAX_MOUNT_FRAGMENTS_PER_LANE, MediationVerdict,
     SHADOW_TREE_MAX_WIDTH, UndirectedFragment,
@@ -51,16 +51,16 @@ pub use crate::shadow::control::exclusion_profile::ExclusionBoundaryProfile;
 const MAX_EXCISION_PASSES: usize = 4;
 const MAX_SOURCE_FRAGS_PER_LANE: usize = MAX_MOUNT_FRAGMENTS_PER_LANE + 1;
 
-/// Maximum number of bounded public long-term memory slots admitted into one
+/// Maximum number of bounded public retained context slots admitted into one
 /// [`PublicMediationIr`] turn.
-pub const MAX_IR_MEMORY_SLOTS: usize = 16;
+pub const MAX_IR_RETAINED_SLOTS: usize = 16;
 
-/// Maximum cumulative UTF-8 byte budget for admitted [`MemoryContextSlot`] entries inside one
+/// Maximum cumulative UTF-8 byte budget for admitted [`RetainedContextSlot`] entries inside one
 /// [`PublicMediationIr`] turn (`4 KiB`).
-pub const MAX_IR_MEMORY_BYTES: usize = 4_096;
+pub const MAX_IR_RETAINED_BYTES: usize = 4_096;
 
 /// Modality-agnostic validated public UTF-8 text wrapper carried by [`ShadowLaneFragment`],
-/// [`EmergentBranchSlot`], and [`MemoryContextSlot`] (`0` LLM crate dependency, WASM-clean).
+/// [`EmergentBranchSlot`], and [`RetainedContextSlot`] (`0` LLM crate dependency, WASM-clean).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PublicIrText(String);
 
@@ -187,7 +187,7 @@ pub struct MediateEmergenceSlot {
     pub denied_overlap_units: u16,
     /// Count of surviving `Pull` units orthogonal to admissible `Anchor`.
     pub outside_anchor_units: u16,
-    /// Count of spans excised from `Pull`, branch contexts, and memory slots against `Deny`.
+    /// Count of spans excised from `Pull`, branch contexts, and retained slots against `Deny`.
     pub excised_span_count: u16,
     /// `true` iff `Stage 4..=5` `PublicSectorTree` / `PublicFoldLog` supplied a locality prior.
     pub sector_prior_hit: bool,
@@ -205,20 +205,34 @@ pub struct EmergentBranchSlot {
     pub context: PublicIrText,
 }
 
-/// First-class bounded public long-term memory entry carried on [`PublicMediationIr`] and lowered
+/// First-class bounded public retained context entry carried on [`PublicMediationIr`] and lowered
 /// exclusively into `DynamicTail` (preserving `StablePrefix` KV invariance across turns).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryContextSlot {
-    /// Logical scope key identifying the memory lineage.
+pub struct RetainedContextSlot {
+    /// Logical scope key identifying the retained lineage.
     pub scope_key: u64,
     /// Monotonic generation at which this record was emitted.
     pub generation: u64,
-    /// Pyramid depth from which this record was expanded (`0 = leaf`).
+    /// Hierarchy depth from which this record was expanded (`0 = leaf`).
     pub depth: u8,
     /// Structural record kind (`Fact`, `Constraint`, or `RevocationTombstone`).
-    pub record_kind: MemoryRecordKind,
+    pub record_kind: RetainedRecordKind,
     /// Validated public UTF-8 content (safely excised against active `Deny` boundaries).
     pub content: PublicIrText,
+}
+
+/// Validates and normalizes retained slot text fail-closed: rejects empty/whitespace-only text,
+/// `> MAX_IR_RETAINED_BYTES`, NUL, disallowed ASCII/Unicode control characters, BiDi override
+/// controls, and BOM (`\u{FEFF}`), and normalizes CRLF/CR line endings to LF (`\n`).
+pub(crate) fn sanitize_retained_slot_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IR_RETAINED_BYTES {
+        return None;
+    }
+    if UndirectedFragment::parse_bytes(trimmed.as_bytes()).is_err() {
+        return None;
+    }
+    Some(normalize_crlf_to_lf(trimmed.to_string()))
 }
 
 /// Modality-agnostic borrowed input bundle for constructing [`PublicMediationIr`] without any
@@ -243,13 +257,13 @@ pub struct PublicMediationInput<'a> {
     pub depth1_branch_contexts: [Option<&'a ShadowLaneFragment>; SHADOW_TREE_MAX_WIDTH as usize],
     /// Optional depth-2 branch context texts (`0..=3`).
     pub depth2_branch_contexts: [Option<&'a ShadowLaneFragment>; SHADOW_TREE_MAX_WIDTH as usize],
-    /// Optional expanded public long-term memory slots admitted into `DynamicTail`.
-    pub memory_slots: &'a [MemoryContextSlot],
+    /// Optional expanded public retained context slots admitted into `DynamicTail`.
+    pub retained_slots: &'a [RetainedContextSlot],
 }
 
 /// Deterministic public-only in-memory mediation IR capturing spatially separated four-lane
 /// pressure state (`Anchor`, `Deny` + compressed [`ExclusionBoundaryProfile`], excised `Pull`,
-/// `Mediate` regime, bounded [`MemoryContextSlot`] entries, and ranked `Stage 3..=5` branches)
+/// `Mediate` regime, bounded [`RetainedContextSlot`] entries, and ranked `Stage 3..=5` branches)
 /// independently of target-modality lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicMediationIr {
@@ -259,7 +273,7 @@ pub struct PublicMediationIr {
     exclusion_profile: Option<ExclusionBoundaryProfile>,
     pull_pressure: Option<String>,
     mediate_slot: Option<MediateEmergenceSlot>,
-    memory_slots: Vec<MemoryContextSlot>,
+    retained_slots: Vec<RetainedContextSlot>,
     selected_branches: Vec<EmergentBranchSlot>,
     excised_span_count: usize,
     dropped_over_budget: usize,
@@ -339,38 +353,60 @@ impl PublicMediationIr {
             }
         }
 
-        // Active Deny boundary for branch and memory excision: prefer admitted partition Deny
-        // boundary, falling back to turn-scoped Deny when partition is inactive (Stages 3..=5).
-        let active_deny = deny_boundary
-            .as_deref()
-            .or_else(|| input.deny.map(ShadowLaneFragment::as_str));
+        // Active Deny boundary for branch and retained-slot excision: prefer admitted partition
+        // Deny boundary, falling back to combined persistent mounted_denies + turn-scoped deny
+        // when partition is inactive (e.g., Stage 1 or non-partitioned turns).
+        let fallback_deny: Option<String> = if deny_boundary.is_none() {
+            let mut combined: Option<String> = None;
+            for frag in input
+                .mounted_denies
+                .iter()
+                .take(MAX_MOUNT_FRAGMENTS_PER_LANE)
+            {
+                append_section_opt(&mut combined, frag.as_str());
+            }
+            if let Some(turn_deny) = input.deny {
+                append_section_opt(&mut combined, turn_deny.as_str());
+            }
+            combined
+        } else {
+            None
+        };
+        let active_deny = deny_boundary.as_deref().or(fallback_deny.as_deref());
 
-        // Admit bounded first-class long-term memory slots into DynamicTail while excising any
-        // active Deny spans and enforcing strict count and byte ceilings.
-        let mut memory_slots = Vec::new();
-        let mut memory_bytes_used = 0usize;
-        for slot in input.memory_slots {
-            if memory_slots.len() >= MAX_IR_MEMORY_SLOTS {
+        // Admit bounded first-class retained slots into DynamicTail while filtering tombstones,
+        // rejecting control/BiDi/BOM payloads, normalizing CRLF -> LF, excising active Deny spans,
+        // and enforcing strict count and byte ceilings.
+        let mut retained_slots = Vec::new();
+        let mut retained_bytes_used = 0usize;
+        for slot in input.retained_slots {
+            if slot.record_kind == RetainedRecordKind::RevocationTombstone {
+                continue;
+            }
+            if retained_slots.len() >= MAX_IR_RETAINED_SLOTS {
                 dropped_over_budget = dropped_over_budget.saturating_add(1);
                 continue;
             }
+            let Some(sanitized) = sanitize_retained_slot_text(slot.content.as_str()) else {
+                continue;
+            };
             let cleaned = if let Some(deny) = active_deny {
-                let (c, excised) = excise_denied_spans(slot.content.as_str(), deny);
+                let (c, excised) = excise_denied_spans(&sanitized, deny);
                 excised_span_count = excised_span_count.saturating_add(excised);
                 c
             } else {
-                slot.content.as_str().to_string()
+                sanitized
             };
             if cleaned.is_empty() {
                 continue;
             }
-            let next_bytes = memory_bytes_used.saturating_add(cleaned.len());
-            if next_bytes > MAX_IR_MEMORY_BYTES {
+            let next_bytes = retained_bytes_used.saturating_add(cleaned.len());
+            if next_bytes > MAX_IR_RETAINED_BYTES {
                 dropped_over_budget = dropped_over_budget.saturating_add(1);
                 continue;
             }
-            memory_bytes_used = next_bytes;
-            memory_slots.push(MemoryContextSlot {
+            retained_bytes_used = next_bytes;
+            retained_slots.push(RetainedContextSlot {
                 scope_key: slot.scope_key,
                 generation: slot.generation,
                 depth: slot.depth,
@@ -439,14 +475,14 @@ impl PublicMediationIr {
             exclusion_profile,
             pull_pressure,
             mediate_slot,
-            memory_slots,
+            retained_slots,
             selected_branches,
             excised_span_count,
             dropped_over_budget,
         }
     }
 
-    /// Borrows the caller's base system prompt, if present.
+    /// Borrows the caller's base system directive, if present.
     #[inline]
     #[must_use]
     pub fn base_system(&self) -> Option<&str> {
@@ -495,12 +531,12 @@ impl PublicMediationIr {
         self.mediate_slot
     }
 
-    /// Borrows the admitted bounded public long-term memory slots (lowered strictly into
+    /// Borrows the admitted bounded public retained context slots (lowered strictly into
     /// `DynamicTail` so `StablePrefix` KV reuse stays invariant).
     #[inline]
     #[must_use]
-    pub fn memory_slots(&self) -> &[MemoryContextSlot] {
-        &self.memory_slots
+    pub fn retained_slots(&self) -> &[RetainedContextSlot] {
+        &self.retained_slots
     }
 
     /// Borrows the projected `Stage 3..=5` surviving branch slots in rank order.
@@ -510,14 +546,14 @@ impl PublicMediationIr {
         &self.selected_branches
     }
 
-    /// Returns total denied spans safely excised from `Pull`, memory slots, and branch contexts.
+    /// Returns total denied spans safely excised from `Pull`, retained slots, and branch contexts.
     #[inline]
     #[must_use]
     pub const fn excised_span_count(&self) -> usize {
         self.excised_span_count
     }
 
-    /// Returns count of partition or memory items dropped due to budget ceilings.
+    /// Returns count of partition or retained items dropped due to budget ceilings.
     #[inline]
     #[must_use]
     pub const fn dropped_over_budget(&self) -> usize {
@@ -944,7 +980,7 @@ const _: () = {
     assert_send_sync::<MediationRegime>();
     assert_send_sync::<MediateEmergenceSlot>();
     assert_send_sync::<EmergentBranchSlot>();
-    assert_send_sync::<MemoryContextSlot>();
+    assert_send_sync::<RetainedContextSlot>();
     assert_send_sync::<PublicMediationIr>();
 };
 
@@ -1041,20 +1077,34 @@ mod tests {
         // Case 2: Both persistent and turn fragments supplied -> each admitted digest maps 1:1.
         let mounted_anchors = [mounted_a1.clone(), mounted_a2.clone()];
         let mounted_denies = [mounted_d.clone()];
-        let mem_slots = [
-            MemoryContextSlot {
+        let ret_slots = [
+            RetainedContextSlot {
                 scope_key: 7,
                 generation: 42,
                 depth: 1,
-                record_kind: MemoryRecordKind::Fact,
-                content: PublicIrText::new("retained_fact forbidden_token clean"),
+                record_kind: RetainedRecordKind::Fact,
+                content: PublicIrText::new("retained_fact forbidden_token\r\nclean"),
             },
-            MemoryContextSlot {
+            RetainedContextSlot {
                 scope_key: 7,
                 generation: 43,
                 depth: 0,
-                record_kind: MemoryRecordKind::Constraint,
+                record_kind: RetainedRecordKind::Constraint,
                 content: PublicIrText::new("constraint_alpha"),
+            },
+            RetainedContextSlot {
+                scope_key: 7,
+                generation: 44,
+                depth: 0,
+                record_kind: RetainedRecordKind::RevocationTombstone,
+                content: PublicIrText::new("tombstone_ignored"),
+            },
+            RetainedContextSlot {
+                scope_key: 7,
+                generation: 45,
+                depth: 0,
+                record_kind: RetainedRecordKind::Fact,
+                content: PublicIrText::new("bidi_\u{202E}_rejected"),
             },
         ];
         let full_in = PublicMediationInput {
@@ -1063,7 +1113,7 @@ mod tests {
             mounted_denies: &mounted_denies,
             anchor: Some(&turn_a),
             pull: Some(&turn_p),
-            memory_slots: &mem_slots,
+            retained_slots: &ret_slots,
             ..PublicMediationInput::default()
         };
         let ir_full = PublicMediationIr::build(&full_in, &outcome);
@@ -1076,56 +1126,68 @@ mod tests {
         assert!(!pull_txt.contains("forbidden_token"));
         assert!(pull_txt.contains("turn_pull_delta"));
 
-        // Memory slots are first-class, bounded, and Deny-excised.
-        assert_eq!(ir_full.memory_slots().len(), 2);
+        // Retained slots are first-class, bounded, CRLF-normalized, BiDi/tombstone-filtered,
+        // and Deny-excised.
+        assert_eq!(ir_full.retained_slots().len(), 2);
         assert!(
-            !ir_full.memory_slots()[0]
+            !ir_full.retained_slots()[0]
                 .content
                 .as_str()
                 .contains("forbidden_token")
         );
+        assert!(!ir_full.retained_slots()[0].content.as_str().contains('\r'));
         assert!(
-            ir_full.memory_slots()[0]
+            ir_full.retained_slots()[0]
                 .content
                 .as_str()
                 .contains("retained_fact")
         );
         assert_eq!(
-            ir_full.memory_slots()[1].content.as_str(),
+            ir_full.retained_slots()[1].content.as_str(),
             "constraint_alpha"
         );
         assert!(ir_full.excised_span_count() >= 2);
     }
 
     #[test]
-    fn wasm_non_llm_mediation_ir_enforces_memory_slot_count_and_byte_caps() {
-        let mut board = ShadowCompositeBoard::new(
-            ExpansionPolicy::DEFAULT,
-            ShadowAblationStage::FramePartition,
-        )
-        .expect("board");
+    fn wasm_non_llm_mediation_ir_enforces_retained_slot_caps_and_mounted_deny_without_partition() {
+        let mut board =
+            ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Passthrough)
+                .expect("board");
         let outcome = board
             .step_public(&CompositeTurnRequest::default(), &NullContextProvider)
             .expect("step");
+        assert!(outcome.partition.is_none());
 
-        let huge_slots: Vec<MemoryContextSlot> = (0..24u64)
-            .map(|i| MemoryContextSlot {
+        let mounted_d = ShadowLaneFragment::parse_public("secret_ban_term").expect("d");
+        let mounted_denies = [mounted_d];
+        let huge_slots: Vec<RetainedContextSlot> = (0..24u64)
+            .map(|i| RetainedContextSlot {
                 scope_key: 1,
                 generation: i + 1,
                 depth: 0,
-                record_kind: MemoryRecordKind::Fact,
-                content: PublicIrText::new(format!("slot_{i:02}_{}", "x".repeat(400))),
+                record_kind: RetainedRecordKind::Fact,
+                content: PublicIrText::new(format!(
+                    "slot_{i:02}_secret_ban_term_{}",
+                    "x".repeat(400)
+                )),
             })
             .collect();
 
         let input = PublicMediationInput {
-            memory_slots: &huge_slots,
+            mounted_denies: &mounted_denies,
+            retained_slots: &huge_slots,
             ..PublicMediationInput::default()
         };
         let ir = PublicMediationIr::build(&input, &outcome);
-        let total_bytes: usize = ir.memory_slots().iter().map(|s| s.content.len()).sum();
-        assert!(ir.memory_slots().len() <= MAX_IR_MEMORY_SLOTS);
-        assert!(total_bytes <= MAX_IR_MEMORY_BYTES);
+        let total_bytes: usize = ir.retained_slots().iter().map(|s| s.content.len()).sum();
+        assert!(ir.retained_slots().len() <= MAX_IR_RETAINED_SLOTS);
+        assert!(total_bytes <= MAX_IR_RETAINED_BYTES);
         assert!(ir.dropped_over_budget() > 0);
+        assert!(
+            ir.retained_slots()
+                .iter()
+                .all(|s| !s.content.as_str().contains("secret_ban_term"))
+        );
     }
 }

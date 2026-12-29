@@ -6,7 +6,8 @@
 //!
 //! Operates completely independently of upper applications, network transports, or domain-specific
 //! workloads:
-//! - Pure `Lv.0..2` core (`--no-default-features`): 4-way [`liminika_liminal::Lacuna`] routing,
+//! - Pure `Lv.0 + Lv.2` core (`--no-default-features`, `0` `liminika-kernel`/`runtime`): 4-way
+//!   [`liminika_liminal::Lacuna`] routing,
 //!   colorless [`ExternalScoreSlot`], synchronous [`ContextProvider`] injection, fixed-width
 //!   `u32`-packable [`RouteLineage`], sealed optional [`SealedConstraintHandle`],
 //!   `Unobserved`-safe [`ExpansionBudget`] controller, type-separated [`PublicShadowTree`] /

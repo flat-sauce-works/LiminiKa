@@ -16,7 +16,8 @@
 //! - [`state_store`]: Pure in-memory persistence boundary ([`DormantSpaceState`],
 //!   [`SpaceStateStore`], [`NoopStateStore`]) and zero-`unsafe` capacity scrubbers.
 //! - [`framing`]: Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`)
-//!   unifying `integrity.lmnkhash`, `signature.lmnksig`, `LMNK 0xFF01`/`0xFF02`, `LMSL`, and `LMR2`.
+//!   unifying `integrity.lmnkhash`, `signature.lmnksig`, `LMNK 0xFF01`/`0xFF02`, `LMSL`, `LMSR`,
+//!   and `LMSN`.
 //! - [`integrity_codec`]: Pure `R1` canonical cryptographic integrity transcript framing over
 //!   [`DigestPort`], [`SignatureVerifierPort`], and [`SigningKeyPort`].
 //! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
@@ -35,30 +36,27 @@
 //! - [`trace_codec`]: Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`,
 //!   `0x0400..=0x0405`) trace and chained-segment codec.
 //! - [`trace_shadow_codec`]: Pure `R1` `0x0403` width-4 public shadow ingress skeleton codec.
-//! - [`replay_codec`]: Pure `R1` independent-magic `LMR2` AEAD Level-2 replay snapshot codec.
-//! - [`memory_seal`]: Pure `R1` orthogonal `LMM2` AEAD confined folded memory node codec.
-//! - [`memory_pyramid`]: Pure `R1` domain-agnostic `4^d` opaque folded long-term memory pyramid.
+//! - [`replay_codec`]: Pure `R1` independent-magic `LMSR` AEAD Level-2 replay snapshot codec.
+//! - [`retained_seal`]: Pure `R1` orthogonal `LMSN` AEAD confined folded retained node codec.
+//! - [`retained_store`]: Pure `R1` domain-agnostic `4^d` opaque folded retained store.
+//! - [`confined_retained_store`]: Pure `R1` confined `4^d` folded retained store over `LMSN`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod aead_envelope;
+mod aead_seal;
 /// Domain-agnostic standalone `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`) container codec.
 pub mod base_artifact;
 /// Static graph blueprint types, CRC32 digests, and fail-closed `audit_blueprint` SSOT.
 pub mod blueprint;
 /// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
 pub mod clock;
-/// Pure `R1` confined `4^d` folded memory pyramid over orthogonal `LMM2` AEAD envelopes.
-pub mod confined_memory_pyramid;
+/// Pure `R1` confined `4^d` folded retained store over orthogonal `LMSN` AEAD frames.
+pub mod confined_retained_store;
 /// Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`).
 pub mod framing;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
 pub mod integrity_codec;
-/// Pure `R1` domain-agnostic `4^d` opaque folded long-term memory pyramid over `.lmnkb` / `LMM2`.
-pub mod memory_pyramid;
-/// Pure `R1` orthogonal `LMM2` two-tier DEK-wrap AEAD confined memory node codec.
-pub mod memory_seal;
 /// Pure `R1` PKZIP Store-only `.lmnkp` package builder and three-stage verifier.
 pub mod package;
 /// OS-independent pure-string POSIX relative path sanitizer (zero `std::fs`).
@@ -67,8 +65,12 @@ pub mod path_policy;
 pub mod ports;
 /// Policy-neutral `SECTION_KIND_PROVENANCE = 4` descriptor and caller admission policy boundary.
 pub mod provenance;
-/// Pure `R1` independent-magic `LMR2` two-tier DEK-wrap AEAD Level-2 replay snapshot codec.
+/// Pure `R1` independent-magic `LMSR` two-tier DEK-wrap AEAD Level-2 replay snapshot codec.
 pub mod replay_codec;
+/// Pure `R1` orthogonal `LMSN` two-tier DEK-wrap AEAD confined retained node codec.
+pub mod retained_seal;
+/// Pure `R1` domain-agnostic `4^d` opaque folded retained store over `.lmnkb` / `LMSN`.
+pub mod retained_store;
 /// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` envelope, 36-state `SealedSlotPipeline`).
 pub mod seal;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `AuditedBlueprint`.
@@ -104,15 +106,15 @@ pub use liminika_spec::{LMNK_SPEC_MAX_IDENT_LEN, SpecDocument};
 pub use self::base_artifact::*;
 pub use self::blueprint::*;
 pub use self::clock::*;
-pub use self::confined_memory_pyramid::*;
+pub use self::confined_retained_store::*;
 pub use self::framing::*;
 pub use self::integrity_codec::*;
-pub use self::memory_pyramid::*;
-pub use self::memory_seal::*;
 pub use self::package::*;
 pub use self::path_policy::*;
 pub use self::ports::*;
 pub use self::provenance::*;
+pub use self::retained_seal::*;
+pub use self::retained_store::*;
 pub use self::seal::*;
 pub use self::spec_compiler::*;
 pub use self::state_io::*;

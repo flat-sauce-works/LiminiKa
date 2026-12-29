@@ -515,7 +515,7 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     );
     let bind = compute_space_binding_blake3(
         &TestAuthCipher,
-        "dialogue.lmnk",
+        "workload.lmnk",
         "local_mem",
         RootDomain::State,
         true,
@@ -591,7 +591,7 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     wr(pipe.raw_store(), fa, &a_bytes);
     wr(pipe.raw_store(), fb, &b_bytes);
 
-    // 5. Export -> SealedExportLease & Import chimera rejection.
+    // 5. Export -> SealedExportLease & Import mixed-slot rejection.
     let hw = HumanExportWitness::for_human_export(bind).unwrap();
     let lease = pipe.export_sealed_capsule(hw, rel, exp).unwrap();
     let eh = LmslHeader::decode(lease.as_bytes()).unwrap();
@@ -606,9 +606,9 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
         pipe.import_sealed_export(rel, lb, exp).unwrap_err(),
         E::AlreadyExists
     );
-    wr(pipe.raw_store(), "local/chimera.b.lmnkl", &b_bytes);
+    wr(pipe.raw_store(), "local/mixed_slot.b.lmnkl", &b_bytes);
     assert_eq!(
-        pipe.import_sealed_export("local/chimera.lmnkl", lb, exp)
+        pipe.import_sealed_export("local/mixed_slot.lmnkl", lb, exp)
             .unwrap_err(),
         E::AlreadyExists
     );

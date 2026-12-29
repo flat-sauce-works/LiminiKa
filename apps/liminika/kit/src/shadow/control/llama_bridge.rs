@@ -28,7 +28,7 @@ use crate::shadow::control::ablation::{
 };
 use crate::shadow::control::board::ShadowCompositeBoard;
 use crate::shadow::control::llama_projection::project_shadow_plan_to_request;
-use crate::shadow::control::mediation_ir::{MemoryContextSlot, ShadowLaneFragment};
+use crate::shadow::control::mediation_ir::{RetainedContextSlot, ShadowLaneFragment};
 
 /// Public turn input composing [`ShadowCompositeBoard`] with [`LlamaSidecarClient`].
 #[derive(Debug, Clone, PartialEq)]
@@ -60,9 +60,9 @@ pub struct ShadowLlamaTurnInput {
     /// Optional sealed internal-origin prefills projected on `/completion` when a depth-2 branch
     /// wins (`Stage 4..5`).
     pub depth2_branch_prefills: [Option<GuidedPrefill>; SHADOW_TREE_MAX_WIDTH as usize],
-    /// Optional bounded public long-term memory slots lowered strictly into `DynamicTail`
+    /// Optional bounded public retained context slots lowered strictly into `DynamicTail`
     /// (leaving `StablePrefix` KV reuse invariant).
-    pub memory_slots: Vec<MemoryContextSlot>,
+    pub retained_slots: Vec<RetainedContextSlot>,
     /// Optional explicit token count estimate for the assembled `system_prompt` (`n_keep`); when
     /// `None` and `request.n_keep` is `None`, derived via UTF-8/CJK-aware estimation over the full
     /// assembled `system_prompt`.
@@ -98,7 +98,7 @@ impl ShadowLlamaTurnInput {
             depth2_branch_contexts: [None, None, None, None],
             depth1_branch_prefills: [None, None, None, None],
             depth2_branch_prefills: [None, None, None, None],
-            memory_slots: Vec::new(),
+            retained_slots: Vec::new(),
             system_prompt_token_estimate: None,
             root_external_score: ExternalScoreSlot::NEUTRAL,
             shared_kv_slot_id: 0,

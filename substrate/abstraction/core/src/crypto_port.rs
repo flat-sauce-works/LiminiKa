@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Domain-agnostic `#![no_std]` / `0 alloc` / `0 unsafe` / `0 float` slice-based cryptographic
-//! verification ports and canonical `LMNK-V2-*` container transcript feeders (`Lv.2`, WASM).
+//! verification ports and canonical `LMNK-V1-*` container transcript feeders (`Lv.2`, WASM).
 //!
 //! Defines the single source of truth for PQ-ready variable-length cryptographic scheme
 //! identifiers ([`HashScheme`], [`SigScheme`], [`AeadScheme`]), slice-based realization ports
@@ -354,7 +354,7 @@ pub trait AeadCipherPort: Send + Sync {
     ) -> Result<(), CoreCryptoError>;
 }
 
-/// Feeds the canonical `LMNK-V2` container hash transcript (`0 alloc`, `#![no_std]`) over
+/// Feeds the canonical `LMNK-V1` container hash transcript (`0 alloc`, `#![no_std]`) over
 /// `header` and strictly ascending non-security `sections` (`kind < SECTION_NS_SECURITY_MIN`) into
 /// `port`, binding `CANONICAL_CONTAINER_HASH_DOMAIN`, `scheme.code_u16()`, `version`, `domain_tag`,
 /// `profile_kind`, `format_minor`, `container_flags`, `topology_crc32`, and every canonical
@@ -482,7 +482,7 @@ pub fn digest_canonical_container(
     digest_canonical_container_parts(view.header(), &sections[..count], scheme, port, out)
 }
 
-/// Encodes the canonical `LMNK-V2` container signature transcript into caller-owned `out`
+/// Encodes the canonical `LMNK-V1` container signature transcript into caller-owned `out`
 /// (`0 alloc`, `#![no_std]`), binding `CANONICAL_CONTAINER_SIG_DOMAIN`, `version`, `domain_tag`,
 /// `profile_kind`, `container_flags`, `hash_scheme.code_u16()`, `sig_scheme.code_u16()`,
 /// `digest.len() as u32`, and `digest`.

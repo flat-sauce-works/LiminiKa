@@ -127,7 +127,7 @@ pub fn generate_owner_only_bearer_file(
     ConfinedBearerToken::from_bytes(owned).map_err(KitError::Gateway)
 }
 
-/// Verifies that two local credential/output paths pass Track B path-guard & ancestor-reparse
+/// Verifies that two local credential/output paths pass Local OS Path Guard & ancestor-reparse
 /// validation and resolve to distinct file identities (preventing e.g. a telemetry log path from
 /// aliasing a Bearer credential file or writing a credential before a bad log path is rejected).
 ///

@@ -1050,7 +1050,7 @@ fn regime_hit_count_convergence_and_idle_recovery_properties() {
     let mut zero_lane_hits = 0usize;
     let mut nonzero_lane_hits = 0usize;
 
-    // 1. Liveness (A-06): Across all three load regimes (< floor, in-band, > ceiling),
+    // 1. Liveness: Across all three load regimes (< floor, in-band, > ceiling),
     //    any recovery_q7 > 0 recovers headroom from 0 under idle load (< floor_q15).
     let spec = PhysicalBoundSpec::new(20_000, 4_000, 2, 16, 32);
     let mut bound = ResourceBound::new(8_000);
@@ -1069,7 +1069,7 @@ fn regime_hit_count_convergence_and_idle_recovery_properties() {
     in_band_hits += 1;
     assert_eq!(bound.headroom_q7, 128);
 
-    // 2. Convergence (A-07): Both floor_q7 == 0 and floor_q7 > 0 converge finitely to nominal.
+    // 2. Convergence: Both floor_q7 == 0 and floor_q7 > 0 converge finitely to nominal.
     for floor in [0u8, 24u8] {
         if floor == 0 {
             floor_zero_hits += 1;
@@ -1118,7 +1118,7 @@ fn regime_hit_count_convergence_and_idle_recovery_properties() {
         );
     }
 
-    // 3. Zero-lane regime (A-03): scope_blocks_egress fires unconditionally with lane_count == 0.
+    // 3. Zero-lane regime: scope_blocks_egress fires unconditionally with lane_count == 0.
     {
         let mut topo = SpaceTopology::empty();
         topo.port_count = 2;

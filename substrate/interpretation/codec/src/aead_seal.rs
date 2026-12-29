@@ -1,11 +1,11 @@
-// name: substrate/interpretation/codec/src/aead_envelope.rs
+// name: substrate/interpretation/codec/src/aead_seal.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Internal shared two-tier DEK-wrap + 4 KiB zero-padded bucket AEAD core (`0 unsafe`,
 //! `0 float`, `0 std::fs`, `0` external deps, WASM-compatible).
 //!
-//! Shared exclusively by orthogonal sealed formats [`crate::replay_codec`] (`LMR2`) and
-//! [`crate::memory_seal`] (`LMM2`). Callers supply format-specific headers, four-byte tags, and
+//! Shared exclusively by orthogonal sealed formats [`crate::replay_codec`] (`LMSR`) and
+//! [`crate::retained_seal`] (`LMSN`). Callers supply format-specific headers, four-byte tags, and
 //! disjoint domain-separated AADs so ciphertexts remain non-transplantable across formats,
 //! domains, and spaces even under an identical [`SlotKek`].
 
@@ -17,32 +17,28 @@ use crate::state_store::{ScrubBytesGuard, ScrubVecGuard, scrub_bytes};
 pub(crate) const AEAD_TAG_BYTES: usize = 16;
 
 /// Move-only, zero-scrubbing ephemeral 256-bit Data Encryption Key (DEK).
-pub(crate) struct EnvelopeDek {
+pub(crate) struct SealDek {
     bytes: [u8; 32],
 }
 
-impl EnvelopeDek {
-    pub(crate) fn generate(
-        nonce_source: &dyn TempNonceSource,
-    ) -> Result<Self, EnvelopeCryptoReject> {
+impl SealDek {
+    pub(crate) fn generate(nonce_source: &dyn TempNonceSource) -> Result<Self, SealCryptoReject> {
         let mut raw = nonce_source
             .next_random_32()
-            .map_err(EnvelopeCryptoReject::Crypto)?;
+            .map_err(SealCryptoReject::Crypto)?;
         if ct_is_zero_32(&raw) {
             scrub_bytes(&mut raw);
-            return Err(EnvelopeCryptoReject::Crypto(CryptoError::RngFailed));
+            return Err(SealCryptoReject::Crypto(CryptoError::RngFailed));
         }
         let dek = Self { bytes: raw };
         scrub_bytes(&mut raw);
         Ok(dek)
     }
 
-    pub(crate) fn from_unwrapped_zeroizing(
-        raw: &mut [u8; 32],
-    ) -> Result<Self, EnvelopeCryptoReject> {
+    pub(crate) fn from_unwrapped_zeroizing(raw: &mut [u8; 32]) -> Result<Self, SealCryptoReject> {
         if ct_is_zero_32(raw) {
             scrub_bytes(raw);
-            return Err(EnvelopeCryptoReject::KeyUnwrapFailed);
+            return Err(SealCryptoReject::KeyUnwrapFailed);
         }
         let dek = Self { bytes: *raw };
         scrub_bytes(raw);
@@ -55,7 +51,7 @@ impl EnvelopeDek {
     }
 }
 
-impl Drop for EnvelopeDek {
+impl Drop for SealDek {
     fn drop(&mut self) {
         scrub_bytes(&mut self.bytes);
     }
@@ -63,7 +59,7 @@ impl Drop for EnvelopeDek {
 
 /// Internal error union mapped onto format-specific `Copy` boundary errors by callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EnvelopeCryptoReject {
+pub(crate) enum SealCryptoReject {
     Crypto(CryptoError),
     KeyUnwrapFailed,
     AuthenticationFailed,
@@ -77,19 +73,19 @@ pub(crate) fn compute_padded_bucket_len(
     inner_len: usize,
     bucket_alignment: usize,
     max_bucket_bytes: usize,
-) -> Result<usize, EnvelopeCryptoReject> {
+) -> Result<usize, SealCryptoReject> {
     if bucket_alignment == 0 {
-        return Err(EnvelopeCryptoReject::LimitExceeded);
+        return Err(SealCryptoReject::LimitExceeded);
     }
     let raw_framed = inner_len
         .checked_add(4)
-        .ok_or(EnvelopeCryptoReject::LimitExceeded)?;
+        .ok_or(SealCryptoReject::LimitExceeded)?;
     let bucket_len = raw_framed
         .div_ceil(bucket_alignment)
         .checked_mul(bucket_alignment)
-        .ok_or(EnvelopeCryptoReject::LimitExceeded)?;
+        .ok_or(SealCryptoReject::LimitExceeded)?;
     if bucket_len > max_bucket_bytes {
-        return Err(EnvelopeCryptoReject::LimitExceeded);
+        return Err(SealCryptoReject::LimitExceeded);
     }
     Ok(bucket_len)
 }
@@ -99,12 +95,12 @@ pub(crate) fn compute_padded_bucket_len(
 #[inline]
 pub(crate) fn generate_nonzero_nonce_24(
     nonce_source: &dyn TempNonceSource,
-) -> Result<[u8; 24], EnvelopeCryptoReject> {
+) -> Result<[u8; 24], SealCryptoReject> {
     let nonce = nonce_source
         .next_nonce_24()
-        .map_err(EnvelopeCryptoReject::Crypto)?;
+        .map_err(SealCryptoReject::Crypto)?;
     if nonce == [0u8; 24] {
-        return Err(EnvelopeCryptoReject::Crypto(CryptoError::RngFailed));
+        return Err(SealCryptoReject::Crypto(CryptoError::RngFailed));
     }
     Ok(nonce)
 }
@@ -116,10 +112,10 @@ pub(crate) fn wrap_dek_xchacha20(
     aead: &dyn AeadCipherPort,
     kw_nonce: &[u8; 24],
     kw_aad: &[u8],
-    dek: &EnvelopeDek,
-) -> Result<[u8; 48], EnvelopeCryptoReject> {
+    dek: &SealDek,
+) -> Result<[u8; 48], SealCryptoReject> {
     if *kw_nonce == [0u8; 24] {
-        return Err(EnvelopeCryptoReject::Crypto(CryptoError::InvalidNonce));
+        return Err(SealCryptoReject::Crypto(CryptoError::InvalidNonce));
     }
     let mut kw_ct = ScrubBytesGuard::new(*dek.as_bytes());
     let mut kw_tag = [0u8; AEAD_TAG_BYTES];
@@ -132,9 +128,9 @@ pub(crate) fn wrap_dek_xchacha20(
             kw_ct.as_mut_array(),
             &mut kw_tag,
         )
-        .map_err(|e| EnvelopeCryptoReject::Crypto(CryptoError::from(e)))?;
+        .map_err(|e| SealCryptoReject::Crypto(CryptoError::from(e)))?;
     if kw_tag_len != AEAD_TAG_BYTES {
-        return Err(EnvelopeCryptoReject::Crypto(CryptoError::MalformedPayload));
+        return Err(SealCryptoReject::Crypto(CryptoError::MalformedPayload));
     }
     let mut kw_ct_and_tag = [0u8; 48];
     kw_ct_and_tag[0..32].copy_from_slice(kw_ct.as_slice());
@@ -150,9 +146,9 @@ pub(crate) fn unwrap_dek_xchacha20(
     kw_nonce: &[u8; 24],
     kw_aad: &[u8],
     kw_ct_and_tag: &[u8; 48],
-) -> Result<EnvelopeDek, EnvelopeCryptoReject> {
+) -> Result<SealDek, SealCryptoReject> {
     if *kw_nonce == [0u8; 24] {
-        return Err(EnvelopeCryptoReject::KeyUnwrapFailed);
+        return Err(SealCryptoReject::KeyUnwrapFailed);
     }
     let mut kw_buf = ScrubBytesGuard::zeroed();
     kw_buf.as_mut_array().copy_from_slice(&kw_ct_and_tag[0..32]);
@@ -169,22 +165,22 @@ pub(crate) fn unwrap_dek_xchacha20(
         )
         .is_err()
     {
-        return Err(EnvelopeCryptoReject::KeyUnwrapFailed);
+        return Err(SealCryptoReject::KeyUnwrapFailed);
     }
-    EnvelopeDek::from_unwrapped_zeroizing(kw_buf.as_mut_array())
+    SealDek::from_unwrapped_zeroizing(kw_buf.as_mut_array())
 }
 
 /// Seals a prepared, zero-padded `bucket` in place under `dek`, `payload_nonce`, and
 /// `payload_aad`, returning the detached `16 B` authentication tag.
 pub(crate) fn seal_prepared_bucket_xchacha20(
-    dek: &EnvelopeDek,
+    dek: &SealDek,
     aead: &dyn AeadCipherPort,
     payload_nonce: &[u8; 24],
     payload_aad: &[u8],
     bucket: &mut ScrubVecGuard,
-) -> Result<[u8; AEAD_TAG_BYTES], EnvelopeCryptoReject> {
+) -> Result<[u8; AEAD_TAG_BYTES], SealCryptoReject> {
     if *payload_nonce == [0u8; 24] {
-        return Err(EnvelopeCryptoReject::Crypto(CryptoError::InvalidNonce));
+        return Err(SealCryptoReject::Crypto(CryptoError::InvalidNonce));
     }
     let mut tag = [0u8; AEAD_TAG_BYTES];
     let tag_len = aead
@@ -196,9 +192,9 @@ pub(crate) fn seal_prepared_bucket_xchacha20(
             bucket,
             &mut tag,
         )
-        .map_err(|e| EnvelopeCryptoReject::Crypto(CryptoError::from(e)))?;
+        .map_err(|e| SealCryptoReject::Crypto(CryptoError::from(e)))?;
     if tag_len != AEAD_TAG_BYTES {
-        return Err(EnvelopeCryptoReject::Crypto(CryptoError::MalformedPayload));
+        return Err(SealCryptoReject::Crypto(CryptoError::MalformedPayload));
     }
     Ok(tag)
 }
@@ -207,16 +203,16 @@ pub(crate) fn seal_prepared_bucket_xchacha20(
 /// `min_inner_len <= inner_len` and `4 + inner_len <= bucket.len()`, and rejects any non-zero
 /// trailing padding byte fail-closed (scrubbing the plaintext buffer on any error).
 pub(crate) fn open_padded_bucket_xchacha20(
-    dek: &EnvelopeDek,
+    dek: &SealDek,
     aead: &dyn AeadCipherPort,
     payload_nonce: &[u8; 24],
     payload_aad: &[u8],
     bucket_ct: &[u8],
     tag: &[u8],
     min_inner_len: usize,
-) -> Result<(ScrubVecGuard, usize), EnvelopeCryptoReject> {
+) -> Result<(ScrubVecGuard, usize), SealCryptoReject> {
     if *payload_nonce == [0u8; 24] || tag.len() != AEAD_TAG_BYTES || bucket_ct.len() < 4 {
-        return Err(EnvelopeCryptoReject::AuthenticationFailed);
+        return Err(SealCryptoReject::AuthenticationFailed);
     }
     let mut bucket = ScrubVecGuard::from_slice(bucket_ct);
     let mut payload_tag = [0u8; AEAD_TAG_BYTES];
@@ -232,16 +228,16 @@ pub(crate) fn open_padded_bucket_xchacha20(
         )
         .is_err()
     {
-        return Err(EnvelopeCryptoReject::AuthenticationFailed);
+        return Err(SealCryptoReject::AuthenticationFailed);
     }
 
     let inner_len = u32::from_le_bytes([bucket[0], bucket[1], bucket[2], bucket[3]]) as usize;
     let payload_end = match 4usize.checked_add(inner_len) {
         Some(end) if inner_len >= min_inner_len && end <= bucket.len() => end,
-        _ => return Err(EnvelopeCryptoReject::AuthenticationFailed),
+        _ => return Err(SealCryptoReject::AuthenticationFailed),
     };
     if bucket[payload_end..].iter().any(|&b| b != 0) {
-        return Err(EnvelopeCryptoReject::AuthenticationFailed);
+        return Err(SealCryptoReject::AuthenticationFailed);
     }
     Ok((bucket, payload_end))
 }

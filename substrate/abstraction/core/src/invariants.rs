@@ -211,11 +211,11 @@ pub const MAX_AEAD_NONCE_BYTES: usize = 32;
 /// Hard upper bound on any symmetric AEAD authentication tag payload (`64 B`).
 pub const MAX_AEAD_TAG_BYTES: usize = 64;
 
-/// Domain separation prefix for canonical `LMNK-V2` container content hashes (`13 B`).
-pub const CANONICAL_CONTAINER_HASH_DOMAIN: &[u8] = b"LMNK-V2-HASH\0";
+/// Domain separation prefix for canonical `LMNK-V1` container content hashes (`13 B`).
+pub const CANONICAL_CONTAINER_HASH_DOMAIN: &[u8] = b"LMNK-V1-HASH\0";
 
-/// Domain separation prefix for canonical `LMNK-V2` container signature transcripts (`12 B`).
-pub const CANONICAL_CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V2-SIG\0";
+/// Domain separation prefix for canonical `LMNK-V1` container signature transcripts (`12 B`).
+pub const CANONICAL_CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V1-SIG\0";
 
 /// Byte width of one canonical per-section transcript header `(kind: u16, flags: u16, len: u64)`.
 pub const CANONICAL_SEC_HDR_BYTES: usize = U16_BYTES + U16_BYTES + U64_BYTES;
@@ -231,7 +231,7 @@ pub const CANONICAL_CHUNKS_PER_SECTION: usize = 2;
 pub const CANONICAL_MAX_NON_SECURITY_CHUNKS: usize =
     1 + (MAX_CONTAINER_SECTIONS as usize) * CANONICAL_CHUNKS_PER_SECTION;
 
-/// Fixed prefix byte length of a canonical `LMNK-V2` signature transcript before `digest`.
+/// Fixed prefix byte length of a canonical `LMNK-V1` signature transcript before `digest`.
 pub const CANONICAL_SIG_TRANSCRIPT_FIXED_BYTES: usize = CANONICAL_CONTAINER_SIG_DOMAIN.len()
     + U32_BYTES
     + U64_BYTES
@@ -241,7 +241,7 @@ pub const CANONICAL_SIG_TRANSCRIPT_FIXED_BYTES: usize = CANONICAL_CONTAINER_SIG_
     + U16_BYTES
     + U32_BYTES;
 
-/// Maximum encoded byte length of a canonical `LMNK-V2` signature transcript (`192 B`, sized for
+/// Maximum encoded byte length of a canonical `LMNK-V1` signature transcript (`192 B`, sized for
 /// up to [`MAX_HASH_BYTES`] = `128 B` digests with zero heap allocation).
 pub const CANONICAL_SIG_TRANSCRIPT_MAX_BYTES: usize = 192;
 

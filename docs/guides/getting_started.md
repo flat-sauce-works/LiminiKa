@@ -20,7 +20,7 @@ The repository contains **18 unified root workspace crates** organized under **N
 
 - **Pure Substrate (`substrate/`, 100% domain-agnostic, `0` external deps, `0` OS I/O, zero LLM code)**:
   - `substrate/abstraction/{liminal,kernel,core}` (`Lv.0..=Lv.2`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
-  - `substrate/interpretation/{spec,codec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (`spec -> codec -> runtime`: `.lmnk 1.0` parser, pure `.lmnkb` [`ArtifactProvenance`]/`.lmnkl`/4-element `.lmnkp`/`0x0404` chained trace/`LMR2` codecs, `audit_blueprint` SSOT, `Copy` capability ports, `Runtime`, and `TopologyGraph`).
+  - `substrate/interpretation/{spec,codec,runtime}` (`Lv.3`): `0 ext`, `0 std::fs`, WASM (`spec -> codec -> runtime`: `.lmnk 1.0` parser, pure `.lmnkb` [`ArtifactProvenance`]/`.lmnkl`/4-element `.lmnkp`/`0x0404` chained trace/`LMSR`/`LMSN` codecs, `audit_blueprint` SSOT, `Copy` capability ports, `Runtime`, and `TopologyGraph`).
   - `substrate/interpretation/ffi` (`liminika-ffi`): minimal 18-function `0x0000_0B00` C-ABI (`cdylib` + `staticlib` + `rlib`, `36` natural-aligned `<= 8 B` PODs, umbrella `liminika.h`, single-SSOT `ffi/abi_manifest.json`, `0 ext`, `0` codec/runtime dep, `0 alloc`, `0 float`, `0 void*`).
 - **Official Pure Adapters (`adapters/`, `0` ext deps, `0` OS I/O, WASM)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).

@@ -394,7 +394,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         "CELL-10", "cell-r0-validated-topology",
         "Lv.1 ValidatedTopology & Zero-Reserved-Bit Admission",
         R0R1 / Gate @ (SystemR0, 1, 0), "Abstract (R0)", "State", "liminika-kernel",
-        "ports <= 16, lanes <= 4, reserved == 0",
+        "ports <= 16, lanes <= 8, reserved == 0",
         concat!(
             "Admits verified topology matrices into hot-path stepping; ",
             "rejects invalid masks, clauses, and nonzero reserved bytes"
@@ -463,7 +463,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         R1R2 / Gate @ (SystemR1, 0, 2), "Interpret (R1)", "Verify", "liminika-codec",
         "8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first",
         concat!(
-            "Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMR2) through Clearance<Observed>; ",
+            "Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; ",
             "rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches"
         ),
         + (F_CODEC_FRAM, "crypto_envelope_gate_classifies_all_four_lacuna_states"),
@@ -479,7 +479,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries"
         ),
         + (F_CODEC_PIPE, "exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense"),
-        - (F_CODEC_PKG, "canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts"),
+        - (F_CODEC_PKG, "canonical_store_zip_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts"),
     ),
     cell!(
         "CELL-18", "cell-r1-frame-boundary-release",
@@ -576,14 +576,14 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-26", "cell-r1-verify-replay-ddmin-map",
-        "Two-Level Ingress-Snapshot Replay (LMR2), FirstDivergenceCell & ddmin --map",
+        "Two-Level Ingress-Snapshot Replay (LMSR), FirstDivergenceCell & ddmin --map",
         R1R2 / Gate @ (SystemR1, 1, 2, 2), "Interpret (R1)", "Verify", "liminika-runtime",
-        "L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map",
+        "L1 LMNK profile=3, L2 LMSR!=LMSL, parent-slot coords, bounded ddmin --map",
         concat!(
             "Admits deterministic L1/L2 replay, parent-divergence pinpointing, and 0-bit NI ddmin maps; ",
-            "rejects same-KEK LMSL<->LMR2 transplants, tampered snapshots, and unbounded shrinking"
+            "rejects same-KEK LMSL<->LMSR transplants, tampered snapshots, and unbounded shrinking"
         ),
-        + (F_RT_TV, "verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation"),
+        + (F_RT_TV, "verify_two_level_replay_first_divergence_parent_coord_and_lmsr_isolation"),
         - (F_RT_TV, "verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni"),
     ),
     cell!(
@@ -705,7 +705,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         ),
         concat!(
             "Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; ",
-            "rejects internal-memory clearance forgery, Slot Seal chimeras, and endpoint parser drift"
+            "rejects internal-memory clearance forgery, mixed-slot seal blends, and endpoint parser drift"
         ),
         + (F_KIT_E2E, "facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e"),
         - (F_LLAMA_WR, "loopback_endpoint_and_target_have_zero_differential_interpretation"),

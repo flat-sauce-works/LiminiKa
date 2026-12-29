@@ -11,10 +11,10 @@
 //! - `base.lmnkb` (optional): 64B-aligned portable domain-agnostic `.lmnkb` base artifact with
 //!   covered `ArtifactProvenance` (`SECTION_KIND_PROVENANCE = 4`)
 //! - `resources/<name>.bin`: 64B-aligned raw immutable binaries matching `source.lmnk` `blake3`
-//! - `integrity.lmnkhash`: `8 B CryptoEnvelopeHeader` + `LMNK-V2-PKG-HASH\0` scheme-bound
+//! - `integrity.lmnkhash`: `8 B CryptoEnvelopeHeader` + `LMNK-V1-PKG-HASH\0` scheme-bound
 //!   transcript digest over `source.lmnk`, optional `base.lmnkb`, and all `resources/*.bin`
 //!   (`40 B` for BLAKE3)
-//! - `signature.lmnksig` (optional): `8 B CryptoEnvelopeHeader` + `LMNK-V2-PKG-SIG\0` signature
+//! - `signature.lmnksig` (optional): `8 B CryptoEnvelopeHeader` + `LMNK-V1-PKG-SIG\0` signature
 //!   over `integrity.lmnkhash` (`72 B` for Ed25519)
 
 use std::collections::BTreeSet;
@@ -987,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn pack_and_verify_lmnkp_option_a1_bytes_in_memory_roundtrip() {
+    fn pack_and_verify_lmnkp_canonical_store_zip_bytes_in_memory_roundtrip() {
         let crypto = StubCrypto;
         let payload = b"pure-in-memory-raw-immutable-asset-bytes";
         let blake_hex = digest_to_hex(&crypto.digest_bytes(payload));
@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts() {
+    fn canonical_store_zip_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts() {
         let crypto = StubCrypto;
         let src = "lmnk 1.0\nspace root {}\n";
         let valid =
@@ -1343,7 +1343,7 @@ mod tests {
         let mut bad_cache = LmnkPackageBuilder::new();
         assert_eq!(
             bad_cache
-                .add_entry("cache/model.lmnkc", b"not-even-magic".to_vec(), false)
+                .add_entry("cache/artifact.lmnkc", b"not-even-magic".to_vec(), false)
                 .unwrap_err(),
             LmnkPackageError::LocalContamination
         );

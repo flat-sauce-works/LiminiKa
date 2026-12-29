@@ -1,8 +1,9 @@
 // name: substrate/abstraction/core/src/trace_bank.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Generic long-term consumptive decay memory bank ([`TraceBank`], [`TraceSlot`]) built directly
-//! from `Lv.1` [`liminika_kernel::EnergyTrace`] (`#![no_std]`, `0 alloc`, `0 float`, `0 unsafe`).
+//! Fixed-capacity (16-slot, 256 B) consumptive decay trace bank ([`TraceBank`], [`TraceSlot`])
+//! built directly from `Lv.1` [`liminika_kernel::EnergyTrace`] (`#![no_std]`, `0 alloc`,
+//! `0 float`, `0 unsafe`).
 
 #![deny(missing_docs)]
 
@@ -650,7 +651,7 @@ mod tests {
         );
         assert_eq!(restored, before_bad);
 
-        // A-05 + A-15: forbid_tags/forbid_restrict filters out SECRET/LOCAL_ONLY and depleted
+        // forbid_tags/forbid_restrict filters out SECRET/LOCAL_ONLY and depleted
         // floorless slots are reclaimed immediately on recall.
         let mut fbank: TraceBank<2> = TraceBank::empty();
         assert_eq!(

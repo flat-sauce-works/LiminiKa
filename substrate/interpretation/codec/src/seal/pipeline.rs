@@ -915,7 +915,7 @@ where
     /// Authenticates a Recovery-only `Export` capsule and atomically imports it into a fresh
     /// `<stem>.a.lmnkl` slot via `write_confined_slot_create_new`, failing closed with
     /// [`SlotSealError::AlreadyExists`] if EITHER `.a.lmnkl` or `.b.lmnkl` already exists (defeating
-    /// chimera A/B slot mixing).
+    /// mixed-slot A/B contamination).
     ///
     /// # Errors
     /// Returns [`SlotSealError`] in ephemeral mode, when Primary or Recovery KEK is missing, when
@@ -938,7 +938,7 @@ where
         }
         let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
 
-        // Fail-closed symmetric chimera check: probe BOTH `.a.lmnkl` and `.b.lmnkl` before
+        // Fail-closed symmetric mixed-slot check: probe BOTH `.a.lmnkl` and `.b.lmnkl` before
         // deciding so `(Valid, Acl)` and `(Acl, Valid)` obey identical `Acl > TransientIo >
         // AlreadyExists` precedence.
         let probe_import = |phys: &str| match self.slots.read_confined_slot(phys, 1) {

@@ -1,21 +1,21 @@
-// name: substrate/interpretation/codec/src/memory_seal.rs
+// name: substrate/interpretation/codec/src/retained_seal.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Orthogonal `LMM2` two-tier DEK-wrap AEAD sealed envelope and opaque record codec for
-//! confined folded memory nodes (`0 unsafe`, `0 float`, `0 std::fs`, `0` external deps,
+//! Orthogonal `LMSN` two-tier DEK-wrap AEAD sealed frame and opaque record codec for confined
+//! `4^d` folded retained nodes (`0 unsafe`, `0 float`, `0 std::fs`, `0` external deps,
 //! WASM-compatible).
 //!
-//! Strictly orthogonal to both Per-File Slot Seal (`LMSL`) and Level-2 replay snapshots (`LMR2`):
-//! - Independent 4-byte format tag `b"LMM2"` sharing the canonical `16 B` self-framed prefix
+//! Strictly orthogonal to both Per-File Slot Seal (`LMSL`) and Level-2 replay snapshots (`LMSR`):
+//! - Independent 4-byte format tag `b"LMSN"` sharing the canonical `16 B` self-framed prefix
 //!   governed by [`crate::framing::classify_seal_frame`].
 //! - Dual spatial and domain AAD binding (`space_binding_blake3` + `domain_tag: u64`) under
-//!   disjoint domain separators (`LMNK-V1-MEM-KW\0` and `LMNK-V1-MEM-PAYLOAD\0`).
-//! - Move-only, redacted, full-capacity `Drop`-scrubbing [`ConfinedMemoryNode`] (`EA-04`).
+//!   disjoint domain separators (`LMNK-V1-RETAINED-KW\0` and `LMNK-V1-RETAINED-PAYLOAD\0`).
+//! - Move-only, redacted, full-capacity `Drop`-scrubbing [`ConfinedRetainedNode`] (`EA-04`).
 //!
 //! ```compile_fail,E0599
-//! use liminika_codec::ConfinedMemoryNode;
+//! use liminika_codec::ConfinedRetainedNode;
 //!
-//! fn cannot_clone(node: ConfinedMemoryNode) {
+//! fn cannot_clone(node: ConfinedRetainedNode) {
 //!     let _ = node.clone();
 //! }
 //! ```
@@ -27,8 +27,8 @@ use std::fmt;
 use liminika_core::{BLAKE3_DIGEST_BYTES, HashScheme};
 use liminika_liminal::{Lacuna, Unclassified};
 
-use crate::aead_envelope::{
-    AEAD_TAG_BYTES, EnvelopeCryptoReject, EnvelopeDek, compute_padded_bucket_len,
+use crate::aead_seal::{
+    AEAD_TAG_BYTES, SealCryptoReject, SealDek, compute_padded_bucket_len,
     generate_nonzero_nonce_24, open_padded_bucket_xchacha20, seal_prepared_bucket_xchacha20,
     unwrap_dek_xchacha20, wrap_dek_xchacha20,
 };
@@ -41,48 +41,48 @@ use crate::path_policy::PathGuardError;
 use crate::ports::{CryptoError, SlotKek, StorageError, TempNonceSource, ct_eq_32};
 use crate::state_store::{ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
 
-/// Independent 4-byte format tag for confined folded memory nodes (`b"LMM2"`), strictly disjoint
-/// from `LMSL` and `LMR2`.
-pub const LMM2_MAGIC: [u8; 4] = *b"LMM2";
-/// Active `LMM2` outer envelope format version (`1`).
-pub const LMM2_FORMAT_VERSION_V1: u16 = 1;
-/// Active `LMM2` AEAD seal scheme (`1 = XChaCha20-Poly1305`).
-pub const LMM2_SEAL_SCHEME_XCHACHA20_POLY1305: u16 = 1;
-/// Exact wire byte size of the naturally 8-byte-aligned `LMM2` plaintext header (`160 B`).
-pub const LMM2_HEADER_BYTES: usize = 160;
+/// Independent 4-byte format tag for confined folded retained nodes (`b"LMSN"`), strictly
+/// disjoint from `LMSL` and `LMSR`.
+pub const LMSN_MAGIC: [u8; 4] = *b"LMSN";
+/// Active `LMSN` outer seal format version (`1`).
+pub const LMSN_FORMAT_VERSION_V1: u16 = 1;
+/// Active `LMSN` AEAD seal scheme (`1 = XChaCha20-Poly1305`).
+pub const LMSN_SEAL_SCHEME_XCHACHA20_POLY1305: u16 = 1;
+/// Exact wire byte size of the naturally 8-byte-aligned `LMSN` plaintext header (`160 B`).
+pub const LMSN_HEADER_BYTES: usize = 160;
 /// Detached Poly1305 authentication tag byte length (`16 B`).
-pub const LMM2_TAG_BYTES: usize = AEAD_TAG_BYTES;
+pub const LMSN_TAG_BYTES: usize = AEAD_TAG_BYTES;
 /// Fixed 4 KiB payload bucket alignment granularity (`4,096 B`).
-pub const LMM2_BUCKET_ALIGNMENT: usize = 4_096;
-/// Hard ceiling on `LMM2` ciphertext bucket bytes (`4 MiB`).
-pub const LMM2_MAX_BUCKET_BYTES: usize = 4 * 1024 * 1024;
-/// Hard ceiling on total `LMM2` envelope bytes.
-pub const LMM2_MAX_ENVELOPE_BYTES: u64 =
-    (LMM2_HEADER_BYTES + LMM2_MAX_BUCKET_BYTES + LMM2_TAG_BYTES) as u64;
-/// Active inner memory node payload schema version (`1`).
-pub const LMM2_INNER_SCHEMA_V1: u16 = 1;
-/// Fixed inner header bytes inside an `LMM2` plaintext payload (`40 B`, `align(8)`).
-pub const LMM2_INNER_HEADER_BYTES: usize = 40;
+pub const LMSN_BUCKET_ALIGNMENT: usize = 4_096;
+/// Hard ceiling on `LMSN` ciphertext bucket bytes (`4 MiB`).
+pub const LMSN_MAX_BUCKET_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling on total `LMSN` sealed frame bytes.
+pub const LMSN_MAX_SEAL_BYTES: u64 =
+    (LMSN_HEADER_BYTES + LMSN_MAX_BUCKET_BYTES + LMSN_TAG_BYTES) as u64;
+/// Active inner retained node payload schema version (`1`).
+pub const LMSN_INNER_SCHEMA_V1: u16 = 1;
+/// Fixed inner header bytes inside an `LMSN` plaintext payload (`40 B`, `align(8)`).
+pub const LMSN_INNER_HEADER_BYTES: usize = 40;
 /// Fixed per-record metadata header bytes in opaque record streams (`72 B`, `align(8)`).
-pub const MEMORY_RECORD_HEADER_BYTES: usize = 72;
-/// Maximum opaque records permitted in a single folded memory node (`256`).
-pub const MAX_RECORDS_PER_MEMORY_NODE: usize = 256;
-/// Maximum hierarchy depth permitted for 4-way folded memory nodes (`8`, up to `4^8 = 65,536`
+pub const RETAINED_RECORD_HEADER_BYTES: usize = 72;
+/// Maximum opaque records permitted in a single folded retained node (`256`).
+pub const MAX_RECORDS_PER_RETAINED_NODE: usize = 256;
+/// Maximum hierarchy depth permitted for 4-way folded retained nodes (`8`, up to `4^8 = 65,536`
 /// leaves).
-pub const MAX_MEMORY_PYRAMID_DEPTH: u8 = 8;
+pub const MAX_RETAINED_STORE_DEPTH: u8 = 8;
 
-/// Disjoint domain separator for `LMM2` DEK-wrap AEAD associated data (`15 B`).
-pub const DOMAIN_MEMORY_LMM2_KW_AAD: &[u8] = b"LMNK-V1-MEM-KW\0";
-/// Disjoint domain separator for `LMM2` payload AEAD associated data (`20 B`).
-pub const DOMAIN_MEMORY_LMM2_PAYLOAD_AAD: &[u8] = b"LMNK-V1-MEM-PAYLOAD\0";
+/// Disjoint domain separator for `LMSN` DEK-wrap AEAD associated data (`20 B`).
+pub const DOMAIN_RETAINED_LMSN_KW_AAD: &[u8] = b"LMNK-V1-RETAINED-KW\0";
+/// Disjoint domain separator for `LMSN` payload AEAD associated data (`25 B`).
+pub const DOMAIN_RETAINED_LMSN_PAYLOAD_AAD: &[u8] = b"LMNK-V1-RETAINED-PAYLOAD\0";
 
-const LMM2_KW_AAD_BYTES: usize = 15 + 2 + 2 + 8 + 32;
-const LMM2_PAYLOAD_AAD_BYTES: usize = 20 + LMM2_HEADER_BYTES;
+const LMSN_KW_AAD_BYTES: usize = 20 + 2 + 2 + 8 + 32;
+const LMSN_PAYLOAD_AAD_BYTES: usize = 25 + LMSN_HEADER_BYTES;
 
-/// Domain-agnostic structural classification of an opaque memory record.
+/// Domain-agnostic structural classification of an opaque retained record.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MemoryRecordKind {
+pub enum RetainedRecordKind {
     /// Immutable or append-only factual opaque record (`1`).
     Fact = 1,
     /// Scoped active constraint subject to generation superseding or revocation (`2`).
@@ -92,7 +92,7 @@ pub enum MemoryRecordKind {
     RevocationTombstone = 3,
 }
 
-impl MemoryRecordKind {
+impl RetainedRecordKind {
     /// Returns the canonical wire byte code (`1..=3`).
     #[inline(always)]
     #[must_use]
@@ -113,9 +113,9 @@ impl MemoryRecordKind {
     }
 }
 
-/// Fixed-width metadata header for one domain-agnostic opaque memory record (`Copy`, zero text).
+/// Fixed-width metadata header for one domain-agnostic opaque retained record (`Copy`, zero text).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MemoryRecordMeta {
+pub struct RetainedRecordMeta {
     /// Monotonic caller-assigned span identifier.
     pub span_id: u64,
     /// Monotonic logical epoch at record creation.
@@ -126,72 +126,72 @@ pub struct MemoryRecordMeta {
     /// Monotonic generation within `scope_key`.
     pub generation: u64,
     /// Structural record classification (`Fact`, `Constraint`, `RevocationTombstone`).
-    pub kind: MemoryRecordKind,
+    pub kind: RetainedRecordKind,
     /// Content digest (`BLAKE3`) of the associated opaque payload bytes.
     pub payload_digest: [u8; BLAKE3_DIGEST_BYTES],
 }
 
-impl MemoryRecordMeta {
+impl RetainedRecordMeta {
     /// Inert zeroed metadata used for deterministic scrubbing.
     pub const ZEROED: Self = Self {
         span_id: 0,
         epoch: 0,
         scope_key: 0,
         generation: 0,
-        kind: MemoryRecordKind::Fact,
+        kind: RetainedRecordKind::Fact,
         payload_digest: [0u8; BLAKE3_DIGEST_BYTES],
     };
 }
 
-/// Public-zone opaque memory record pairing fixed metadata with arbitrary caller bytes.
+/// Public-zone opaque retained record pairing fixed metadata with arbitrary caller bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpaqueMemoryRecord {
+pub struct OpaqueRetainedRecord {
     /// Fixed structural metadata header.
-    pub meta: MemoryRecordMeta,
+    pub meta: RetainedRecordMeta,
     /// Arbitrary caller-owned opaque payload bytes (never scanned for natural-language keywords
     /// or host paths at the codec layer).
     pub payload: Vec<u8>,
 }
 
-/// Structured fail-closed error returned by the `4^d` folded memory pyramid and `LMM2` seal codec
+/// Structured fail-closed error returned by the `4^d` folded retained store and `LMSN` seal codec
 /// (`Copy`, zero `String`, audited under `EA-04-1`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryPyramidError {
+pub enum RetainedStoreError {
     /// Backing [`crate::ports::LocalBlobStore`] reported transient I/O failure (`Lacuna::Exterior`).
     StorageIo(std::io::ErrorKind),
-    /// Referenced cold memory node was absent from [`crate::ports::LocalBlobStore`]
+    /// Referenced cold retained node was absent from [`crate::ports::LocalBlobStore`]
     /// (`Lacuna::Exterior`).
     MissingNode,
-    /// Structurally valid unknown future PQ or fork `LMM2` seal scheme (`Lacuna::Exterior`).
+    /// Structurally valid unknown future PQ or fork `LMSN` seal scheme (`Lacuna::Exterior`).
     UnsupportedSealScheme(u16),
     /// Underlying `.lmnkb` base artifact or provenance verification failed.
     BaseArtifact(BaseArtifactError),
-    /// `LMM2` outer seal scheme fell below caller's `min_seal_scheme` floor (`Lacuna::Undefined`).
+    /// `LMSN` outer seal scheme fell below caller's `min_seal_scheme` floor (`Lacuna::Undefined`).
     SealSchemeDowngrade {
         /// Minimum acceptable scheme identifier configured by caller policy.
         min_required: u16,
         /// Lower scheme identifier observed on the wire.
         found: u16,
     },
-    /// Unsupported `LMM2` outer envelope version (`Lacuna::Undefined`).
+    /// Unsupported `LMSN` outer seal format version (`Lacuna::Undefined`).
     UnsupportedFormatVersion(u16),
-    /// Malformed `LMM2` framing, zero nonce, non-zero reserved bytes, or cross-format tag.
+    /// Malformed `LMSN` framing, zero nonce, non-zero reserved bytes, or cross-format tag.
     MalformedEnvelope,
-    /// `LMM2` DEK unwrap failed under the supplied [`SlotKek`].
+    /// `LMSN` DEK unwrap failed under the supplied [`SlotKek`].
     KeyUnwrapFailed,
-    /// `LMM2` payload AEAD authentication or zero-padding check failed.
+    /// `LMSN` payload AEAD authentication or zero-padding check failed.
     AuthenticationFailed,
     /// Verified node `domain_tag` disagreed with caller's expected domain.
     DomainTagMismatch,
-    /// Verified `LMM2` node `space_binding_blake3` disagreed with caller's expected space.
+    /// Verified `LMSN` node `space_binding_blake3` disagreed with caller's expected space.
     SpaceBindingMismatch,
     /// Verified container or opaque payload digest disagreed with its expected BLAKE3 digest.
     DigestMismatch,
     /// Folded node violated strict descending depth (`child.depth < parent.depth`) or epoch
-    /// monotonicity (cyclic graph DoS protection).
+    /// containment bounds (cyclic graph DoS protection).
     CycleOrDepthViolation,
-    /// Opaque memory node header or record stream failed structural validation.
+    /// Opaque retained node header, child list, or record stream failed structural validation.
     MalformedPayload,
     /// Per-node byte cap, per-turn expansion cap, depth cap, or total node cap was exceeded.
     LimitExceeded,
@@ -199,12 +199,12 @@ pub enum MemoryPyramidError {
     Crypto(CryptoError),
     /// Backing storage path guard rejected the derived blob key.
     PathGuard(PathGuardError),
-    /// Confined memory operation was denied because irreversible `BroadcastProfile` lockout is
+    /// Confined retained operation was denied because irreversible `BroadcastProfile` lockout is
     /// active.
     BroadcastLockoutActive,
 }
 
-impl MemoryPyramidError {
+impl RetainedStoreError {
     /// Returns the four-state [`Lacuna`] classification for this failure.
     ///
     /// Cold storage absence/I/O and unknown future PQ schemes classify as [`Lacuna::Exterior`];
@@ -223,62 +223,64 @@ impl MemoryPyramidError {
     }
 }
 
-impl fmt::Display for MemoryPyramidError {
+impl fmt::Display for RetainedStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::StorageIo(kind) => write!(f, "memory blob storage I/O failure ({kind:?})"),
-            Self::MissingNode => f.write_str("requested cold memory node is absent from store"),
-            Self::UnsupportedSealScheme(s) => write!(f, "unsupported LMM2 seal scheme {s}"),
-            Self::BaseArtifact(e) => write!(f, "memory node base artifact error: {e}"),
+            Self::StorageIo(kind) => write!(f, "retained blob storage I/O failure ({kind:?})"),
+            Self::MissingNode => f.write_str("requested cold retained node is absent from store"),
+            Self::UnsupportedSealScheme(s) => write!(f, "unsupported LMSN seal scheme {s}"),
+            Self::BaseArtifact(e) => write!(f, "retained node base artifact error: {e}"),
             Self::SealSchemeDowngrade {
                 min_required,
                 found,
             } => write!(
                 f,
-                "LMM2 seal scheme downgrade rejected: found {found} < min {min_required}"
+                "LMSN seal scheme downgrade rejected: found {found} < min {min_required}"
             ),
-            Self::UnsupportedFormatVersion(v) => write!(f, "unsupported LMM2 format version {v}"),
-            Self::MalformedEnvelope => f.write_str("malformed LMM2 memory node envelope"),
-            Self::KeyUnwrapFailed => f.write_str("LMM2 DEK unwrap failed"),
-            Self::AuthenticationFailed => f.write_str("LMM2 payload authentication failed"),
+            Self::UnsupportedFormatVersion(v) => write!(f, "unsupported LMSN format version {v}"),
+            Self::MalformedEnvelope => f.write_str("malformed LMSN retained node frame"),
+            Self::KeyUnwrapFailed => f.write_str("LMSN DEK unwrap failed"),
+            Self::AuthenticationFailed => f.write_str("LMSN payload authentication failed"),
             Self::DomainTagMismatch => {
-                f.write_str("memory node domain_tag disagreed with expected domain")
+                f.write_str("retained node domain_tag disagreed with expected domain")
             }
             Self::SpaceBindingMismatch => {
-                f.write_str("LMM2 space_binding_blake3 disagreed with expected space")
+                f.write_str("LMSN space_binding_blake3 disagreed with expected space")
             }
             Self::DigestMismatch => {
-                f.write_str("memory node or opaque payload digest disagreed with expected BLAKE3")
+                f.write_str("retained node or opaque payload digest disagreed with expected BLAKE3")
             }
             Self::CycleOrDepthViolation => {
-                f.write_str("memory pyramid violated strict descending depth or epoch bounds")
+                f.write_str("retained store violated strict descending depth or epoch bounds")
             }
-            Self::MalformedPayload => f.write_str("malformed memory node header or record stream"),
-            Self::LimitExceeded => f.write_str("memory pyramid node or expansion ceiling exceeded"),
-            Self::Crypto(e) => write!(f, "memory pyramid crypto error: {e}"),
-            Self::PathGuard(e) => write!(f, "memory pyramid storage path guard error: {e}"),
+            Self::MalformedPayload => {
+                f.write_str("malformed retained node header, child list, or record stream")
+            }
+            Self::LimitExceeded => f.write_str("retained store node or expansion ceiling exceeded"),
+            Self::Crypto(e) => write!(f, "retained store crypto error: {e}"),
+            Self::PathGuard(e) => write!(f, "retained store storage path guard error: {e}"),
             Self::BroadcastLockoutActive => {
-                f.write_str("confined memory operation denied under broadcast lockout")
+                f.write_str("confined retained operation denied under broadcast lockout")
             }
         }
     }
 }
 
-impl std::error::Error for MemoryPyramidError {}
+impl std::error::Error for RetainedStoreError {}
 
-impl From<BaseArtifactError> for MemoryPyramidError {
+impl From<BaseArtifactError> for RetainedStoreError {
     fn from(e: BaseArtifactError) -> Self {
         Self::BaseArtifact(e)
     }
 }
 
-impl From<CryptoError> for MemoryPyramidError {
+impl From<CryptoError> for RetainedStoreError {
     fn from(e: CryptoError) -> Self {
         Self::Crypto(e)
     }
 }
 
-impl From<StorageError> for MemoryPyramidError {
+impl From<StorageError> for RetainedStoreError {
     fn from(e: StorageError) -> Self {
         match e {
             StorageError::TransientIo(kind) => Self::StorageIo(kind),
@@ -289,13 +291,13 @@ impl From<StorageError> for MemoryPyramidError {
     }
 }
 
-impl From<EnvelopeCryptoReject> for MemoryPyramidError {
-    fn from(e: EnvelopeCryptoReject) -> Self {
+impl From<SealCryptoReject> for RetainedStoreError {
+    fn from(e: SealCryptoReject) -> Self {
         match e {
-            EnvelopeCryptoReject::Crypto(c) => Self::Crypto(c),
-            EnvelopeCryptoReject::KeyUnwrapFailed => Self::KeyUnwrapFailed,
-            EnvelopeCryptoReject::AuthenticationFailed => Self::AuthenticationFailed,
-            EnvelopeCryptoReject::LimitExceeded => Self::LimitExceeded,
+            SealCryptoReject::Crypto(c) => Self::Crypto(c),
+            SealCryptoReject::KeyUnwrapFailed => Self::KeyUnwrapFailed,
+            SealCryptoReject::AuthenticationFailed => Self::AuthenticationFailed,
+            SealCryptoReject::LimitExceeded => Self::LimitExceeded,
         }
     }
 }
@@ -308,48 +310,65 @@ const fn align_up_8(len: usize) -> Option<usize> {
     }
 }
 
+/// Checks that a small digest slice contains neither all-zero digests nor duplicate entries.
+pub(crate) fn validate_distinct_nonzero_digests(
+    digests: &[[u8; 32]],
+) -> Result<(), RetainedStoreError> {
+    for (i, d) in digests.iter().enumerate() {
+        if *d == [0u8; 32] {
+            return Err(RetainedStoreError::MalformedPayload);
+        }
+        for other in &digests[i + 1..] {
+            if d == other {
+                return Err(RetainedStoreError::MalformedPayload);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Computes the canonical `32 B` BLAKE3 digest of an opaque record payload via `digest_port`.
 ///
 /// # Errors
-/// Returns [`MemoryPyramidError::Crypto`] if `digest_port` fails.
+/// Returns [`RetainedStoreError::Crypto`] if `digest_port` fails.
 pub fn compute_opaque_payload_digest(
     digest_port: &dyn DigestPort,
     payload: &[u8],
-) -> Result<[u8; BLAKE3_DIGEST_BYTES], MemoryPyramidError> {
+) -> Result<[u8; BLAKE3_DIGEST_BYTES], RetainedStoreError> {
     let mut out = [0u8; BLAKE3_DIGEST_BYTES];
     let written = digest_port
         .digest_chunks(HashScheme::Blake3, &[payload], &mut out)
-        .map_err(|e| MemoryPyramidError::Crypto(CryptoError::from(e)))?;
+        .map_err(|e| RetainedStoreError::Crypto(CryptoError::from(e)))?;
     if written != BLAKE3_DIGEST_BYTES {
-        return Err(MemoryPyramidError::Crypto(CryptoError::MalformedPayload));
+        return Err(RetainedStoreError::Crypto(CryptoError::MalformedPayload));
     }
     Ok(out)
 }
 
-/// Serializes a slice of `(MemoryRecordMeta, &[u8])` entries into a deterministic `align(8)`
-/// little-endian byte stream, validating payload digests and byte caps.
+/// Serializes a slice of `(RetainedRecordMeta, &[u8])` entries into a deterministic `align(8)`
+/// little-endian byte stream, validating record count and byte ceilings.
 pub(crate) fn encode_opaque_records_stream(
-    records: &[(MemoryRecordMeta, &[u8])],
+    records: &[(RetainedRecordMeta, &[u8])],
     max_total_bytes: usize,
-) -> Result<Vec<u8>, MemoryPyramidError> {
-    if records.len() > MAX_RECORDS_PER_MEMORY_NODE {
-        return Err(MemoryPyramidError::LimitExceeded);
+) -> Result<Vec<u8>, RetainedStoreError> {
+    if records.len() > MAX_RECORDS_PER_RETAINED_NODE {
+        return Err(RetainedStoreError::LimitExceeded);
     }
     let mut total = 0usize;
     for (_, payload) in records {
-        let padded = align_up_8(payload.len()).ok_or(MemoryPyramidError::LimitExceeded)?;
+        let padded = align_up_8(payload.len()).ok_or(RetainedStoreError::LimitExceeded)?;
         total = total
-            .checked_add(MEMORY_RECORD_HEADER_BYTES)
+            .checked_add(RETAINED_RECORD_HEADER_BYTES)
             .and_then(|v| v.checked_add(padded))
-            .ok_or(MemoryPyramidError::LimitExceeded)?;
+            .ok_or(RetainedStoreError::LimitExceeded)?;
         if total > max_total_bytes {
-            return Err(MemoryPyramidError::LimitExceeded);
+            return Err(RetainedStoreError::LimitExceeded);
         }
     }
     let mut out = Vec::with_capacity(total);
     for (meta, payload) in records {
         let payload_len =
-            u32::try_from(payload.len()).map_err(|_| MemoryPyramidError::LimitExceeded)?;
+            u32::try_from(payload.len()).map_err(|_| RetainedStoreError::LimitExceeded)?;
         out.extend_from_slice(&meta.span_id.to_le_bytes());
         out.extend_from_slice(&meta.epoch.to_le_bytes());
         out.extend_from_slice(&meta.scope_key.to_le_bytes());
@@ -360,94 +379,136 @@ pub(crate) fn encode_opaque_records_stream(
         out.extend_from_slice(&meta.payload_digest);
         out.extend_from_slice(payload);
         let pad =
-            align_up_8(payload.len()).ok_or(MemoryPyramidError::LimitExceeded)? - payload.len();
+            align_up_8(payload.len()).ok_or(RetainedStoreError::LimitExceeded)? - payload.len();
         out.resize(out.len() + pad, 0u8);
     }
     Ok(out)
 }
 
-/// Parses and validates an `align(8)` opaque record stream, verifying zero padding and every
-/// record's `BLAKE3` `payload_digest` fail-closed.
+fn parse_one_record_frame<'a>(
+    bytes: &'a [u8],
+    cursor: usize,
+    digest_port: &dyn DigestPort,
+) -> Result<(RetainedRecordMeta, &'a [u8], usize), RetainedStoreError> {
+    let hdr_end = cursor
+        .checked_add(RETAINED_RECORD_HEADER_BYTES)
+        .ok_or(RetainedStoreError::MalformedPayload)?;
+    if hdr_end > bytes.len() {
+        return Err(RetainedStoreError::MalformedPayload);
+    }
+    let h = &bytes[cursor..hdr_end];
+    let span_id = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+    let epoch = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
+    let scope_key = u64::from_le_bytes([h[16], h[17], h[18], h[19], h[20], h[21], h[22], h[23]]);
+    let generation = u64::from_le_bytes([h[24], h[25], h[26], h[27], h[28], h[29], h[30], h[31]]);
+    let kind = RetainedRecordKind::from_code(h[32]).ok_or(RetainedStoreError::MalformedPayload)?;
+    if h[33..36] != [0u8; 3] {
+        return Err(RetainedStoreError::MalformedPayload);
+    }
+    let payload_len = u32::from_le_bytes([h[36], h[37], h[38], h[39]]) as usize;
+    let mut payload_digest = [0u8; BLAKE3_DIGEST_BYTES];
+    payload_digest.copy_from_slice(&h[40..72]);
+
+    let padded_len = align_up_8(payload_len).ok_or(RetainedStoreError::LimitExceeded)?;
+    let payload_end = hdr_end
+        .checked_add(payload_len)
+        .ok_or(RetainedStoreError::MalformedPayload)?;
+    let next_cursor = hdr_end
+        .checked_add(padded_len)
+        .ok_or(RetainedStoreError::MalformedPayload)?;
+    if next_cursor > bytes.len() {
+        return Err(RetainedStoreError::MalformedPayload);
+    }
+    if bytes[payload_end..next_cursor].iter().any(|&b| b != 0) {
+        return Err(RetainedStoreError::MalformedPayload);
+    }
+    let payload_slice = &bytes[hdr_end..payload_end];
+    let computed = compute_opaque_payload_digest(digest_port, payload_slice)?;
+    if !ct_eq_32(&computed, &payload_digest) {
+        return Err(RetainedStoreError::DigestMismatch);
+    }
+    Ok((
+        RetainedRecordMeta {
+            span_id,
+            epoch,
+            scope_key,
+            generation,
+            kind,
+            payload_digest,
+        },
+        payload_slice,
+        next_cursor,
+    ))
+}
+
+/// Parses and validates an `align(8)` public opaque record stream, verifying zero padding and
+/// every record's `BLAKE3` `payload_digest` fail-closed.
 pub(crate) fn decode_opaque_records_stream(
     bytes: &[u8],
     expected_count: usize,
     max_total_bytes: usize,
     digest_port: &dyn DigestPort,
-) -> Result<Vec<OpaqueMemoryRecord>, MemoryPyramidError> {
-    if expected_count > MAX_RECORDS_PER_MEMORY_NODE || bytes.len() > max_total_bytes {
-        return Err(MemoryPyramidError::LimitExceeded);
+) -> Result<Vec<OpaqueRetainedRecord>, RetainedStoreError> {
+    if expected_count > MAX_RECORDS_PER_RETAINED_NODE || bytes.len() > max_total_bytes {
+        return Err(RetainedStoreError::LimitExceeded);
     }
     if !bytes.len().is_multiple_of(8) {
-        return Err(MemoryPyramidError::MalformedPayload);
+        return Err(RetainedStoreError::MalformedPayload);
     }
     let mut cursor = 0usize;
     let mut out = Vec::with_capacity(expected_count.min(64));
     for _ in 0..expected_count {
-        let hdr_end = cursor
-            .checked_add(MEMORY_RECORD_HEADER_BYTES)
-            .ok_or(MemoryPyramidError::MalformedPayload)?;
-        if hdr_end > bytes.len() {
-            return Err(MemoryPyramidError::MalformedPayload);
-        }
-        let h = &bytes[cursor..hdr_end];
-        let span_id = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
-        let epoch = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
-        let scope_key =
-            u64::from_le_bytes([h[16], h[17], h[18], h[19], h[20], h[21], h[22], h[23]]);
-        let generation =
-            u64::from_le_bytes([h[24], h[25], h[26], h[27], h[28], h[29], h[30], h[31]]);
-        let kind =
-            MemoryRecordKind::from_code(h[32]).ok_or(MemoryPyramidError::MalformedPayload)?;
-        if h[33..36] != [0u8; 3] {
-            return Err(MemoryPyramidError::MalformedPayload);
-        }
-        let payload_len = u32::from_le_bytes([h[36], h[37], h[38], h[39]]) as usize;
-        let mut payload_digest = [0u8; BLAKE3_DIGEST_BYTES];
-        payload_digest.copy_from_slice(&h[40..72]);
-
-        let padded_len = align_up_8(payload_len).ok_or(MemoryPyramidError::LimitExceeded)?;
-        let payload_end = hdr_end
-            .checked_add(payload_len)
-            .ok_or(MemoryPyramidError::MalformedPayload)?;
-        let next_cursor = hdr_end
-            .checked_add(padded_len)
-            .ok_or(MemoryPyramidError::MalformedPayload)?;
-        if next_cursor > bytes.len() {
-            return Err(MemoryPyramidError::MalformedPayload);
-        }
-        if bytes[payload_end..next_cursor].iter().any(|&b| b != 0) {
-            return Err(MemoryPyramidError::MalformedPayload);
-        }
-        let payload_slice = &bytes[hdr_end..payload_end];
-        let computed = compute_opaque_payload_digest(digest_port, payload_slice)?;
-        if !ct_eq_32(&computed, &payload_digest) {
-            return Err(MemoryPyramidError::DigestMismatch);
-        }
-
-        out.push(OpaqueMemoryRecord {
-            meta: MemoryRecordMeta {
-                span_id,
-                epoch,
-                scope_key,
-                generation,
-                kind,
-                payload_digest,
-            },
+        let (meta, payload_slice, next_cursor) =
+            parse_one_record_frame(bytes, cursor, digest_port)?;
+        out.push(OpaqueRetainedRecord {
+            meta,
             payload: payload_slice.to_vec(),
         });
         cursor = next_cursor;
     }
     if cursor != bytes.len() {
-        return Err(MemoryPyramidError::MalformedPayload);
+        return Err(RetainedStoreError::MalformedPayload);
     }
     Ok(out)
 }
 
-/// Parsed `160 B` naturally 8-byte-aligned `LMM2` plaintext outer header (strictly disjoint from
-/// `LMSL` and `LMR2`, carrying both `domain_tag` and `space_binding_blake3`).
+/// Parses and validates an `align(8)` confined opaque record stream directly into `Drop`-scrubbing
+/// [`ConfinedRecordSlot`] entries so any mid-stream parse or digest failure deterministically
+/// zeroes all previously decoded plaintext slots before returning `Err`.
+fn decode_confined_records_stream(
+    bytes: &[u8],
+    expected_count: usize,
+    max_total_bytes: usize,
+    digest_port: &dyn DigestPort,
+) -> Result<Vec<ConfinedRecordSlot>, RetainedStoreError> {
+    if expected_count > MAX_RECORDS_PER_RETAINED_NODE || bytes.len() > max_total_bytes {
+        return Err(RetainedStoreError::LimitExceeded);
+    }
+    if !bytes.len().is_multiple_of(8) {
+        return Err(RetainedStoreError::MalformedPayload);
+    }
+    let mut cursor = 0usize;
+    let mut out = Vec::with_capacity(expected_count.min(64));
+    for _ in 0..expected_count {
+        let (meta, payload_slice, next_cursor) =
+            parse_one_record_frame(bytes, cursor, digest_port)?;
+        out.push(ConfinedRecordSlot {
+            meta,
+            payload: payload_slice.to_vec(),
+        });
+        cursor = next_cursor;
+    }
+    if cursor != bytes.len() {
+        return Err(RetainedStoreError::MalformedPayload);
+    }
+    Ok(out)
+}
+
+/// Parsed `160 B` naturally 8-byte-aligned `LMSN` plaintext outer header (strictly disjoint from
+/// `LMSL` and `LMSR`, carrying both `domain_tag` and `space_binding_blake3`).
 ///
 /// Wire layout (`160 B`, self-framed for PQ expansion):
-/// - `@0..4`: `b"LMM2"`
+/// - `@0..4`: `b"LMSN"`
 /// - `@4..6`: `format_version: u16` (`1`)
 /// - `@6..8`: `seal_scheme_id: u16` (`1 = XChaCha20-Poly1305`)
 /// - `@8..10`: `header_bytes: u16` (`160`, `% 8 == 0`, `<= 8,192`)
@@ -460,8 +521,8 @@ pub(crate) fn decode_opaque_records_stream(
 /// - `@128..152`: `payload_nonce: [u8; 24]`
 /// - `@152..160`: `reserved: [u8; 8]` (`[0; 8]`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Lmm2Header {
-    /// Outer envelope format version (`1`).
+pub struct LmsnHeader {
+    /// Outer seal format version (`1`).
     pub format_version: u16,
     /// AEAD seal scheme identifier (`1 = XChaCha20-Poly1305`).
     pub seal_scheme_id: u16,
@@ -483,12 +544,12 @@ pub struct Lmm2Header {
     pub payload_nonce: [u8; 24],
 }
 
-impl Lmm2Header {
+impl LmsnHeader {
     /// Serializes this header into its exact `160 B` canonical little-endian wire layout.
     #[must_use]
-    pub fn encode(&self) -> [u8; LMM2_HEADER_BYTES] {
-        let mut out = [0u8; LMM2_HEADER_BYTES];
-        out[0..4].copy_from_slice(&LMM2_MAGIC);
+    pub fn encode(&self) -> [u8; LMSN_HEADER_BYTES] {
+        let mut out = [0u8; LMSN_HEADER_BYTES];
+        out[0..4].copy_from_slice(&LMSN_MAGIC);
         out[4..6].copy_from_slice(&self.format_version.to_le_bytes());
         out[6..8].copy_from_slice(&self.seal_scheme_id.to_le_bytes());
         out[8..10].copy_from_slice(&self.header_bytes.to_le_bytes());
@@ -502,23 +563,23 @@ impl Lmm2Header {
         out
     }
 
-    /// Parses and structurally validates a self-framed `160 B` `LMM2` header fail-closed.
+    /// Parses and structurally validates a self-framed `160 B` `LMSN` header fail-closed.
     ///
     /// # Errors
-    /// Returns [`MemoryPyramidError`] on tag mismatch, unsupported version/scheme, invalid
+    /// Returns [`RetainedStoreError`] on tag mismatch, unsupported version/scheme, invalid
     /// `header_bytes`/`flags`, misaligned bucket length, all-zero nonces, or non-zero reserved
     /// tail.
-    pub fn decode(raw: &[u8]) -> Result<Self, MemoryPyramidError> {
-        if raw.len() < 16 || raw[0..4] != LMM2_MAGIC {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+    pub fn decode(raw: &[u8]) -> Result<Self, RetainedStoreError> {
+        if raw.len() < 16 || raw[0..4] != LMSN_MAGIC {
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
         let format_version = u16::from_le_bytes([raw[4], raw[5]]);
-        if format_version != LMM2_FORMAT_VERSION_V1 {
-            return Err(MemoryPyramidError::UnsupportedFormatVersion(format_version));
+        if format_version != LMSN_FORMAT_VERSION_V1 {
+            return Err(RetainedStoreError::UnsupportedFormatVersion(format_version));
         }
         let seal_scheme_id = u16::from_le_bytes([raw[6], raw[7]]);
         if seal_scheme_id == 0 {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
         let header_bytes = u16::from_le_bytes([raw[8], raw[9]]);
         let header_usize = usize::from(header_bytes);
@@ -526,31 +587,31 @@ impl Lmm2Header {
             || !header_usize.is_multiple_of(8)
             || raw.len() < header_usize
         {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
         let flags = u16::from_le_bytes([raw[10], raw[11]]);
         if flags != 0 {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
-        if seal_scheme_id != LMM2_SEAL_SCHEME_XCHACHA20_POLY1305 {
-            return Err(MemoryPyramidError::UnsupportedSealScheme(seal_scheme_id));
+        if seal_scheme_id != LMSN_SEAL_SCHEME_XCHACHA20_POLY1305 {
+            return Err(RetainedStoreError::UnsupportedSealScheme(seal_scheme_id));
         }
-        if header_usize != LMM2_HEADER_BYTES {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+        if header_usize != LMSN_HEADER_BYTES {
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
         let bucket_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let bucket_usize = bucket_len as usize;
-        if bucket_usize < LMM2_BUCKET_ALIGNMENT
-            || !bucket_usize.is_multiple_of(LMM2_BUCKET_ALIGNMENT)
-            || bucket_usize > LMM2_MAX_BUCKET_BYTES
+        if bucket_usize < LMSN_BUCKET_ALIGNMENT
+            || !bucket_usize.is_multiple_of(LMSN_BUCKET_ALIGNMENT)
+            || bucket_usize > LMSN_MAX_BUCKET_BYTES
         {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
         let domain_tag = u64::from_le_bytes([
             raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
         if raw[152..160] != [0u8; 8] {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
         let mut space_binding_blake3 = [0u8; 32];
         space_binding_blake3.copy_from_slice(&raw[24..56]);
@@ -561,7 +622,7 @@ impl Lmm2Header {
         let mut payload_nonce = [0u8; 24];
         payload_nonce.copy_from_slice(&raw[128..152]);
         if kw_nonce == [0u8; 24] || payload_nonce == [0u8; 24] {
-            return Err(MemoryPyramidError::MalformedEnvelope);
+            return Err(RetainedStoreError::MalformedEnvelope);
         }
         Ok(Self {
             format_version,
@@ -578,33 +639,33 @@ impl Lmm2Header {
     }
 }
 
-fn build_lmm2_kw_aad(
+fn build_lmsn_kw_aad(
     format_version: u16,
     seal_scheme_id: u16,
     domain_tag: u64,
     space_binding_blake3: &[u8; 32],
-) -> [u8; LMM2_KW_AAD_BYTES] {
-    let mut aad = [0u8; LMM2_KW_AAD_BYTES];
-    aad[0..15].copy_from_slice(DOMAIN_MEMORY_LMM2_KW_AAD);
-    aad[15..17].copy_from_slice(&format_version.to_le_bytes());
-    aad[17..19].copy_from_slice(&seal_scheme_id.to_le_bytes());
-    aad[19..27].copy_from_slice(&domain_tag.to_le_bytes());
-    aad[27..59].copy_from_slice(space_binding_blake3);
+) -> [u8; LMSN_KW_AAD_BYTES] {
+    let mut aad = [0u8; LMSN_KW_AAD_BYTES];
+    aad[0..20].copy_from_slice(DOMAIN_RETAINED_LMSN_KW_AAD);
+    aad[20..22].copy_from_slice(&format_version.to_le_bytes());
+    aad[22..24].copy_from_slice(&seal_scheme_id.to_le_bytes());
+    aad[24..32].copy_from_slice(&domain_tag.to_le_bytes());
+    aad[32..64].copy_from_slice(space_binding_blake3);
     aad
 }
 
-fn build_lmm2_payload_aad(header_raw: &[u8; LMM2_HEADER_BYTES]) -> [u8; LMM2_PAYLOAD_AAD_BYTES] {
-    let mut aad = [0u8; LMM2_PAYLOAD_AAD_BYTES];
-    aad[0..20].copy_from_slice(DOMAIN_MEMORY_LMM2_PAYLOAD_AAD);
-    aad[20..LMM2_PAYLOAD_AAD_BYTES].copy_from_slice(header_raw);
+fn build_lmsn_payload_aad(header_raw: &[u8; LMSN_HEADER_BYTES]) -> [u8; LMSN_PAYLOAD_AAD_BYTES] {
+    let mut aad = [0u8; LMSN_PAYLOAD_AAD_BYTES];
+    aad[0..25].copy_from_slice(DOMAIN_RETAINED_LMSN_PAYLOAD_AAD);
+    aad[25..LMSN_PAYLOAD_AAD_BYTES].copy_from_slice(header_raw);
     aad
 }
 
-/// Canonical 32-byte BLAKE3 content digest identifying one persisted folded memory node.
+/// Canonical 32-byte BLAKE3 content digest identifying one persisted folded retained node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MemoryNodeDigest(pub [u8; 32]);
+pub struct RetainedNodeDigest(pub [u8; 32]);
 
-impl MemoryNodeDigest {
+impl RetainedNodeDigest {
     /// Borrows the raw 32-byte BLAKE3 digest.
     #[inline(always)]
     #[must_use]
@@ -613,34 +674,35 @@ impl MemoryNodeDigest {
     }
 }
 
-/// Borrowed descriptor passed to [`seal_confined_memory_node`].
+/// Borrowed descriptor passed to [`seal_confined_retained_node`].
 #[derive(Clone, Copy)]
-pub struct ConfinedMemorySealInput<'a> {
-    /// Caller domain discriminator bound into `LMM2` header and both AADs.
+pub struct ConfinedRetainedSealInput<'a> {
+    /// Caller domain discriminator bound into `LMSN` header and both AADs.
     pub domain_tag: u64,
-    /// Spatial binding BLAKE3 digest bound into `LMM2` header and both AADs.
+    /// Spatial binding BLAKE3 digest bound into `LMSN` header and both AADs.
     pub space_binding_blake3: [u8; 32],
-    /// Pyramid depth (`0 = leaf`, `1..=MAX_MEMORY_PYRAMID_DEPTH = rollup`).
+    /// Hierarchy depth (`0 = leaf`, `1..=MAX_RETAINED_STORE_DEPTH = rollup`).
     pub depth: u8,
     /// Minimum logical epoch covered by this node (`min_epoch <= max_epoch`).
     pub min_epoch: u64,
     /// Maximum logical epoch covered by this node.
     pub max_epoch: u64,
-    /// Optional `0..=4` child node BLAKE3 digests (`child_count == 0` on leaves).
+    /// Optional `0..=4` distinct non-zero child node BLAKE3 digests (`child_count == 0` on
+    /// leaves).
     pub child_digests: &'a [[u8; 32]],
-    /// Opaque confined records stored in this node (empty on internal rollup nodes).
-    pub records: &'a [(MemoryRecordMeta, &'a [u8])],
+    /// Opaque confined records stored in this node (strictly empty on internal rollup nodes).
+    pub records: &'a [(RetainedRecordMeta, &'a [u8])],
 }
 
 pub(crate) struct ConfinedRecordSlot {
-    pub(crate) meta: MemoryRecordMeta,
+    pub(crate) meta: RetainedRecordMeta,
     pub(crate) payload: Vec<u8>,
 }
 
 impl ConfinedRecordSlot {
     pub(crate) fn zero_scrub(&mut self) {
         scrub_vec_capacity(&mut self.payload);
-        self.meta = black_box(MemoryRecordMeta::ZEROED);
+        self.meta = RetainedRecordMeta::ZEROED;
         let _ = black_box(&mut self.meta);
         compiler_fence(Ordering::SeqCst);
     }
@@ -652,10 +714,10 @@ impl Drop for ConfinedRecordSlot {
     }
 }
 
-/// Move-only, redacted, full-capacity `Drop`-scrubbing decrypted `LMM2` confined memory node
+/// Move-only, redacted, full-capacity `Drop`-scrubbing decrypted `LMSN` confined retained node
 /// (`EA-04`; exposes strictly metadata and constant-time digest verification with zero raw secret
 /// byte getters).
-pub struct ConfinedMemoryNode {
+pub struct ConfinedRetainedNode {
     domain_tag: u64,
     space_binding_blake3: [u8; 32],
     depth: u8,
@@ -666,7 +728,7 @@ pub struct ConfinedMemoryNode {
     records: Vec<ConfinedRecordSlot>,
 }
 
-impl ConfinedMemoryNode {
+impl ConfinedRetainedNode {
     /// Returns the authenticated caller `domain_tag`.
     #[inline(always)]
     #[must_use]
@@ -674,7 +736,7 @@ impl ConfinedMemoryNode {
         self.domain_tag
     }
 
-    /// Returns the pyramid node depth (`0 = leaf`, `1..=8 = rollup`).
+    /// Returns the folded node depth (`0 = leaf`, `1..=8 = rollup`).
     #[inline(always)]
     #[must_use]
     pub const fn depth(&self) -> u8 {
@@ -712,7 +774,7 @@ impl ConfinedMemoryNode {
     /// Returns the fixed metadata header of the confined record at `index`, if present.
     #[inline(always)]
     #[must_use]
-    pub fn record_meta_at(&self, index: usize) -> Option<MemoryRecordMeta> {
+    pub fn record_meta_at(&self, index: usize) -> Option<RetainedRecordMeta> {
         self.records.get(index).map(|r| r.meta)
     }
 
@@ -741,9 +803,9 @@ impl ConfinedMemoryNode {
         ct_eq_32(&computed, expected_blake3)
     }
 
-    pub(crate) fn child_digest_at(&self, idx: usize) -> Option<MemoryNodeDigest> {
+    pub(crate) fn child_digest_at(&self, idx: usize) -> Option<RetainedNodeDigest> {
         if idx < usize::from(self.child_count) {
-            Some(MemoryNodeDigest(self.child_digests[idx]))
+            Some(RetainedNodeDigest(self.child_digests[idx]))
         } else {
             None
         }
@@ -754,7 +816,7 @@ impl ConfinedMemoryNode {
     }
 
     /// Deterministically zeroes all sensitive payloads, child digests, and headers across full
-    /// capacity (`black_box` + `SeqCst` compiler fence).
+    /// capacity (`black_box(&mut ...)` + `SeqCst` compiler fence).
     pub fn zero_scrub(&mut self) {
         for slot in &mut self.records {
             slot.zero_scrub();
@@ -764,78 +826,86 @@ impl ConfinedMemoryNode {
         for d in &mut self.child_digests {
             scrub_bytes(d);
         }
-        self.domain_tag = black_box(0u64);
-        self.depth = black_box(0u8);
-        self.min_epoch = black_box(0u64);
-        self.max_epoch = black_box(0u64);
-        self.child_count = black_box(0u8);
+        self.domain_tag = 0;
+        self.depth = 0;
+        self.min_epoch = 0;
+        self.max_epoch = 0;
+        self.child_count = 0;
+        let _ = black_box(&mut self.domain_tag);
+        let _ = black_box(&mut self.depth);
+        let _ = black_box(&mut self.min_epoch);
+        let _ = black_box(&mut self.max_epoch);
+        let _ = black_box(&mut self.child_count);
         compiler_fence(Ordering::SeqCst);
     }
 }
 
-impl fmt::Debug for ConfinedMemoryNode {
+impl fmt::Debug for ConfinedRetainedNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ConfinedMemoryNode([REDACTED])")
+        f.write_str("ConfinedRetainedNode([REDACTED])")
     }
 }
 
-impl Drop for ConfinedMemoryNode {
+impl Drop for ConfinedRetainedNode {
     fn drop(&mut self) {
         self.zero_scrub();
     }
 }
 
-/// Seals a confined folded memory node into an orthogonal `LMM2` two-tier DEK-wrap 4 KiB padded
-/// AEAD envelope bound to `(domain_tag, space_binding_blake3)`.
+/// Seals a confined folded retained node into an orthogonal `LMSN` two-tier DEK-wrap 4 KiB padded
+/// AEAD frame bound to `(domain_tag, space_binding_blake3)`.
 ///
 /// # Errors
-/// Returns [`MemoryPyramidError`] on depth/epoch/child/limit validation, RNG failure, or AEAD
-/// failure.
-pub fn seal_confined_memory_node(
-    input: &ConfinedMemorySealInput<'_>,
+/// Returns [`RetainedStoreError`] on depth/epoch/child/record/limit validation, RNG failure, or
+/// AEAD failure.
+pub fn seal_confined_retained_node(
+    input: &ConfinedRetainedSealInput<'_>,
     kek: &SlotKek,
     aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
-) -> Result<Vec<u8>, MemoryPyramidError> {
-    if input.depth > MAX_MEMORY_PYRAMID_DEPTH
+) -> Result<Vec<u8>, RetainedStoreError> {
+    if input.depth > MAX_RETAINED_STORE_DEPTH
         || input.min_epoch > input.max_epoch
         || input.child_digests.len() > 4
     {
-        return Err(MemoryPyramidError::CycleOrDepthViolation);
+        return Err(RetainedStoreError::CycleOrDepthViolation);
     }
     if (input.depth == 0 && !input.child_digests.is_empty())
         || (input.depth > 0 && input.child_digests.is_empty())
+        || (input.depth > 0 && !input.records.is_empty())
     {
-        return Err(MemoryPyramidError::MalformedPayload);
+        return Err(RetainedStoreError::MalformedPayload);
     }
+    validate_distinct_nonzero_digests(input.child_digests)?;
 
     let child_table_bytes = input.child_digests.len() * BLAKE3_DIGEST_BYTES;
     let max_rec_bytes =
-        LMM2_MAX_BUCKET_BYTES.saturating_sub(4 + LMM2_INNER_HEADER_BYTES + child_table_bytes);
-    let rec_stream = encode_opaque_records_stream(input.records, max_rec_bytes)?;
-    let inner_len = LMM2_INNER_HEADER_BYTES
+        LMSN_MAX_BUCKET_BYTES.saturating_sub(4 + LMSN_INNER_HEADER_BYTES + child_table_bytes);
+    let rec_stream =
+        ScrubVecGuard::new(encode_opaque_records_stream(input.records, max_rec_bytes)?);
+    let inner_len = LMSN_INNER_HEADER_BYTES
         .checked_add(child_table_bytes)
         .and_then(|v| v.checked_add(rec_stream.len()))
-        .ok_or(MemoryPyramidError::LimitExceeded)?;
+        .ok_or(RetainedStoreError::LimitExceeded)?;
     let bucket_len =
-        compute_padded_bucket_len(inner_len, LMM2_BUCKET_ALIGNMENT, LMM2_MAX_BUCKET_BYTES)?;
+        compute_padded_bucket_len(inner_len, LMSN_BUCKET_ALIGNMENT, LMSN_MAX_BUCKET_BYTES)?;
 
-    let dek = EnvelopeDek::generate(nonce_source)?;
+    let dek = SealDek::generate(nonce_source)?;
     let kw_nonce = generate_nonzero_nonce_24(nonce_source)?;
     let payload_nonce = generate_nonzero_nonce_24(nonce_source)?;
 
-    let kw_aad = build_lmm2_kw_aad(
-        LMM2_FORMAT_VERSION_V1,
-        LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+    let kw_aad = build_lmsn_kw_aad(
+        LMSN_FORMAT_VERSION_V1,
+        LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
         input.domain_tag,
         &input.space_binding_blake3,
     );
     let kw_ct_and_tag = wrap_dek_xchacha20(kek, aead, &kw_nonce, &kw_aad, &dek)?;
 
-    let header = Lmm2Header {
-        format_version: LMM2_FORMAT_VERSION_V1,
-        seal_scheme_id: LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
-        header_bytes: LMM2_HEADER_BYTES as u16,
+    let header = LmsnHeader {
+        format_version: LMSN_FORMAT_VERSION_V1,
+        seal_scheme_id: LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+        header_bytes: LMSN_HEADER_BYTES as u16,
         flags: 0,
         bucket_len: bucket_len as u32,
         domain_tag: input.domain_tag,
@@ -845,12 +915,12 @@ pub fn seal_confined_memory_node(
         payload_nonce,
     };
     let header_raw = header.encode();
-    let payload_aad = build_lmm2_payload_aad(&header_raw);
+    let payload_aad = build_lmsn_payload_aad(&header_raw);
 
     let mut bucket = ScrubVecGuard::zeroed(bucket_len);
     bucket[0..4].copy_from_slice(&(inner_len as u32).to_le_bytes());
     let mut c = 4usize;
-    bucket[c..c + 2].copy_from_slice(&LMM2_INNER_SCHEMA_V1.to_le_bytes());
+    bucket[c..c + 2].copy_from_slice(&LMSN_INNER_SCHEMA_V1.to_le_bytes());
     bucket[c + 2] = input.depth;
     bucket[c + 3] = input.child_digests.len() as u8;
     bucket[c + 4..c + 8].copy_from_slice(&(input.records.len() as u32).to_le_bytes());
@@ -858,17 +928,18 @@ pub fn seal_confined_memory_node(
     bucket[c + 16..c + 24].copy_from_slice(&input.max_epoch.to_le_bytes());
     bucket[c + 24..c + 28].copy_from_slice(&(rec_stream.len() as u32).to_le_bytes());
     // @28..40 reserved zeros
-    c += LMM2_INNER_HEADER_BYTES;
+    c += LMSN_INNER_HEADER_BYTES;
     for digest in input.child_digests {
         bucket[c..c + BLAKE3_DIGEST_BYTES].copy_from_slice(digest);
         c += BLAKE3_DIGEST_BYTES;
     }
     bucket[c..c + rec_stream.len()].copy_from_slice(&rec_stream);
+    drop(rec_stream);
 
     let tag =
         seal_prepared_bucket_xchacha20(&dek, aead, &payload_nonce, &payload_aad, &mut bucket)?;
 
-    let mut out = Vec::with_capacity(LMM2_HEADER_BYTES + bucket_len + LMM2_TAG_BYTES);
+    let mut out = Vec::with_capacity(LMSN_HEADER_BYTES + bucket_len + LMSN_TAG_BYTES);
     out.extend_from_slice(&header_raw);
     out.extend_from_slice(&bucket);
     out.extend_from_slice(&tag);
@@ -876,63 +947,64 @@ pub fn seal_confined_memory_node(
 }
 
 /// Verifies framing (`framing::classify_seal_frame`), scheme floor, dual `(domain_tag,
-/// space_binding_blake3)` binding, AEAD authentication, zero padding, and record payload digests
-/// of an `LMM2` confined memory node fail-closed, returning an `EA-04` [`ConfinedMemoryNode`].
+/// space_binding_blake3)` binding, AEAD authentication, zero padding, child uniqueness, and record
+/// payload digests of an `LMSN` confined retained node fail-closed, returning an `EA-04`
+/// [`ConfinedRetainedNode`].
 ///
 /// # Errors
-/// Returns [`MemoryPyramidError`] on framing/PQ `Exterior` scheme, downgrade, cross-format
-/// (`LMSL`/`LMR2`) transplant, cross-domain/cross-space transplant, DEK unwrap failure, AEAD
+/// Returns [`RetainedStoreError`] on framing/PQ `Exterior` scheme, downgrade, cross-format
+/// (`LMSL`/`LMSR`) transplant, cross-domain/cross-space transplant, DEK unwrap failure, AEAD
 /// failure, non-zero padding, or malformed inner payload.
-pub fn unseal_confined_memory_node(
-    envelope_bytes: &[u8],
+pub fn unseal_confined_retained_node(
+    seal_bytes: &[u8],
     min_seal_scheme: u16,
     expected_domain_tag: u64,
     expected_space_binding: &[u8; 32],
     kek: &SlotKek,
     aead: &dyn AeadCipherPort,
     digest_port: &dyn DigestPort,
-) -> Result<ConfinedMemoryNode, MemoryPyramidError> {
-    if (envelope_bytes.len() as u64) > LMM2_MAX_ENVELOPE_BYTES {
-        return Err(MemoryPyramidError::LimitExceeded);
+) -> Result<ConfinedRetainedNode, RetainedStoreError> {
+    if (seal_bytes.len() as u64) > LMSN_MAX_SEAL_BYTES {
+        return Err(RetainedStoreError::LimitExceeded);
     }
     let frame = classify_seal_frame(
-        Unclassified::new(envelope_bytes),
+        Unclassified::new(seal_bytes),
         SealFramePolicy {
-            magic: LMM2_MAGIC,
-            expected_version: LMM2_FORMAT_VERSION_V1,
-            active_scheme: LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
-            active_header_bytes: LMM2_HEADER_BYTES,
+            magic: LMSN_MAGIC,
+            expected_version: LMSN_FORMAT_VERSION_V1,
+            active_scheme: LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+            active_header_bytes: LMSN_HEADER_BYTES,
             require_zero_flags: true,
             min_seal_scheme,
-            bucket_alignment: LMM2_BUCKET_ALIGNMENT,
-            max_bucket_bytes: LMM2_MAX_BUCKET_BYTES,
-            tag_bytes: LMM2_TAG_BYTES,
+            bucket_alignment: LMSN_BUCKET_ALIGNMENT,
+            max_bucket_bytes: LMSN_MAX_BUCKET_BYTES,
+            tag_bytes: LMSN_TAG_BYTES,
         },
     )
     .map_err(|rej| match rej {
-        FramingReject::UnsupportedVersion(v) => MemoryPyramidError::UnsupportedFormatVersion(v),
+        FramingReject::UnsupportedVersion(v) => RetainedStoreError::UnsupportedFormatVersion(v),
         FramingReject::SchemeDowngrade {
             min_required,
             found,
-        } => MemoryPyramidError::SealSchemeDowngrade {
+        } => RetainedStoreError::SealSchemeDowngrade {
             min_required,
             found,
         },
-        FramingReject::UnsupportedScheme(s) => MemoryPyramidError::UnsupportedSealScheme(s),
+        FramingReject::UnsupportedScheme(s) => RetainedStoreError::UnsupportedSealScheme(s),
         FramingReject::Malformed
         | FramingReject::MissingRequired
-        | FramingReject::KeySchemeMismatch { .. } => MemoryPyramidError::MalformedEnvelope,
+        | FramingReject::KeySchemeMismatch { .. } => RetainedStoreError::MalformedEnvelope,
     })?
     .into_inner();
-    let header = Lmm2Header::decode(frame.header)?;
+    let header = LmsnHeader::decode(frame.header)?;
     if header.domain_tag != expected_domain_tag {
-        return Err(MemoryPyramidError::DomainTagMismatch);
+        return Err(RetainedStoreError::DomainTagMismatch);
     }
     if !ct_eq_32(&header.space_binding_blake3, expected_space_binding) {
-        return Err(MemoryPyramidError::SpaceBindingMismatch);
+        return Err(RetainedStoreError::SpaceBindingMismatch);
     }
 
-    let kw_aad = build_lmm2_kw_aad(
+    let kw_aad = build_lmsn_kw_aad(
         header.format_version,
         header.seal_scheme_id,
         expected_domain_tag,
@@ -940,9 +1012,9 @@ pub fn unseal_confined_memory_node(
     );
     let dek = unwrap_dek_xchacha20(kek, aead, &header.kw_nonce, &kw_aad, &header.kw_ct_and_tag)?;
 
-    let mut header_raw = [0u8; LMM2_HEADER_BYTES];
+    let mut header_raw = [0u8; LMSN_HEADER_BYTES];
     header_raw.copy_from_slice(frame.header);
-    let payload_aad = build_lmm2_payload_aad(&header_raw);
+    let payload_aad = build_lmsn_payload_aad(&header_raw);
 
     let (bucket, payload_end) = open_padded_bucket_xchacha20(
         &dek,
@@ -951,7 +1023,7 @@ pub fn unseal_confined_memory_node(
         &payload_aad,
         frame.bucket,
         frame.tag,
-        LMM2_INNER_HEADER_BYTES,
+        LMSN_INNER_HEADER_BYTES,
     )?;
 
     let inner = &bucket[4..payload_end];
@@ -966,47 +1038,44 @@ pub fn unseal_confined_memory_node(
         inner[16], inner[17], inner[18], inner[19], inner[20], inner[21], inner[22], inner[23],
     ]);
     let rec_stream_len = u32::from_le_bytes([inner[24], inner[25], inner[26], inner[27]]) as usize;
-    if schema != LMM2_INNER_SCHEMA_V1 || inner[28..40] != [0u8; 12] || usize::from(child_count) > 4
+    if schema != LMSN_INNER_SCHEMA_V1 || inner[28..40] != [0u8; 12] || usize::from(child_count) > 4
     {
-        return Err(MemoryPyramidError::MalformedPayload);
+        return Err(RetainedStoreError::MalformedPayload);
     }
-    if depth > MAX_MEMORY_PYRAMID_DEPTH || min_epoch > max_epoch {
-        return Err(MemoryPyramidError::CycleOrDepthViolation);
+    if depth > MAX_RETAINED_STORE_DEPTH || min_epoch > max_epoch {
+        return Err(RetainedStoreError::CycleOrDepthViolation);
     }
-    if (depth == 0 && child_count != 0) || (depth > 0 && child_count == 0) {
-        return Err(MemoryPyramidError::MalformedPayload);
+    if (depth == 0 && child_count != 0)
+        || (depth > 0 && child_count == 0)
+        || (depth > 0 && rec_count > 0)
+    {
+        return Err(RetainedStoreError::MalformedPayload);
     }
 
     let child_table_bytes = usize::from(child_count) * BLAKE3_DIGEST_BYTES;
-    let expected_inner = LMM2_INNER_HEADER_BYTES
+    let expected_inner = LMSN_INNER_HEADER_BYTES
         .checked_add(child_table_bytes)
         .and_then(|v| v.checked_add(rec_stream_len));
     if expected_inner != Some(inner.len()) {
-        return Err(MemoryPyramidError::MalformedPayload);
+        return Err(RetainedStoreError::MalformedPayload);
     }
 
     let mut child_digests = [[0u8; 32]; 4];
-    let mut cursor = LMM2_INNER_HEADER_BYTES;
+    let mut cursor = LMSN_INNER_HEADER_BYTES;
     for dst in child_digests.iter_mut().take(usize::from(child_count)) {
         dst.copy_from_slice(&inner[cursor..cursor + BLAKE3_DIGEST_BYTES]);
         cursor += BLAKE3_DIGEST_BYTES;
     }
+    validate_distinct_nonzero_digests(&child_digests[..usize::from(child_count)])?;
 
-    let decoded = decode_opaque_records_stream(
+    let records = decode_confined_records_stream(
         &inner[cursor..],
         rec_count,
-        LMM2_MAX_BUCKET_BYTES,
+        LMSN_MAX_BUCKET_BYTES,
         digest_port,
     )?;
-    let records = decoded
-        .into_iter()
-        .map(|r| ConfinedRecordSlot {
-            meta: r.meta,
-            payload: r.payload,
-        })
-        .collect();
 
-    Ok(ConfinedMemoryNode {
+    Ok(ConfinedRetainedNode {
         domain_tag: header.domain_tag,
         space_binding_blake3: header.space_binding_blake3,
         depth,
@@ -1024,12 +1093,12 @@ mod tests {
     use crate::framing::{AeadScheme, CoreCryptoError};
     use crate::ports::{CounterNonceSource, SlotKeyRing};
     use crate::replay_codec::{
-        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, seal_level2_replay_snapshot,
+        LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, seal_level2_replay_snapshot,
         unseal_level2_replay_snapshot,
     };
     use crate::seal::{SEAL_SCHEME_XCHACHA20_POLY1305, SlotId, seal_slot_bytes, unseal_slot_bytes};
 
-    struct TestMemoryCipher;
+    struct TestRetainedCipher;
 
     fn fnv_mix(seed: u64, data: &[u8]) -> u64 {
         let mut h = seed ^ 0xcbf2_9ce4_8422_2325;
@@ -1040,7 +1109,7 @@ mod tests {
         h
     }
 
-    impl TestMemoryCipher {
+    impl TestRetainedCipher {
         fn digest_32(&self, chunks: &[&[u8]]) -> [u8; 32] {
             let mut out = [0u8; 32];
             for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
@@ -1056,7 +1125,7 @@ mod tests {
         }
     }
 
-    impl DigestPort for TestMemoryCipher {
+    impl DigestPort for TestRetainedCipher {
         fn digest_chunks(
             &self,
             scheme: HashScheme,
@@ -1072,7 +1141,7 @@ mod tests {
         }
     }
 
-    impl AeadCipherPort for TestMemoryCipher {
+    impl AeadCipherPort for TestRetainedCipher {
         fn seal_in_place(
             &self,
             scheme: AeadScheme,
@@ -1146,8 +1215,8 @@ mod tests {
     }
 
     #[test]
-    fn lmm2_three_way_cross_transplant_dual_aad_nonce_downgrade_and_pq_exterior() {
-        let cipher = TestMemoryCipher;
+    fn lmsn_three_way_cross_transplant_dual_aad_nonce_downgrade_and_pq_exterior() {
+        let cipher = TestRetainedCipher;
         let nonces = CounterNonceSource::new(42);
         let domain_a = 0x1000_0001u64;
         let domain_b = 0x1000_0002u64;
@@ -1162,17 +1231,17 @@ mod tests {
         let kek_s = SlotKek::from_bytes_zeroizing(&mut raw3).expect("kek_s");
         let ring = SlotKeyRing::new(kek_s, None).expect("ring");
 
-        let payload = b"opaque-confined-memory-payload";
+        let payload = b"opaque-confined-retained-payload";
         let payload_digest = compute_opaque_payload_digest(&cipher, payload).expect("digest");
-        let meta = MemoryRecordMeta {
+        let meta = RetainedRecordMeta {
             span_id: 1,
             epoch: 10,
             scope_key: 7,
             generation: 1,
-            kind: MemoryRecordKind::Constraint,
+            kind: RetainedRecordKind::Constraint,
             payload_digest,
         };
-        let seal_in = ConfinedMemorySealInput {
+        let seal_in = ConfinedRetainedSealInput {
             domain_tag: domain_a,
             space_binding_blake3: space_a,
             depth: 0,
@@ -1182,24 +1251,56 @@ mod tests {
             records: &[(meta, payload.as_slice())],
         };
 
-        let lmm2 = seal_confined_memory_node(&seal_in, &kek_m, &cipher, &nonces).expect("lmm2");
+        let lmsn = seal_confined_retained_node(&seal_in, &kek_m, &cipher, &nonces).expect("lmsn");
         assert_eq!(
-            lmm2.len(),
-            LMM2_HEADER_BYTES + LMM2_BUCKET_ALIGNMENT + LMM2_TAG_BYTES
+            lmsn.len(),
+            LMSN_HEADER_BYTES + LMSN_BUCKET_ALIGNMENT + LMSN_TAG_BYTES
+        );
+
+        // Reject internal rollup node carrying inline records or duplicate child digests.
+        assert_eq!(
+            seal_confined_retained_node(
+                &ConfinedRetainedSealInput {
+                    depth: 1,
+                    child_digests: &[[0x11u8; 32]],
+                    records: &[(meta, payload.as_slice())],
+                    ..seal_in
+                },
+                &kek_m,
+                &cipher,
+                &nonces,
+            )
+            .unwrap_err(),
+            RetainedStoreError::MalformedPayload
+        );
+        assert_eq!(
+            seal_confined_retained_node(
+                &ConfinedRetainedSealInput {
+                    depth: 1,
+                    child_digests: &[[0x11u8; 32], [0x11u8; 32]],
+                    records: &[],
+                    ..seal_in
+                },
+                &kek_m,
+                &cipher,
+                &nonces,
+            )
+            .unwrap_err(),
+            RetainedStoreError::MalformedPayload
         );
 
         // Happy path roundtrip + redacted Debug + constant-time verification + zero_scrub.
-        let mut opened = unseal_confined_memory_node(
-            &lmm2,
-            LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+        let mut opened = unseal_confined_retained_node(
+            &lmsn,
+            LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
             domain_a,
             &space_a,
             &kek_m,
             &cipher,
             &cipher,
         )
-        .expect("unseal lmm2");
-        assert_eq!(format!("{opened:?}"), "ConfinedMemoryNode([REDACTED])");
+        .expect("unseal lmsn");
+        assert_eq!(format!("{opened:?}"), "ConfinedRetainedNode([REDACTED])");
         assert_eq!(opened.domain_tag(), domain_a);
         assert_eq!(opened.depth(), 0);
         assert_eq!(opened.epoch_bounds(), (10, 10));
@@ -1215,21 +1316,21 @@ mod tests {
 
         // Cross-domain & cross-space transplant under identical KEK rejected fail-closed.
         assert_eq!(
-            unseal_confined_memory_node(&lmm2, 1, domain_b, &space_a, &kek_m, &cipher, &cipher)
+            unseal_confined_retained_node(&lmsn, 1, domain_b, &space_a, &kek_m, &cipher, &cipher)
                 .unwrap_err(),
-            MemoryPyramidError::DomainTagMismatch
+            RetainedStoreError::DomainTagMismatch
         );
         assert_eq!(
-            unseal_confined_memory_node(&lmm2, 1, domain_a, &space_b, &kek_m, &cipher, &cipher)
+            unseal_confined_retained_node(&lmsn, 1, domain_a, &space_b, &kek_m, &cipher, &cipher)
                 .unwrap_err(),
-            MemoryPyramidError::SpaceBindingMismatch
+            RetainedStoreError::SpaceBindingMismatch
         );
 
         // Header rewrite of domain_tag or space_binding_blake3 fails at DEK unwrap (AAD).
-        let mut forged_domain = lmm2.clone();
+        let mut forged_domain = lmsn.clone();
         forged_domain[16..24].copy_from_slice(&domain_b.to_le_bytes());
         assert_eq!(
-            unseal_confined_memory_node(
+            unseal_confined_retained_node(
                 &forged_domain,
                 1,
                 domain_b,
@@ -1239,14 +1340,14 @@ mod tests {
                 &cipher,
             )
             .unwrap_err(),
-            MemoryPyramidError::KeyUnwrapFailed
+            RetainedStoreError::KeyUnwrapFailed
         );
 
         // 3-way cross-format transplant rejection under identical SlotKek:
-        // LMSL <-> LMR2, LMSL <-> LMM2, LMR2 <-> LMM2.
+        // LMSL <-> LMSR, LMSL <-> LMSN, LMSR <-> LMSN.
         let lmsl = seal_slot_bytes(b"LMNK", SlotId::SlotA, 1, space_a, &ring, &cipher, &nonces)
             .expect("lmsl");
-        let lmr2 = seal_level2_replay_snapshot(
+        let lmsr = seal_level2_replay_snapshot(
             &Level2ReplayPayload {
                 public_base_crc32: 0x1234,
                 level1_blake3: space_a,
@@ -1257,23 +1358,21 @@ mod tests {
             &cipher,
             &nonces,
         )
-        .expect("lmr2");
+        .expect("lmsr");
 
-        // LMSL -> LMM2 and LMR2 -> LMM2
         assert_eq!(
-            unseal_confined_memory_node(&lmsl, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
+            unseal_confined_retained_node(&lmsl, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
                 .unwrap_err(),
-            MemoryPyramidError::MalformedEnvelope
+            RetainedStoreError::MalformedEnvelope
         );
         assert_eq!(
-            unseal_confined_memory_node(&lmr2, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
+            unseal_confined_retained_node(&lmsr, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
                 .unwrap_err(),
-            MemoryPyramidError::MalformedEnvelope
+            RetainedStoreError::MalformedEnvelope
         );
-        // LMM2 -> LMSL and LMM2 -> LMR2
         assert!(
             unseal_slot_bytes(
-                &lmm2,
+                &lmsn,
                 SlotId::SlotA,
                 space_a,
                 SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -1284,18 +1383,17 @@ mod tests {
         );
         assert!(
             unseal_level2_replay_snapshot(
-                &lmm2,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &lmsn,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek_r,
                 &cipher,
             )
             .is_err()
         );
-        // LMSL <-> LMR2
         assert!(
             unseal_level2_replay_snapshot(
                 &lmsl,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek_r,
                 &cipher,
             )
@@ -1303,7 +1401,7 @@ mod tests {
         );
         assert!(
             unseal_slot_bytes(
-                &lmr2,
+                &lmsr,
                 SlotId::SlotA,
                 space_a,
                 SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -1313,27 +1411,27 @@ mod tests {
             .is_err()
         );
 
-        // Even if an attacker rewrites LMR2's 4-byte tag to "LMM2", disjoint KW AAD fails closed!
-        let mut rewritten = lmr2;
-        rewritten[0..4].copy_from_slice(&LMM2_MAGIC);
+        // Even if an attacker rewrites LMSR's 4-byte tag to "LMSN", disjoint KW AAD fails closed.
+        let mut rewritten = lmsr;
+        rewritten[0..4].copy_from_slice(&LMSN_MAGIC);
         rewritten[16..24].copy_from_slice(&domain_a.to_le_bytes());
         assert_eq!(
-            unseal_confined_memory_node(
+            unseal_confined_retained_node(
                 &rewritten, 1, domain_a, &space_a, &kek_m, &cipher, &cipher,
             )
             .unwrap_err(),
-            MemoryPyramidError::KeyUnwrapFailed
+            RetainedStoreError::KeyUnwrapFailed
         );
 
         // All-zero nonce rejection on both seal and unseal.
         assert_eq!(
-            seal_confined_memory_node(&seal_in, &kek_m, &cipher, &ZeroNonceSource).unwrap_err(),
-            MemoryPyramidError::Crypto(CryptoError::RngFailed)
+            seal_confined_retained_node(&seal_in, &kek_m, &cipher, &ZeroNonceSource).unwrap_err(),
+            RetainedStoreError::Crypto(CryptoError::RngFailed)
         );
-        let mut zero_kw_nonce = lmm2.clone();
+        let mut zero_kw_nonce = lmsn.clone();
         zero_kw_nonce[56..80].fill(0);
         assert_eq!(
-            unseal_confined_memory_node(
+            unseal_confined_retained_node(
                 &zero_kw_nonce,
                 1,
                 domain_a,
@@ -1343,12 +1441,12 @@ mod tests {
                 &cipher,
             )
             .unwrap_err(),
-            MemoryPyramidError::MalformedEnvelope
+            RetainedStoreError::MalformedEnvelope
         );
-        let mut zero_pl_nonce = lmm2.clone();
+        let mut zero_pl_nonce = lmsn.clone();
         zero_pl_nonce[128..152].fill(0);
         assert_eq!(
-            unseal_confined_memory_node(
+            unseal_confined_retained_node(
                 &zero_pl_nonce,
                 1,
                 domain_a,
@@ -1358,16 +1456,16 @@ mod tests {
                 &cipher,
             )
             .unwrap_err(),
-            MemoryPyramidError::MalformedEnvelope
+            RetainedStoreError::MalformedEnvelope
         );
 
         // min_seal_scheme downgrade -> Undefined; future PQ scheme (with 32 B tag) -> Exterior.
         let dg =
-            unseal_confined_memory_node(&lmm2, 2, domain_a, &space_a, &kek_m, &cipher, &cipher)
+            unseal_confined_retained_node(&lmsn, 2, domain_a, &space_a, &kek_m, &cipher, &cipher)
                 .unwrap_err();
         assert_eq!(
             dg,
-            MemoryPyramidError::SealSchemeDowngrade {
+            RetainedStoreError::SealSchemeDowngrade {
                 min_required: 2,
                 found: 1
             }
@@ -1375,32 +1473,36 @@ mod tests {
         assert_eq!(dg.lacuna(), Lacuna::Undefined);
 
         let mut future_pq = vec![0u8; 2048 + 4096 + 32];
-        future_pq[0..4].copy_from_slice(&LMM2_MAGIC);
+        future_pq[0..4].copy_from_slice(&LMSN_MAGIC);
         future_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
         future_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
         future_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
         future_pq[12..16].copy_from_slice(&4096u32.to_le_bytes());
-        let pq_err = unseal_confined_memory_node(
+        let pq_err = unseal_confined_retained_node(
             &future_pq, 1, domain_a, &space_a, &kek_m, &cipher, &cipher,
         )
         .unwrap_err();
-        assert_eq!(pq_err, MemoryPyramidError::UnsupportedSealScheme(2));
+        assert_eq!(pq_err, RetainedStoreError::UnsupportedSealScheme(2));
         assert_eq!(pq_err.lacuna(), Lacuna::Exterior);
 
         // Unsupported version & payload bit-flip fail closed.
-        let mut bad_ver = lmm2.clone();
+        let mut bad_ver = lmsn.clone();
         bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(
-            unseal_confined_memory_node(&bad_ver, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
-                .unwrap_err(),
-            MemoryPyramidError::UnsupportedFormatVersion(2)
+            unseal_confined_retained_node(
+                &bad_ver, 1, domain_a, &space_a, &kek_m, &cipher, &cipher
+            )
+            .unwrap_err(),
+            RetainedStoreError::UnsupportedFormatVersion(2)
         );
-        let mut flipped = lmm2;
-        flipped[LMM2_HEADER_BYTES + 10] ^= 0x01;
+        let mut flipped = lmsn;
+        flipped[LMSN_HEADER_BYTES + 10] ^= 0x01;
         assert_eq!(
-            unseal_confined_memory_node(&flipped, 1, domain_a, &space_a, &kek_m, &cipher, &cipher)
-                .unwrap_err(),
-            MemoryPyramidError::AuthenticationFailed
+            unseal_confined_retained_node(
+                &flipped, 1, domain_a, &space_a, &kek_m, &cipher, &cipher
+            )
+            .unwrap_err(),
+            RetainedStoreError::AuthenticationFailed
         );
     }
 }

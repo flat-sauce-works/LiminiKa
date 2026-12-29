@@ -20,10 +20,10 @@ use std::io::{self, Read};
 
 use liminika_llama::{
     ConfinedBearerToken, ConfinedTurnResult, GbnfGrammar, GuidedPrefill, LlamaClientError,
-    LlamaSidecarClient, LoopbackAttemptPermit, LoopbackConfinedRequest, LoopbackEndpoint,
-    LoopbackErasePermit, LoopbackTarget, PublicCompletionRequest, SidecarClientConfig,
-    SsePostParams, StopSequences, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming,
-    WireDialect, stream_http_sse,
+    LlamaSidecarClient, LoopbackAttemptPermit, LoopbackCleanupPermit, LoopbackConfinedRequest,
+    LoopbackEndpoint, LoopbackTarget, PublicCompletionRequest, SidecarClientConfig, SsePostParams,
+    StopSequences, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
+    stream_http_sse,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{CoalescingEventRing, EventSink};
@@ -399,7 +399,7 @@ impl StreamTransport for DeterministicLlamaTransport {
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
         _auth: Option<&ConfinedBearerToken>,
-        _permit: LoopbackErasePermit,
+        _permit: LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError> {
         self.record_erase_call(slot_id)
     }

@@ -63,7 +63,7 @@ pub use liminika_llm::wire::{
 pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
 pub use liminika_platform_net::{LoopbackEndpoint, LoopbackHost, LoopbackTransportConfig};
 pub use liminika_runtime::{
-    EgressPermit, LoopbackConfinedPermit, LoopbackErasePermit, LoopbackInferencePermit,
+    EgressPermit, LoopbackCleanupPermit, LoopbackConfinedPermit, LoopbackPrimaryPermit,
 };
 
 /// Safe one-way projection from a validated physical [`LoopbackEndpoint`] to a pure `R1`

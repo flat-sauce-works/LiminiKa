@@ -5,9 +5,9 @@
 //! [`DigestPort`], [`SignatureVerifierPort`], and [`SigningKeyPort`] (`0` external deps,
 //! `0 std::fs`, `0 unsafe`, WASM-compatible).
 //!
-//! Unifies `LMNK` binary containers (`0xFF01`/`0xFF02`) onto `liminika_core` `LMNK-V2-*`
+//! Unifies `LMNK` binary containers (`0xFF01`/`0xFF02`) onto `liminika_core` `LMNK-V1-*`
 //! canonical transcripts (`digest_canonical_container`, `digest_canonical_container_parts`,
-//! `encode_canonical_sig_transcript`) and `.lmnkp` archives onto `LMNK-V2-PKG-*` scheme-bound
+//! `encode_canonical_sig_transcript`) and `.lmnkp` archives onto `LMNK-V1-PKG-*` scheme-bound
 //! transcripts while delegating all cryptographic primitives strictly to realization ports.
 
 use std::fmt;
@@ -49,8 +49,8 @@ pub const SECRET_KEY_SEED_BYTES: usize = 32;
 const LEGACY_ARCHIVE_ENTRY_BLAKE3: &str = "integrity.blake3";
 const LEGACY_ARCHIVE_ENTRY_SIGNATURE: &str = "signature.ed25519";
 
-const ARCHIVE_HASH_DOMAIN: &[u8] = b"LMNK-V2-PKG-HASH\0";
-const ARCHIVE_SIG_DOMAIN: &[u8] = b"LMNK-V2-PKG-SIG\0";
+const ARCHIVE_HASH_DOMAIN: &[u8] = b"LMNK-V1-PKG-HASH\0";
+const ARCHIVE_SIG_DOMAIN: &[u8] = b"LMNK-V1-PKG-SIG\0";
 const MAX_BOUND_SIG_MESSAGE_BYTES: usize = CANONICAL_SIG_TRANSCRIPT_MAX_BYTES;
 
 const _: () = {
@@ -493,7 +493,7 @@ impl BoundSigMessage {
     }
 }
 
-/// Builds the canonical `LMNK-V2` container signature transcript bound to `header` (`version`,
+/// Builds the canonical `LMNK-V1` container signature transcript bound to `header` (`version`,
 /// `domain_tag`, `profile_kind`, `container_flags`), `hash_scheme.code_u16()`,
 /// `sig_scheme.code_u16()`, `digest.len() as u32`, and `digest`.
 ///
@@ -510,7 +510,7 @@ pub fn build_container_sig_message(
     Ok(BoundSigMessage { buf, len })
 }
 
-/// Builds the canonical `LMNK-V2-PKG` `.lmnkp` archive signature transcript bound to
+/// Builds the canonical `LMNK-V1-PKG` `.lmnkp` archive signature transcript bound to
 /// `hash_scheme.code_u16()`, `sig_scheme.code_u16()`, `digest.len() as u32`, and `digest`.
 ///
 /// # Errors
@@ -584,7 +584,7 @@ fn is_security_section_kind(kind: u16) -> bool {
     kind >= SECTION_NS_SECURITY_MIN
 }
 
-/// Computes the canonical `LMNK-V2-HASH` digest over `header` and strictly ascending non-security
+/// Computes the canonical `LMNK-V1-HASH` digest over `header` and strictly ascending non-security
 /// `sections` via `liminika_core::digest_canonical_container_parts` and `digest_port`.
 ///
 /// # Errors
@@ -602,7 +602,7 @@ pub fn compute_container_digest_with_port(
     BoundedDigest::from_slice(&buf[..written])
 }
 
-/// Computes the canonical `LMNK-V2-PKG-HASH` digest over `.lmnkp` archive entries sorted by UTF-8
+/// Computes the canonical `LMNK-V1-PKG-HASH` digest over `.lmnkp` archive entries sorted by UTF-8
 /// entry name (excluding integrity/signature entries), binding `scheme.code_u16()`, via
 /// `digest_port`.
 ///
@@ -650,7 +650,7 @@ pub fn compute_archive_entries_digest_with_port(
 }
 
 /// Encodes strictly ascending non-security `sections` into a 64-byte-aligned `Lv.2` `LMNK`
-/// container sealed via canonical `LMNK-V2-*` BLAKE3 (`0xFF01`) and optional Ed25519 signature
+/// container sealed via canonical `LMNK-V1-*` BLAKE3 (`0xFF01`) and optional Ed25519 signature
 /// (`0xFF02`) through `digest_port` and `signing_key`.
 ///
 /// # Errors
@@ -1229,7 +1229,7 @@ mod tests {
         );
 
         // Mutate profile_kind from State (1) to Cache (2) and recompute header_crc32:
-        // ContainerView::parse accepts it, but canonical LMNK-V2 digest MUST fail closed.
+        // ContainerView::parse accepts it, but canonical LMNK-V1 digest MUST fail closed.
         let mut tampered = sealed;
         tampered[HDR_OFF_PROFILE_KIND..HDR_OFF_PROFILE_KIND + 2]
             .copy_from_slice(&CONTAINER_PROFILE_CACHE.to_le_bytes());

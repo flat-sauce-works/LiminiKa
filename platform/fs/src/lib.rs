@@ -17,7 +17,7 @@
 
 /// Physical local filesystem I/O shell (`std::fs` confined here and in [`path_guard`]).
 pub mod fs_io;
-/// Local filesystem path sanitizer and confined-directory symlink/reparse guard (Track B).
+/// Local OS path guard and confined-directory symlink/reparse sanitizer.
 pub mod path_guard;
 /// Physical [`FsSlotStore`] realization of `RawSlotStore` and `LocalBlobStore`.
 pub mod slot_store;

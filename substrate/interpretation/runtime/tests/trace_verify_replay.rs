@@ -6,8 +6,8 @@
 //!   (`0`-bit paired-world non-interference, `Skip`/`Nominal` `0`-emit, `CriticalChannel` pinning +
 //!   saturation, `RoutineChannel` coalescing, `BroadcastProfile` scrub).
 //! - Two-level `Ingress-Snapshot` Replay (Level-1 `LMNK` `CONTAINER_PROFILE_TRACE = 3` offline
-//!   determinism + Level-1-only `ProvenancePin4` parent divergence pinpointing; Level-2 `LMR2`
-//!   AEAD sealed replay + same-`SlotKek` `LMSL` <-> `LMR2` cross-format rejection).
+//!   determinism + Level-1-only `ProvenancePin4` parent divergence pinpointing; Level-2 `LMSR`
+//!   AEAD sealed replay + same-`SlotKek` `LMSL` <-> `LMSR` cross-format rejection).
 //! - Non-vacuous positive-control `ddmin --map` shrinking (`12..=16 -> <= 2` steps) on both
 //!   multi-parent `required_parent_mask` / `ProvenancePin4` violations and `SecretEgressProbe`
 //!   violations, plus `PublicOnly` `ddmin --map` `0`-bit non-interference.
@@ -27,7 +27,7 @@ use liminika_liminal::{
 use liminika_runtime::{
     AeadCipherPort, AeadScheme, CoreCryptoError, CounterNonceSource, DDMIN_MAP_JSON_SCHEMA_VERSION,
     DecayUnitSec, DigestPort, FirstDivergenceCell, GraphBlueprint, GraphError, HashScheme,
-    IngressEventKind, IngressSkeletonEntry, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1ReplayStep,
+    IngressEventKind, IngressSkeletonEntry, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Level1ReplayStep,
     Level2ReplayPayload, MAX_LEVEL1_INGRESS_ENTRIES, MemoryBlobStore, NoopStateStore, PageLocator,
     PagerError, ParentBinding, RootDomain, Runtime, RuntimeError, SEAL_SCHEME_XCHACHA20_POLY1305,
     SECTION_TRACE_HEADER, ShadowBranchRequest, ShadowStepRequest, ShadowTraceRecord, SimEvent,
@@ -547,7 +547,7 @@ fn trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission
 }
 
 #[test]
-fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
+fn verify_two_level_replay_first_divergence_parent_coord_and_lmsr_isolation() {
     let bp = build_multi_parent_blueprint(1);
     let graph = TopologyGraph::from_blueprint(&bp).expect("graph");
     let cipher = DeterministicTestCipher;
@@ -680,7 +680,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     assert_eq!(diff_cell.observed_lacuna, Lacuna::Undefined);
     assert!(first_divergence_from_trace(&records).is_some());
 
-    // 3. Level-2 LMR2 AEAD Replay over LocalBlobStore + same-KEK LMSL <-> LMR2 mutual rejection.
+    // 3. Level-2 LMSR AEAD Replay over LocalBlobStore + same-KEK LMSL <-> LMSR mutual rejection.
     let mut kek_raw_1 = [0x6Bu8; 32];
     let mut kek_raw_2 = [0x6Bu8; 32];
     let kek = SlotKek::from_bytes_zeroizing(&mut kek_raw_1).expect("kek");
@@ -700,7 +700,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     };
     let stored_len = store_level2_replay_blob(
         &blobs,
-        "replay/session0.lmr2",
+        "replay/session0.lmsr",
         &payload,
         &kek,
         &cipher,
@@ -713,7 +713,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
         &bp,
         &l1_bytes,
         &blobs,
-        "replay/session0.lmr2",
+        "replay/session0.lmsr",
         &kek,
         &cipher,
     )
@@ -724,7 +724,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     let expected_hash = cipher.digest_32(&[secret_payload]);
     assert!(snap.verify_opaque_payload_digest(&cipher, &expected_hash));
 
-    // Same-KEK LMSL <-> LMR2 cross-format transplant fails closed.
+    // Same-KEK LMSL <-> LMSR cross-format transplant fails closed.
     let lmsl_bytes = seal_slot_bytes(
         b"inner-lmnk-bytes",
         SlotId::SlotA,
@@ -738,20 +738,20 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     assert_eq!(
         unseal_level2_replay_snapshot(
             &lmsl_bytes,
-            LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
             &kek,
             &cipher
         )
         .err(),
         Some(TraceCodecError::MalformedEnvelope)
     );
-    let raw_lmr2 =
-        liminika_runtime::LocalBlobStore::get_blob(&blobs, "replay/session0.lmr2", 1_048_576)
+    let raw_lmsr =
+        liminika_runtime::LocalBlobStore::get_blob(&blobs, "replay/session0.lmsr", 1_048_576)
             .unwrap()
-            .expect("lmr2 bytes");
+            .expect("lmsr bytes");
     assert_eq!(
         unseal_slot_bytes(
-            &raw_lmr2,
+            &raw_lmsr,
             SlotId::SlotA,
             [0x11u8; 32],
             SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -792,7 +792,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     };
     store_level2_replay_blob(
         &blobs,
-        "replay/wrong_bind.lmr2",
+        "replay/wrong_bind.lmsr",
         &bad_binding_payload,
         &kek,
         &cipher,
@@ -803,7 +803,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
         &bp,
         &l1_bytes,
         &blobs,
-        "replay/wrong_bind.lmr2",
+        "replay/wrong_bind.lmsr",
         &kek,
         &cipher,
     )
@@ -834,7 +834,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation() {
     assert!(!err_step.to_string().is_empty());
 
     let err_codec =
-        replay_level2_sealed_snapshot(&bp, &l1_bytes, &blobs, "replay/missing.lmr2", &kek, &cipher)
+        replay_level2_sealed_snapshot(&bp, &l1_bytes, &blobs, "replay/missing.lmsr", &kek, &cipher)
             .unwrap_err();
     assert_eq!(
         err_codec,

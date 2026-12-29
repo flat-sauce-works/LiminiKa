@@ -19,13 +19,14 @@ use liminika_liminal::{
 };
 use liminika_runtime::{
     BaseArtifactPolicy, DEFAULT_LRU_CAPACITY, DecayUnitSec, GraphBlueprint,
-    INGRESS_RING_DEFAULT_CAPACITY, LocalBlobStore, MEMORY_REF_RING_CAPACITY, MemoryBlobStore,
-    MemoryPyramidConfig, MemoryRecordInput, MemoryRecordKind, NoopStateStore, PageLocator,
-    PublicMemoryPyramid, Runtime, ShadowBranchRequest, ShadowStepRequest, SpaceBlueprint, SpaceId,
-    StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY, TRACE_ROUTINE_CAPACITY,
-    TraceCodecError, VerifyError, WallClockSec, ddmin_minimize_level1_segments,
-    encode_level1_shadow_trace_container, public_memory_blob_key, replay_level1_segments,
-    replay_level1_segments_with_memory_store, replay_level1_skeleton_with_lru,
+    INGRESS_RING_DEFAULT_CAPACITY, LocalBlobStore, MemoryBlobStore, NoopStateStore, PageLocator,
+    PublicRetainedStore, RETAINED_REF_RING_CAPACITY, RetainedRecordInput, RetainedRecordKind,
+    RetainedStoreConfig, RetainedStoreError, Runtime, ShadowBranchRequest, ShadowStepRequest,
+    SpaceBlueprint, SpaceId, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY,
+    TRACE_ROUTINE_CAPACITY, TraceCodecError, VerifyError, WallClockSec,
+    ddmin_minimize_level1_segments, encode_level1_shadow_trace_container, public_retained_blob_key,
+    replay_level1_segments, replay_level1_segments_with_retained_store,
+    replay_level1_skeleton_with_lru,
 };
 
 #[derive(Clone, Copy)]
@@ -519,29 +520,29 @@ fn lru_capacity_parity_on_more_than_eight_spaces_and_critical_overflow_fail_clos
 }
 
 #[test]
-fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddmin() {
+fn chained_10240_turn_replay_with_0x0405_retained_refs_and_step_5000_two_level_ddmin() {
     let bp = build_multi_space_blueprint(2, true);
     let origin = WallClockSec::new(1_770_000_000);
     let tel = StaticTelemetrySource::new([1_024, 1_024]);
     let digest = DeterministicDigestPort;
     let confined_sid = SpaceId(2);
-    let mem_domain = 0x8000_0000_0000_0405u64;
+    let ret_domain = 0x8000_0000_0000_0405u64;
 
     let store = MemoryBlobStore::new();
-    let mem_cfg = MemoryPyramidConfig {
+    let ret_cfg = RetainedStoreConfig {
         leaf_record_capacity: 64,
         max_expand_nodes_per_turn: 4,
         max_expand_bytes_per_turn: 64 * 1024,
         max_stored_nodes: 2_048,
     };
-    let mut mem_pyramid = PublicMemoryPyramid::new(
-        mem_domain,
+    let mut ret_store = PublicRetainedStore::new(
+        ret_domain,
         0x1122_3344,
         "MIT OR Apache-2.0",
         "rt-10k",
-        mem_cfg,
+        ret_cfg,
     )
-    .expect("mem pyramid");
+    .expect("retained store");
 
     let mut rt_a = Runtime::new(
         &bp,
@@ -610,31 +611,31 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
                     .expect("public shadow step");
             }
 
-            // Append a compact public memory record every 4 turns and record every newly persisted
-            // `.lmnkb` node digest into both runtimes' `0x0405` rings.
+            // Append a compact public retained record every 4 turns and record every newly
+            // persisted `.lmnkb` node digest into both runtimes' `0x0405` rings.
             if global_step % 4 == 0 {
                 let payload = global_step.to_le_bytes();
-                let persisted = mem_pyramid
+                let persisted = ret_store
                     .append_record(
-                        MemoryRecordInput {
+                        RetainedRecordInput {
                             span_id: global_step + 1,
                             epoch: global_step + 1,
                             scope_key: 0,
                             generation: 1,
-                            kind: MemoryRecordKind::Fact,
+                            kind: RetainedRecordKind::Fact,
                             payload: &payload,
                         },
                         &store,
                         &digest,
                         None,
                     )
-                    .expect("append mem");
+                    .expect("append retained");
                 for nref in persisted {
                     if first_leaf_digest.is_none() && nref.depth == 0 {
                         first_leaf_digest = Some(nref.node_blake3);
                     }
-                    assert!(rt_a.record_public_memory_ref(nref.domain_tag, nref.node_blake3));
-                    assert!(rt_b.record_public_memory_ref(nref.domain_tag, nref.node_blake3));
+                    assert!(rt_a.record_public_retained_ref(nref.domain_tag, nref.node_blake3));
+                    assert!(rt_b.record_public_retained_ref(nref.domain_tag, nref.node_blake3));
                 }
             }
 
@@ -661,13 +662,13 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
 
         // INV-11 atomicity: failing DigestPort preserves both ingress and `0x0405` rings intact.
         if seg_idx == 2 {
-            let pre_mem_len = rt_a.public_memory_ref_ring().len();
-            assert!(pre_mem_len > 0);
+            let pre_ret_len = rt_a.public_retained_ref_ring().len();
+            assert!(pre_ret_len > 0);
             assert!(
                 rt_a.drain_public_trace_segment(&FailingDigestPort, None)
                     .is_err()
             );
-            assert_eq!(rt_a.public_memory_ref_ring().len(), pre_mem_len);
+            assert_eq!(rt_a.public_retained_ref_ring().len(), pre_ret_len);
         }
 
         let drained_a = rt_a
@@ -678,8 +679,11 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
             .expect("drain B");
         assert_eq!(drained_a.container_bytes, drained_b.container_bytes);
         assert_eq!(drained_a.segment_blake3, drained_b.segment_blake3);
-        assert_eq!(drained_a.memory_refs_drained, drained_b.memory_refs_drained);
-        assert_eq!(rt_a.public_memory_ref_ring().len(), 0);
+        assert_eq!(
+            drained_a.retained_refs_drained,
+            drained_b.retained_refs_drained
+        );
+        assert_eq!(rt_a.public_retained_ref_ring().len(), 0);
         segs_a.push(drained_a);
     }
 
@@ -687,7 +691,7 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
         .iter()
         .map(|s| s.container_bytes.as_slice())
         .collect();
-    let rep = replay_level1_segments_with_memory_store(
+    let rep = replay_level1_segments_with_retained_store(
         &bp,
         &seg_refs,
         DEFAULT_LRU_CAPACITY,
@@ -700,12 +704,12 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
     assert!(rep.deterministic_match);
     assert_eq!(rep.segments_replayed, 40);
     assert_eq!(rep.total_steps_replayed, 10_240);
-    assert!(!rep.memory_ref_overflow_detected);
-    assert!(rep.memory_refs_verified >= 40);
+    assert!(!rep.retained_ref_overflow_detected);
+    assert!(rep.retained_refs_verified >= 40);
 
-    // Tampering a referenced `.lmnkb` memory blob fails closed on memory-verified replay.
+    // Tampering a referenced `.lmnkb` retained blob fails closed with VerifyError::RetainedNode.
     let target_digest = first_leaf_digest.expect("at least one leaf digest");
-    let target_key = public_memory_blob_key(&target_digest);
+    let target_key = public_retained_blob_key(&target_digest);
     let orig_blob = store
         .get_blob(&target_key, 65_536)
         .expect("get")
@@ -715,21 +719,24 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
     store
         .put_blob(&target_key, &bad_blob)
         .expect("put tampered");
-    assert_eq!(
-        replay_level1_segments_with_memory_store(
-            &bp,
-            &seg_refs,
-            DEFAULT_LRU_CAPACITY,
-            &store,
-            &BaseArtifactPolicy::RequireContentHash,
-            &digest,
-            None,
-        ),
-        Err(VerifyError::TraceCodec(TraceCodecError::BindingMismatch))
-    );
+    let tamper_err = replay_level1_segments_with_retained_store(
+        &bp,
+        &seg_refs,
+        DEFAULT_LRU_CAPACITY,
+        &store,
+        &BaseArtifactPolicy::RequireContentHash,
+        &digest,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        tamper_err,
+        VerifyError::RetainedNode(RetainedStoreError::BaseArtifact(_))
+    ));
+    assert!(!tamper_err.to_string().is_empty());
     store.delete_blob(&target_key).expect("delete");
     assert_eq!(
-        replay_level1_segments_with_memory_store(
+        replay_level1_segments_with_retained_store(
             &bp,
             &seg_refs,
             DEFAULT_LRU_CAPACITY,
@@ -764,7 +771,7 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
     assert_eq!(dd.minimal_steps[0].ingress.step_index, 5_000);
     assert!(!dd.truncated);
 
-    // 0x0405 ring saturation (> MEMORY_REF_RING_CAPACITY) fails closed in replay.
+    // 0x0405 ring saturation (> RETAINED_REF_RING_CAPACITY) fails closed in replay.
     let mut rt_sat = Runtime::new(
         &bp,
         Box::new(NoopStateStore::new()),
@@ -799,11 +806,11 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
             None,
         )
         .expect("step sat");
-    for i in 0..=MEMORY_REF_RING_CAPACITY {
+    for i in 0..=RETAINED_REF_RING_CAPACITY {
         let mut d = [0u8; 32];
         d[0..8].copy_from_slice(&((i + 1) as u64).to_le_bytes());
-        let ok = rt_sat.record_public_memory_ref(mem_domain, d);
-        if i < MEMORY_REF_RING_CAPACITY {
+        let ok = rt_sat.record_public_retained_ref(ret_domain, d);
+        if i < RETAINED_REF_RING_CAPACITY {
             assert!(ok);
         } else {
             assert!(!ok);
@@ -819,6 +826,6 @@ fn chained_10240_turn_replay_with_0x0405_memory_refs_and_step_5000_two_level_ddm
         &digest,
     )
     .expect("replay sat");
-    assert!(sat_rep.memory_ref_overflow_detected);
+    assert!(sat_rep.retained_ref_overflow_detected);
     assert!(!sat_rep.deterministic_match);
 }

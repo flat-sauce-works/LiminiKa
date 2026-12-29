@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use liminika_codec::{EgressPermit, LoopbackErasePermit, LoopbackInferencePermit, NetError};
+use liminika_codec::{EgressPermit, LoopbackCleanupPermit, LoopbackPrimaryPermit, NetError};
 
 use crate::endpoint::{LoopbackBindSpec, LoopbackEndpoint, LoopbackHost};
 
@@ -37,7 +37,7 @@ const GRACEFUL_CLOSE_MAX_DRAIN_BYTES: usize = 65_536;
 /// Hard wall-clock ceiling (ms) for bounded post-`Shutdown::Write` drain on server drop.
 const GRACEFUL_CLOSE_DRAIN_WINDOW_MS: u64 = 25;
 
-/// Maximum unread client bytes drained in non-blocking mode on synchronous `503` rejection
+/// Maximum unread client bytes drained in non-blocking mode on synchronous saturation rejection
 /// (zero blocking stall on the accept loop).
 const NONBLOCKING_CLOSE_MAX_DRAIN_BYTES: usize = 8_192;
 
@@ -59,7 +59,7 @@ impl Default for LoopbackTransportConfig {
 }
 
 impl LoopbackTransportConfig {
-    /// Conservative local loopback timeouts for local inference or service servers.
+    /// Conservative local loopback timeouts for local loopback service endpoints.
     #[inline]
     #[must_use]
     pub const fn conservative() -> Self {
@@ -331,7 +331,7 @@ impl MonotonicStopwatch {
             .min(u128::from(u32::MAX)) as u32
     }
 
-    /// Records a token-arrival tick, returning `(elapsed_since_start_ms, delta_since_prev_mark_ms)`.
+    /// Records a stream-chunk arrival tick, returning `(elapsed_since_start_ms, delta_since_prev_mark_ms)`.
     pub fn mark_tick_ms(&mut self) -> (u32, Option<u64>) {
         let now = Instant::now();
         let total = now
@@ -914,8 +914,8 @@ impl TcpLoopbackListener {
 }
 
 /// Physical loopback TCP connector enforcing [`LoopbackEndpoint`], [`LoopbackTransportConfig`],
-/// and move-only `Lv.1` Clearance-minted permits ([`EgressPermit`], [`LoopbackInferencePermit`],
-/// or [`LoopbackErasePermit`]).
+/// and move-only `Lv.1` Clearance-minted permits ([`EgressPermit`], [`LoopbackPrimaryPermit`],
+/// or [`LoopbackCleanupPermit`]).
 ///
 /// 1. Unguarded `connect()` does not exist (`E0599`):
 ///
@@ -927,13 +927,13 @@ impl TcpLoopbackListener {
 /// let _ = conn.connect(ep);
 /// ```
 ///
-/// 2. [`LoopbackInferencePermit`] cannot be passed to [`Self::connect_with_permit`] (`E0308`):
+/// 2. [`LoopbackPrimaryPermit`] cannot be passed to [`Self::connect_with_permit`] (`E0308`):
 ///
 /// ```compile_fail,E0308
-/// use liminika_codec::LoopbackInferencePermit;
+/// use liminika_codec::LoopbackPrimaryPermit;
 /// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
 ///
-/// fn reject_cross_zone(ep: LoopbackEndpoint, permit: LoopbackInferencePermit) {
+/// fn reject_cross_zone(ep: LoopbackEndpoint, permit: LoopbackPrimaryPermit) {
 ///     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
 ///     let _ = conn.connect_with_permit(ep, permit);
 /// }
@@ -952,29 +952,29 @@ impl TcpLoopbackListener {
 /// }
 /// ```
 ///
-/// 4. Consuming the same [`LoopbackInferencePermit`] twice fails at compile time (`E0382`):
+/// 4. Consuming the same [`LoopbackPrimaryPermit`] twice fails at compile time (`E0382`):
 ///
 /// ```compile_fail,E0382
-/// use liminika_codec::LoopbackInferencePermit;
+/// use liminika_codec::LoopbackPrimaryPermit;
 /// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
 ///
-/// fn reject_double_infer(ep: LoopbackEndpoint, permit: LoopbackInferencePermit) {
+/// fn reject_double_primary(ep: LoopbackEndpoint, permit: LoopbackPrimaryPermit) {
 ///     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
-///     let _ = conn.connect_confined_inference(ep, permit);
-///     let _ = conn.connect_confined_inference(ep, permit);
+///     let _ = conn.connect_confined_primary(ep, permit);
+///     let _ = conn.connect_confined_primary(ep, permit);
 /// }
 /// ```
 ///
-/// 5. Consuming the same [`LoopbackErasePermit`] twice fails at compile time (`E0382`):
+/// 5. Consuming the same [`LoopbackCleanupPermit`] twice fails at compile time (`E0382`):
 ///
 /// ```compile_fail,E0382
-/// use liminika_codec::LoopbackErasePermit;
+/// use liminika_codec::LoopbackCleanupPermit;
 /// use liminika_platform_net::{LoopbackEndpoint, LoopbackTransportConfig, TcpLoopbackConnector};
 ///
-/// fn reject_double_erase(ep: LoopbackEndpoint, permit: LoopbackErasePermit) {
+/// fn reject_double_cleanup(ep: LoopbackEndpoint, permit: LoopbackCleanupPermit) {
 ///     let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
-///     let _ = conn.connect_confined_erase(ep, permit);
-///     let _ = conn.connect_confined_erase(ep, permit);
+///     let _ = conn.connect_confined_cleanup(ep, permit);
+///     let _ = conn.connect_confined_cleanup(ep, permit);
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1033,16 +1033,16 @@ impl TcpLoopbackConnector {
         self.connect_inner(endpoint)
     }
 
-    /// Opens one configured numeric-loopback TCP connection for confined inference by consuming a
-    /// [`LoopbackInferencePermit`] by value.
+    /// Opens one configured numeric-loopback TCP connection for confined primary requests by
+    /// consuming a [`LoopbackPrimaryPermit`] by value.
     ///
     /// # Errors
     /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
     /// socket errors on connect failure.
-    pub fn connect_confined_inference(
+    pub fn connect_confined_primary(
         &self,
         endpoint: LoopbackEndpoint,
-        permit: LoopbackInferencePermit,
+        permit: LoopbackPrimaryPermit,
     ) -> Result<TcpLoopbackStream, NetError> {
         if permit.topology_crc32() == 0 {
             return Err(NetError::EgressDenied);
@@ -1050,16 +1050,16 @@ impl TcpLoopbackConnector {
         self.connect_inner(endpoint)
     }
 
-    /// Opens one configured numeric-loopback TCP connection for post-turn confined KV slot erase
-    /// by consuming a [`LoopbackErasePermit`] by value.
+    /// Opens one configured numeric-loopback TCP connection for post-turn confined local state
+    /// cleanup by consuming a [`LoopbackCleanupPermit`] by value.
     ///
     /// # Errors
     /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
     /// socket errors on connect failure.
-    pub fn connect_confined_erase(
+    pub fn connect_confined_cleanup(
         &self,
         endpoint: LoopbackEndpoint,
-        permit: LoopbackErasePermit,
+        permit: LoopbackCleanupPermit,
     ) -> Result<TcpLoopbackStream, NetError> {
         if permit.topology_crc32() == 0 {
             return Err(NetError::EgressDenied);

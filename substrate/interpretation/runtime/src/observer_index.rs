@@ -222,7 +222,8 @@ impl WarmObserverSlot {
     }
 }
 
-/// Two-tier B x C hybrid multi-observer temporal index (`liminika-runtime` only).
+/// Two-tier dense-header + sparse-warm-pool hybrid multi-observer temporal index
+/// (`liminika-runtime` only).
 ///
 /// When confined (`local_only` or `SECRET`) spaces are present, the fixed Tier 2 warm pool is
 /// partitioned into disjoint `[0..public_warm_cap]` (public) and `[public_warm_cap..cap]`

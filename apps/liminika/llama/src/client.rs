@@ -25,7 +25,7 @@ use liminika_llm::wire::{
 };
 use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
 use liminika_platform_net::LoopbackEndpoint;
-use liminika_runtime::{AxisReading, EgressPermit, LoopbackConfinedPermit, LoopbackErasePermit};
+use liminika_runtime::{AxisReading, EgressPermit, LoopbackCleanupPermit, LoopbackConfinedPermit};
 
 use crate::error::{HttpError, LlamaClientError};
 use crate::kv_prefix::PublicStablePrefixHint;
@@ -525,7 +525,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             if let Some(actual_slot) = cleanup_slot
                 && actual_slot != slot_id
             {
-                let secondary = erase_permit.take_secondary_erase_permit();
+                let secondary = erase_permit.take_secondary_cleanup_permit();
                 self.try_erase_kv_slot(endpoint, slot_id, allow_clear, erase_permit, sink);
                 if let Some(secondary_permit) = secondary {
                     // Best-effort cleanup of the unexpected slot the server actually used, while
@@ -1026,7 +1026,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         allow_clear: bool,
-        permit: LoopbackErasePermit,
+        permit: LoopbackCleanupPermit,
         sink: &mut S,
     ) {
         let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);

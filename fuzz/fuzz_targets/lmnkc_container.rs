@@ -23,19 +23,19 @@ use liminika_projection::{
 };
 use liminika_runtime::{
     ArtifactOriginKind, ArtifactProvenance, BaseArtifactPolicy, CallerDecidedPolicy,
-    ConfinedMemorySealInput, CounterNonceSource, IngressEventKind, IngressSkeletonEntry,
-    IntegrityPolicy, LMM2_SEAL_SCHEME_XCHACHA20_POLY1305, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+    ConfinedRetainedSealInput, CounterNonceSource, IngressEventKind, IngressSkeletonEntry,
+    IntegrityPolicy, LMSN_SEAL_SCHEME_XCHACHA20_POLY1305, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
     Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle, Level2ReplayPayload,
-    MEMORY_NODE_SCHEMA_V1, MemoryNodeHeader, MemoryRecordKind, MemoryRecordMeta,
-    OfficialPermissivePolicy, PublicMemoryNodeEncodeInput, ShadowTraceRecord, SigningKeyPort,
-    SlotId, SlotKek, SlotKeyRing, TraceChannel, TraceMemoryRefEntry, TraceSegmentChainMeta,
+    OfficialPermissivePolicy, PublicRetainedNodeEncodeInput, RETAINED_NODE_SCHEMA_V1,
+    RetainedNodeHeader, RetainedRecordKind, RetainedRecordMeta, ShadowTraceRecord, SigningKeyPort,
+    SlotId, SlotKek, SlotKeyRing, TraceChannel, TraceRetainedRefEntry, TraceSegmentChainMeta,
     Unclassified, VerifyingPublicKey, compute_opaque_payload_digest,
     decode_level1_chained_segment_container, decode_level1_trace_container,
-    decode_public_memory_node_lmnkb, encode_level1_chained_segment_container_signed_with_digest,
-    encode_level1_trace_container, encode_lmnkb_with_port, encode_public_memory_node_lmnkb,
-    seal_confined_memory_node, seal_container_sections_with_port, seal_level2_replay_snapshot,
-    seal_slot_bytes, unseal_confined_memory_node, unseal_level2_replay_snapshot, unseal_slot_bytes,
-    verify_container_integrity_with_port, verify_lmnkb_with_port,
+    decode_public_retained_node_lmnkb, encode_level1_chained_segment_container_signed_with_digest,
+    encode_level1_trace_container, encode_lmnkb_with_port, encode_public_retained_node_lmnkb,
+    seal_confined_retained_node, seal_container_sections_with_port, seal_level2_replay_snapshot,
+    seal_slot_bytes, unseal_confined_retained_node, unseal_level2_replay_snapshot,
+    unseal_slot_bytes, verify_container_integrity_with_port, verify_lmnkb_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
@@ -125,8 +125,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = CalibrationProfile::decode(data, &fp);
     let _ = decode_level1_trace_container(data, &crypto);
     let _ = decode_level1_chained_segment_container(data, &crypto);
-    let _ = MemoryNodeHeader::from_le_bytes(data);
-    let _ = decode_public_memory_node_lmnkb(
+    let _ = RetainedNodeHeader::from_le_bytes(data);
+    let _ = decode_public_retained_node_lmnkb(
         data,
         0,
         None,
@@ -152,7 +152,8 @@ fuzz_target!(|data: &[u8]| {
     let mut fuzz_kek_raw = [0x3Cu8; 32];
     if let Ok(fuzz_kek) = SlotKek::from_bytes_zeroizing(&mut fuzz_kek_raw) {
         let _ = unseal_level2_replay_snapshot(data, 1, &fuzz_kek, &crypto);
-        let _ = unseal_confined_memory_node(data, 1, 0, &[0x11u8; 32], &fuzz_kek, &crypto, &crypto);
+        let _ =
+            unseal_confined_retained_node(data, 1, 0, &[0x11u8; 32], &fuzz_kek, &crypto, &crypto);
     }
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path carving exact-length
@@ -324,8 +325,8 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 2b. Structure-aware Level-1 LMNK (profile=3) & Level-2 LMR2 self-framing / cross-format
-    //     transplant fuzzing (`LMSL` <-> `LMR2` rejection under identical SlotKek).
+    // 2b. Structure-aware Level-1 LMNK (profile=3) & Level-2 LMSR self-framing / cross-format
+    //     transplant fuzzing (`LMSL` <-> `LMSR` rejection under identical SlotKek).
     if (mode & 0x08) != 0 {
         let mut rec = ShadowTraceRecord::empty();
         rec.step_index = u64::from(mode);
@@ -366,8 +367,8 @@ fuzz_target!(|data: &[u8]| {
             mutated_l1[flip_at] ^= 0x01;
             let _ = decode_level1_trace_container(&mutated_l1, &crypto);
         }
-        let mut lmr2_kek_raw = [0x5Du8; 32];
-        if let Ok(lmr2_kek) = SlotKek::from_bytes_zeroizing(&mut lmr2_kek_raw) {
+        let mut lmsr_kek_raw = [0x5Du8; 32];
+        if let Ok(lmsr_kek) = SlotKek::from_bytes_zeroizing(&mut lmsr_kek_raw) {
             let nonce_src = CounterNonceSource::new(u64::from(mode) + 7);
             let payload = Level2ReplayPayload {
                 public_base_crc32: fp.crc32(),
@@ -376,25 +377,25 @@ fuzz_target!(|data: &[u8]| {
                 opaque_payload: &body[..body.len().min(64)],
             };
             if let Ok(sealed_l2) =
-                seal_level2_replay_snapshot(&payload, &lmr2_kek, &crypto, &nonce_src)
+                seal_level2_replay_snapshot(&payload, &lmsr_kek, &crypto, &nonce_src)
             {
                 assert!(
                     unseal_level2_replay_snapshot(
                         &sealed_l2,
-                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
-                        &lmr2_kek,
+                        LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+                        &lmsr_kek,
                         &crypto,
                     )
                     .is_ok()
                 );
-                // PQ self-framing LMR2 header_bytes@8..10 mutation & min_seal_scheme downgrade.
+                // PQ self-framing LMSR header_bytes@8..10 mutation & min_seal_scheme downgrade.
                 let mut bad_l2 = sealed_l2.clone();
                 bad_l2[8] ^= 0x08;
                 assert!(
                     unseal_level2_replay_snapshot(
                         &bad_l2,
-                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
-                        &lmr2_kek,
+                        LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+                        &lmsr_kek,
                         &crypto,
                     )
                     .is_err()
@@ -402,13 +403,13 @@ fuzz_target!(|data: &[u8]| {
                 assert!(
                     unseal_level2_replay_snapshot(
                         &sealed_l2,
-                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305 + 1,
-                        &lmr2_kek,
+                        LMSR_SEAL_SCHEME_XCHACHA20_POLY1305 + 1,
+                        &lmsr_kek,
                         &crypto,
                     )
                     .is_err()
                 );
-                // Cross-format LMR2 -> LMSL transplant under identical SlotKek MUST fail closed.
+                // Cross-format LMSR -> LMSL transplant under identical SlotKek MUST fail closed.
                 let mut same_kek_raw = [0x5Du8; 32];
                 if let Ok(same_kek) = SlotKek::from_bytes_zeroizing(&mut same_kek_raw)
                     && let Ok(ring) = SlotKeyRing::new(same_kek, None)
@@ -429,69 +430,69 @@ fuzz_target!(|data: &[u8]| {
                         assert!(
                             unseal_level2_replay_snapshot(
                                 &lmsl,
-                                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
-                                &lmr2_kek,
+                                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                &lmsr_kek,
                                 &crypto,
                             )
                             .is_err()
                         );
-                        // 3-way LMSL <-> LMR2 <-> LMM2 cross-format transplant rejection under
+                        // 3-way LMSL <-> LMSR <-> LMSN cross-format transplant rejection under
                         // identical SlotKek + `.lmnkb 0x0500/0x0501` + `0x0405` chained trace.
-                        let mem_payload = &body[..body.len().min(64)];
-                        if let Ok(pdig) = compute_opaque_payload_digest(&crypto, mem_payload) {
-                            let meta = MemoryRecordMeta {
+                        let ret_payload = &body[..body.len().min(64)];
+                        if let Ok(pdig) = compute_opaque_payload_digest(&crypto, ret_payload) {
+                            let meta = RetainedRecordMeta {
                                 span_id: 1,
                                 epoch: 1,
                                 scope_key: 1,
                                 generation: 1,
-                                kind: MemoryRecordKind::Fact,
+                                kind: RetainedRecordKind::Fact,
                                 payload_digest: pdig,
                             };
-                            if let Ok(lmm2) = seal_confined_memory_node(
-                                &ConfinedMemorySealInput {
+                            if let Ok(lmsn) = seal_confined_retained_node(
+                                &ConfinedRetainedSealInput {
                                     domain_tag: 0x0500,
                                     space_binding_blake3: [0x11; 32],
                                     depth: 0,
                                     min_epoch: 1,
                                     max_epoch: 1,
                                     child_digests: &[],
-                                    records: &[(meta, mem_payload)],
+                                    records: &[(meta, ret_payload)],
                                 },
-                                &lmr2_kek,
+                                &lmsr_kek,
                                 &crypto,
                                 &nonce_src,
                             ) {
                                 assert!(
-                                    unseal_confined_memory_node(
-                                        &lmm2,
-                                        LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                    unseal_confined_retained_node(
+                                        &lmsn,
+                                        LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
                                         0x0500,
                                         &[0x11; 32],
-                                        &lmr2_kek,
+                                        &lmsr_kek,
                                         &crypto,
                                         &crypto,
                                     )
                                     .is_ok()
                                 );
                                 assert!(
-                                    unseal_confined_memory_node(
+                                    unseal_confined_retained_node(
                                         &lmsl,
-                                        LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                        LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
                                         0x0500,
                                         &[0x11; 32],
-                                        &lmr2_kek,
+                                        &lmsr_kek,
                                         &crypto,
                                         &crypto,
                                     )
                                     .is_err()
                                 );
                                 assert!(
-                                    unseal_confined_memory_node(
+                                    unseal_confined_retained_node(
                                         &sealed_l2,
-                                        LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                        LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
                                         0x0500,
                                         &[0x11; 32],
-                                        &lmr2_kek,
+                                        &lmsr_kek,
                                         &crypto,
                                         &crypto,
                                     )
@@ -499,7 +500,7 @@ fuzz_target!(|data: &[u8]| {
                                 );
                                 assert!(
                                     unseal_slot_bytes(
-                                        &lmm2,
+                                        &lmsn,
                                         SlotId::SlotA,
                                         [0x11; 32],
                                         1,
@@ -510,38 +511,38 @@ fuzz_target!(|data: &[u8]| {
                                 );
                                 assert!(
                                     unseal_level2_replay_snapshot(
-                                        &lmm2,
-                                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
-                                        &lmr2_kek,
+                                        &lmsn,
+                                        LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                        &lmsr_kek,
                                         &crypto,
                                     )
                                     .is_err()
                                 );
                             }
-                            let hdr = MemoryNodeHeader {
-                                schema_version: MEMORY_NODE_SCHEMA_V1,
+                            let hdr = RetainedNodeHeader {
+                                schema_version: RETAINED_NODE_SCHEMA_V1,
                                 depth: 0,
                                 child_count: 0,
                                 record_count: 1,
                                 min_epoch: 1,
                                 max_epoch: 1,
-                                total_payload_bytes: mem_payload.len() as u64,
+                                total_payload_bytes: ret_payload.len() as u64,
                                 node_flags: 0,
                             };
-                            if let Ok((pub_node, node_dig)) = encode_public_memory_node_lmnkb(
-                                &PublicMemoryNodeEncodeInput {
+                            if let Ok((pub_node, node_dig)) = encode_public_retained_node_lmnkb(
+                                &PublicRetainedNodeEncodeInput {
                                     domain_tag: 0x0500,
                                     topology_crc32: fp.crc32(),
                                     header: hdr,
                                     child_digests: &[],
-                                    records: &[(meta, mem_payload)],
+                                    records: &[(meta, ret_payload)],
                                     declared_license_spdx: "MIT",
-                                    producer_tag: "fuzz-mem",
+                                    producer_tag: "fuzz-ret",
                                 },
                                 &crypto,
                                 signer,
                             ) {
-                                let _ = decode_public_memory_node_lmnkb(
+                                let _ = decode_public_retained_node_lmnkb(
                                     &pub_node,
                                     0x0500,
                                     Some(&node_dig),
@@ -561,7 +562,7 @@ fuzz_target!(|data: &[u8]| {
                                         start_step_index: 0,
                                         prev_segment_blake3: [0u8; 32],
                                     },
-                                    memory_refs: vec![TraceMemoryRefEntry {
+                                    retained_refs: vec![TraceRetainedRefEntry {
                                         step_index: u64::from(mode),
                                         domain_tag: 0x0500,
                                         node_blake3: node_dig,

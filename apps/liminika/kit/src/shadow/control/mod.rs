@@ -29,8 +29,8 @@ mod llama_projection;
 pub mod llm_lowering;
 /// Modality-agnostic WASM-compatible in-memory four-lane mediation IR (`0` LLM dependency).
 pub mod mediation_ir;
-/// WASM-compatible dual-zone `Shadow` long-term memory session (`0` LLM dependency).
-pub mod memory_session;
+/// WASM-compatible dual-zone `Shadow` folded retained session (`0` LLM dependency).
+pub mod retained_session;
 /// Physical loopback `Shadow` serve runner facade (`feature = "serve"`).
 #[cfg(feature = "serve")]
 pub mod serve_runner;
@@ -43,6 +43,6 @@ pub use self::llama_bridge::*;
 #[cfg(feature = "llama")]
 pub use self::llm_lowering::*;
 pub use self::mediation_ir::*;
-pub use self::memory_session::*;
+pub use self::retained_session::*;
 #[cfg(feature = "serve")]
 pub use self::serve_runner::*;

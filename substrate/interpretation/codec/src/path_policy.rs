@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! OS-independent pure-string path policy for untrusted archive entry names and relative storage
-//! locators (Track A, `0` external deps, `0` `std::fs`, WASM-compatible).
+//! locators (Archive-Relative Path Policy, `0` external deps, `0` `std::fs`, WASM-compatible).
 //!
 //! Rejects drive letters, backslashes, leading or trailing separators, `.`/`..`, empty segments,
 //! control characters, Windows forbidden characters (`< > : " | ? *`), trailing dots/spaces, and
 //! Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..=9`, `LPT0..=9`, plus
 //! superscript digit variants).
 //!
-//! Local filesystem Track B validation and symlink confinement live in `liminika-platform-fs::path_guard`.
+//! Local filesystem OS path guard and symlink confinement live in `liminika-platform-fs::path_guard`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -277,7 +277,7 @@ fn validate_path_segment_at(segment: &str, segment_index: usize) -> Result<(), P
     Ok(())
 }
 
-/// Validates a single Track A archive/confined relative path segment at `segment_index`.
+/// Validates a single Archive-Relative Path Policy segment at `segment_index`.
 ///
 /// In addition to [`validate_path_segment_at`], enforces strict printable ASCII (`0x20..=0x7E`)
 /// on relative archive and confined storage segments to eliminate cross-OS Unicode NFD/NFC
@@ -501,7 +501,7 @@ fn check_relative_path_pair_collision(
     }
 }
 
-/// **Track A**: Validates a strict printable-ASCII POSIX relative path used inside `.lmnkp`
+/// **Archive-Relative Path Policy**: Validates a strict printable-ASCII POSIX relative path used inside `.lmnkp`
 /// archives and `.lmnk` resource or confined state locator declarations.
 ///
 /// # Errors

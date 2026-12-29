@@ -620,7 +620,8 @@ pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
 /// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`).
 pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = words! {
     "a", "bak", "bearer", "bin", "bk", "ckpt", "corrupt", "crt", "dll", "dylib", "exe", "ggml",
-    "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmr2", "log",
+    "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmr2",
+    "lmsn", "lmsr", "log",
     "ndjson", "o", "obj", "onnx", "p12", "pdb", "pem", "pfx", "profdata", "profraw", "pt", "pth",
     "pub", "safetensors", "sec", "secret", "secrets", "so", "swo", "swp", "tar", "tmp", "token",
     "zip",
@@ -724,7 +725,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("substrate/interpretation/codec/src/state_io.rs", "StateIoError");
     strict("substrate/interpretation/codec/src/state_io.rs", "StateSectionFailure");
     strict("substrate/interpretation/codec/src/seal/mod.rs", "SlotSealError");
-    strict("substrate/interpretation/codec/src/memory_seal.rs", "MemoryPyramidError");
+    strict("substrate/interpretation/codec/src/retained_seal.rs", "RetainedStoreError");
     strict("substrate/interpretation/codec/src/trace_codec.rs", "TraceCodecError");
     strict("substrate/interpretation/runtime/src/pager.rs", "PagerError");
     strict("substrate/interpretation/runtime/src/pager.rs", "SlotHookErrorKind");

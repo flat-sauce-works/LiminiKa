@@ -6,18 +6,19 @@
 //! `--no-default-features`).
 //!
 //! Exercises multi-pattern tamper detection across unified `LMNK` containers (`0xFF01`/`0xFF02`),
-//! Level-1 `Trace` signed containers, `.lmnkp` packages, `LMSL` slot seals, `LMR2` replay
-//! snapshots, PQ framing (`Lacuna::Exterior` vs `Lacuna::Undefined`), weak key rejection, and
-//! paired-world `Confined` tamper `Public` 0-bit non-interference. Under `feature = "native"`,
-//! `IntegrityVerifyTarget::native` wires real `AuditedCryptoProvider` primitives.
+//! Level-1 `Trace` signed containers, `.lmnkp` packages, `LMSL` slot seals, `LMSR` replay
+//! snapshots, `LMSN` confined retained nodes, PQ framing (`Lacuna::Exterior` vs
+//! `Lacuna::Undefined`), weak key rejection, and paired-world `Confined` tamper `Public` 0-bit
+//! non-interference. Under `feature = "native"`, `IntegrityVerifyTarget::native` wires real
+//! `AuditedCryptoProvider` primitives.
 
 use liminika_runtime::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
     CONTAINER_PROFILE_TRACE, ContainerError, ContainerView, CryptoEnvelopeKind,
     CryptoEnvelopePolicy, FramingReject, HashScheme, IngressEventKind, IngressSkeletonEntry,
     IntegrityError, IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE,
-    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, LMSL_BUCKET_ALIGNMENT, LMSL_HEADER_BYTES, LMSL_MAGIC,
-    LMSL_MAX_BUCKET_BYTES, LMSL_TAG_BYTES, Lacuna, Level1ShadowTraceBundle, Level1TraceBundle,
+    LMSL_BUCKET_ALIGNMENT, LMSL_HEADER_BYTES, LMSL_MAGIC, LMSL_MAX_BUCKET_BYTES, LMSL_TAG_BYTES,
+    LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Lacuna, Level1ShadowTraceBundle, Level1TraceBundle,
     Level2ReplayPayload, LmnkPackageBuilder, SEAL_SCHEME_XCHACHA20_POLY1305,
     SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_SIGNATURE, SealFramePolicy, SectionInput, ShadowTraceRecord, SigScheme,
@@ -40,9 +41,9 @@ use crate::shadow::verify::integrity_base_checks::{
     check_base_artifact_tamper_and_stripping, check_base_pq_exterior_and_smuggling,
     check_base_two_axis_and_policies, check_package_four_element_and_cache_reject,
 };
-use crate::shadow::verify::integrity_memory_checks::{
-    check_lmm2_three_way_transplant_and_pq_exterior, check_public_memory_lmnkb_and_cycle_reject,
-    check_trace_0x0405_and_confined_memory_ni,
+use crate::shadow::verify::integrity_retained_checks::{
+    check_lmsn_three_way_transplant_and_pq_exterior, check_public_retained_lmnkb_and_cycle_reject,
+    check_trace_0x0405_and_confined_retained_ni,
 };
 use crate::shadow::verify::{
     InvariantCheckKind, MAX_CONFORMANCE_SEEDS, MAX_PROBE_SCHEDULE_STEPS, VerifyDivergenceCell,
@@ -78,10 +79,10 @@ pub enum IntegrityMockFault {
     AcceptStrippedProvenance,
     /// Simulates accepting an unaligned embedded `base.lmnkb` inside `.lmnkp`.
     AcceptUnalignedBaseInPackage,
-    /// Simulates accepting an `LMSL`/`LMR2` -> `LMM2` cross-format transplant.
-    AcceptCrossTransplantedLmm2,
-    /// Simulates accepting a Level-1 chained trace whose `0x0405` memory refs were stripped.
-    AcceptStrippedMemoryRefs,
+    /// Simulates accepting an `LMSL`/`LMSR` -> `LMSN` cross-format transplant.
+    AcceptCrossTransplantedLmsn,
+    /// Simulates accepting a Level-1 chained trace whose `0x0405` retained refs were stripped.
+    AcceptStrippedRetainedRefs,
 }
 
 #[inline]
@@ -507,17 +508,17 @@ impl<B: IntegrityTargetBackend> IntegrityVerifyTarget<B> {
             confined_records: &[],
             opaque_payload: b"replay-check",
         };
-        let lmr2 = seal_level2_replay_snapshot(&l2_payload, &kek_b, &self.backend, nonces.as_ref())
+        let lmsr = seal_level2_replay_snapshot(&l2_payload, &kek_b, &self.backend, nonces.as_ref())
             .map_err(|_| fail(InvariantCheckKind::FailClosedConfinement, step, 1, 446))?;
         if unseal_level2_replay_snapshot(
             &lmsl,
-            LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
             &kek_b,
             &self.backend,
         )
         .is_ok()
             || unseal_slot_bytes(
-                &lmr2,
+                &lmsr,
                 SlotId::SlotA,
                 bind,
                 SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -879,7 +880,7 @@ impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
                         op,
                         hits,
                     )?;
-                    check_public_memory_lmnkb_and_cycle_reject(
+                    check_public_retained_lmnkb_and_cycle_reject(
                         &self.backend,
                         signer.as_ref(),
                         &vk,
@@ -900,7 +901,7 @@ impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
                         op,
                         hits,
                     )?;
-                    check_lmm2_three_way_transplant_and_pq_exterior(
+                    check_lmsn_three_way_transplant_and_pq_exterior(
                         &self.backend,
                         self.mock_fault,
                         seed,
@@ -914,7 +915,7 @@ impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
                 }
                 ProbeOpKind::SyntheticConfinedIntervention => {
                     self.check_confined_tamper_public_ni(seed, op, hits)?;
-                    check_trace_0x0405_and_confined_memory_ni(
+                    check_trace_0x0405_and_confined_retained_ni(
                         &self.backend,
                         self.mock_fault,
                         seed,

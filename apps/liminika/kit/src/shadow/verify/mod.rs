@@ -8,7 +8,7 @@
 //! - Three automated [`InvariantCheckKind`] classes (`ZeroBitNonInterference`,
 //!   `MirrorReplayDeterminism`, `FailClosedConfinement`).
 //! - Automatic bounded `ddmin` shrinking via `liminika_runtime::ddmin_minimize_bounded`.
-//! - Harmless AI-consumable Schema v1 failure report JSON (`0` host paths, `0` real secrets,
+//! - Harmless machine-readable Schema v1 failure report JSON (`0` host paths, `0` real secrets,
 //!   `0` raw confined payloads).
 
 /// Reusable WASM-compatible application sandbox runtime verification contract (`0` LLM).
@@ -19,7 +19,7 @@ pub mod format;
 pub mod gateway_target;
 mod integrity_backends;
 mod integrity_base_checks;
-mod integrity_memory_checks;
+mod integrity_retained_checks;
 /// Port-injected WASM-compatible cryptographic integrity and tamper-evidence conformance target
 /// (`VerifyTargetPort`, `0` float, `0` OS I/O; supports live `AuditedCryptoProvider` under
 /// `feature = "native"`).
@@ -371,7 +371,7 @@ pub struct VerifyDdminSummary {
     pub truncated: bool,
 }
 
-/// Harmless, AI-consumable Schema v1 failure report emitted when an invariant fails (`0` host
+/// Harmless, machine-readable Schema v1 failure report emitted when an invariant fails (`0` host
 /// paths, `0` real secrets, `0` raw confined text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyFailureReport {

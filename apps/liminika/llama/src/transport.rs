@@ -14,7 +14,7 @@ use liminika_platform_net::{
     LoopbackDeadlineReader, LoopbackEndpoint, LoopbackTransportConfig, MonotonicStopwatch,
     TcpLoopbackConnector, TcpLoopbackStream,
 };
-use liminika_runtime::{EgressPermit, LoopbackErasePermit};
+use liminika_runtime::{EgressPermit, LoopbackCleanupPermit};
 
 use crate::client::{LoopbackAttemptPermit, SsePostParams, StreamTransport, TransportTurnTiming};
 use crate::error::LlamaClientError;
@@ -52,7 +52,7 @@ impl StreamTransport for TcpLoopbackTransport {
             }
             LoopbackAttemptPermit::ConfinedInference(p) => self
                 .connector
-                .connect_confined_inference(params.endpoint, p)?,
+                .connect_confined_primary(params.endpoint, p)?,
         };
         if let Err(err) = write_http_post_request_with_auth(
             &mut stream,
@@ -142,11 +142,11 @@ impl StreamTransport for TcpLoopbackTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedBearerToken>,
-        permit: LoopbackErasePermit,
+        permit: LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError> {
         let cfg = self.connector.config();
         let stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
-        let stream = self.connector.connect_confined_erase(endpoint, permit)?;
+        let stream = self.connector.connect_confined_cleanup(endpoint, permit)?;
         send_slot_erase_http(
             stream,
             endpoint,

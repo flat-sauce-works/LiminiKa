@@ -9,7 +9,7 @@
 //!   binding `Domain x LayerDepth x epoch_delta x why_rejected_mask x provenance_status x
 //!   diverged_parent_slot x diverged_parent_id`.
 //! - [`replay`]: two-level deterministic `Ingress-Snapshot` Replay (Level-1 `LMNK`
-//!   `CONTAINER_PROFILE_TRACE = 3` skeleton + opt-in Level-2 `LMR2` AEAD sealed snapshot over
+//!   `CONTAINER_PROFILE_TRACE = 3` skeleton + opt-in Level-2 `LMSR` AEAD sealed snapshot over
 //!   [`crate::LocalBlobStore`]).
 //! - [`ddmin_map`]: bounded single-run `ddmin --map` shrinker (`MAX_DDMIN_STEPS`,
 //!   `MAX_DDMIN_EVALUATIONS`, `probes_executed`, `truncated`) with structured coordinate JSON and
@@ -159,8 +159,11 @@ pub enum VerifyError {
         /// `public_base_crc32` of the compiled blueprint being replayed.
         observed_crc32: u32,
     },
-    /// Level-2 `LMR2` snapshot did not match the Level-1 container digest or topology CRC32.
+    /// Level-2 `LMSR` snapshot did not match the Level-1 container digest or topology CRC32.
     Level2BindingMismatch,
+    /// Cold `0x0405` retained node verification failed (preserving `Lacuna::Exterior` vs
+    /// `Lacuna::Undefined` classification from [`liminika_codec::RetainedStoreError`]).
+    RetainedNode(liminika_codec::RetainedStoreError),
     /// Requested replay step sequence exceeded bounded replay ceiling.
     StepLimitExceeded,
     /// Replay container carried zero ingress skeleton entries.
@@ -186,6 +189,7 @@ impl fmt::Display for VerifyError {
             Self::Level2BindingMismatch => {
                 f.write_str("verify Level-2 replay snapshot binding mismatch")
             }
+            Self::RetainedNode(e) => write!(f, "verify cold retained node error: {e}"),
             Self::StepLimitExceeded => f.write_str("verify replay step ceiling exceeded"),
             Self::EmptyIngress => f.write_str("verify Level-1 replay bundle has empty ingress"),
             Self::SegmentChainBroken => {

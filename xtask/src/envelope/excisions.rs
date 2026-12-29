@@ -122,8 +122,8 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "0x00000700",
         ],
         replacement: concat!(
-            "CONTAINER_SIGNATURE + Container v3 with section_table_crc32 and 100% 1-bit flip ",
-            "rejection"
+            "CONTAINER_SIGNATURE + Container format 0x0000_0200 with section_table_crc32 and ",
+            "100% 1-bit flip rejection"
         ),
         rationale: concat!(
             "Container v0.7 left SectionEntry::{kind,flags} outside header CRC32 coverage; ",
@@ -166,7 +166,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
     ExcisionRecord {
         id: "P-03",
         tier: ExcisionTier::Permanent,
-        locus: "Runtime / Adapters / Apps / Two-Zone Secret Confinement & .lmnkl v3 Binding",
+        locus: "Runtime / Adapters / Apps / Two-Zone Secret Confinement & .lmnkl Binding",
         offset_or_scope: "Unscoped map/loader APIs, v2 .lmnkl decoders, mixed turn results",
         excised_in: "v0.9.0 (Two-Zone Confinement & EA-04)",
         disposition: ExcisionDisposition::Deleted,
@@ -287,12 +287,12 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "SECTION_KIND_PENDING_MAP", "Polarity::Predicted", "HostMeta", "HostTelemetrySource",
             "HostPhysicalClock", "LlmKernelBridge", "RuntimeBridgeError", "BridgeError",
             "CryptoPortError", "NetPortError", "PackageSignaturePort", "platform_bridge",
-            "host_bridge.rs", "bridge_llama_parser.rs",
+            "host_bridge.rs", "bridge_llama_parser.rs", "ProvisionalLink", "SyntheticPair",
         },
         replacement: concat!(
             "Five-tier workspace (substrate/adapters/platform/apps/archive), TopologyGraph, ",
             "SpaceStateMeta, AxisTelemetrySource, MonotonicWallClock, LlmKernelAdapter, ",
-            "LlmRuntimeError, LlamaClientError, CryptoError/NetError/SignatureVerifier, ",
+            "LlmRuntimeError, LlamaClientError, CryptoError/NetError/SignatureVerifierPort, ",
             "platform_layer, and 3-section .lmnkl without PendingMap"
         ),
         rationale: concat!(
@@ -301,7 +301,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "auto-pruned at v1.0.0."
         ),
         guarding_anchor: "xtask:excisions + xtask:dag + xtask:tree_audit + xtask:envelope_axioms",
-        reconstruction_trigger: "None; speculative delta tracking enters via v0.11 ShadowDelta.",
+        reconstruction_trigger: "None; speculative evaluation enters via v0.11 liminika-shadow.",
     },
     // =========================================================================
     // Time-Bounded Migration Guard: v0.11.0 Shadow Three-Mode Reorg & Naming Unification
@@ -325,6 +325,14 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "apps/liminika/cli/src/verify_chaos.rs",
             "apps/liminika/kit/tests/verify_chaos_controls.rs",
             "apps/liminika/kit/tests/shadow_composite_and_pure_shadow_e2e.rs",
+            "substrate/interpretation/codec/src/aead_envelope.rs",
+            "substrate/interpretation/codec/src/memory_seal.rs",
+            "substrate/interpretation/codec/src/memory_pyramid.rs",
+            "substrate/interpretation/codec/src/confined_memory_pyramid.rs",
+            "substrate/interpretation/runtime/src/memory_trace.rs",
+            "apps/liminika/kit/src/shadow/control/memory_session.rs",
+            "apps/liminika/kit/src/shadow/verify/integrity_memory_checks.rs",
+            "apps/liminika/kit/tests/memory_long_horizon_stress.rs",
         ],
         ident_tombstones: words! {
             "ChaosOp", "ChaosOpKind", "DEFAULT_CHAOS_SCHEDULE_STEPS", "MAX_CHAOS_SCHEDULE_STEPS",
@@ -342,6 +350,11 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "DEFAULT_PURE_SHADOW_BIND_ADDR", "MAX_PURE_SHADOW_CONCURRENT_CONNECTIONS",
             "PURE_SHADOW_HEALTH_PATH", "PURE_SHADOW_STATE_PATH", "PURE_SHADOW_STEP_PATH",
             "PURE_SHADOW_TELEMETRY_NDJSON_PATH", "PURE_SHADOW_TELEMETRY_SSE_PATH",
+            "PublicMemoryPyramid", "ConfinedMemoryPyramid", "ConfinedMemoryNode",
+            "MemoryPyramidError", "MemoryNodeHeader", "MemoryRecordKind", "MemoryNodeDigest",
+            "MemoryContextSlot", "ShadowMemorySession", "ConfinedMemoryZone",
+            "MemoryReleaseDepth", "PublicMemoryRefRing", "LMM2_MAGIC", "LMR2_MAGIC",
+            "Lmm2Header", "Lmr2Header", "LoopbackInferencePermit", "LoopbackErasePermit",
         },
         doc_tombstones: words! {
             "verify_chaos", "shadow_board", "verify_chaos_controls",
@@ -349,13 +362,17 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "PureShadowGatewayHandler", "PureShadowServeConfig", "serve_pure_shadow_loopback",
             "LaneMountBoard", "ConfinedAuthToken", "MemoryTelemetrySink",
             "ExpectedLoopbackHost::ipv4_localhost", "CHAOS_OK", "CHAOS_FAIL", "verify_chaos.rs",
+            "LMM2", "LMR2", "LMNK-V2", "PublicMemoryPyramid", "ConfinedMemoryPyramid",
+            "ShadowMemorySession", "memory_pyramid.rs", "aead_envelope.rs",
         },
         replacement: concat!(
             "apps/liminika/kit/src/shadow/{control,telemetry,verify}, ",
             "apps/liminika/cli/src/verify_conformance.rs (--conformance), ",
             "ProbeOp/VerifyFailureReport/LaneMountTable/ShadowGatewayHandler/ShadowServeConfig/",
             "serve_shadow_loopback/ConfinedBearerToken/MemoryNdjsonTelemetrySink/",
-            "ExpectedLoopbackHost::ipv4_loopback"
+            "ExpectedLoopbackHost::ipv4_loopback, retained_store/confined_retained_store/",
+            "retained_seal/aead_seal/retained_trace/retained_session, LMSL/LMSR/LMSN, ",
+            "LMNK-V1-*, LoopbackPrimaryPermit/LoopbackCleanupPermit"
         ),
         rationale: concat!(
             "Unified Shadow into three symmetric modes (control/telemetry/verify) and replaced ",

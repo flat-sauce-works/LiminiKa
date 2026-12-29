@@ -25,7 +25,7 @@ pub use self::control::llama_bridge::*;
 pub use self::control::llm_lowering::*;
 #[cfg(feature = "serve")]
 pub use self::control::serve_runner::*;
-pub use self::control::{ablation::*, board::*, handler::*, mediation_ir::*, memory_session::*};
+pub use self::control::{ablation::*, board::*, handler::*, mediation_ir::*, retained_session::*};
 pub use self::telemetry::format::*;
 #[cfg(feature = "llama")]
 pub use self::telemetry::llama_ndjson::*;

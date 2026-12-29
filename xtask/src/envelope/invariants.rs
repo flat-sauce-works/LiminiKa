@@ -351,7 +351,7 @@ const F_FFI_CMK: &str = "ffi/tests/CMakeLists.txt";
 pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     inv! {
         "INV-01", "dag-zero-dep",
-        "Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity", "Workspace",
+        "Unidirectional 5-Tier (R0/R1/R2) Workspace DAG & Core Zero-Ext Purity", "Workspace",
         Static / EnvelopeSystem, EveryCi, [C, NA, NA, NA, NA, C],
         "Core crate depends on adapter/external crate, or reverse layer edge appears in Cargo.toml/Cargo.lock.",
         [

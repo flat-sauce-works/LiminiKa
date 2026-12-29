@@ -1,7 +1,7 @@
 // name: substrate/interpretation/runtime/src/telemetry_map.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Time-aware self-cognition domain map SSOT ([`MapTelemetryIndex`], [`MapFilter`],
+//! Time-aware self-observation domain map SSOT ([`MapTelemetryIndex`], [`MapFilter`],
 //! [`TelemetryScope`]) and two-mode escaped Mermaid view projection (Mode 1 static blueprint,
 //! Mode 2 live runtime state).
 //!

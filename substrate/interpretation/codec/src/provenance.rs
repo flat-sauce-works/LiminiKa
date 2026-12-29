@@ -413,12 +413,12 @@ pub enum KeyTrust {
 pub enum IntegrityState {
     /// Container carried no `0xFF01`/`0xFF02` security sections (CRC32-framed self-declaration).
     UnsignedSelfDeclared,
-    /// Container passed canonical `LMNK-V2-HASH` (`0xFF01`) cryptographic content-hash checking.
+    /// Container passed canonical `LMNK-V1-HASH` (`0xFF01`) cryptographic content-hash checking.
     ContentHashMatched,
-    /// Container passed canonical `LMNK-V2-HASH` (`0xFF01`) and strict asymmetric signature
+    /// Container passed canonical `LMNK-V1-HASH` (`0xFF01`) and strict asymmetric signature
     /// (`0xFF02`) verification under a key identified by its domain-separated `key_fingerprint`.
     SignedByKey {
-        /// Domain-separated `LMNK-V2-KEY-FP` BLAKE3 fingerprint of the verifying public key.
+        /// Domain-separated `LMNK-V1-KEY-FP` BLAKE3 fingerprint of the verifying public key.
         key_fingerprint: [u8; BLAKE3_DIGEST_BYTES],
         /// Verified asymmetric signature scheme.
         scheme: SigScheme,

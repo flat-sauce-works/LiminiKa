@@ -203,14 +203,14 @@ impl ShadowCompositeBoard {
         self.runtime.as_ref().map(|(rt, _)| rt)
     }
 
-    /// Records one strictly public `0x0405` long-term memory node reference into the attached
-    /// [`Runtime`]'s pre-allocated `PublicMemoryRefRing` (`0 B` hot-path allocation; returns
+    /// Records one strictly public `0x0405` retained node reference into the attached
+    /// [`Runtime`]'s pre-allocated `PublicRetainedRefRing` (`0 B` hot-path allocation; returns
     /// `false` when no runtime is attached or the ring is saturated).
     #[inline]
-    pub fn record_public_memory_ref(&mut self, domain_tag: u64, node_blake3: [u8; 32]) -> bool {
+    pub fn record_public_retained_ref(&mut self, domain_tag: u64, node_blake3: [u8; 32]) -> bool {
         self.runtime
             .as_mut()
-            .is_some_and(|(rt, _)| rt.record_public_memory_ref(domain_tag, node_blake3))
+            .is_some_and(|(rt, _)| rt.record_public_retained_ref(domain_tag, node_blake3))
     }
 
     /// Irreversibly locks the attached [`Runtime`] into `PublicOnly` broadcast lockout,
@@ -638,6 +638,30 @@ impl ShadowCompositeBoard {
         commit_target: Option<SpaceId>,
         now_unix_sec: u64,
     ) -> Result<ConfinedContinuationPlan, KitError> {
+        let mut confined_sectors = ConfinedSectorTree::new();
+        let mut confined_folds = ConfinedFoldLog::new();
+        let res = self.step_confined_isolated_with_scratch(
+            root_spec,
+            children,
+            provider,
+            commit_target,
+            now_unix_sec,
+            (&mut confined_sectors, &mut confined_folds),
+        );
+        confined_sectors.zero_scrub();
+        confined_folds.zero_scrub();
+        res
+    }
+
+    pub(crate) fn step_confined_isolated_with_scratch(
+        &mut self,
+        root_spec: &LocalFrameSpec,
+        children: &[LocalFrameSpec],
+        provider: &dyn ContextProvider,
+        commit_target: Option<SpaceId>,
+        now_unix_sec: u64,
+        (confined_sectors, confined_folds): (&mut ConfinedSectorTree, &mut ConfinedFoldLog),
+    ) -> Result<ConfinedContinuationPlan, KitError> {
         let budget =
             derive_expansion_budget(&self.policy, TelemetryHeadroomInput::UNOBSERVED, true)?;
         let mut tree = ConfinedShadowTree::try_new(budget, root_spec, None)?;
@@ -651,10 +675,6 @@ impl ShadowCompositeBoard {
         let frontier = tree.extract_frontier();
         let plan = decide_confined_continuation(&frontier, &tree.budget())?;
 
-        // Exercise isolated Confined sector/fold buffers (explicitly scrubbed before Drop) without
-        // touching any public ring, public fold log, or public sequence number.
-        let mut confined_sectors = ConfinedSectorTree::new();
-        let mut confined_folds = ConfinedFoldLog::new();
         if let Some(slot) = plan.verdict().selected_slot()
             && let Some(cand) = frontier.slots()[usize::from(slot)]
         {
@@ -666,7 +686,8 @@ impl ShadowCompositeBoard {
                 cand.lacuna,
                 0,
             );
-            let _ = confined_sectors.insert_entry(&entry);
+            let _ = confined_sectors.insert_or_evict_oldest(&entry);
+            let _ = confined_sectors.rebalance_out_of_execution();
             let fold = FoldRecord::new(
                 0,
                 coord,
@@ -677,8 +698,6 @@ impl ShadowCompositeBoard {
             );
             confined_folds.push(&fold);
         }
-        confined_sectors.zero_scrub();
-        confined_folds.zero_scrub();
 
         let halt_fail_closed = matches!(plan.action(), ContinuationAction::HaltFailClosed { .. });
         if let Some(target_space) = commit_target

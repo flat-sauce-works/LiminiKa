@@ -80,7 +80,7 @@ impl StreamTransport for ReplayTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedBearerToken>,
-        _permit: liminika_runtime::LoopbackErasePermit,
+        _permit: liminika_runtime::LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError> {
         let target = loopback_endpoint_to_target(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");

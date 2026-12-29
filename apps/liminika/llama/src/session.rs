@@ -14,7 +14,7 @@ use liminika_llm::packer::PackCandidate;
 use liminika_llm::wire::{ConfinedBearerToken, PublicCompletionRequest};
 use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::LoopbackEndpoint;
-use liminika_runtime::{AxisId, EgressPermit, LoopbackErasePermit, LoopbackInferencePermit};
+use liminika_runtime::{AxisId, EgressPermit, LoopbackCleanupPermit, LoopbackPrimaryPermit};
 
 use crate::error::LlamaClientError;
 use crate::kv_prefix::{PublicKvPrefixState, PublicStablePrefixHint};
@@ -103,7 +103,7 @@ pub enum LoopbackAttemptPermit {
     /// Public-zone loopback egress authorization.
     Public(EgressPermit),
     /// Confined numeric-loopback inference authorization.
-    ConfinedInference(LoopbackInferencePermit),
+    ConfinedInference(LoopbackPrimaryPermit),
 }
 
 impl LoopbackAttemptPermit {
@@ -148,14 +148,14 @@ pub trait StreamTransport: Send {
     ) -> Result<TransportTurnTiming, LlamaClientError>;
 
     /// Sends a `POST /slots/{slot_id}?action=erase` control call by consuming a move-only
-    /// [`LoopbackErasePermit`] with optional [`ConfinedBearerToken`] bearer header, returning the
+    /// [`LoopbackCleanupPermit`] with optional [`ConfinedBearerToken`] bearer header, returning the
     /// raw HTTP status.
     fn post_slot_erase(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         auth: Option<&ConfinedBearerToken>,
-        permit: LoopbackErasePermit,
+        permit: LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError>;
 
     /// Sends a strictly public `POST /slots/{slot_id}?action=erase` control call by consuming an

@@ -649,7 +649,7 @@ fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
         (pkg_blake3.len(), b3_hex.as_str()),
         (
             371,
-            "3262adc45c91c8a63644e7b24b761a60f26b576f845a63911d328445faa64eb6",
+            "a1884d31e93274e45a81e0514996163f81c9e750993ddf69ccef6f7f5478e8f5",
         ),
         "3-OS deterministic reference blake3 .lmnkp length & BLAKE3 diverged"
     );
@@ -928,7 +928,7 @@ space leaf {
                 .unwrap();
         }
 
-        // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` v3 reload (lru_cap=1).
+        // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` reload (lru_cap=1).
         let mut b = StepBudget::new(4);
         let out = rt
             .step_space(

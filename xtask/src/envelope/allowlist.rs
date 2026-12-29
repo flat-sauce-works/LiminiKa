@@ -128,8 +128,8 @@ pub const SEMANTIC_EXCEPTIONS: &[SemanticExceptionSpec] = &[
         rationale: concat!(
             "Admits local confined Action clearances carrying RESTRICT_LOCAL_ONLY / ",
             "RESTRICT_NO_EGRESS or POLICY_TAG_SECRET / POLICY_TAG_LOCAL_ONLY strictly for ",
-            "numeric-loopback (127.0.0.0/8, [::1]) sidecar inference and paired KV slot erase, ",
-            "while keeping external EgressPermit type-disjoint (E0308) and zero-CRC fail-closed."
+            "numeric-loopback (127.0.0.0/8, [::1]) local sidecar primary and paired cleanup ",
+            "exchanges, while keeping external EgressPermit type-disjoint (E0308) and zero-CRC fail-closed."
         ),
         pos: ("apps/liminika/llama/tests/permit_egress_e2e.rs",
               "real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forgery"),
@@ -138,7 +138,7 @@ pub const SEMANTIC_EXCEPTIONS: &[SemanticExceptionSpec] = &[
         verified: ("apps/liminika/llama/tests/permit_egress_e2e.rs",
                    "real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forgery"),
         remove: concat!(
-            "Eliminate only if local confined inference moves completely in-process ",
+            "Eliminate only if local confined processing moves completely in-process ",
             "with zero loopback sidecar transport."
         ),
     },

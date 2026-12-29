@@ -4,7 +4,7 @@
 //! Single-path boundary arbitration pipeline ([`step_kernel`]) unifying fail-closed prechecks,
 //! sparse port scanning, 3-Way Turn-Taint TCAM, two-clock finiteness ([`ResourceBound`] +
 //! [`StepBudget`]), consumptive [`EnergyTrace`], nominal O(1) early return, ephemeral contact
-//! projection, 3-mode junction resolution, and single-lane safe routing.
+//! projection, pairwise `VerifiedLink` junction resolution, and single-lane safe routing.
 //!
 //! There is strictly **one** execution path (zero duplicated Fast/Full engines).
 
@@ -178,7 +178,7 @@ pub struct KernelDecision {
     pub pulse: BoundaryPulse,
     /// Single-lane safe routing selection.
     pub lane: LaneSelection,
-    /// Pairwise 3-mode junction resolution summary (`empty` on nominal early return or fault).
+    /// Pairwise `VerifiedLink` junction resolution summary (`empty` on nominal early return or fault).
     pub junctions: JunctionResolution,
     /// `true` when 3-Way Turn-Taint TCAM vetoed the turn's observed tag union.
     pub turn_taint_vetoed: bool,
@@ -462,9 +462,9 @@ pub fn step_kernel(
 ///    turn-level taint tags/restricts, update `ResourceBound`, deposit & decay `EnergyTrace`.
 /// 3. **Nominal Early-Return Gate**: if nominal, untainted, non-exterior, zero residual emission, and
 ///    bypass-permitted, resolve one bypass-eligible safe lane in O(1) and return immediately.
-/// 4. **Contact Projection + 3-Mode Junction Resolution**: mint fresh chain `StepBudget`, project
-///    `UnclassifiedInput` windows via `ContactLens`, and resolve `VerifiedLink` / `ProvisionalLink` /
-///    `SyntheticPair` with full policy and egress enforcement.
+/// 4. **Contact Projection + Pairwise Junction Resolution**: mint fresh chain `StepBudget`,
+///    project `UnclassifiedInput` windows via `ContactLens`, and resolve pairwise `VerifiedLink`
+///    junctions with full policy and egress enforcement.
 /// 5. **Single-Lane Safe Selection & `BoundaryPulse` Assembly**: select at most one (`k <= 1`)
 ///    highest-scoring legal lane enforcing 3-Way Turn-Taint TCAM and egress confinement.
 #[inline]

@@ -6,7 +6,7 @@
 //! Slot Seal (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`):
 //! 1. 100-generation absence decay + Ed25519 + XChaCha20-Poly1305 `.a`/`.b` restart roundtrip,
 //!    power-loss single-slot corruption -> read-only load -> explicit `N+1` heal ->
-//!    `SealedExportLease` cloud backup & chimera import rejection -> 4-file `Persistent Release`.
+//!    `SealedExportLease` cloud backup & mixed-slot import rejection -> 4-file `Persistent Release`.
 //! 2. `TestSealedStore` ephemeral persistence hard-denial + `Runtime` disk restart roundtrip.
 //! 3. Stale `.tmp` cleanup + alternating A/B overwrite + symlink refusal.
 //! 4. Explicit `.corrupt` quarantine symlink/junction/directory refusal.

@@ -400,13 +400,13 @@ impl VerifiedLaunchPermit {
 /// (1 primary + up to 8 bounded retries/rewinds = 9 max connections per `Clearance<Action>`).
 const MAX_EGRESS_EXTRA_ATTEMPTS: u8 = 8;
 
-/// Maximum bounded extra inference attempts conserved inside a [`LoopbackInferencePermit`]
-/// (1 primary + up to 2 transient `429`/`503` retries = 3 max connections).
-const MAX_CONFINED_INFERENCE_EXTRA_ATTEMPTS: u8 = 2;
+/// Maximum bounded extra primary attempts conserved inside a [`LoopbackPrimaryPermit`]
+/// (1 primary + up to 2 transient overload retries = 3 max connections).
+const MAX_CONFINED_PRIMARY_EXTRA_ATTEMPTS: u8 = 2;
 
-/// Maximum bounded extra erase attempts conserved inside a [`LoopbackErasePermit`]
-/// (1 primary dedicated-slot erase + at most 1 secondary mismatched-slot erase = 2 max calls).
-const MAX_CONFINED_ERASE_EXTRA_ATTEMPTS: u8 = 1;
+/// Maximum bounded extra cleanup attempts conserved inside a [`LoopbackCleanupPermit`]
+/// (1 primary cleanup + at most 1 secondary mismatched-resource cleanup = 2 max calls).
+const MAX_CONFINED_CLEANUP_EXTRA_ATTEMPTS: u8 = 1;
 
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing one loopback network egress operation.
 ///
@@ -508,7 +508,7 @@ impl EgressPermit {
 }
 
 /// Affine (non-`Copy`, non-`Clone`) witness authorizing strictly numeric-loopback confined
-/// inference and its paired post-turn KV slot erase (`POST /slots/{id}?action=erase`).
+/// primary operations and paired post-turn local state cleanup.
 ///
 /// Unlike [`EgressPermit`], this permit may be minted from a local confined `Action` clearance
 /// carrying `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or
@@ -581,30 +581,31 @@ impl LoopbackConfinedPermit {
     }
 
     /// Consumes this turn-level [`LoopbackConfinedPermit`] by value and splits it into two
-    /// disjoint affine phase permits: one [`LoopbackInferencePermit`] for numeric-loopback
-    /// inference and one [`LoopbackErasePermit`] for post-turn `/slots/{id}?action=erase` cleanup.
+    /// disjoint affine phase permits: one [`LoopbackPrimaryPermit`] for numeric-loopback primary
+    /// requests and one [`LoopbackCleanupPermit`] for post-turn local state cleanup.
     ///
-    /// Even if inference fails or disconnects mid-stream, the caller retains ownership of
-    /// [`LoopbackErasePermit`] to run slot cleanup without ever re-borrowing or reusing a spent
-    /// permit.
+    /// Even if the primary operation fails or disconnects mid-stream, the caller retains ownership
+    /// of [`LoopbackCleanupPermit`] to run local cleanup without ever re-borrowing or reusing a
+    /// spent permit.
     #[inline]
     #[must_use]
-    pub const fn split_for_turn(self) -> (LoopbackInferencePermit, LoopbackErasePermit) {
+    pub const fn split_for_turn(self) -> (LoopbackPrimaryPermit, LoopbackCleanupPermit) {
         let crc = self.topology_crc32;
         (
-            LoopbackInferencePermit {
+            LoopbackPrimaryPermit {
                 topology_crc32: crc,
-                remaining_extra_attempts: MAX_CONFINED_INFERENCE_EXTRA_ATTEMPTS,
+                remaining_extra_attempts: MAX_CONFINED_PRIMARY_EXTRA_ATTEMPTS,
             },
-            LoopbackErasePermit {
+            LoopbackCleanupPermit {
                 topology_crc32: crc,
-                remaining_extra_attempts: MAX_CONFINED_ERASE_EXTRA_ATTEMPTS,
+                remaining_extra_attempts: MAX_CONFINED_CLEANUP_EXTRA_ATTEMPTS,
             },
         )
     }
 }
 
-/// Affine (non-`Copy`, non-`Clone`) phase permit authorizing confined numeric-loopback inference.
+/// Affine (non-`Copy`, non-`Clone`) phase permit authorizing confined numeric-loopback primary
+/// operations.
 ///
 /// Can only be obtained by consuming a [`LoopbackConfinedPermit`] via
 /// [`LoopbackConfinedPermit::split_for_turn`].
@@ -612,32 +613,32 @@ impl LoopbackConfinedPermit {
 /// 1. Affine move-only reuse is rejected (`E0382`):
 ///
 /// ```compile_fail,E0382
-/// use liminika_codec::LoopbackInferencePermit;
+/// use liminika_codec::LoopbackPrimaryPermit;
 ///
-/// fn consume(_: LoopbackInferencePermit) {}
-/// fn cannot_reuse(p: LoopbackInferencePermit) {
+/// fn consume(_: LoopbackPrimaryPermit) {}
+/// fn cannot_reuse(p: LoopbackPrimaryPermit) {
 ///     consume(p);
 ///     consume(p);
 /// }
 /// ```
 ///
-/// 2. Cannot be substituted for [`LoopbackErasePermit`] or [`EgressPermit`] (`E0308`):
+/// 2. Cannot be substituted for [`LoopbackCleanupPermit`] or [`EgressPermit`] (`E0308`):
 ///
 /// ```compile_fail,E0308
-/// use liminika_codec::{LoopbackErasePermit, LoopbackInferencePermit};
+/// use liminika_codec::{LoopbackCleanupPermit, LoopbackPrimaryPermit};
 ///
-/// fn require_erase(_: LoopbackErasePermit) {}
-/// fn reject_phase_swap(p: LoopbackInferencePermit) {
-///     require_erase(p);
+/// fn require_cleanup(_: LoopbackCleanupPermit) {}
+/// fn reject_phase_swap(p: LoopbackPrimaryPermit) {
+///     require_cleanup(p);
 /// }
 /// ```
 #[derive(Debug, PartialEq, Eq)]
-pub struct LoopbackInferencePermit {
+pub struct LoopbackPrimaryPermit {
     topology_crc32: u32,
     remaining_extra_attempts: u8,
 }
 
-impl LoopbackInferencePermit {
+impl LoopbackPrimaryPermit {
     /// Returns the bound `topology_crc32`.
     #[inline(always)]
     #[must_use]
@@ -645,8 +646,8 @@ impl LoopbackInferencePermit {
         self.topology_crc32
     }
 
-    /// Splits off one strictly single-use (`0`-retry leaf) [`LoopbackInferencePermit`] for a
-    /// bounded transient `429`/`503` retry attempt (`<= 3` total attempts per turn).
+    /// Splits off one strictly single-use (`0`-retry leaf) [`LoopbackPrimaryPermit`] for a
+    /// bounded transient overload retry attempt (`<= 3` total attempts per turn).
     #[inline]
     #[must_use]
     pub fn take_retry_permit(&mut self) -> Option<Self> {
@@ -661,8 +662,8 @@ impl LoopbackInferencePermit {
     }
 }
 
-/// Affine (non-`Copy`, non-`Clone`) phase permit authorizing confined post-turn KV slot erase
-/// (`POST /slots/{id}?action=erase`) strictly over numeric loopback.
+/// Affine (non-`Copy`, non-`Clone`) phase permit authorizing confined post-turn local state
+/// cleanup strictly over numeric loopback.
 ///
 /// Can only be obtained by consuming a [`LoopbackConfinedPermit`] via
 /// [`LoopbackConfinedPermit::split_for_turn`].
@@ -670,32 +671,32 @@ impl LoopbackInferencePermit {
 /// 1. Affine move-only reuse is rejected (`E0382`):
 ///
 /// ```compile_fail,E0382
-/// use liminika_codec::LoopbackErasePermit;
+/// use liminika_codec::LoopbackCleanupPermit;
 ///
-/// fn consume(_: LoopbackErasePermit) {}
-/// fn cannot_reuse(p: LoopbackErasePermit) {
+/// fn consume(_: LoopbackCleanupPermit) {}
+/// fn cannot_reuse(p: LoopbackCleanupPermit) {
 ///     consume(p);
 ///     consume(p);
 /// }
 /// ```
 ///
-/// 2. Cannot be substituted for [`LoopbackInferencePermit`] or [`EgressPermit`] (`E0308`):
+/// 2. Cannot be substituted for [`LoopbackPrimaryPermit`] or [`EgressPermit`] (`E0308`):
 ///
 /// ```compile_fail,E0308
-/// use liminika_codec::{LoopbackErasePermit, LoopbackInferencePermit};
+/// use liminika_codec::{LoopbackCleanupPermit, LoopbackPrimaryPermit};
 ///
-/// fn require_infer(_: LoopbackInferencePermit) {}
-/// fn reject_phase_swap(p: LoopbackErasePermit) {
-///     require_infer(p);
+/// fn require_primary(_: LoopbackPrimaryPermit) {}
+/// fn reject_phase_swap(p: LoopbackCleanupPermit) {
+///     require_primary(p);
 /// }
 /// ```
 #[derive(Debug, PartialEq, Eq)]
-pub struct LoopbackErasePermit {
+pub struct LoopbackCleanupPermit {
     topology_crc32: u32,
     remaining_extra_attempts: u8,
 }
 
-impl LoopbackErasePermit {
+impl LoopbackCleanupPermit {
     /// Returns the bound `topology_crc32`.
     #[inline(always)]
     #[must_use]
@@ -703,12 +704,12 @@ impl LoopbackErasePermit {
         self.topology_crc32
     }
 
-    /// Splits off one strictly single-use (`0`-retry leaf) [`LoopbackErasePermit`] when a
-    /// server-assigned `observed_slot` differs from `dedicated_slot_id` and both slots require
-    /// best-effort cleanup (`<= 2` total erase calls per turn).
+    /// Splits off one strictly single-use (`0`-retry leaf) [`LoopbackCleanupPermit`] when an
+    /// assigned peer resource identifier differs from the dedicated resource and both require
+    /// best-effort cleanup (`<= 2` total cleanup calls per turn).
     #[inline]
     #[must_use]
-    pub fn take_secondary_erase_permit(&mut self) -> Option<Self> {
+    pub fn take_secondary_cleanup_permit(&mut self) -> Option<Self> {
         if self.remaining_extra_attempts == 0 {
             return None;
         }
@@ -1568,27 +1569,27 @@ mod tests {
             LoopbackConfinedPermit::from_action_clearance(confined_act.unwrap(), 0x5678)
                 .expect("confined action clearance mints LoopbackConfinedPermit");
         assert_eq!(confined_permit.topology_crc32(), 0x5678);
-        // split_for_turn() yields disjoint inference (2 extra retries) and erase (1 secondary)
+        // split_for_turn() yields disjoint primary (2 extra retries) and cleanup (1 secondary)
         // permits whose leaves cannot amplify further.
-        let (mut inf_permit, mut erase_permit) = confined_permit.split_for_turn();
-        assert_eq!(inf_permit.topology_crc32(), 0x5678);
-        assert_eq!(erase_permit.topology_crc32(), 0x5678);
-        for _ in 0..MAX_CONFINED_INFERENCE_EXTRA_ATTEMPTS {
-            let mut leaf = inf_permit
+        let (mut primary_permit, mut cleanup_permit) = confined_permit.split_for_turn();
+        assert_eq!(primary_permit.topology_crc32(), 0x5678);
+        assert_eq!(cleanup_permit.topology_crc32(), 0x5678);
+        for _ in 0..MAX_CONFINED_PRIMARY_EXTRA_ATTEMPTS {
+            let mut leaf = primary_permit
                 .take_retry_permit()
-                .expect("confined inference retry leaf");
+                .expect("confined primary retry leaf");
             assert_eq!(leaf.topology_crc32(), 0x5678);
             assert!(leaf.take_retry_permit().is_none());
         }
-        assert!(inf_permit.take_retry_permit().is_none());
-        for _ in 0..MAX_CONFINED_ERASE_EXTRA_ATTEMPTS {
-            let mut leaf = erase_permit
-                .take_secondary_erase_permit()
-                .expect("secondary erase leaf");
+        assert!(primary_permit.take_retry_permit().is_none());
+        for _ in 0..MAX_CONFINED_CLEANUP_EXTRA_ATTEMPTS {
+            let mut leaf = cleanup_permit
+                .take_secondary_cleanup_permit()
+                .expect("secondary cleanup leaf");
             assert_eq!(leaf.topology_crc32(), 0x5678);
-            assert!(leaf.take_secondary_erase_permit().is_none());
+            assert!(leaf.take_secondary_cleanup_permit().is_none());
         }
-        assert!(erase_permit.take_secondary_erase_permit().is_none());
+        assert!(cleanup_permit.take_secondary_cleanup_permit().is_none());
         let (confined_zero_crc, _) = step_clearances(
             liminika_liminal::PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
             RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
