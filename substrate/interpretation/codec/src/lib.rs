@@ -33,23 +33,32 @@
 //!   and caller admission policy traits.
 //! - [`package`]: Pure `R1` PKZIP Store-only 4-element `.lmnkp` package builder and verifier.
 //! - [`trace_codec`]: Pure `R1` deterministic Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE`,
-//!   `0x0400..=0x0404`) trace and chained-segment codec.
+//!   `0x0400..=0x0405`) trace and chained-segment codec.
 //! - [`trace_shadow_codec`]: Pure `R1` `0x0403` width-4 public shadow ingress skeleton codec.
 //! - [`replay_codec`]: Pure `R1` independent-magic `LMR2` AEAD Level-2 replay snapshot codec.
+//! - [`memory_seal`]: Pure `R1` orthogonal `LMM2` AEAD confined folded memory node codec.
+//! - [`memory_pyramid`]: Pure `R1` domain-agnostic `4^d` opaque folded long-term memory pyramid.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod aead_envelope;
 /// Domain-agnostic standalone `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`) container codec.
 pub mod base_artifact;
 /// Static graph blueprint types, CRC32 digests, and fail-closed `audit_blueprint` SSOT.
 pub mod blueprint;
 /// Runtime wall-clock, two-axis absence clock, and broker duration primitives.
 pub mod clock;
+/// Pure `R1` confined `4^d` folded memory pyramid over orthogonal `LMM2` AEAD envelopes.
+pub mod confined_memory_pyramid;
 /// Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`).
 pub mod framing;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
 pub mod integrity_codec;
+/// Pure `R1` domain-agnostic `4^d` opaque folded long-term memory pyramid over `.lmnkb` / `LMM2`.
+pub mod memory_pyramid;
+/// Pure `R1` orthogonal `LMM2` two-tier DEK-wrap AEAD confined memory node codec.
+pub mod memory_seal;
 /// Pure `R1` PKZIP Store-only `.lmnkp` package builder and three-stage verifier.
 pub mod package;
 /// OS-independent pure-string POSIX relative path sanitizer (zero `std::fs`).
@@ -95,8 +104,11 @@ pub use liminika_spec::{LMNK_SPEC_MAX_IDENT_LEN, SpecDocument};
 pub use self::base_artifact::*;
 pub use self::blueprint::*;
 pub use self::clock::*;
+pub use self::confined_memory_pyramid::*;
 pub use self::framing::*;
 pub use self::integrity_codec::*;
+pub use self::memory_pyramid::*;
+pub use self::memory_seal::*;
 pub use self::package::*;
 pub use self::path_policy::*;
 pub use self::ports::*;

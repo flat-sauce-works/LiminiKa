@@ -40,6 +40,10 @@ use crate::shadow::verify::integrity_base_checks::{
     check_base_artifact_tamper_and_stripping, check_base_pq_exterior_and_smuggling,
     check_base_two_axis_and_policies, check_package_four_element_and_cache_reject,
 };
+use crate::shadow::verify::integrity_memory_checks::{
+    check_lmm2_three_way_transplant_and_pq_exterior, check_public_memory_lmnkb_and_cycle_reject,
+    check_trace_0x0405_and_confined_memory_ni,
+};
 use crate::shadow::verify::{
     InvariantCheckKind, MAX_CONFORMANCE_SEEDS, MAX_PROBE_SCHEDULE_STEPS, VerifyDivergenceCell,
     VerifyHitCounts, VerifySuiteConfig, VerifySuiteReport, VerifyTargetKind, VerifyTargetPort,
@@ -74,6 +78,10 @@ pub enum IntegrityMockFault {
     AcceptStrippedProvenance,
     /// Simulates accepting an unaligned embedded `base.lmnkb` inside `.lmnkp`.
     AcceptUnalignedBaseInPackage,
+    /// Simulates accepting an `LMSL`/`LMR2` -> `LMM2` cross-format transplant.
+    AcceptCrossTransplantedLmm2,
+    /// Simulates accepting a Level-1 chained trace whose `0x0405` memory refs were stripped.
+    AcceptStrippedMemoryRefs,
 }
 
 #[inline]
@@ -871,6 +879,14 @@ impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
                         op,
                         hits,
                     )?;
+                    check_public_memory_lmnkb_and_cycle_reject(
+                        &self.backend,
+                        signer.as_ref(),
+                        &vk,
+                        seed,
+                        op,
+                        hits,
+                    )?;
                 }
                 ProbeOpKind::RequiredGuardVeto => {
                     self.check_cross_profile_swap_and_weak_keys(seed, op, hits)?;
@@ -884,6 +900,13 @@ impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
                         op,
                         hits,
                     )?;
+                    check_lmm2_three_way_transplant_and_pq_exterior(
+                        &self.backend,
+                        self.mock_fault,
+                        seed,
+                        op,
+                        hits,
+                    )?;
                 }
                 ProbeOpKind::DenseDenyOverflow | ProbeOpKind::MultilingualCrlfFragment => {
                     self.check_pq_exterior_and_lv0_separation(op, hits)?;
@@ -891,6 +914,13 @@ impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
                 }
                 ProbeOpKind::SyntheticConfinedIntervention => {
                     self.check_confined_tamper_public_ni(seed, op, hits)?;
+                    check_trace_0x0405_and_confined_memory_ni(
+                        &self.backend,
+                        self.mock_fault,
+                        seed,
+                        op,
+                        hits,
+                    )?;
                 }
                 _ => {
                     self.check_package_and_legacy_reject(seed, op, hits)?;

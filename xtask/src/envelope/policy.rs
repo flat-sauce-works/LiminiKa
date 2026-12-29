@@ -724,6 +724,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("substrate/interpretation/codec/src/state_io.rs", "StateIoError");
     strict("substrate/interpretation/codec/src/state_io.rs", "StateSectionFailure");
     strict("substrate/interpretation/codec/src/seal/mod.rs", "SlotSealError");
+    strict("substrate/interpretation/codec/src/memory_seal.rs", "MemoryPyramidError");
     strict("substrate/interpretation/codec/src/trace_codec.rs", "TraceCodecError");
     strict("substrate/interpretation/runtime/src/pager.rs", "PagerError");
     strict("substrate/interpretation/runtime/src/pager.rs", "SlotHookErrorKind");

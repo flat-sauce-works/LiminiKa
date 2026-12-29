@@ -39,6 +39,9 @@
 //! ```
 
 use core::fmt;
+use core::hint::black_box;
+use core::mem::{align_of, size_of};
+use core::sync::atomic::{Ordering, compiler_fence};
 
 use liminika_liminal::{Lacuna, MAX_PATH_DEPTH, SHADOW_MAX_BRANCHES};
 
@@ -71,6 +74,7 @@ const EMPTY_NODE_IDX: u16 = u16::MAX;
 const ROOT_NODE_IDX: usize = 0;
 
 /// Fixed-width 4-Tree coordinate (`depth <= 4`, slot digits `0..=3`, trailing zeros enforced).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct SectorCoord {
     depth: u8,
@@ -175,43 +179,67 @@ impl SectorCoord {
     }
 }
 
-/// Fixed-width leaf entry stored in a `Sector` 4-Tree (`0` raw text, 32/64-bit invariant).
+/// Fixed-width leaf entry stored in a `Sector` 4-Tree (`0` raw text, `16 B` `#[repr(C)]`,
+/// zero implicit padding, 32/64-bit invariant).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SectorEntry {
     /// Fixed-width 32-bit key digest identifying this entry.
     pub key_digest: u32,
-    /// Packed 8-bit 4-level routing digits (`2` bits per depth `0..4`, each digit in `0..=3`).
-    pub routing_bits: u8,
     /// Pure-integer cost metric observed for this entry.
     pub cost: u32,
-    /// Associated `Lv.0` [`Lacuna`] classification.
-    pub lacuna: Lacuna,
     /// Monotonic logical fold epoch (`u32`).
     pub fold_epoch: u32,
+    /// Packed 8-bit 4-level routing digits (`2` bits per depth `0..4`, each digit in `0..=3`).
+    pub routing_bits: u8,
+    /// Associated `Lv.0` [`Lacuna`] classification.
+    pub lacuna: Lacuna,
+    reserved_pad: [u8; 2],
 }
 
 impl SectorEntry {
     /// Zeroed inert entry for deterministic initialization and `EA-04` memory scrubbing.
     pub const ZEROED: Self = Self {
         key_digest: 0,
-        routing_bits: 0,
         cost: 0,
-        lacuna: Lacuna::Unobserved,
         fold_epoch: 0,
+        routing_bits: 0,
+        lacuna: Lacuna::Unobserved,
+        reserved_pad: [0; 2],
     };
+
+    /// Constructs a [`SectorEntry`] with explicit routing bits and zeroed explicit padding.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(
+        key_digest: u32,
+        routing_bits: u8,
+        cost: u32,
+        lacuna: Lacuna,
+        fold_epoch: u32,
+    ) -> Self {
+        Self {
+            key_digest,
+            cost,
+            fold_epoch,
+            routing_bits,
+            lacuna,
+            reserved_pad: [0; 2],
+        }
+    }
 
     /// Constructs a [`SectorEntry`] whose 4-level routing bits are derived deterministically from
     /// `key_digest` (`key_digest as u8`).
     #[inline(always)]
     #[must_use]
     pub const fn from_digest(key_digest: u32, cost: u32, lacuna: Lacuna, fold_epoch: u32) -> Self {
-        Self {
+        Self::new(
             key_digest,
-            routing_bits: (key_digest & 0xFF) as u8,
+            (key_digest & 0xFF) as u8,
             cost,
             lacuna,
             fold_epoch,
-        }
+        )
     }
 
     #[inline(always)]
@@ -246,24 +274,25 @@ pub struct SectorLeafSnapshot {
     pub entries: [SectorEntry; SECTOR_LEAF_CAP],
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct SectorNode {
+    entries: [SectorEntry; SECTOR_LEAF_CAP],
+    children: [u16; 4],
+    coord: SectorCoord,
     in_use: bool,
     is_leaf: bool,
-    coord: SectorCoord,
-    children: [u16; 4],
     entry_count: u8,
-    entries: [SectorEntry; SECTOR_LEAF_CAP],
 }
 
 impl SectorNode {
     const EMPTY: Self = Self {
+        entries: [SectorEntry::ZEROED; SECTOR_LEAF_CAP],
+        children: [EMPTY_NODE_IDX; 4],
+        coord: SectorCoord::ROOT,
         in_use: false,
         is_leaf: true,
-        coord: SectorCoord::ROOT,
-        children: [EMPTY_NODE_IDX; 4],
         entry_count: 0,
-        entries: [SectorEntry::ZEROED; SECTOR_LEAF_CAP],
     };
 }
 
@@ -276,11 +305,20 @@ fn alloc_boxed_sector_nodes() -> Box<[SectorNode]> {
 }
 
 #[inline]
+fn scrub_slot<T: Copy>(slot: &mut T, zero_val: T) {
+    *slot = black_box(zero_val);
+    let _ = black_box(&mut *slot);
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
 fn zero_scrub<T: Copy>(buf: &mut [T], zero_val: T) {
     for slot in buf.iter_mut() {
-        *slot = zero_val;
+        *slot = black_box(zero_val);
+        let _ = black_box(&mut *slot);
     }
-    let _ = core::hint::black_box(buf);
+    let _ = black_box(buf);
+    compiler_fence(Ordering::SeqCst);
 }
 
 fn find_free_node_idx(nodes: &[SectorNode]) -> Option<u16> {
@@ -331,7 +369,7 @@ fn resolve_leaf_index(nodes: &[SectorNode], routing_bits: u8) -> usize {
 
 fn insert_entry_inner(
     nodes: &mut [SectorNode],
-    entry: SectorEntry,
+    entry: &SectorEntry,
 ) -> Result<SectorCoord, ShadowSearchError> {
     let leaf_idx = resolve_leaf_index(nodes, entry.routing_bits);
     let leaf = &mut nodes[leaf_idx];
@@ -339,23 +377,12 @@ fn insert_entry_inner(
     if count >= SECTOR_LEAF_CAP {
         return Err(ShadowSearchError::SectorCapacityExceeded);
     }
-    leaf.entries[count] = entry;
+    leaf.entries[count] = *entry;
     leaf.entry_count += 1;
     Ok(leaf.coord)
 }
 
-fn insert_or_evict_oldest_inner(
-    nodes: &mut [SectorNode],
-    entry: SectorEntry,
-) -> (SectorCoord, Option<SectorEntry>) {
-    let leaf_idx = resolve_leaf_index(nodes, entry.routing_bits);
-    let leaf = &mut nodes[leaf_idx];
-    let count = leaf.entry_count as usize;
-    if count < SECTOR_LEAF_CAP {
-        leaf.entries[count] = entry;
-        leaf.entry_count += 1;
-        return (leaf.coord, None);
-    }
+fn find_oldest_leaf_slot(leaf: &SectorNode) -> usize {
     let mut oldest_idx = 0usize;
     let mut oldest_epoch = leaf.entries[0].fold_epoch;
     let mut i = 1usize;
@@ -366,12 +393,50 @@ fn insert_or_evict_oldest_inner(
         }
         i += 1;
     }
+    oldest_idx
+}
+
+fn insert_or_evict_oldest_public_inner(
+    nodes: &mut [SectorNode],
+    entry: &SectorEntry,
+) -> (SectorCoord, Option<SectorEntry>) {
+    let leaf_idx = resolve_leaf_index(nodes, entry.routing_bits);
+    let leaf = &mut nodes[leaf_idx];
+    let count = leaf.entry_count as usize;
+    if count < SECTOR_LEAF_CAP {
+        leaf.entries[count] = *entry;
+        leaf.entry_count += 1;
+        return (leaf.coord, None);
+    }
+    let oldest_idx = find_oldest_leaf_slot(leaf);
     let evicted = leaf.entries[oldest_idx];
-    leaf.entries[oldest_idx] = entry;
+    leaf.entries[oldest_idx] = *entry;
     (leaf.coord, Some(evicted))
 }
 
-fn split_leaf_node(nodes: &mut [SectorNode], leaf_idx: usize) -> Result<bool, ShadowSearchError> {
+fn insert_or_evict_oldest_confined_inner(
+    nodes: &mut [SectorNode],
+    entry: &SectorEntry,
+) -> (SectorCoord, bool) {
+    let leaf_idx = resolve_leaf_index(nodes, entry.routing_bits);
+    let leaf = &mut nodes[leaf_idx];
+    let count = leaf.entry_count as usize;
+    if count < SECTOR_LEAF_CAP {
+        leaf.entries[count] = *entry;
+        leaf.entry_count += 1;
+        return (leaf.coord, false);
+    }
+    let oldest_idx = find_oldest_leaf_slot(leaf);
+    scrub_slot(&mut leaf.entries[oldest_idx], SectorEntry::ZEROED);
+    leaf.entries[oldest_idx] = *entry;
+    (leaf.coord, true)
+}
+
+fn split_leaf_node(
+    nodes: &mut [SectorNode],
+    leaf_idx: usize,
+    scrub: bool,
+) -> Result<bool, ShadowSearchError> {
     let leaf_coord = nodes[leaf_idx].coord;
     let leaf_depth = leaf_coord.depth();
     if !nodes[leaf_idx].in_use
@@ -387,28 +452,36 @@ fn split_leaf_node(nodes: &mut [SectorNode], leaf_idx: usize) -> Result<bool, Sh
     for slot in 0..4usize {
         let Some(idx) = find_free_node_idx(nodes) else {
             for &prev in child_ids.iter().take(slot) {
-                nodes[prev as usize] = SectorNode::EMPTY;
+                if scrub {
+                    scrub_slot(&mut nodes[prev as usize], SectorNode::EMPTY);
+                } else {
+                    nodes[prev as usize] = SectorNode::EMPTY;
+                }
             }
             return Err(ShadowSearchError::SectorCapacityExceeded);
         };
         let child_coord = leaf_coord.child(slot as u8)?;
         nodes[idx as usize] = SectorNode {
+            entries: [SectorEntry::ZEROED; SECTOR_LEAF_CAP],
+            children: [EMPTY_NODE_IDX; 4],
+            coord: child_coord,
             in_use: true,
             is_leaf: true,
-            coord: child_coord,
-            children: [EMPTY_NODE_IDX; 4],
             entry_count: 0,
-            entries: [SectorEntry::ZEROED; SECTOR_LEAF_CAP],
         };
         child_ids[slot] = idx;
     }
 
     let old_count = nodes[leaf_idx].entry_count as usize;
-    let old_entries = nodes[leaf_idx].entries;
+    let mut old_entries = nodes[leaf_idx].entries;
     nodes[leaf_idx].is_leaf = false;
     nodes[leaf_idx].children = child_ids;
     nodes[leaf_idx].entry_count = 0;
-    nodes[leaf_idx].entries = [SectorEntry::ZEROED; SECTOR_LEAF_CAP];
+    if scrub {
+        zero_scrub(&mut nodes[leaf_idx].entries[..], SectorEntry::ZEROED);
+    } else {
+        nodes[leaf_idx].entries = [SectorEntry::ZEROED; SECTOR_LEAF_CAP];
+    }
 
     for entry in old_entries.iter().take(old_count) {
         let s = entry.slot_at_depth(leaf_depth) as usize;
@@ -417,10 +490,13 @@ fn split_leaf_node(nodes: &mut [SectorNode], leaf_idx: usize) -> Result<bool, Sh
         nodes[cid].entries[c_cnt] = *entry;
         nodes[cid].entry_count += 1;
     }
+    if scrub {
+        zero_scrub(&mut old_entries[..], SectorEntry::ZEROED);
+    }
     Ok(true)
 }
 
-fn merge_subtree_bottom_up(nodes: &mut [SectorNode], idx: usize) -> u16 {
+fn merge_subtree_bottom_up(nodes: &mut [SectorNode], idx: usize, scrub: bool) -> u16 {
     if !nodes[idx].in_use || nodes[idx].is_leaf {
         return 0;
     }
@@ -428,7 +504,7 @@ fn merge_subtree_bottom_up(nodes: &mut [SectorNode], idx: usize) -> u16 {
     let mut merges = 0u16;
     for &cid in &children {
         if cid != EMPTY_NODE_IDX {
-            merges += merge_subtree_bottom_up(nodes, cid as usize);
+            merges += merge_subtree_bottom_up(nodes, cid as usize, scrub);
         }
     }
     // Merge iff all 4 children are active leaves and their combined entry count is <= 2.
@@ -455,17 +531,25 @@ fn merge_subtree_bottom_up(nodes: &mut [SectorNode], idx: usize) -> u16 {
             merged_entries[out_len] = entry;
             out_len += 1;
         }
-        nodes[cid as usize] = SectorNode::EMPTY;
+        if scrub {
+            scrub_slot(&mut nodes[cid as usize], SectorNode::EMPTY);
+        } else {
+            nodes[cid as usize] = SectorNode::EMPTY;
+        }
     }
     nodes[idx].is_leaf = true;
     nodes[idx].children = [EMPTY_NODE_IDX; 4];
     nodes[idx].entries = merged_entries;
     nodes[idx].entry_count = out_len as u8;
+    if scrub {
+        zero_scrub(&mut merged_entries[..], SectorEntry::ZEROED);
+    }
     merges + 1
 }
 
 fn rebalance_out_of_execution_inner(
     nodes: &mut [SectorNode],
+    scrub: bool,
 ) -> Result<SectorRebalanceReport, ShadowSearchError> {
     let mut splits = 0u16;
     // Bounded top-down split loop (at most SECTOR_MAX_DEPTH rounds).
@@ -476,7 +560,7 @@ fn rebalance_out_of_execution_inner(
                 && nodes[idx].is_leaf
                 && nodes[idx].entry_count > SECTOR_SPLIT_THRESHOLD
                 && nodes[idx].coord.depth() < SECTOR_MAX_DEPTH
-                && split_leaf_node(nodes, idx)?
+                && split_leaf_node(nodes, idx, scrub)?
             {
                 splits += 1;
                 progressed = true;
@@ -486,7 +570,7 @@ fn rebalance_out_of_execution_inner(
             break;
         }
     }
-    let merges = merge_subtree_bottom_up(nodes, ROOT_NODE_IDX);
+    let merges = merge_subtree_bottom_up(nodes, ROOT_NODE_IDX, scrub);
     let (active_nodes, active_leaves, depth_capped_leaves) = count_tree_stats(nodes);
     Ok(SectorRebalanceReport {
         splits,
@@ -497,7 +581,7 @@ fn rebalance_out_of_execution_inner(
     })
 }
 
-fn remove_entry_inner(nodes: &mut [SectorNode], key_digest: u32) -> bool {
+fn remove_entry_inner(nodes: &mut [SectorNode], key_digest: u32, scrub: bool) -> bool {
     for node in nodes.iter_mut() {
         if !node.in_use || !node.is_leaf {
             continue;
@@ -507,7 +591,11 @@ fn remove_entry_inner(nodes: &mut [SectorNode], key_digest: u32) -> bool {
             if node.entries[pos].key_digest == key_digest {
                 let last = count - 1;
                 node.entries[pos] = node.entries[last];
-                node.entries[last] = SectorEntry::ZEROED;
+                if scrub {
+                    scrub_slot(&mut node.entries[last], SectorEntry::ZEROED);
+                } else {
+                    node.entries[last] = SectorEntry::ZEROED;
+                }
                 node.entry_count -= 1;
                 return true;
             }
@@ -577,29 +665,31 @@ impl PublicSectorTree {
         PublicSectorView { nodes: &self.nodes }
     }
 
-    /// Inserts a public [`SectorEntry`] into its owning leaf without mutating tree topology.
+    /// Inserts a public [`SectorEntry`] by reference into its owning leaf without mutating tree
+    /// topology.
     ///
     /// # Errors
     /// Returns [`ShadowSearchError::SectorCapacityExceeded`] when the target leaf buffer (`8`) is
     /// full.
-    pub fn insert_entry(&mut self, entry: SectorEntry) -> Result<SectorCoord, ShadowSearchError> {
+    pub fn insert_entry(&mut self, entry: &SectorEntry) -> Result<SectorCoord, ShadowSearchError> {
         insert_entry_inner(&mut self.nodes, entry)
     }
 
-    /// Inserts a public [`SectorEntry`] into its owning leaf, deterministically evicting the
-    /// oldest (`lowest fold_epoch`, tie-broken by lowest slot index) entry when the leaf buffer
-    /// (`8`) is full so continuous streaming callers never silently drop fresh observations.
+    /// Inserts a public [`SectorEntry`] by reference into its owning leaf, deterministically
+    /// evicting the oldest (`lowest fold_epoch`, tie-broken by lowest slot index) entry when the
+    /// leaf buffer (`8`) is full so continuous streaming callers never silently drop fresh
+    /// observations.
     #[must_use]
     pub fn insert_or_evict_oldest(
         &mut self,
-        entry: SectorEntry,
+        entry: &SectorEntry,
     ) -> (SectorCoord, Option<SectorEntry>) {
-        insert_or_evict_oldest_inner(&mut self.nodes, entry)
+        insert_or_evict_oldest_public_inner(&mut self.nodes, entry)
     }
 
     /// Removes the first entry matching `key_digest` (`OutOfExecution` maintenance helper).
     pub fn remove_entry_out_of_execution(&mut self, key_digest: u32) -> bool {
-        remove_entry_inner(&mut self.nodes, key_digest)
+        remove_entry_inner(&mut self.nodes, key_digest, false)
     }
 
     /// Executes `OutOfExecution` structural rebalancing: splits leaves holding `> 4` entries
@@ -610,7 +700,7 @@ impl PublicSectorTree {
     pub fn rebalance_out_of_execution(
         &mut self,
     ) -> Result<SectorRebalanceReport, ShadowSearchError> {
-        rebalance_out_of_execution_inner(&mut self.nodes)
+        rebalance_out_of_execution_inner(&mut self.nodes, false)
     }
 }
 
@@ -674,45 +764,56 @@ impl ConfinedSectorTree {
         ConfinedSectorView { nodes: &self.nodes }
     }
 
-    /// Inserts an opaque confined [`SectorEntry`] into its owning leaf.
+    /// Inserts an opaque confined [`SectorEntry`] by reference into its owning leaf.
     ///
     /// # Errors
     /// Returns [`ShadowSearchError::SectorCapacityExceeded`] when the target leaf buffer is full.
-    pub fn insert_entry(&mut self, entry: SectorEntry) -> Result<SectorCoord, ShadowSearchError> {
+    pub fn insert_entry(&mut self, entry: &SectorEntry) -> Result<SectorCoord, ShadowSearchError> {
         insert_entry_inner(&mut self.nodes, entry)
     }
 
-    /// Inserts an opaque confined [`SectorEntry`] into its owning leaf, evicting the oldest
-    /// (`lowest fold_epoch`) entry when full (returning only a `bool` evicted indicator
-    /// to keep entry payloads confined).
+    /// Inserts an opaque confined [`SectorEntry`] by reference into its owning leaf, scrubbing
+    /// and overwriting the oldest (`lowest fold_epoch`) slot in place when full without staging
+    /// an evicted value on the stack.
     #[must_use]
-    pub fn insert_or_evict_oldest(&mut self, entry: SectorEntry) -> (SectorCoord, bool) {
-        let (coord, evicted) = insert_or_evict_oldest_inner(&mut self.nodes, entry);
-        (coord, evicted.is_some())
+    pub fn insert_or_evict_oldest(&mut self, entry: &SectorEntry) -> (SectorCoord, bool) {
+        insert_or_evict_oldest_confined_inner(&mut self.nodes, entry)
     }
 
-    /// Removes the first confined entry matching `key_digest` and zeroes its slot.
+    /// Removes the first confined entry matching `key_digest` and scrubs its displaced tail slot
+    /// with a `black_box` + `SeqCst` compiler fence.
     pub fn remove_entry_out_of_execution(&mut self, key_digest: u32) -> bool {
-        remove_entry_inner(&mut self.nodes, key_digest)
+        remove_entry_inner(&mut self.nodes, key_digest, true)
     }
 
-    /// Executes `OutOfExecution` structural split (`> 4`) and merge (`<= 2`, scrubbing merged
-    /// child slots) up to `depth <= 4`.
+    /// Executes `OutOfExecution` structural split (`> 4`) and merge (`<= 2`, scrubbing temporary
+    /// stack buffers, parent entry slots, and freed child nodes with `black_box` + `SeqCst`
+    /// compiler fences) up to `depth <= 4`.
     ///
     /// # Errors
     /// Returns [`ShadowSearchError::SectorCapacityExceeded`] if the 341-node pool is exhausted.
     pub fn rebalance_out_of_execution(
         &mut self,
     ) -> Result<SectorRebalanceReport, ShadowSearchError> {
-        rebalance_out_of_execution_inner(&mut self.nodes)
+        rebalance_out_of_execution_inner(&mut self.nodes, true)
+    }
+
+    /// Deterministically zeroes all `341` boxed node slots with per-slot `black_box` + `SeqCst`
+    /// compiler fences and resets the tree to a single empty root leaf (invoked on `Release`,
+    /// `BroadcastProfile` lockout, and session reset).
+    pub fn zero_scrub(&mut self) {
+        zero_scrub(&mut self.nodes[..], SectorNode::EMPTY);
+        self.nodes[ROOT_NODE_IDX].in_use = true;
+        self.nodes[ROOT_NODE_IDX].is_leaf = true;
+        self.nodes[ROOT_NODE_IDX].coord = SectorCoord::ROOT;
     }
 
     #[cfg(test)]
     pub(crate) fn scrub_and_inspect_zeroed(&mut self) -> bool {
         zero_scrub(&mut self.nodes[..], SectorNode::EMPTY);
-        self.nodes
-            .iter()
-            .all(|n| !n.in_use && n.entry_count == 0 && n.entries[0].key_digest == 0)
+        self.nodes.iter().all(|n| {
+            !n.in_use && n.entry_count == 0 && n.entries.iter().all(|e| *e == SectorEntry::ZEROED)
+        })
     }
 }
 
@@ -736,39 +837,67 @@ impl fmt::Debug for ConfinedSectorTree {
 }
 
 /// Fixed-width evaluation fold record archived in [`PublicFoldLog`] or [`ConfinedFoldLog`]
-/// (`0` raw text, 32/64-bit invariant).
+/// (`0` raw text, `24 B` `#[repr(C)]`, zero implicit padding, 32/64-bit invariant).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FoldRecord {
     /// Monotonic logical turn sequence number.
     pub turn_seq: u32,
-    /// Owning `Sector` 4-Tree coordinate.
-    pub sector_coord: SectorCoord,
     /// Packed 32-bit `Pathless` `RouteLineage` `branch_tag`.
     pub branch_tag: u32,
-    /// Resulting `Lv.0` [`Lacuna`] classification.
-    pub lacuna: Lacuna,
     /// Effective pure-integer cost observed at fold time.
     pub effective_cost: u32,
+    /// Owning `Sector` 4-Tree coordinate.
+    pub sector_coord: SectorCoord,
+    /// Resulting `Lv.0` [`Lacuna`] classification.
+    pub lacuna: Lacuna,
     /// Observed Q0.7 friction metric (`0..=127`).
     pub friction_q7: u8,
     /// Observed Q0.7 confidence metric (`0..=128`).
     pub confidence_q7: u8,
     /// Count of peers dominated by this candidate (`0..=255`).
     pub dominated_count: u8,
+    reserved_pad: [u8; 3],
 }
 
 impl FoldRecord {
     /// Zeroed inert record for ring initialization and `EA-04` scrubbing.
     pub const ZEROED: Self = Self {
         turn_seq: 0,
-        sector_coord: SectorCoord::ROOT,
         branch_tag: 0,
-        lacuna: Lacuna::Unobserved,
         effective_cost: 0,
+        sector_coord: SectorCoord::ROOT,
+        lacuna: Lacuna::Unobserved,
         friction_q7: 0,
         confidence_q7: 0,
         dominated_count: 0,
+        reserved_pad: [0; 3],
     };
+
+    /// Constructs a [`FoldRecord`] with zeroed explicit padding from `[friction_q7, confidence_q7,
+    /// dominated_count]`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(
+        turn_seq: u32,
+        sector_coord: SectorCoord,
+        branch_tag: u32,
+        lacuna: Lacuna,
+        effective_cost: u32,
+        metrics: [u8; 3],
+    ) -> Self {
+        Self {
+            turn_seq,
+            branch_tag,
+            effective_cost,
+            sector_coord,
+            lacuna,
+            friction_q7: metrics[0],
+            confidence_q7: metrics[1],
+            dominated_count: metrics[2],
+            reserved_pad: [0; 3],
+        }
+    }
 }
 
 fn alloc_boxed_fold_ring() -> Box<[FoldRecord]> {
@@ -796,9 +925,9 @@ impl PublicFoldLog {
         }
     }
 
-    /// Appends one [`FoldRecord`], overwriting the oldest entry when full (`32`).
-    pub fn push(&mut self, record: FoldRecord) {
-        self.ring[self.write_pos as usize] = record;
+    /// Appends one [`FoldRecord`] by reference, overwriting the oldest entry when full (`32`).
+    pub fn push(&mut self, record: &FoldRecord) {
+        self.ring[self.write_pos as usize] = *record;
         self.write_pos = ((self.write_pos as usize + 1) % FOLD_RING_CAPACITY) as u8;
         if (self.len as usize) < FOLD_RING_CAPACITY {
             self.len += 1;
@@ -902,10 +1031,15 @@ impl ConfinedFoldLog {
         }
     }
 
-    /// Appends one confined [`FoldRecord`], overwriting the oldest entry when full (`32`).
-    pub fn push(&mut self, record: FoldRecord) {
-        self.ring[self.write_pos as usize] = record;
-        self.write_pos = ((self.write_pos as usize + 1) % FOLD_RING_CAPACITY) as u8;
+    /// Appends one confined [`FoldRecord`] by reference, scrubbing the overwritten slot when
+    /// wrapping around capacity (`32`).
+    pub fn push(&mut self, record: &FoldRecord) {
+        let idx = self.write_pos as usize;
+        if (self.len as usize) == FOLD_RING_CAPACITY {
+            scrub_slot(&mut self.ring[idx], FoldRecord::ZEROED);
+        }
+        self.ring[idx] = *record;
+        self.write_pos = ((idx + 1) % FOLD_RING_CAPACITY) as u8;
         if (self.len as usize) < FOLD_RING_CAPACITY {
             self.len += 1;
         }
@@ -933,15 +1067,22 @@ impl ConfinedFoldLog {
         self.total_recorded
     }
 
+    /// Deterministically zeroes every ring slot and scalar cursor with `black_box` + `SeqCst`
+    /// compiler fences (invoked on `Drop`, `Release`, and `BroadcastProfile` lockout).
+    pub fn zero_scrub(&mut self) {
+        zero_scrub(&mut self.ring[..], FoldRecord::ZEROED);
+        scrub_slot(&mut self.write_pos, 0u8);
+        scrub_slot(&mut self.len, 0u8);
+        scrub_slot(&mut self.total_recorded, 0u64);
+    }
+
     #[cfg(test)]
     pub(crate) fn scrub_and_inspect_zeroed(&mut self) -> bool {
-        zero_scrub(&mut self.ring[..], FoldRecord::ZEROED);
-        self.write_pos = 0;
-        self.len = 0;
-        self.total_recorded = 0;
-        self.ring
-            .iter()
-            .all(|r| r.turn_seq == 0 && r.branch_tag == 0 && r.effective_cost == 0)
+        self.zero_scrub();
+        self.write_pos == 0
+            && self.len == 0
+            && self.total_recorded == 0
+            && self.ring.iter().all(|r| *r == FoldRecord::ZEROED)
     }
 }
 
@@ -954,10 +1095,7 @@ impl Default for ConfinedFoldLog {
 
 impl Drop for ConfinedFoldLog {
     fn drop(&mut self) {
-        zero_scrub(&mut self.ring[..], FoldRecord::ZEROED);
-        self.write_pos = 0;
-        self.len = 0;
-        self.total_recorded = 0;
+        self.zero_scrub();
     }
 }
 
@@ -974,4 +1112,100 @@ const _: () = {
     assert_send_sync::<PublicFoldLog>();
     assert_send_sync::<ConfinedFoldLog>();
     assert!(SECTOR_MAX_NODES == 1 + 4 + 16 + 64 + 256);
+    assert!(size_of::<SectorCoord>() == 5 && align_of::<SectorCoord>() == 1);
+    assert!(size_of::<SectorEntry>() == 16 && align_of::<SectorEntry>() == 4);
+    assert!(size_of::<FoldRecord>() == 24 && align_of::<FoldRecord>() == 4);
+    assert!(size_of::<SectorNode>() == 144 && align_of::<SectorNode>() == 4);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_sector_eviction_split_merge_remove_and_zero_scrub_leave_no_residue() {
+        let mut tree = ConfinedSectorTree::new();
+
+        // 1. Insert 8 entries into root, then force in-place eviction of oldest epoch.
+        for ep in 1u32..=(SECTOR_LEAF_CAP as u32) {
+            let e = SectorEntry::new(
+                0xC000 + ep,
+                (ep as u8) & 0x03,
+                10 + ep,
+                Lacuna::Interior,
+                ep,
+            );
+            let (_, evicted) = tree.insert_or_evict_oldest(&e);
+            assert!(!evicted);
+        }
+        let newest = SectorEntry::new(0xC0FF, 0x00, 99, Lacuna::Exterior, 99);
+        let (_, evicted) = tree.insert_or_evict_oldest(&newest);
+        assert!(evicted);
+        assert!(
+            !tree.nodes[ROOT_NODE_IDX]
+                .entries
+                .iter()
+                .any(|e| e.key_digest == 0xC001),
+            "evicted oldest entry must be overwritten after scrub"
+        );
+
+        // 2. OutOfExecution split scrubs parent leaf entries while relocating into 4 children.
+        let rep_split = tree.rebalance_out_of_execution().expect("confined split");
+        assert!(rep_split.splits >= 1);
+        assert!(
+            tree.nodes[ROOT_NODE_IDX]
+                .entries
+                .iter()
+                .all(|e| *e == SectorEntry::ZEROED),
+            "parent entries must be zero-scrubbed after split"
+        );
+
+        // 3. Remove entries down to <= 2 and merge; freed child nodes must be fully zeroed.
+        for k in [0xC0FF, 0xC002, 0xC003, 0xC004, 0xC005, 0xC006] {
+            assert!(tree.remove_entry_out_of_execution(k));
+        }
+        let rep_merge = tree.rebalance_out_of_execution().expect("confined merge");
+        assert!(rep_merge.merges >= 1);
+        assert_eq!(rep_merge.active_leaves, 1);
+        assert!(
+            tree.nodes[1..]
+                .iter()
+                .all(|n| !n.in_use && n.entries.iter().all(|e| *e == SectorEntry::ZEROED)),
+            "merged child nodes must be zero-scrubbed"
+        );
+
+        // 4. Public zero_scrub() clears all entries and leaves a valid empty root leaf.
+        tree.zero_scrub();
+        assert_eq!(tree.in_execution_view().active_leaves(), 1);
+        let (_, cnt) = tree
+            .in_execution_view()
+            .lookup_leaf_coord_and_count(SectorCoord::ROOT);
+        assert_eq!(cnt, 0);
+        assert!(
+            tree.nodes
+                .iter()
+                .all(|n| n.entries.iter().all(|e| *e == SectorEntry::ZEROED))
+        );
+
+        // 5. ConfinedFoldLog wrap-around + zero_scrub zeroes ring and all scalar counters.
+        let mut log = ConfinedFoldLog::new();
+        for seq in 0u32..40 {
+            let rec = FoldRecord::new(
+                seq + 1,
+                SectorCoord::ROOT,
+                0xABCD_0000 | seq,
+                Lacuna::Interior,
+                50 + seq,
+                [4, 100, 1],
+            );
+            log.push(&rec);
+        }
+        assert_eq!(log.len(), 32);
+        assert_eq!(log.total_recorded(), 40);
+        log.zero_scrub();
+        assert!(log.is_empty());
+        assert_eq!(log.total_recorded(), 0);
+        assert_eq!(log.write_pos, 0);
+        assert!(log.ring.iter().all(|r| *r == FoldRecord::ZEROED));
+    }
+}

@@ -12,13 +12,16 @@ use std::fmt;
 
 use liminika_liminal::Unclassified;
 
+use crate::aead_envelope::{
+    AEAD_TAG_BYTES, EnvelopeCryptoReject, EnvelopeDek, compute_padded_bucket_len,
+    generate_nonzero_nonce_24, open_padded_bucket_xchacha20, seal_prepared_bucket_xchacha20,
+    unwrap_dek_xchacha20, wrap_dek_xchacha20,
+};
 use crate::framing::{
-    AeadCipherPort, AeadScheme, DigestPort, FramingReject, HashScheme, MAX_SEAL_HEADER_BYTES,
-    SealFramePolicy, classify_seal_frame,
+    AeadCipherPort, DigestPort, FramingReject, HashScheme, MAX_SEAL_HEADER_BYTES, SealFramePolicy,
+    classify_seal_frame,
 };
-use crate::ports::{
-    CryptoError, LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32, ct_is_zero_32,
-};
+use crate::ports::{LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32};
 use crate::state_store::{ScrubBytesGuard, ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
 use crate::trace_codec::{
     MAX_LEVEL1_TRACE_RECORDS, SHADOW_TRACE_RECORD_BYTES, ShadowTraceRecord, TraceCodecError,
@@ -34,7 +37,7 @@ pub const LMR2_SEAL_SCHEME_XCHACHA20_POLY1305: u16 = 1;
 /// Exact wire byte size of the naturally 8-byte-aligned `LMR2` plaintext header (`160 B`).
 pub const LMR2_HEADER_BYTES: usize = 160;
 /// Detached Poly1305 authentication tag byte length (`16 B`).
-pub const LMR2_TAG_BYTES: usize = 16;
+pub const LMR2_TAG_BYTES: usize = AEAD_TAG_BYTES;
 /// Fixed 4 KiB payload bucket alignment granularity for Level-2 replay snapshots (`4,096 B`).
 pub const LMR2_BUCKET_ALIGNMENT: usize = 4_096;
 /// Hard ceiling on Level-2 ciphertext bucket bytes (`4 MiB`).
@@ -55,41 +58,12 @@ pub const DOMAIN_REPLAY_L2_PAYLOAD_AAD: &[u8] = b"LMNK-V1-REPLAY-L2\0";
 const LMR2_KW_AAD_BYTES: usize = 21 + 2 + 2 + 4 + 32;
 const LMR2_PAYLOAD_AAD_BYTES: usize = 18 + LMR2_HEADER_BYTES;
 
-struct Lmr2Dek {
-    bytes: [u8; 32],
-}
-
-impl Lmr2Dek {
-    fn generate(nonce_source: &dyn TempNonceSource) -> Result<Self, TraceCodecError> {
-        let mut raw = nonce_source.next_random_32()?;
-        if ct_is_zero_32(&raw) {
-            scrub_bytes(&mut raw);
-            return Err(TraceCodecError::Crypto(CryptoError::RngFailed));
-        }
-        let dek = Self { bytes: raw };
-        scrub_bytes(&mut raw);
-        Ok(dek)
-    }
-
-    fn from_unwrapped_zeroizing(raw: &mut [u8; 32]) -> Result<Self, TraceCodecError> {
-        if ct_is_zero_32(raw) {
-            scrub_bytes(raw);
-            return Err(TraceCodecError::KeyUnwrapFailed);
-        }
-        let dek = Self { bytes: *raw };
-        scrub_bytes(raw);
-        Ok(dek)
-    }
-
-    #[inline(always)]
-    const fn as_bytes(&self) -> &[u8; 32] {
-        &self.bytes
-    }
-}
-
-impl Drop for Lmr2Dek {
-    fn drop(&mut self) {
-        scrub_bytes(&mut self.bytes);
+fn map_envelope_reject(e: EnvelopeCryptoReject) -> TraceCodecError {
+    match e {
+        EnvelopeCryptoReject::Crypto(c) => TraceCodecError::Crypto(c),
+        EnvelopeCryptoReject::KeyUnwrapFailed => TraceCodecError::KeyUnwrapFailed,
+        EnvelopeCryptoReject::AuthenticationFailed => TraceCodecError::AuthenticationFailed,
+        EnvelopeCryptoReject::LimitExceeded => TraceCodecError::LimitExceeded,
     }
 }
 
@@ -391,23 +365,13 @@ pub fn seal_level2_replay_snapshot(
         .checked_add(rec_bytes_len)
         .and_then(|v| v.checked_add(opaque_payload.len()))
         .ok_or(TraceCodecError::LimitExceeded)?;
-    let raw_framed = inner_len
-        .checked_add(4)
-        .ok_or(TraceCodecError::LimitExceeded)?;
-    let bucket_len = raw_framed
-        .div_ceil(LMR2_BUCKET_ALIGNMENT)
-        .checked_mul(LMR2_BUCKET_ALIGNMENT)
-        .ok_or(TraceCodecError::LimitExceeded)?;
-    if bucket_len > LMR2_MAX_BUCKET_BYTES {
-        return Err(TraceCodecError::LimitExceeded);
-    }
+    let bucket_len =
+        compute_padded_bucket_len(inner_len, LMR2_BUCKET_ALIGNMENT, LMR2_MAX_BUCKET_BYTES)
+            .map_err(map_envelope_reject)?;
 
-    let dek = Lmr2Dek::generate(nonce_source)?;
-    let kw_nonce = nonce_source.next_nonce_24()?;
-    let payload_nonce = nonce_source.next_nonce_24()?;
-    if kw_nonce == [0u8; 24] || payload_nonce == [0u8; 24] {
-        return Err(TraceCodecError::Crypto(CryptoError::RngFailed));
-    }
+    let dek = EnvelopeDek::generate(nonce_source).map_err(map_envelope_reject)?;
+    let kw_nonce = generate_nonzero_nonce_24(nonce_source).map_err(map_envelope_reject)?;
+    let payload_nonce = generate_nonzero_nonce_24(nonce_source).map_err(map_envelope_reject)?;
 
     let kw_aad = build_lmr2_kw_aad(
         LMR2_FORMAT_VERSION_V1,
@@ -415,24 +379,8 @@ pub fn seal_level2_replay_snapshot(
         public_base_crc32,
         &level1_blake3,
     );
-    let mut kw_ct = ScrubBytesGuard::new(*dek.as_bytes());
-    let mut kw_tag = [0u8; LMR2_TAG_BYTES];
-    let kw_tag_len = aead
-        .seal_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            kek.as_bytes(),
-            &kw_nonce,
-            &kw_aad,
-            kw_ct.as_mut_array(),
-            &mut kw_tag,
-        )
-        .map_err(|e| TraceCodecError::Crypto(CryptoError::from(e)))?;
-    if kw_tag_len != LMR2_TAG_BYTES {
-        return Err(TraceCodecError::Crypto(CryptoError::MalformedPayload));
-    }
-    let mut kw_ct_and_tag = [0u8; 48];
-    kw_ct_and_tag[0..32].copy_from_slice(kw_ct.as_slice());
-    kw_ct_and_tag[32..48].copy_from_slice(&kw_tag);
+    let kw_ct_and_tag =
+        wrap_dek_xchacha20(kek, aead, &kw_nonce, &kw_aad, &dek).map_err(map_envelope_reject)?;
 
     let header = Lmr2Header {
         format_version: LMR2_FORMAT_VERSION_V1,
@@ -464,20 +412,8 @@ pub fn seal_level2_replay_snapshot(
     }
     bucket[cursor..cursor + opaque_payload.len()].copy_from_slice(opaque_payload);
 
-    let mut tag = [0u8; LMR2_TAG_BYTES];
-    let tag_len = aead
-        .seal_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            dek.as_bytes(),
-            &payload_nonce,
-            &payload_aad,
-            &mut bucket,
-            &mut tag,
-        )
-        .map_err(|e| TraceCodecError::Crypto(CryptoError::from(e)))?;
-    if tag_len != LMR2_TAG_BYTES {
-        return Err(TraceCodecError::Crypto(CryptoError::MalformedPayload));
-    }
+    let tag = seal_prepared_bucket_xchacha20(&dek, aead, &payload_nonce, &payload_aad, &mut bucket)
+        .map_err(map_envelope_reject)?;
 
     let mut out = Vec::with_capacity(LMR2_HEADER_BYTES + bucket_len + LMR2_TAG_BYTES);
     out.extend_from_slice(&header_raw);
@@ -540,57 +476,23 @@ pub fn unseal_level2_replay_snapshot(
         header.public_base_crc32,
         &header.level1_blake3,
     );
-    let mut kw_buf = ScrubBytesGuard::zeroed();
-    kw_buf
-        .as_mut_array()
-        .copy_from_slice(&header.kw_ct_and_tag[0..32]);
-    let mut kw_tag = [0u8; 16];
-    kw_tag.copy_from_slice(&header.kw_ct_and_tag[32..48]);
-    if aead
-        .open_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            kek.as_bytes(),
-            &header.kw_nonce,
-            &kw_aad,
-            kw_buf.as_mut_array(),
-            &kw_tag,
-        )
-        .is_err()
-    {
-        return Err(TraceCodecError::KeyUnwrapFailed);
-    }
-    let dek = Lmr2Dek::from_unwrapped_zeroizing(kw_buf.as_mut_array())?;
+    let dek = unwrap_dek_xchacha20(kek, aead, &header.kw_nonce, &kw_aad, &header.kw_ct_and_tag)
+        .map_err(map_envelope_reject)?;
 
     let mut header_raw = [0u8; LMR2_HEADER_BYTES];
     header_raw.copy_from_slice(frame.header);
     let payload_aad = build_lmr2_payload_aad(&header_raw);
 
-    let mut bucket = ScrubVecGuard::from_slice(frame.bucket);
-    let mut payload_tag = [0u8; 16];
-    payload_tag.copy_from_slice(frame.tag);
-
-    if aead
-        .open_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            dek.as_bytes(),
-            &header.payload_nonce,
-            &payload_aad,
-            &mut bucket,
-            &payload_tag,
-        )
-        .is_err()
-    {
-        return Err(TraceCodecError::AuthenticationFailed);
-    }
-
-    let inner_len = u32::from_le_bytes([bucket[0], bucket[1], bucket[2], bucket[3]]) as usize;
-    let payload_end = match 4usize.checked_add(inner_len) {
-        Some(end) if inner_len >= LMR2_INNER_HEADER_BYTES && end <= bucket.len() => end,
-        _ => return Err(TraceCodecError::AuthenticationFailed),
-    };
-    if bucket[payload_end..].iter().any(|&b| b != 0) {
-        return Err(TraceCodecError::AuthenticationFailed);
-    }
+    let (mut bucket, payload_end) = open_padded_bucket_xchacha20(
+        &dek,
+        aead,
+        &header.payload_nonce,
+        &payload_aad,
+        frame.bucket,
+        frame.tag,
+        LMR2_INNER_HEADER_BYTES,
+    )
+    .map_err(map_envelope_reject)?;
 
     let (rec_count, opaque_len) = {
         let inner = &bucket[4..payload_end];
@@ -700,7 +602,8 @@ mod tests {
     use crate::seal::{SlotId, seal_slot_bytes, unseal_slot_bytes};
     use crate::trace_codec::TraceChannel;
 
-    use crate::framing::CoreCryptoError;
+    use crate::framing::{AeadScheme, CoreCryptoError};
+    use crate::ports::CryptoError;
 
     /// Pure deterministic test-only cipher implementing `DigestPort` + `AeadCipherPort` for `R1`
     /// replay codec unit tests (real XChaCha20-Poly1305 + BLAKE3 E2E lives in

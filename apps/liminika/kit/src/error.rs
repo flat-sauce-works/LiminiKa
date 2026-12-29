@@ -9,8 +9,8 @@ use std::fmt;
 #[cfg(feature = "llama")]
 use liminika_llama::LlamaClientError;
 use liminika_runtime::{
-    BroadcastError, IntegrityError, IntegrityFailureKind, LmnkPackageError, NetError,
-    PathGuardError, ProcessError, RuntimeError, SlotRecoveryAction, SlotSealError,
+    BroadcastError, IntegrityError, IntegrityFailureKind, LmnkPackageError, MemoryPyramidError,
+    NetError, PathGuardError, ProcessError, RuntimeError, SlotRecoveryAction, SlotSealError,
     SpecCompileError, SpecCompileFailure, StorageError, TraceCodecError, VerifyError,
 };
 use liminika_shadow::{ShadowBridgeError, ShadowSearchError};
@@ -55,6 +55,8 @@ pub enum KitError {
     Broadcast(BroadcastError),
     /// Level-1 `LMNK` or Level-2 `LMR2` trace/replay codec operation failed.
     TraceCodec(TraceCodecError),
+    /// Domain-agnostic `4^d` long-term memory pyramid (`.lmnkb` / `LMM2`) operation failed.
+    Memory(MemoryPyramidError),
     /// Offline deterministic Replay or `Verify` engine operation failed.
     Verify(VerifyError),
     /// Loopback egress permit validation or socket transport failed.
@@ -145,6 +147,7 @@ impl fmt::Display for KitError {
             Self::Runtime(e) => write!(f, "{e}"),
             Self::Broadcast(e) => write!(f, "{e}"),
             Self::TraceCodec(e) => write!(f, "{e}"),
+            Self::Memory(e) => write!(f, "{e}"),
             Self::Verify(e) => write!(f, "{e}"),
             Self::Net(e) => write!(f, "{e}"),
             Self::Process(e) => write!(f, "{e}"),
@@ -216,6 +219,12 @@ impl From<BroadcastError> for KitError {
 impl From<TraceCodecError> for KitError {
     fn from(e: TraceCodecError) -> Self {
         Self::TraceCodec(e)
+    }
+}
+
+impl From<MemoryPyramidError> for KitError {
+    fn from(e: MemoryPyramidError) -> Self {
+        Self::Memory(e)
     }
 }
 

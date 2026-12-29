@@ -16,14 +16,16 @@
 //!   [`liminika_codec::ConfinedReplaySnapshot`].
 
 use liminika_codec::{
-    AeadCipherPort, ConfinedReplaySnapshot, DigestPort, GraphBlueprint, IngressEventKind,
-    IngressSkeletonEntry, Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle,
-    LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES, RootDomain, ShadowIngressSkeletonEntry,
-    ShadowTraceRecord, SlotKek, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED,
+    AeadCipherPort, BaseArtifactPolicy, ConfinedReplaySnapshot, DigestPort, GraphBlueprint,
+    IngressEventKind, IngressSkeletonEntry, Level1ChainedSegmentBundle, Level1ShadowTraceBundle,
+    Level1TraceBundle, LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES, PUBLIC_MEMORY_LEAF_MAX_BYTES,
+    RejectAllSignatureVerifier, RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord,
+    SignatureVerifierPort, SlotKek, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED,
     TRACE_FLAG_FAULT_ISOLATED, TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE,
-    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT, TraceCodecError, TraceProvenanceStatus,
-    decode_level1_chained_segment_container, decode_level1_shadow_trace_container,
-    load_level2_replay_blob, root_domain_from_code, shadow_status_from_code,
+    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_HEADER_FLAG_MEMORY_REFS_SATURATED, TRACE_NO_SLOT,
+    TraceCodecError, TraceProvenanceStatus, decode_level1_chained_segment_container,
+    decode_level1_shadow_trace_container, decode_public_memory_node_lmnkb, load_level2_replay_blob,
+    public_memory_blob_key, root_domain_from_code, shadow_status_from_code,
 };
 use liminika_kernel::{KernelInput, StepBudget};
 use liminika_liminal::{Lacuna, SHADOW_MAX_BRANCHES, ShadowStatus};
@@ -84,6 +86,10 @@ pub struct ChainedSegmentReplayReport {
     pub critical_overflow_detected: bool,
     /// `true` iff any baseline or replayed segment dropped `RoutineChannel` records.
     pub routine_coalescing_detected: bool,
+    /// `true` iff any segment signaled `TRACE_HEADER_FLAG_MEMORY_REFS_SATURATED` (fail-closed).
+    pub memory_ref_overflow_detected: bool,
+    /// Total valid `0x0405` public memory references verified across all segments.
+    pub memory_refs_verified: usize,
     /// Verified structural `public_base_crc32` common across all segments.
     pub public_base_crc32: u32,
     /// Canonical `0xFF01` BLAKE3 digest of the final segment in the chain.
@@ -670,9 +676,15 @@ pub(crate) fn decode_and_verify_segment_chain(
                 return Err(VerifyError::SegmentChainBroken);
             }
         }
-        expected_step = expected_step
+        let seg_end_step = expected_step
             .checked_add(steps.len() as u64)
             .ok_or(VerifyError::SegmentChainBroken)?;
+        for mref in &bundle.memory_refs {
+            if mref.step_index < expected_step || mref.step_index > seg_end_step {
+                return Err(VerifyError::SegmentChainBroken);
+            }
+        }
+        expected_step = seg_end_step;
         prev_digest = seg_digest;
         decoded.push(DecodedChainedSegment {
             bundle,
@@ -725,9 +737,11 @@ pub fn replay_level1_segments(
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
 
     let mut total_steps = 0usize;
+    let mut total_mem_refs = 0usize;
     let mut any_wrapped = false;
     let mut any_crit_ovf = false;
     let mut any_rout_coal = false;
+    let mut any_mem_ref_ovf = false;
     let mut first_divergence: Option<FirstDivergenceCell> = None;
     let mut first_diverging_segment: Option<usize> = None;
     let mut segment_digests = Vec::with_capacity(decoded.len());
@@ -738,12 +752,15 @@ pub fn replay_level1_segments(
             let _ = execute_replay_step(&mut rt, step, &telemetry);
         }
         total_steps = total_steps.saturating_add(seg.steps.len());
+        total_mem_refs = total_mem_refs.saturating_add(seg.bundle.memory_refs.len());
 
         let replayed_records = rt.public_trace_store().snapshot_records();
         let replayed_crit_ovf = rt.public_trace_store().critical_overflow_count();
         let replayed_rout_coal = rt.public_trace_store().routine_coalesced_count();
 
         let seg_wrapped = (seg.bundle.shadow.header_flags & TRACE_HEADER_FLAG_INGRESS_WRAPPED) != 0;
+        let seg_mem_ovf =
+            (seg.bundle.shadow.header_flags & TRACE_HEADER_FLAG_MEMORY_REFS_SATURATED) != 0;
         let seg_crit_ovf =
             seg.bundle.shadow.base.critical_overflow_count > 0 || replayed_crit_ovf > 0;
         let seg_rout_coal = seg.bundle.shadow.base.routine_coalesced_count > 0
@@ -753,6 +770,7 @@ pub fn replay_level1_segments(
         any_wrapped |= seg_wrapped;
         any_crit_ovf |= seg_crit_ovf;
         any_rout_coal |= seg_rout_coal;
+        any_mem_ref_ovf |= seg_mem_ovf;
 
         if first_divergence.is_none()
             && let Some(cell) =
@@ -766,8 +784,11 @@ pub fn replay_level1_segments(
     }
 
     let final_segment_blake3 = segment_digests.last().copied().unwrap_or([0u8; 32]);
-    let deterministic_match =
-        first_divergence.is_none() && !any_wrapped && !any_crit_ovf && !any_rout_coal;
+    let deterministic_match = first_divergence.is_none()
+        && !any_wrapped
+        && !any_crit_ovf
+        && !any_rout_coal
+        && !any_mem_ref_ovf;
 
     Ok(ChainedSegmentReplayReport {
         deterministic_match,
@@ -777,12 +798,59 @@ pub fn replay_level1_segments(
         ingress_history_wrapped: any_wrapped,
         critical_overflow_detected: any_crit_ovf,
         routine_coalescing_detected: any_rout_coal,
+        memory_ref_overflow_detected: any_mem_ref_ovf,
+        memory_refs_verified: total_mem_refs,
         public_base_crc32: observed_crc,
         final_segment_blake3,
         segment_digests,
         first_diverging_segment,
         first_divergence,
     })
+}
+
+/// Verifies hash-chain continuity across `segments`, replays every step over a single continuous
+/// [`Runtime`], and additionally resolves and cryptographically verifies every `0x0405`
+/// [`liminika_codec::TraceMemoryRefEntry`] against cold `.lmnkb` blobs stored in `blob_store`
+/// (`domain_tag` + `0xFF01` BLAKE3 + optional `0xFF02` signature match).
+///
+/// # Errors
+/// Returns [`VerifyError`] on chain/replay error, missing cold `.lmnkb` blob, tampered node, or
+/// `domain_tag` / BLAKE3 digest mismatch.
+pub fn replay_level1_segments_with_memory_store(
+    bp: &GraphBlueprint,
+    segments: &[&[u8]],
+    lru_capacity: usize,
+    blob_store: &dyn LocalBlobStore,
+    base_policy: &BaseArtifactPolicy,
+    digest_port: &dyn DigestPort,
+    sig_port: Option<&dyn SignatureVerifierPort>,
+) -> Result<ChainedSegmentReplayReport, VerifyError> {
+    let report = replay_level1_segments(bp, segments, lru_capacity, digest_port)?;
+    let (_, _, decoded) = decode_and_verify_segment_chain(bp, segments, digest_port)?;
+    let fallback_sig = RejectAllSignatureVerifier;
+    let verifier = sig_port.unwrap_or(&fallback_sig);
+
+    for seg in &decoded {
+        for mref in &seg.bundle.memory_refs {
+            let key = public_memory_blob_key(&mref.node_blake3);
+            let Some(raw) = blob_store
+                .get_blob(&key, PUBLIC_MEMORY_LEAF_MAX_BYTES as u64)
+                .map_err(|e| VerifyError::TraceCodec(TraceCodecError::Storage(e)))?
+            else {
+                return Err(VerifyError::TraceCodec(TraceCodecError::MissingBlob));
+            };
+            decode_public_memory_node_lmnkb(
+                &raw,
+                mref.domain_tag,
+                Some(&mref.node_blake3),
+                base_policy,
+                digest_port,
+                verifier,
+            )
+            .map_err(|_| VerifyError::TraceCodec(TraceCodecError::BindingMismatch))?;
+        }
+    }
+    Ok(report)
 }
 
 /// Runs Level-1 skeleton replay and verifies + decrypts the opt-in bound Level-2 `LMR2` AEAD

@@ -118,22 +118,18 @@ fn check_pure_shadow_helpers(
             let mut flog = PublicFoldLog::new();
             for i in 0..10u32 {
                 let dig = ((op.seed_mix as u32) ^ i.wrapping_mul(0x9E37_79B9)) | 1;
-                let (coord, _) = stree.insert_or_evict_oldest(SectorEntry::from_digest(
-                    dig,
-                    u32::from(op.cost_a) + i,
-                    interior_lacuna,
+                let entry =
+                    SectorEntry::from_digest(dig, u32::from(op.cost_a) + i, interior_lacuna, i + 1);
+                let (coord, _) = stree.insert_or_evict_oldest(&entry);
+                let fold = FoldRecord::new(
                     i + 1,
-                ));
-                flog.push(FoldRecord {
-                    turn_seq: i + 1,
-                    sector_coord: coord,
-                    branch_tag: dig,
-                    lacuna: interior_lacuna,
-                    effective_cost: u32::from(op.cost_a) + i,
-                    friction_q7: 0,
-                    confidence_q7: 112,
-                    dominated_count: 0,
-                });
+                    coord,
+                    dig,
+                    interior_lacuna,
+                    u32::from(op.cost_a) + i,
+                    [0, 112, 0],
+                );
+                flog.push(&fold);
             }
             if stree.rebalance_out_of_execution().is_err()
                 || stree.in_execution_view().active_leaves() == 0

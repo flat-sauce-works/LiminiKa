@@ -23,12 +23,18 @@ use liminika_projection::{
 };
 use liminika_runtime::{
     ArtifactOriginKind, ArtifactProvenance, BaseArtifactPolicy, CallerDecidedPolicy,
-    CounterNonceSource, IngressEventKind, IngressSkeletonEntry, IntegrityPolicy,
-    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level1TraceBundle, Level2ReplayPayload,
-    OfficialPermissivePolicy, ShadowTraceRecord, SigningKeyPort, SlotId, SlotKek, SlotKeyRing,
-    TraceChannel, Unclassified, VerifyingPublicKey, decode_level1_trace_container,
-    encode_level1_trace_container, encode_lmnkb_with_port, seal_container_sections_with_port,
-    seal_level2_replay_snapshot, seal_slot_bytes, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    ConfinedMemorySealInput, CounterNonceSource, IngressEventKind, IngressSkeletonEntry,
+    IntegrityPolicy, LMM2_SEAL_SCHEME_XCHACHA20_POLY1305, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+    Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle, Level2ReplayPayload,
+    MEMORY_NODE_SCHEMA_V1, MemoryNodeHeader, MemoryRecordKind, MemoryRecordMeta,
+    OfficialPermissivePolicy, PublicMemoryNodeEncodeInput, ShadowTraceRecord, SigningKeyPort,
+    SlotId, SlotKek, SlotKeyRing, TraceChannel, TraceMemoryRefEntry, TraceSegmentChainMeta,
+    Unclassified, VerifyingPublicKey, compute_opaque_payload_digest,
+    decode_level1_chained_segment_container, decode_level1_trace_container,
+    decode_public_memory_node_lmnkb, encode_level1_chained_segment_container_signed_with_digest,
+    encode_level1_trace_container, encode_lmnkb_with_port, encode_public_memory_node_lmnkb,
+    seal_confined_memory_node, seal_container_sections_with_port, seal_level2_replay_snapshot,
+    seal_slot_bytes, unseal_confined_memory_node, unseal_level2_replay_snapshot, unseal_slot_bytes,
     verify_container_integrity_with_port, verify_lmnkb_with_port,
 };
 
@@ -118,6 +124,16 @@ fuzz_target!(|data: &[u8]| {
     let fp = CalibrationFingerprint::new(0x4C4D_4E4B_4655_5A5A, [0x5Au8; 32], &["probe"], geom);
     let _ = CalibrationProfile::decode(data, &fp);
     let _ = decode_level1_trace_container(data, &crypto);
+    let _ = decode_level1_chained_segment_container(data, &crypto);
+    let _ = MemoryNodeHeader::from_le_bytes(data);
+    let _ = decode_public_memory_node_lmnkb(
+        data,
+        0,
+        None,
+        &BaseArtifactPolicy::AllowUnsigned,
+        &crypto,
+        &crypto,
+    );
     let _ = ArtifactProvenance::from_le_bytes(data, true);
     let _ = verify_lmnkb_with_port(
         Unclassified::new(data),
@@ -136,6 +152,7 @@ fuzz_target!(|data: &[u8]| {
     let mut fuzz_kek_raw = [0x3Cu8; 32];
     if let Ok(fuzz_kek) = SlotKek::from_bytes_zeroizing(&mut fuzz_kek_raw) {
         let _ = unseal_level2_replay_snapshot(data, 1, &fuzz_kek, &crypto);
+        let _ = unseal_confined_memory_node(data, 1, 0, &[0x11u8; 32], &fuzz_kek, &crypto, &crypto);
     }
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path carving exact-length
@@ -418,6 +435,148 @@ fuzz_target!(|data: &[u8]| {
                             )
                             .is_err()
                         );
+                        // 3-way LMSL <-> LMR2 <-> LMM2 cross-format transplant rejection under
+                        // identical SlotKek + `.lmnkb 0x0500/0x0501` + `0x0405` chained trace.
+                        let mem_payload = &body[..body.len().min(64)];
+                        if let Ok(pdig) = compute_opaque_payload_digest(&crypto, mem_payload) {
+                            let meta = MemoryRecordMeta {
+                                span_id: 1,
+                                epoch: 1,
+                                scope_key: 1,
+                                generation: 1,
+                                kind: MemoryRecordKind::Fact,
+                                payload_digest: pdig,
+                            };
+                            if let Ok(lmm2) = seal_confined_memory_node(
+                                &ConfinedMemorySealInput {
+                                    domain_tag: 0x0500,
+                                    space_binding_blake3: [0x11; 32],
+                                    depth: 0,
+                                    min_epoch: 1,
+                                    max_epoch: 1,
+                                    child_digests: &[],
+                                    records: &[(meta, mem_payload)],
+                                },
+                                &lmr2_kek,
+                                &crypto,
+                                &nonce_src,
+                            ) {
+                                assert!(
+                                    unseal_confined_memory_node(
+                                        &lmm2,
+                                        LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                        0x0500,
+                                        &[0x11; 32],
+                                        &lmr2_kek,
+                                        &crypto,
+                                        &crypto,
+                                    )
+                                    .is_ok()
+                                );
+                                assert!(
+                                    unseal_confined_memory_node(
+                                        &lmsl,
+                                        LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                        0x0500,
+                                        &[0x11; 32],
+                                        &lmr2_kek,
+                                        &crypto,
+                                        &crypto,
+                                    )
+                                    .is_err()
+                                );
+                                assert!(
+                                    unseal_confined_memory_node(
+                                        &sealed_l2,
+                                        LMM2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                        0x0500,
+                                        &[0x11; 32],
+                                        &lmr2_kek,
+                                        &crypto,
+                                        &crypto,
+                                    )
+                                    .is_err()
+                                );
+                                assert!(
+                                    unseal_slot_bytes(
+                                        &lmm2,
+                                        SlotId::SlotA,
+                                        [0x11; 32],
+                                        1,
+                                        &ring,
+                                        &crypto,
+                                    )
+                                    .is_err()
+                                );
+                                assert!(
+                                    unseal_level2_replay_snapshot(
+                                        &lmm2,
+                                        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                                        &lmr2_kek,
+                                        &crypto,
+                                    )
+                                    .is_err()
+                                );
+                            }
+                            let hdr = MemoryNodeHeader {
+                                schema_version: MEMORY_NODE_SCHEMA_V1,
+                                depth: 0,
+                                child_count: 0,
+                                record_count: 1,
+                                min_epoch: 1,
+                                max_epoch: 1,
+                                total_payload_bytes: mem_payload.len() as u64,
+                                node_flags: 0,
+                            };
+                            if let Ok((pub_node, node_dig)) = encode_public_memory_node_lmnkb(
+                                &PublicMemoryNodeEncodeInput {
+                                    domain_tag: 0x0500,
+                                    topology_crc32: fp.crc32(),
+                                    header: hdr,
+                                    child_digests: &[],
+                                    records: &[(meta, mem_payload)],
+                                    declared_license_spdx: "MIT",
+                                    producer_tag: "fuzz-mem",
+                                },
+                                &crypto,
+                                signer,
+                            ) {
+                                let _ = decode_public_memory_node_lmnkb(
+                                    &pub_node,
+                                    0x0500,
+                                    Some(&node_dig),
+                                    &BaseArtifactPolicy::RequireContentHash,
+                                    &crypto,
+                                    &crypto,
+                                );
+                                let chained = Level1ChainedSegmentBundle {
+                                    shadow: Level1ShadowTraceBundle {
+                                        base: bundle,
+                                        decay_unit_sec: 0,
+                                        header_flags: 0,
+                                        shadow_ingress: Vec::new(),
+                                    },
+                                    chain: TraceSegmentChainMeta {
+                                        segment_index: 0,
+                                        start_step_index: 0,
+                                        prev_segment_blake3: [0u8; 32],
+                                    },
+                                    memory_refs: vec![TraceMemoryRefEntry {
+                                        step_index: u64::from(mode),
+                                        domain_tag: 0x0500,
+                                        node_blake3: node_dig,
+                                    }],
+                                };
+                                if let Ok((c_bytes, _)) =
+                                    encode_level1_chained_segment_container_signed_with_digest(
+                                        &chained, &crypto, None,
+                                    )
+                                {
+                                    let _ =
+                                        decode_level1_chained_segment_container(&c_bytes, &crypto);
+                                }
+                            }
+                        }
                     }
                 }
             }

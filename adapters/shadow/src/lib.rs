@@ -163,23 +163,21 @@ mod tests {
         let mut stree = ConfinedSectorTree::new();
         let entry =
             SectorEntry::from_digest(0xDEAD_BEEF, 77, liminika_liminal::Lacuna::Interior, 3);
-        let _ = stree.insert_entry(entry).expect("insert confined sector");
+        let _ = stree.insert_entry(&entry).expect("insert confined sector");
         assert_eq!(format!("{stree:?}"), "ConfinedSectorTree([REDACTED])");
         let view = stree.in_execution_view();
         assert_eq!(format!("{view:?}"), "ConfinedSectorView([REDACTED])");
         assert!(stree.scrub_and_inspect_zeroed());
 
         let mut flog = ConfinedFoldLog::new();
-        flog.push(FoldRecord {
-            turn_seq: 9,
-            sector_coord: SectorCoord::ROOT,
-            branch_tag: 0x1234_5678,
-            lacuna: liminika_liminal::Lacuna::Interior,
-            effective_cost: 55,
-            friction_q7: 4,
-            confidence_q7: 112,
-            dominated_count: 2,
-        });
+        flog.push(&FoldRecord::new(
+            9,
+            SectorCoord::ROOT,
+            0x1234_5678,
+            liminika_liminal::Lacuna::Interior,
+            55,
+            [4, 112, 2],
+        ));
         assert_eq!(format!("{flog:?}"), "ConfinedFoldLog([REDACTED])");
         assert!(flog.scrub_and_inspect_zeroed());
         assert!(flog.is_empty());
@@ -547,20 +545,13 @@ mod tests {
         // SectorTree insert_or_evict_oldest evicts lowest fold_epoch when leaf full.
         let mut st = PublicSectorTree::new();
         for ep in 1..=(SECTOR_LEAF_CAP as u32) {
-            let (_, ev) = st.insert_or_evict_oldest(SectorEntry::from_digest(
-                0x1000 + ep,
-                10,
-                liminika_liminal::Lacuna::Interior,
-                ep,
-            ));
+            let entry =
+                SectorEntry::from_digest(0x1000 + ep, 10, liminika_liminal::Lacuna::Interior, ep);
+            let (_, ev) = st.insert_or_evict_oldest(&entry);
             assert!(ev.is_none());
         }
-        let (_, evicted) = st.insert_or_evict_oldest(SectorEntry::from_digest(
-            0x2000,
-            10,
-            liminika_liminal::Lacuna::Interior,
-            99,
-        ));
+        let newest = SectorEntry::from_digest(0x2000, 10, liminika_liminal::Lacuna::Interior, 99);
+        let (_, evicted) = st.insert_or_evict_oldest(&newest);
         assert_eq!(evicted.expect("evicted oldest").fold_epoch, 1);
 
         // Empty partition prefix does not set PREFIX_REUSED; Skip halt reports Unobserved.

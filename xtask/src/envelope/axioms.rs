@@ -226,6 +226,9 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     wrap("SlotKeyRing", "substrate/interpretation/codec/src/ports.rs");
     drop("SealedExportLease", "substrate/interpretation/codec/src/seal/mod.rs");
     drop("ConfinedReplaySnapshot", "substrate/interpretation/codec/src/replay_codec.rs");
+    drop("ConfinedMemoryNode", "substrate/interpretation/codec/src/memory_seal.rs");
+    drop("ConfinedExpansionBatch", "substrate/interpretation/codec/src/confined_memory_pyramid.rs");
+    drop("ConfinedMemoryPyramid", "substrate/interpretation/codec/src/confined_memory_pyramid.rs");
     drop("OverlayTransientState", "substrate/interpretation/runtime/src/overlay.rs");
     drop("OverlayPool", "substrate/interpretation/runtime/src/overlay.rs");
     drop("ConfinedShadowArena", "substrate/interpretation/runtime/src/shadow_tx/arena.rs");
@@ -261,6 +264,7 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     drop("ConfinedFoldLog", "adapters/shadow/src/sector.rs");
     drop("ConfinedBearerToken", "apps/liminika/kit/src/gateway/security.rs");
     drop("ConfinedByteBuffer", "apps/liminika/kit/src/gateway/security.rs");
+    drop("ConfinedMemoryZone", "apps/liminika/kit/src/shadow/control/memory_session.rs");
 };
 
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
@@ -309,5 +313,7 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = words! {
     "confined_fold_log", "confined_shadow_tree", "confined_frontier",
     "confined_bearer_token", "confined_byte_buffer", "ConfinedShadowTree", "ConfinedFrontier",
     "ConfinedSectorTree", "ConfinedFoldLog", "ConfinedContinuationPlan", "ConfinedTurnResult",
-    "ConfinedWireBody", "ConfinedBearerToken",
+    "ConfinedWireBody", "ConfinedBearerToken", "ConfinedMemoryNode", "ConfinedExpansionBatch",
+    "ConfinedMemoryPyramid", "confined_memory_pyramid", "ConfinedMemoryZone",
+    "confined_memory_zone",
 };

@@ -32,9 +32,9 @@ use std::sync::Arc;
 use liminika_codec::{
     DigestPort, Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle,
     ShadowTraceRecord, SigningKeyPort, TRACE_FLAG_RESIDENCY_RELEASE,
-    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT, TraceChannel, TraceCodecError,
-    TraceProvenanceStatus, TraceSegmentChainMeta,
-    encode_level1_chained_segment_container_signed_with_digest,
+    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_HEADER_FLAG_MEMORY_REFS_SATURATED, TRACE_NO_SLOT,
+    TraceChannel, TraceCodecError, TraceMemoryRefEntry, TraceProvenanceStatus,
+    TraceSegmentChainMeta, encode_level1_chained_segment_container_signed_with_digest,
 };
 use liminika_kernel::{
     CrossKindTension, JunctionMatchInfo, KernelDecision, KernelInput, StepBudget,
@@ -56,6 +56,7 @@ use crate::frame_boundary::{
     FaultIsolatedGap, FaultIsolationRecord, HumanPersistentReleaseWitness, ResidencyReleaseReport,
     SpaceOperationalStatus,
 };
+use crate::memory_trace::PublicMemoryRefRing;
 use crate::observer_index::{DEFAULT_WARM_POOL_CAPACITY, ObserverIndex};
 use crate::overlay::{
     MAX_EPHEMERAL_OVERLAYS, OverlayError, OverlayHandle, OverlayPool, OverlayPromoteParams,
@@ -315,7 +316,7 @@ const MAX_CRITICAL_FAULT_EVENTS: usize = 64;
 /// [`Runtime::drain_public_trace_segment`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainedTraceSegment {
-    /// Sealed `LMNK` (`CONTAINER_PROFILE_TRACE = 3`, `0x0400..=0x0404`, `0xFF01`, optional
+    /// Sealed `LMNK` (`CONTAINER_PROFILE_TRACE = 3`, `0x0400..=0x0405`, `0xFF01`, optional
     /// `0xFF02`) segment container bytes.
     pub container_bytes: Vec<u8>,
     /// Canonical `0xFF01` BLAKE3 digest of `container_bytes` (chaining into the next segment).
@@ -326,6 +327,8 @@ pub struct DrainedTraceSegment {
     pub steps_drained: usize,
     /// Number of public trace records drained into this segment.
     pub records_drained: usize,
+    /// Number of public `0x0405` memory references drained into this segment (`0` omits `0x0405`).
+    pub memory_refs_drained: usize,
 }
 
 /// Read-only observable runtime state bundle referenced by [`WholeView`].
@@ -342,6 +345,7 @@ pub(crate) struct RuntimeObservableState {
     pub(crate) macro_epoch: LogicalEpoch,
     pub(crate) public_trace_store: PublicTraceStore,
     pub(crate) public_ingress_ring: PublicIngressRing,
+    pub(crate) public_memory_ref_ring: PublicMemoryRefRing,
     pub(crate) public_segment_index: u32,
     pub(crate) public_segment_start_step: u64,
     pub(crate) public_prev_segment_blake3: [u8; 32],
@@ -475,6 +479,7 @@ impl Runtime {
                 macro_epoch: LogicalEpoch::ZERO,
                 public_trace_store: PublicTraceStore::new(),
                 public_ingress_ring: PublicIngressRing::new(),
+                public_memory_ref_ring: PublicMemoryRefRing::new(),
                 public_segment_index: 0,
                 public_segment_start_step: 0,
                 public_prev_segment_blake3: [0u8; 32],
@@ -1517,6 +1522,26 @@ impl Runtime {
         &self.obs.public_ingress_ring
     }
 
+    /// Borrows the fixed-capacity public-zone `0x0405` [`PublicMemoryRefRing`] (`0` confined
+    /// entries; strictly `0`-bit non-interfering under confined activity).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_memory_ref_ring(&self) -> &PublicMemoryRefRing {
+        &self.obs.public_memory_ref_ring
+    }
+
+    /// Records one public cold `.lmnkb` memory node digest into the pre-allocated `0x0405` ring
+    /// at the current public step index with strictly `0 B` heap allocation (`INV-09`: confined
+    /// operations never invoke this method).
+    pub fn record_public_memory_ref(&mut self, domain_tag: u64, node_blake3: [u8; 32]) -> bool {
+        let step_index = self.obs.public_ingress_ring.total_recorded();
+        self.obs.public_memory_ref_ring.record(TraceMemoryRefEntry {
+            step_index,
+            domain_tag,
+            node_blake3,
+        })
+    }
+
     /// Packages the retained public trace records and automatically recorded public ingress
     /// skeleton ring into a deterministic [`Level1TraceBundle`] ready for legacy `0x0400..=0x0402`
     /// encoding.
@@ -1578,15 +1603,24 @@ impl Runtime {
             .checked_add(1)
             .ok_or(TraceCodecError::LimitExceeded)?;
 
-        let shadow = self.to_level1_shadow_trace_bundle();
+        let mut shadow = self.to_level1_shadow_trace_bundle();
+        if self.obs.public_memory_ref_ring.overflow_count() > 0 {
+            shadow.header_flags |= TRACE_HEADER_FLAG_MEMORY_REFS_SATURATED;
+        }
         let steps_drained = shadow.base.ingress.len();
         let records_drained = shadow.base.records.len();
+        let memory_refs = self.obs.public_memory_ref_ring.snapshot_entries();
+        let memory_refs_drained = memory_refs.len();
         let chain = TraceSegmentChainMeta {
             segment_index: self.obs.public_segment_index,
             start_step_index: self.obs.public_segment_start_step,
             prev_segment_blake3: self.obs.public_prev_segment_blake3,
         };
-        let chained_bundle = Level1ChainedSegmentBundle { shadow, chain };
+        let chained_bundle = Level1ChainedSegmentBundle {
+            shadow,
+            chain,
+            memory_refs,
+        };
 
         let (container_bytes, segment_blake3) =
             encode_level1_chained_segment_container_signed_with_digest(
@@ -1601,6 +1635,7 @@ impl Runtime {
         self.obs.public_prev_segment_blake3 = segment_blake3;
         self.obs.public_trace_store.clear_segment_window();
         self.obs.public_ingress_ring.clear_segment_window();
+        self.obs.public_memory_ref_ring.clear_segment_window();
 
         Ok(DrainedTraceSegment {
             container_bytes,
@@ -1608,12 +1643,14 @@ impl Runtime {
             chain,
             steps_drained,
             records_drained,
+            memory_refs_drained,
         })
     }
 
     pub(crate) fn clear_public_segment_window_for_replay(&mut self) {
         self.obs.public_trace_store.clear_segment_window();
         self.obs.public_ingress_ring.clear_segment_window();
+        self.obs.public_memory_ref_ring.clear_segment_window();
     }
 
     /// Snapshots retained confined-zone ingress entries in oldest-to-newest chronological order

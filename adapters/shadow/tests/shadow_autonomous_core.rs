@@ -75,14 +75,8 @@ fn sector_four_tree_split_merge_depth_four_cap_and_fold_rings() {
     let mut tree = PublicSectorTree::default();
     for i in 0u32..5 {
         let routing = (i as u8) & 0x03;
-        let entry = SectorEntry {
-            key_digest: 100 + i,
-            routing_bits: routing,
-            cost: 10 + i,
-            lacuna: Lacuna::Interior,
-            fold_epoch: 1,
-        };
-        let coord = tree.insert_entry(entry).expect("insert before split");
+        let entry = SectorEntry::new(100 + i, routing, 10 + i, Lacuna::Interior, 1);
+        let coord = tree.insert_entry(&entry).expect("insert before split");
         assert_eq!(coord, SectorCoord::ROOT);
     }
     let rep_split = tree.rebalance_out_of_execution().expect("split > 4");
@@ -115,15 +109,8 @@ fn sector_four_tree_split_merge_depth_four_cap_and_fold_rings() {
     let mut deep_tree = PublicSectorTree::new();
     let same_bits: u8 = 0b10_01_11_00;
     for i in 0u32..5 {
-        let _ = deep_tree
-            .insert_entry(SectorEntry {
-                key_digest: 500 + i,
-                routing_bits: same_bits,
-                cost: 20 + i,
-                lacuna: Lacuna::Exterior,
-                fold_epoch: 2,
-            })
-            .expect("deep insert");
+        let entry = SectorEntry::new(500 + i, same_bits, 20 + i, Lacuna::Exterior, 2);
+        let _ = deep_tree.insert_entry(&entry).expect("deep insert");
     }
     let deep_rep = deep_tree
         .rebalance_out_of_execution()
@@ -138,38 +125,20 @@ fn sector_four_tree_split_merge_depth_four_cap_and_fold_rings() {
 
     // Filling depth-4 leaf past SECTOR_LEAF_CAP (8) fails closed with SectorCapacityExceeded.
     for i in 5u32..8 {
-        let _ = deep_tree
-            .insert_entry(SectorEntry {
-                key_digest: 500 + i,
-                routing_bits: same_bits,
-                cost: 20 + i,
-                lacuna: Lacuna::Exterior,
-                fold_epoch: 2,
-            })
-            .expect("fill to 8");
+        let entry = SectorEntry::new(500 + i, same_bits, 20 + i, Lacuna::Exterior, 2);
+        let _ = deep_tree.insert_entry(&entry).expect("fill to 8");
     }
+    let overflow_entry = SectorEntry::new(599, same_bits, 99, Lacuna::Exterior, 2);
     assert_eq!(
-        deep_tree.insert_entry(SectorEntry {
-            key_digest: 599,
-            routing_bits: same_bits,
-            cost: 99,
-            lacuna: Lacuna::Exterior,
-            fold_epoch: 2,
-        }),
+        deep_tree.insert_entry(&overflow_entry),
         Err(ShadowSearchError::SectorCapacityExceeded)
     );
 
     // 4. ConfinedSectorTree: redacted Debug, isolated opaque coords, split/merge parity.
     let mut conf_tree = ConfinedSectorTree::default();
     for i in 0u32..5 {
-        let _ = conf_tree
-            .insert_entry(SectorEntry::from_digest(
-                0xA000_0000 | i,
-                30 + i,
-                Lacuna::Interior,
-                4,
-            ))
-            .expect("conf insert");
+        let entry = SectorEntry::from_digest(0xA000_0000 | i, 30 + i, Lacuna::Interior, 4);
+        let _ = conf_tree.insert_entry(&entry).expect("conf insert");
     }
     assert_eq!(format!("{conf_tree:?}"), "ConfinedSectorTree([REDACTED])");
     let conf_rep = conf_tree.rebalance_out_of_execution().expect("conf split");
@@ -199,16 +168,14 @@ fn sector_four_tree_split_merge_depth_four_cap_and_fold_rings() {
     assert!(pub_log.is_empty());
     assert_eq!(pub_log.latest(), None);
     for seq in 0u32..40 {
-        pub_log.push(FoldRecord {
-            turn_seq: seq,
-            sector_coord: SectorCoord::ROOT,
-            branch_tag: seq,
-            lacuna: Lacuna::Interior,
-            effective_cost: 10 + seq,
-            friction_q7: 2,
-            confidence_q7: 100,
-            dominated_count: 1,
-        });
+        pub_log.push(&FoldRecord::new(
+            seq,
+            SectorCoord::ROOT,
+            seq,
+            Lacuna::Interior,
+            10 + seq,
+            [2, 100, 1],
+        ));
     }
     assert_eq!(pub_log.len(), 32);
     assert_eq!(pub_log.total_recorded(), 40);
@@ -227,7 +194,7 @@ fn sector_four_tree_split_merge_depth_four_cap_and_fold_rings() {
 
     let mut conf_log = ConfinedFoldLog::default();
     assert!(conf_log.is_empty());
-    conf_log.push(ordered[0]);
+    conf_log.push(&ordered[0]);
     assert_eq!(conf_log.len(), 1);
     assert_eq!(conf_log.total_recorded(), 1);
     assert_eq!(format!("{conf_log:?}"), "ConfinedFoldLog([REDACTED])");

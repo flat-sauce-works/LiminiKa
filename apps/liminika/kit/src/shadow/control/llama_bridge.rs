@@ -17,7 +17,7 @@ use liminika_llm::wire::{GuidedPrefill, LoopbackConfinedRequest, PublicCompletio
 use liminika_runtime::{Action, Clearance, JunctionMatchInfo, Runtime, SpaceId};
 use liminika_shadow::{
     ConfinedContinuationPlan, ContextProvider, ExternalScoreSlot, LocalFrameSpec,
-    SHADOW_TREE_MAX_WIDTH, TelemetryDecisionKind, UndirectedFragment,
+    SHADOW_TREE_MAX_WIDTH, TelemetryDecisionKind,
 };
 
 use crate::error::KitError;
@@ -28,49 +28,7 @@ use crate::shadow::control::ablation::{
 };
 use crate::shadow::control::board::ShadowCompositeBoard;
 use crate::shadow::control::llama_projection::project_shadow_plan_to_request;
-
-/// Validated directionless UTF-8 public text fragment paired with its raw-byte-free
-/// [`UndirectedFragment`] projection (`0` inherent lane bias until mounted onto `Anchor`, `Pull`,
-/// or `Deny`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShadowLaneFragment {
-    text: PublicText,
-    projected: UndirectedFragment,
-}
-
-impl ShadowLaneFragment {
-    /// Validates raw public UTF-8 text fail-closed through [`UndirectedFragment::parse_bytes`]
-    /// (rejecting empty/whitespace-only inputs, `> 4,096 B`, NUL, disallowed control bytes,
-    /// BiDi overrides, and BOM) and normalizes CRLF (`\r\n`) and lone CR (`\r`) line endings to
-    /// LF (`\n`) so Windows and Unix inputs yield identical `PublicText`, digests, `Deny`
-    /// excision, and wire JSON.
-    ///
-    /// # Errors
-    /// Returns [`KitError::Shadow`] (`InvalidFragmentInput`) on any validation failure.
-    pub fn parse_public(raw: impl Into<String>) -> Result<Self, KitError> {
-        let s = raw.into();
-        let projected = UndirectedFragment::parse_bytes(s.as_bytes())?;
-        let normalized = normalize_crlf_to_lf(s);
-        Ok(Self {
-            text: PublicText::new(normalized),
-            projected,
-        })
-    }
-
-    /// Borrows the validated public UTF-8 text.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.text.as_str()
-    }
-
-    /// Returns the raw-byte-free [`UndirectedFragment`] projection for lane mounting.
-    #[inline]
-    #[must_use]
-    pub const fn fragment(&self) -> UndirectedFragment {
-        self.projected
-    }
-}
+use crate::shadow::control::mediation_ir::{MemoryContextSlot, ShadowLaneFragment};
 
 /// Public turn input composing [`ShadowCompositeBoard`] with [`LlamaSidecarClient`].
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +60,9 @@ pub struct ShadowLlamaTurnInput {
     /// Optional sealed internal-origin prefills projected on `/completion` when a depth-2 branch
     /// wins (`Stage 4..5`).
     pub depth2_branch_prefills: [Option<GuidedPrefill>; SHADOW_TREE_MAX_WIDTH as usize],
+    /// Optional bounded public long-term memory slots lowered strictly into `DynamicTail`
+    /// (leaving `StablePrefix` KV reuse invariant).
+    pub memory_slots: Vec<MemoryContextSlot>,
     /// Optional explicit token count estimate for the assembled `system_prompt` (`n_keep`); when
     /// `None` and `request.n_keep` is `None`, derived via UTF-8/CJK-aware estimation over the full
     /// assembled `system_prompt`.
@@ -137,6 +98,7 @@ impl ShadowLlamaTurnInput {
             depth2_branch_contexts: [None, None, None, None],
             depth1_branch_prefills: [None, None, None, None],
             depth2_branch_prefills: [None, None, None, None],
+            memory_slots: Vec::new(),
             system_prompt_token_estimate: None,
             root_external_score: ExternalScoreSlot::NEUTRAL,
             shared_kv_slot_id: 0,
@@ -413,34 +375,6 @@ where
     Ok((shadow_plan, turn_res))
 }
 
-fn normalize_crlf_to_lf(raw: String) -> String {
-    if !raw.as_bytes().contains(&b'\r') {
-        return raw;
-    }
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut seg_start = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            out.push_str(&raw[seg_start..i]);
-            out.push('\n');
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            seg_start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if seg_start < bytes.len() {
-        out.push_str(&raw[seg_start..]);
-    }
-    out
-}
-
 fn derive_public_locality_sig(input: &ShadowLlamaTurnInput) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     for &b in input.request.user_prompt.as_str().as_bytes() {
@@ -452,7 +386,6 @@ fn derive_public_locality_sig(input: &ShadowLlamaTurnInput) -> u32 {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<ShadowLaneFragment>();
     assert_send_sync::<ShadowLlamaTurnInput>();
     assert_send_sync::<ShadowLlamaTurnOutcome>();
 };

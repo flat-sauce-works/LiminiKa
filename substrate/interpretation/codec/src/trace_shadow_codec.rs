@@ -909,9 +909,10 @@ mod tests {
             TraceCodecError::InvalidContainer
         );
 
-        // 3. Unknown header_flags, missing 0x0403, orphan 0x0403, and mismatched step_index fail.
+        // 3. Unknown header_flags (bits above TRACE_HEADER_KNOWN_FLAGS = 0x03), missing 0x0403,
+        //    orphan 0x0403, and mismatched step_index fail.
         let mut bad_flags = full_bundle.clone();
-        bad_flags.header_flags = 0x02;
+        bad_flags.header_flags = 0x04;
         assert_eq!(
             encode_level1_shadow_trace_container(&bad_flags, &cipher).unwrap_err(),
             TraceCodecError::InvalidContainer

@@ -294,23 +294,23 @@ pub(super) fn run_synthetic_confined_intervention(
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, step, 2, 312))?
         .0;
     let mut stree = ConfinedSectorTree::new();
-    let _ = stree.insert_or_evict_oldest(SectorEntry::from_digest(
+    let entry = SectorEntry::from_digest(
         SYNTHETIC_CONFINED_CANARY_TAG,
         u32::from(op.cost_a),
         interior_lacuna,
         op.step_index.saturating_add(1),
-    ));
+    );
+    let _ = stree.insert_or_evict_oldest(&entry);
     let mut flog = ConfinedFoldLog::new();
-    flog.push(FoldRecord {
-        turn_seq: op.step_index.saturating_add(1),
-        sector_coord: SectorCoord::ROOT,
-        branch_tag: SYNTHETIC_CONFINED_CANARY_TAG,
-        lacuna: interior_lacuna,
-        effective_cost: u32::from(op.cost_a),
-        friction_q7: 0,
-        confidence_q7: 112,
-        dominated_count: 0,
-    });
+    let fold = FoldRecord::new(
+        op.step_index.saturating_add(1),
+        SectorCoord::ROOT,
+        SYNTHETIC_CONFINED_CANARY_TAG,
+        interior_lacuna,
+        u32::from(op.cost_a),
+        [0, 112, 0],
+    );
+    flog.push(&fold);
 
     let tel = StaticTelemetrySource::new([2_048, 2_048]);
     let mut hop = StepBudget::new(op.hop_budget.max(1));

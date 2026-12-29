@@ -19,6 +19,7 @@ pub mod format;
 pub mod gateway_target;
 mod integrity_backends;
 mod integrity_base_checks;
+mod integrity_memory_checks;
 /// Port-injected WASM-compatible cryptographic integrity and tamper-evidence conformance target
 /// (`VerifyTargetPort`, `0` float, `0` OS I/O; supports live `AuditedCryptoProvider` under
 /// `feature = "native"`).

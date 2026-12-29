@@ -4,12 +4,13 @@
 //! Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`, `0 unsafe`,
 //! `0 float`, `0 std::fs`, `0` external deps, WASM-compatible).
 //!
-//! Routes all six cryptographic and integrity wire formats through one uniform four-state
+//! Routes all seven cryptographic and integrity wire formats through one uniform four-state
 //! [`liminika_liminal::Lacuna`] classifier prior to any cryptographic verification or decryption:
 //! - `.lmnkp` archive entries: `integrity.lmnkhash` (`40 B`) and `signature.lmnksig` (`72 B`)
 //! - `LMNK` container security sections: `0xFF01` (`40 B`) and `0xFF02` (`72 B`)
-//! - Sealed AEAD envelopes: `LMSL` (`.lmnkl` Per-File Slot Seal, `header_bytes: u16`) and
-//!   `LMR2` (Level-2 replay snapshot, `header_bytes: u16` + `flags: u16`)
+//! - Sealed AEAD envelopes: `LMSL` (`.lmnkl` Per-File Slot Seal, `header_bytes: u16`), `LMR2`
+//!   (Level-2 replay snapshot, `header_bytes: u16` + `flags: u16`), and `LMM2` (confined folded
+//!   memory node, `header_bytes: u16` + `flags: u16`)
 //!
 //! Classification contract:
 //! - [`liminika_liminal::Lacuna::Unobserved`]: absent optional envelope (permitted only when
@@ -43,7 +44,7 @@ pub const CRYPTO_ENVELOPE_HEADER_BYTES: usize = 8;
 /// Active [`CryptoEnvelopeHeader`] wire version (`1`).
 pub const CRYPTO_ENVELOPE_VERSION_V1: u8 = 1;
 
-/// Hard upper bound on self-framed sealed AEAD outer headers (`LMSL` / `LMR2`, `8,192 B`).
+/// Hard upper bound on self-framed sealed AEAD outer headers (`LMSL` / `LMR2` / `LMM2`, `8,192 B`).
 pub const MAX_SEAL_HEADER_BYTES: usize = 8_192;
 
 /// Exact wire byte length of a `v1` BLAKE3 crypto envelope (`8 B` header + `32 B` digest = `40 B`).
@@ -387,10 +388,10 @@ pub fn classify_crypto_envelope<'a>(
     }
 }
 
-/// Caller policy for self-framed AEAD envelopes (`LMSL` and `LMR2`) passed to
+/// Caller policy for self-framed AEAD envelopes (`LMSL`, `LMR2`, and `LMM2`) passed to
 /// [`classify_seal_frame`].
 ///
-/// Both `LMSL` and `LMR2` share an identical canonical first 16-byte wire prefix:
+/// All three formats share an identical canonical first 16-byte wire prefix:
 /// - `@0..4`: `magic`
 /// - `@4..6`: `format_version: u16`
 /// - `@6..8`: `seal_scheme_id: u16`
@@ -399,21 +400,22 @@ pub fn classify_crypto_envelope<'a>(
 /// - `@12..16`: `bucket_len: u32`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealFramePolicy {
-    /// Expected 4-byte outer envelope magic (`b"LMSL"` or `b"LMR2"`).
+    /// Expected 4-byte outer envelope tag (`b"LMSL"`, `b"LMR2"`, or `b"LMM2"`).
     pub magic: [u8; 4],
     /// Expected `format_version: u16` at `@4..6` (`1`).
     pub expected_version: u16,
     /// Active audited `seal_scheme_id: u16` at `@6..8` (`1 = XChaCha20-Poly1305`).
     pub active_scheme: u16,
-    /// Exact outer header byte length required for `active_scheme` (`224` for `LMSL`, `160` for `LMR2`).
+    /// Exact outer header byte length required for `active_scheme` (`224` for `LMSL`, `160` for
+    /// `LMR2` and `LMM2`).
     pub active_header_bytes: usize,
-    /// When `true`, enforces `@10..12` (`flags: u16`) strictly equal to `0` (`LMR2`).
+    /// When `true`, enforces `@10..12` (`flags: u16`) strictly equal to `0` (`LMR2` / `LMM2`).
     pub require_zero_flags: bool,
     /// Minimum acceptable `seal_scheme_id` enforced before scheme support check.
     pub min_seal_scheme: u16,
     /// Mandatory ciphertext bucket alignment granularity (`4,096 B`).
     pub bucket_alignment: usize,
-    /// Hard upper bound on ciphertext bucket bytes (`64 MiB` for `LMSL`, `4 MiB` for `LMR2`).
+    /// Hard upper bound on ciphertext bucket bytes (`64 MiB` for `LMSL`, `4 MiB` for `LMR2`/`LMM2`).
     pub max_bucket_bytes: usize,
     /// Detached AEAD authentication tag byte length for `active_scheme` (`16 B`).
     pub tag_bytes: usize,
