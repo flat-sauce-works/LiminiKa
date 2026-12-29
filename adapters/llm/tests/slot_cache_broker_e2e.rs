@@ -19,7 +19,7 @@ use liminika_liminal::{
 };
 use liminika_llm::runtime_adapter::{DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES};
 use liminika_llm::{
-    CalibrationError, CalibrationFingerprint, GPU_VRAM_DELTA_BYTES, LlmBrokerClient,
+    CalibrationError, CalibrationFingerprint, DEVICE_MEM_DELTA_BYTES, LlmBrokerClient,
     LlmRuntimeError, LlmSlotCache, PagedLlmRuntime, SlotMatchConfig,
 };
 use liminika_projection::{SIMHASH_BITS, SimHashProjection};
@@ -180,7 +180,10 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     assert_eq!(doms[1].cache().resident_ram_bytes(), 0);
     assert!(doms[0].cache().is_resident(ExecutorSlotId(0)));
     assert!(doms[0].cache().is_resident(ExecutorSlotId(1)));
-    assert_eq!(doms[0].cache().gpu_vram_delta_bytes(), GPU_VRAM_DELTA_BYTES);
+    assert_eq!(
+        doms[0].cache().device_mem_delta_bytes(),
+        DEVICE_MEM_DELTA_BYTES
+    );
 
     for _ in 0..8 {
         let _ = btick(&mut broker, axis0, 120, &mut doms, &observer, 120);
@@ -761,12 +764,12 @@ fn shared_arc_calibration_deduplicates_model_profile_across_512_spaces() {
         (
             cache.shared_model_count(),
             cache.resident_count(),
-            cache.gpu_vram_delta_bytes()
+            cache.device_mem_delta_bytes()
         ),
-        (1, 64, GPU_VRAM_DELTA_BYTES)
+        (1, 64, DEVICE_MEM_DELTA_BYTES)
     );
 
-    assert_eq!(GPU_VRAM_DELTA_BYTES, 0);
+    assert_eq!(DEVICE_MEM_DELTA_BYTES, 0);
     let s0 = cache.resident(ExecutorSlotId(0)).unwrap();
     for idx in 1..64u32 {
         let s = cache.resident(ExecutorSlotId(idx)).unwrap();

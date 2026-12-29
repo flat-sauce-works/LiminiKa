@@ -9,7 +9,7 @@ pub use liminika_candle_eval::metrics::{
 };
 pub use liminika_candle_eval::models::{LiveBackend, ModelKind};
 pub use liminika_candle_eval::telemetry::{
-    VramSample, dir_total_bytes_with_ext, query_gpu_info, sample_vram_metrics,
+    DeviceMemSample, dir_total_bytes_with_ext, query_gpu_info, sample_device_mem_metrics,
 };
 
 /// Semantic forbidden-keyword counter forwarding to the shared library (English-only default).

@@ -1511,7 +1511,7 @@ mod tests {
                 found: 1,
             },
             RetainedStoreError::UnsupportedFormatVersion(2),
-            RetainedStoreError::MalformedEnvelope,
+            RetainedStoreError::MalformedFrame,
             RetainedStoreError::KeyUnwrapFailed,
             RetainedStoreError::AuthenticationFailed,
             RetainedStoreError::DomainTagMismatch,

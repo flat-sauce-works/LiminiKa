@@ -407,7 +407,7 @@ pub(crate) fn validate_state_load_expectation(
 /// downgrade denial.
 ///
 /// Note: Space identity binding (`space_binding_blake3`) is enforced cryptographically by the
-/// outer `LMSL` Per-File Slot Seal envelope ([`crate::seal::unseal_slot_bytes`]).
+/// outer `LMSL` Per-File Slot Seal frame ([`crate::seal::unseal_slot_bytes`]).
 ///
 /// # Errors
 /// Returns [`StateIoError`] on integrity, framing, schema, `topology_crc32`, reserved bits,

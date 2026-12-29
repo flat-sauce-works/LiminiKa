@@ -404,6 +404,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         let (
             text,
             attempts,
+            transient_retry_count,
+            transient_retry_elapsed_ms,
             timing,
             top_candidates_observed,
             server_timings,
@@ -431,7 +433,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             PackScope::PublicOnly,
             sink,
         );
-        let total_elapsed_ms = timing.elapsed_ms;
+        let total_elapsed_ms = timing.elapsed_ms.saturating_add(transient_retry_elapsed_ms);
         Ok(PublicTurnResult {
             text,
             attempts,
@@ -440,6 +442,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             aborted_elapsed_ms: 0,
             aborted_events_emitted: 0,
             aborted_body_bytes: 0,
+            transient_retry_count,
+            transient_retry_elapsed_ms,
             total_elapsed_ms,
             latency_sample: sample,
             kv_tainted_by_confined: kv_tainted,
@@ -605,6 +609,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
         let turn_budget_ms = self.transport.turn_deadline_ms();
         let mut spent_turn_ms = 0u64;
+        let mut transient_retry_count = 0u8;
+        let mut transient_retry_elapsed_ms = 0u32;
         let mut permit_slot = Some(permit);
         let mut attempt = 0u8;
         loop {
@@ -661,6 +667,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     return Ok((
                         text,
                         attempt,
+                        transient_retry_count,
+                        transient_retry_elapsed_ms,
                         timing,
                         cand_count,
                         latest_timings,
@@ -671,8 +679,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 Err(LlamaClientError::Http(HttpError::HttpStatus { status }))
                     if matches!(status, 429 | 503) =>
                 {
-                    spent_turn_ms = spent_turn_ms
-                        .saturating_add(u64::from(self.transport.last_attempt_elapsed_ms()));
+                    let failed_ms = self.transport.last_attempt_elapsed_ms();
+                    spent_turn_ms = spent_turn_ms.saturating_add(u64::from(failed_ms));
+                    transient_retry_count = transient_retry_count.saturating_add(1);
+                    transient_retry_elapsed_ms =
+                        transient_retry_elapsed_ms.saturating_add(failed_ms);
                     if attempt > max_retries {
                         let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                         return Err(LlamaClientError::RetryBudgetExhausted {
@@ -912,6 +923,8 @@ pub(crate) fn merge_server_timings(slot: &mut Option<ServerTimings>, incoming: S
 type PublicRetryCapture = (
     String,
     u8,
+    u8,
+    u32,
     TransportTurnTiming,
     u32,
     Option<ServerTimings>,

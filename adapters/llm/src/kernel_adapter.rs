@@ -214,8 +214,8 @@ pub struct LlmAdapterConfig {
     pub emit_cost_q7: u8,
     /// Chain-cadence discrete `StepBudget` minted fresh per turn.
     pub step_budget_limit: u8,
-    /// Physical bound specification for VRAM utilization axis (Q0.15).
-    pub vram_bound: PhysicalBoundSpec,
+    /// Physical bound specification for device-memory utilization axis (Q0.15).
+    pub device_mem_bound: PhysicalBoundSpec,
     /// Physical bound specification for latency utilization axis (Q0.15).
     pub latency_bound: PhysicalBoundSpec,
 }
@@ -228,7 +228,7 @@ impl Default for LlmAdapterConfig {
             decay_shift: 2,
             emit_cost_q7: 8,
             step_budget_limit: 16,
-            vram_bound: PhysicalBoundSpec::new(27_852, 2_048, 2, 16, 40),
+            device_mem_bound: PhysicalBoundSpec::new(27_852, 2_048, 2, 16, 40),
             latency_bound: PhysicalBoundSpec::new(26_214, 2_048, 2, 16, 40),
         }
     }
@@ -248,8 +248,8 @@ pub struct LlmTurnInput {
     pub prompt_text: String,
     /// Pooled pre-RoPE query activation from CKA-selected layers.
     pub pooled_q: Vec<f32>,
-    /// Live GPU VRAM utilization in Q0.15 (`0..=32768`).
-    pub vram_load_q15: u16,
+    /// Live accelerator device-memory utilization in Q0.15 (`0..=32768`).
+    pub device_mem_load_q15: u16,
     /// Live turn latency utilization in Q0.15 (`0..=32768`).
     pub latency_load_q15: u16,
     /// `true` when this turn reads local secret context (`PORT_SECRET`).
@@ -264,7 +264,7 @@ impl Drop for LlmTurnInput {
     fn drop(&mut self) {
         scrub_string_capacity(&mut self.prompt_text);
         scrub_f32_vec_capacity(&mut self.pooled_q);
-        liminika_liminal::scrub_slot_in_place(&mut self.vram_load_q15, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.device_mem_load_q15, 0);
         liminika_liminal::scrub_slot_in_place(&mut self.latency_load_q15, 0);
         liminika_liminal::scrub_slot_in_place(&mut self.reads_secret, false);
         liminika_liminal::scrub_slot_in_place(&mut self.requests_egress, false);
@@ -281,11 +281,11 @@ impl fmt::Debug for LlmTurnInput {
         };
         write!(
             f,
-            "LlmTurnInput {{ prompt_text: {:?}, pooled_q_len: {}, vram_load_q15: {}, \
+            "LlmTurnInput {{ prompt_text: {:?}, pooled_q_len: {}, device_mem_load_q15: {}, \
              latency_load_q15: {}, reads_secret: {}, requests_egress: {}, external_fault: {} }}",
             displayed_prompt,
             self.pooled_q.len(),
-            self.vram_load_q15,
+            self.device_mem_load_q15,
             self.latency_load_q15,
             self.reads_secret,
             self.requests_egress,
@@ -313,7 +313,7 @@ pub struct LlmTurnOutcome {
     pub locality_sig: u32,
     /// Four 8-bit locality bands `[b0, b1, b2, b3]`.
     pub sig_bands: [u8; 4],
-    /// Folded 2-axis physical hardware bound summary (`VRAM`, `latency`).
+    /// Folded 2-axis physical hardware bound summary (`device_mem`, `latency`).
     pub bound_summary: BoundSummary,
     /// Consumptive `TraceBank` locality recall, if matched on `>= 2` bands.
     pub trace_recall: Option<TraceRecall>,
@@ -518,7 +518,7 @@ impl LlmKernelAdapter {
             0,
         );
         let policy = KernelPolicy {
-            bound_spec: config.vram_bound,
+            bound_spec: config.device_mem_bound,
             residual,
             contact_lens: ContactLens::open(0, 0),
             junction_policy: JunctionPolicy::with_egress_triad(),
@@ -527,7 +527,7 @@ impl LlmKernelAdapter {
         if !policy.is_valid() {
             return None;
         }
-        let bound_bank = BoundBank::new([config.vram_bound, config.latency_bound], [0, 0])?;
+        let bound_bank = BoundBank::new([config.device_mem_bound, config.latency_bound], [0, 0])?;
         let anchor_sig = if artifact.base_prior.mean.len() == activation_dim {
             simhash.encode(&artifact.base_prior.mean)
         } else {
@@ -676,11 +676,11 @@ impl LlmKernelAdapter {
 
         // 3. Deterministic `Lv.1 + Lv.2` pure-integer boundary arbitration path.
         let bound_summary = self.bound_bank.observe_all(
-            &[input.vram_load_q15, input.latency_load_q15],
+            &[input.device_mem_load_q15, input.latency_load_q15],
             &[input.external_fault, input.external_fault],
         );
         let load_sample_q15 = input
-            .vram_load_q15
+            .device_mem_load_q15
             .max(input.latency_load_q15)
             .min(Q15_UNIT);
 
@@ -1158,7 +1158,7 @@ mod tests {
         LlmTurnInput {
             prompt_text: text.to_string(),
             pooled_q: q,
-            vram_load_q15: 8_000,
+            device_mem_load_q15: 8_000,
             latency_load_q15: 6_000,
             reads_secret: secret,
             requests_egress: egress,

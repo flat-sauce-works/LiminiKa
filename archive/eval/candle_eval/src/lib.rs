@@ -4,7 +4,7 @@
 //! Shared evaluation library for `liminika-candle-eval` harnesses (`#![forbid(unsafe_code)]`).
 //!
 //! Consolidates fixture parsers, quantitative metrics, exact numeric/formula slot matching,
-//! hardware VRAM/RAM telemetry, structured JSON report helpers, 8K+ chunked `F16`/`F32` KV
+//! hardware device-memory/RAM telemetry, structured JSON report helpers, 8K+ chunked `F16`/`F32` KV
 //! model loaders (`Phi-4-mini Q4_K_M` and `Ministral-3-3B Q4_K`), and the Read-Only frozen
 //! EN/JA `GCSO.md` long-context ruler.
 
@@ -31,7 +31,7 @@ pub mod models;
 pub mod report;
 /// Read-Only frozen EN/JA `GCSO.md` long-context slicer and 4-category ruler.
 pub mod ruler;
-/// Hardware VRAM, process RAM, disk footprint, and model fingerprint telemetry.
+/// Hardware device-memory, process RAM, disk footprint, and model fingerprint telemetry.
 pub mod telemetry;
 
 /// Type alias for disk-backed Per-File Slot Seal `.lmnkl` state storage used by evaluation

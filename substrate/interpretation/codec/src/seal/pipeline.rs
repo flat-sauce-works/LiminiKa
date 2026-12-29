@@ -15,9 +15,9 @@ use crate::ports::{
     AclEnforceError, KeyProvider, RawSlotStore, SigningKeyPort, SlotKeyRing, StorageError,
     TempNonceSource,
 };
-use crate::seal::envelope::{LmslHeader, seal_slot_bytes, unseal_slot_bytes};
+use crate::seal::frame::{LmslHeader, seal_slot_bytes, unseal_slot_bytes};
 use crate::seal::{
-    HumanExportWitness, LMSL_MAX_ENVELOPE_BYTES, SEAL_SCHEME_XCHACHA20_POLY1305, SaveReceipt,
+    HumanExportWitness, LMSL_MAX_FRAME_BYTES, SEAL_SCHEME_XCHACHA20_POLY1305, SaveReceipt,
     SealedExportLease, SlotHealth, SlotId, SlotSealError, compute_space_binding_blake3,
 };
 use crate::state_io::{
@@ -354,13 +354,13 @@ where
     ) -> Result<Result<ScrubVecGuard, SlotProbe>, SlotSealError> {
         match self
             .slots
-            .read_confined_slot(phys_path, LMSL_MAX_ENVELOPE_BYTES)
+            .read_confined_slot(phys_path, LMSL_MAX_FRAME_BYTES)
         {
             Ok(Some(bytes)) => Ok(Ok(ScrubVecGuard::new(bytes))),
             Ok(None) => Ok(Err(SlotProbe::Absent)),
             Err(StorageError::PathGuard(pg)) => Err(SlotSealError::PathGuard(pg)),
             Err(StorageError::LimitExceeded) => {
-                Ok(Err(SlotProbe::Corrupt(SlotSealError::MalformedEnvelope)))
+                Ok(Err(SlotProbe::Corrupt(SlotSealError::MalformedFrame)))
             }
             Err(StorageError::TransientIo(kind)) => Ok(Err(SlotProbe::TransientIo(kind))),
             Err(StorageError::Acl(e)) => Ok(Err(SlotProbe::Acl(e))),
@@ -511,7 +511,7 @@ where
             &self.crypto,
             self.signing_key.as_deref(),
         )?);
-        let envelope = ScrubVecGuard::new(seal_slot_bytes(
+        let frame = ScrubVecGuard::new(seal_slot_bytes(
             &inner,
             target.slot_id,
             target.save_seq,
@@ -523,12 +523,12 @@ where
         drop(inner);
         let write_res = if target.create_new {
             self.slots
-                .write_confined_slot_create_new(target.phys_path, &envelope, true)
+                .write_confined_slot_create_new(target.phys_path, &frame, true)
         } else {
             self.slots
-                .write_confined_slot_atomic(target.phys_path, &envelope, true)
+                .write_confined_slot_atomic(target.phys_path, &frame, true)
         };
-        drop(envelope);
+        drop(frame);
         write_res.map_err(SlotSealError::from)
     }
 
@@ -650,7 +650,7 @@ where
         let phys = match target_slot {
             SlotId::SlotA => &path_a,
             SlotId::SlotB => &path_b,
-            SlotId::Export => return Err(SlotSealError::MalformedEnvelope),
+            SlotId::Export => return Err(SlotSealError::MalformedFrame),
         };
         self.write_sealed_slot(
             SealWriteTarget {
@@ -714,7 +714,7 @@ where
         let phys = match corrupt_slot {
             SlotId::SlotA => &path_a,
             SlotId::SlotB => &path_b,
-            SlotId::Export => return Err(SlotSealError::MalformedEnvelope),
+            SlotId::Export => return Err(SlotSealError::MalformedFrame),
         };
         self.write_sealed_slot(
             SealWriteTarget {
@@ -753,7 +753,7 @@ where
         let phys = match slot {
             SlotId::SlotA => path_a,
             SlotId::SlotB => path_b,
-            SlotId::Export => return Err(SlotSealError::MalformedEnvelope),
+            SlotId::Export => return Err(SlotSealError::MalformedFrame),
         };
         if phys.len() + ".corrupt".len() > MAX_ARCHIVE_PATH_BYTES {
             return Err(SlotSealError::PathGuard(
@@ -823,7 +823,7 @@ where
         let (peer_path, active_path) = match active_slot {
             SlotId::SlotA => (&path_b, &path_a),
             SlotId::SlotB => (&path_a, &path_b),
-            SlotId::Export => return Err(SlotSealError::MalformedEnvelope),
+            SlotId::Export => return Err(SlotSealError::MalformedFrame),
         };
         // Step 1: Write peer slot first so winning slot remains intact on mid-rotation crash.
         // Invalidate the warm active-slot cache instead of caching the new_keys write because
@@ -998,7 +998,7 @@ where
     ) -> Result<ReleaseDeleteRank, SlotSealError> {
         match self
             .slots
-            .read_confined_slot(phys_path, LMSL_MAX_ENVELOPE_BYTES)
+            .read_confined_slot(phys_path, LMSL_MAX_FRAME_BYTES)
         {
             Ok(Some(bytes)) => {
                 let raw = ScrubVecGuard::new(bytes);
@@ -1469,7 +1469,7 @@ mod tests {
     }
 
     fn rd(s: &impl RawSlotStore, rel: &str) -> Vec<u8> {
-        s.read_confined_slot(rel, LMSL_MAX_ENVELOPE_BYTES)
+        s.read_confined_slot(rel, LMSL_MAX_FRAME_BYTES)
             .unwrap()
             .unwrap()
     }
@@ -1541,7 +1541,7 @@ mod tests {
                 save_seq: seq,
                 used_recovery_only: false,
             })),
-            PK::Corrupt => SlotProbe::Corrupt(E::MalformedEnvelope),
+            PK::Corrupt => SlotProbe::Corrupt(E::MalformedFrame),
             PK::KeyUnwrap => SlotProbe::KeyUnwrapFailed,
             PK::Acl => SlotProbe::Acl(ACL_E),
             PK::Io => SlotProbe::TransientIo(IO_INT),
@@ -1574,7 +1574,7 @@ mod tests {
                     (PK::Corrupt, PK::Valid) => {
                         assert_eq!(res.unwrap().unwrap().1, deg(S::SlotB, S::SlotA, 11, false))
                     }
-                    _ => assert_eq!(res.unwrap_err(), E::MalformedEnvelope),
+                    _ => assert_eq!(res.unwrap_err(), E::MalformedFrame),
                 }
             }
         }
@@ -1582,7 +1582,7 @@ mod tests {
         let dup = resolve_slot_pair(mk_p(PK::Valid, 10, &s1), mk_p(PK::Valid, 10, &s2));
         assert_eq!(dup.unwrap_err(), E::IntegrityUndefined);
         let diff_corrupt = resolve_slot_pair(
-            SlotProbe::Corrupt(E::MalformedEnvelope),
+            SlotProbe::Corrupt(E::MalformedFrame),
             SlotProbe::Corrupt(E::SpaceBindingMismatch),
         );
         assert_eq!(diff_corrupt.unwrap_err(), E::IntegrityUndefined);
@@ -1693,7 +1693,7 @@ mod tests {
         tamper_hb[8] ^= 0x08;
         assert_eq!(
             uns_e(&tamper_hb, S::SlotA, bind, 1, &ring),
-            E::MalformedEnvelope
+            E::MalformedFrame
         );
         let mut tamper_tag = a_raw.clone();
         *tamper_tag.last_mut().unwrap() ^= 0x01;

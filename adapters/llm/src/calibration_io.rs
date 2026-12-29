@@ -47,8 +47,8 @@ pub enum CalibrationIntegrityPolicy<'a> {
     },
 }
 
-const CRYPTO_ENV_HDR_BYTES: usize = 8;
-const CRYPTO_ENV_VERSION_V1: u8 = 1;
+const CRYPTO_FRAME_HDR_BYTES: usize = 8;
+const CRYPTO_FRAME_VERSION_V1: u8 = 1;
 
 fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -61,9 +61,9 @@ fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-pub(crate) fn encode_v1_crypto_envelope(scheme_id: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(CRYPTO_ENV_HDR_BYTES + payload.len());
-    out.push(CRYPTO_ENV_VERSION_V1);
+pub(crate) fn encode_v1_crypto_frame(scheme_id: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CRYPTO_FRAME_HDR_BYTES + payload.len());
+    out.push(CRYPTO_FRAME_VERSION_V1);
     out.push(scheme_id);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -71,20 +71,20 @@ pub(crate) fn encode_v1_crypto_envelope(scheme_id: u8, payload: &[u8]) -> Vec<u8
     out
 }
 
-fn parse_hash_envelope(raw: &[u8]) -> Result<(HashScheme, &[u8]), CalibrationError> {
-    if raw.len() < CRYPTO_ENV_HDR_BYTES || raw.len() > CRYPTO_ENV_HDR_BYTES + MAX_HASH_BYTES {
+fn parse_hash_frame(raw: &[u8]) -> Result<(HashScheme, &[u8]), CalibrationError> {
+    if raw.len() < CRYPTO_FRAME_HDR_BYTES || raw.len() > CRYPTO_FRAME_HDR_BYTES + MAX_HASH_BYTES {
         return Err(CalibrationError::Malformed);
     }
     let ver = raw[0];
     let scheme_id = raw[1];
     let reserved = u16::from_le_bytes([raw[2], raw[3]]);
     let payload_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
-    if ver != CRYPTO_ENV_VERSION_V1
+    if ver != CRYPTO_FRAME_VERSION_V1
         || reserved != 0
         || scheme_id < HASH_SCHEME_BLAKE3
         || payload_len == 0
         || payload_len > MAX_HASH_BYTES
-        || CRYPTO_ENV_HDR_BYTES.checked_add(payload_len) != Some(raw.len())
+        || CRYPTO_FRAME_HDR_BYTES.checked_add(payload_len) != Some(raw.len())
     {
         return Err(CalibrationError::Malformed);
     }
@@ -94,26 +94,28 @@ fn parse_hash_envelope(raw: &[u8]) -> Result<(HashScheme, &[u8]), CalibrationErr
     if payload_len != scheme.digest_len() {
         return Err(CalibrationError::Malformed);
     }
-    Ok((scheme, &raw[CRYPTO_ENV_HDR_BYTES..]))
+    Ok((scheme, &raw[CRYPTO_FRAME_HDR_BYTES..]))
 }
 
-fn parse_sig_envelope(
+fn parse_sig_frame(
     raw: &[u8],
     pinned_scheme: Option<SigScheme>,
 ) -> Result<(SigScheme, &[u8]), CalibrationError> {
-    if raw.len() < CRYPTO_ENV_HDR_BYTES || raw.len() > CRYPTO_ENV_HDR_BYTES + MAX_SIGNATURE_BYTES {
+    if raw.len() < CRYPTO_FRAME_HDR_BYTES
+        || raw.len() > CRYPTO_FRAME_HDR_BYTES + MAX_SIGNATURE_BYTES
+    {
         return Err(CalibrationError::Malformed);
     }
     let ver = raw[0];
     let scheme_id = raw[1];
     let reserved = u16::from_le_bytes([raw[2], raw[3]]);
     let payload_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
-    if ver != CRYPTO_ENV_VERSION_V1
+    if ver != CRYPTO_FRAME_VERSION_V1
         || reserved != 0
         || scheme_id < SIG_SCHEME_ED25519
         || payload_len == 0
         || payload_len > MAX_SIGNATURE_BYTES
-        || CRYPTO_ENV_HDR_BYTES.checked_add(payload_len) != Some(raw.len())
+        || CRYPTO_FRAME_HDR_BYTES.checked_add(payload_len) != Some(raw.len())
     {
         return Err(CalibrationError::Malformed);
     }
@@ -128,7 +130,7 @@ fn parse_sig_envelope(
     if payload_len != scheme.signature_len() {
         return Err(CalibrationError::Malformed);
     }
-    Ok((scheme, &raw[CRYPTO_ENV_HDR_BYTES..]))
+    Ok((scheme, &raw[CRYPTO_FRAME_HDR_BYTES..]))
 }
 
 fn verify_calibration_view_security(
@@ -163,7 +165,7 @@ fn verify_calibration_view_security(
 
     let (hash_scheme, embedded_hash) = match raw_hash {
         Some(raw) => {
-            let (scheme, digest) = parse_hash_envelope(raw)?;
+            let (scheme, digest) = parse_hash_frame(raw)?;
             (scheme, Some(digest))
         }
         None => (HashScheme::Blake3, None),
@@ -175,7 +177,7 @@ fn verify_calibration_view_security(
         | CalibrationIntegrityPolicy::RequireContentHash => None,
     };
     let embedded_sig = match raw_sig {
-        Some(raw) => Some(parse_sig_envelope(raw, pinned_sig_scheme)?),
+        Some(raw) => Some(parse_sig_frame(raw, pinned_sig_scheme)?),
         None => None,
     };
 
@@ -533,7 +535,7 @@ impl CalibrationProfile {
             &mut digest_buf,
         )?;
         let digest = &digest_buf[..digest_len];
-        let hash_env = encode_v1_crypto_envelope(hash_scheme.code(), digest);
+        let hash_env = encode_v1_crypto_frame(hash_scheme.code(), digest);
 
         let sig_env_opt = match signer {
             Some((sig_scheme, sign_fn)) => {
@@ -551,7 +553,7 @@ impl CalibrationProfile {
                 {
                     return Err(CalibrationError::Malformed);
                 }
-                Some(encode_v1_crypto_envelope(sig_scheme.code(), &raw_sig))
+                Some(encode_v1_crypto_frame(sig_scheme.code(), &raw_sig))
             }
             None => None,
         };

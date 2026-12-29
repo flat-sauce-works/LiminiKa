@@ -337,6 +337,9 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "apps/liminika/kit/tests/memory_long_horizon_stress.rs",
             "apps/liminika/kit/src/shadow/verify/targets.rs",
             "apps/liminika/kit/tests/kit_five_facades_e2e.rs",
+            "substrate/interpretation/codec/src/seal/envelope.rs",
+            "substrate/abstraction/core/tests/non_llm_core.rs",
+            "substrate/abstraction/kernel/tests/non_llm_domains.rs",
         ],
         ident_tombstones: words! {
             "ChaosOp", "ChaosOpKind", "DEFAULT_CHAOS_SCHEDULE_STEPS", "MAX_CHAOS_SCHEDULE_STEPS",
@@ -363,6 +366,12 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "UpwardInterpreter", "ArbiterSession", "VRAM_NOMINAL_FREE_MIB",
             "VRAM_CRITICAL_FREE_MIB", "derive_vram_headroom_q7", "host_vram_used_mib",
             "host_vram_total_mib",
+            "CryptoEnvelopeHeader", "CryptoEnvelopeKind", "CryptoEnvelopePolicy",
+            "ValidatedCryptoEnvelope", "CryptoEnvelopeOutcome", "CRYPTO_ENVELOPE_HEADER_BYTES",
+            "CRYPTO_ENVELOPE_VERSION_V1", "BLAKE3_ENVELOPE_BYTES", "encode_hash_envelope",
+            "encode_signature_envelope", "classify_crypto_envelope", "MalformedEnvelope",
+            "LMSL_MAX_ENVELOPE_BYTES", "LMSR_MAX_ENVELOPE_BYTES",
+            "GPU_VRAM_DELTA_BYTES", "gpu_vram_delta_bytes", "vram_bound", "vram_load_q15",
         },
         doc_tombstones: words! {
             "verify_chaos", "shadow_board", "verify_chaos_controls",
@@ -372,7 +381,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "ExpectedLoopbackHost::ipv4_localhost", "CHAOS_OK", "CHAOS_FAIL", "verify_chaos.rs",
             "LMM2", "LMR2", "LMNK-V2", "PublicMemoryPyramid", "ConfinedMemoryPyramid",
             "ShadowMemorySession", "memory_pyramid.rs", "aead_envelope.rs",
-            "ConfinedBearerToken",
+            "ConfinedBearerToken", "CryptoEnvelopeHeader", "seal/envelope.rs",
         },
         replacement: concat!(
             "apps/liminika/kit/src/shadow/{control,telemetry,verify}, ",

@@ -207,7 +207,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     hits.lmnkl_atomic_tmp_recovery += 1;
 
     // Read raw sealed XChaCha20-Poly1305 `.a.lmnkl` bytes for exhaustive byte-level fault injection.
-    let valid_envelope = fs::read(&target_file).expect("read committed .a.lmnkl");
+    let valid_frame = fs::read(&target_file).expect("read committed .a.lmnkl");
     let mut p_raw = [0xA1u8; 32];
     let mut r_raw = [0xB2u8; 32];
     let ring = SlotKeyRing::new(
@@ -216,14 +216,14 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     )
     .unwrap();
     let unsealed = unseal_slot_bytes(
-        &valid_envelope,
+        &valid_frame,
         SlotId::SlotA,
         bind,
         1,
         &ring,
         &AuditedCryptoProvider::new(),
     )
-    .expect("unseal valid LMSL envelope");
+    .expect("unseal valid LMSL frame");
     let valid_inner = unsealed.inner_lmnk.clone();
     assert!(
         decode_lmnkl_for_space_with_port(
@@ -248,7 +248,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         )
         .err()
         .unwrap(),
-        SlotSealError::MalformedEnvelope
+        SlotSealError::MalformedFrame
     );
     assert!(matches!(
         decode_lmnkl_for_space_with_port(
@@ -269,12 +269,12 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     hits.lmnkl_zero_trunc += 1;
 
     // 3. Torn-Write across outer LMSL (header, KeyWrap[2], bucket, tag) and inner LMNK.
-    let step = (valid_envelope.len() / 64).max(1);
+    let step = (valid_frame.len() / 64).max(1);
     let mut cut = 1usize;
-    while cut < valid_envelope.len() {
+    while cut < valid_frame.len() {
         assert!(
             unseal_slot_bytes(
-                &valid_envelope[..cut],
+                &valid_frame[..cut],
                 SlotId::SlotA,
                 bind,
                 1,
@@ -283,17 +283,17 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
             )
             .is_err(),
             "LMSL torn-write cut at {cut}/{} must fail closed",
-            valid_envelope.len()
+            valid_frame.len()
         );
         hits.lmnkl_torn_write += 1;
         cut += step;
     }
 
-    // 4. Silent Bitrot across EVERY byte position of the outer XChaCha20-Poly1305 LMSL envelope
+    // 4. Silent Bitrot across EVERY byte position of the outer XChaCha20-Poly1305 LMSL frame
     //    (all 224B header + KeyWrap[2] + 4096B ciphertext + 16B Poly1305 tag) AND every byte of
     //    the inner LMNK container.
-    for off in 0..valid_envelope.len() {
-        let mut flipped = valid_envelope.clone();
+    for off in 0..valid_frame.len() {
+        let mut flipped = valid_frame.clone();
         flipped[off] ^= 1u8 << ((off % 8) as u8);
         assert!(
             unseal_slot_bytes(
@@ -306,7 +306,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
             )
             .is_err(),
             "1-bit bitrot at LMSL offset {off}/{} must be rejected",
-            valid_envelope.len()
+            valid_frame.len()
         );
         hits.lmnkl_bitrot_all_bytes += 1;
     }
@@ -369,7 +369,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     );
 
     // 6. Disk-level corrupt write into `.a.lmnkl` fails closed through `TestSealedStore::load_state`.
-    let mut disk_corrupt = valid_envelope;
+    let mut disk_corrupt = valid_frame;
     disk_corrupt[240] ^= 0x01; // ciphertext byte inside 4 KiB bucket
     fs::write(&target_file, &disk_corrupt).expect("write corrupt disk state");
     let err = store

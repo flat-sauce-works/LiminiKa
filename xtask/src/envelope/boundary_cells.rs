@@ -460,15 +460,15 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         - (F_SPEC_LIB, "rejects_portable_child_under_confined_parent_and_float_literals"),
     ),
     cell!(
-        "CELL-16", "cell-r1-axiom-crypto-framing-gate-and-v1-envelopes",
-        "Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Envelopes",
+        "CELL-16", "cell-r1-axiom-crypto-framing-gate-and-v1-frames",
+        "Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Frames",
         R1R2 / Gate @ (SystemR1, 0, 2), "Interpret (R1)", "Verify", "liminika-codec",
-        "8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first",
+        "8 B CryptoFrameHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first",
         concat!(
-            "Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; ",
+            "Admits Interior frames (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; ",
             "rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches"
         ),
-        + (F_CODEC_FRAM, "crypto_envelope_gate_classifies_all_four_lacuna_states"),
+        + (F_CODEC_FRAM, "crypto_frame_gate_classifies_all_four_lacuna_states"),
         - (F_CODEC_FRAM, "seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade"),
     ),
     cell!(

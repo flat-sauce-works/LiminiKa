@@ -38,7 +38,7 @@ pub const SECTION_DORMANT_PULSE: u16 = 0x0101;
 /// Current `.lmnkl` inner space state metadata schema version (`1`: naturally 8-byte-aligned
 /// `64 B` `SpaceStateMeta` at `0x0100` with `last_seen_parent_epochs: [u32; 4]`,
 /// `bound_axis_count: u8`, and `15 B` zero-reserved tail + `64 B` `BoundaryPulse` at `0x0101`,
-/// sealed inside an authenticated `LMSL` Per-File Slot Seal envelope).
+/// sealed inside an authenticated `LMSL` Per-File Slot Seal frame).
 pub const LMNKL_SCHEMA_VERSION: u32 = 1;
 
 /// `SpaceStateMeta::origin_flags` bit `0`: space originated from a `local_only` space
@@ -434,7 +434,7 @@ pub enum StateVerificationFailure {
     KeyUnwrapFailed,
     /// Observed `save_seq` regressed below the process-local monotonic high-water mark.
     RollbackDetected,
-    /// Outer Slot Seal envelope failed structural, slot-ID, scheme, or AEAD verification.
+    /// Outer Slot Seal frame failed structural, slot-ID, scheme, or AEAD verification.
     SlotIntegrityUndefined,
 }
 
@@ -456,7 +456,7 @@ impl fmt::Display for StateVerificationFailure {
             Self::InvalidSectionPayload => "invalid or truncated .lmnkl section payload",
             Self::KeyUnwrapFailed => "slot seal KEK unwrap failed",
             Self::RollbackDetected => "slot seal save_seq rollback detected",
-            Self::SlotIntegrityUndefined => "slot seal envelope or A/B pair integrity undefined",
+            Self::SlotIntegrityUndefined => "slot seal frame or A/B pair integrity undefined",
         };
         f.write_str(msg)
     }

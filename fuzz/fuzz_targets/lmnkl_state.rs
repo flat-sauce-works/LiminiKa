@@ -56,7 +56,7 @@ fn fill_fixed<const N: usize>(src: &[u8], cursor: &mut usize) -> [u8; N] {
 fuzz_target!(|data: &[u8]| {
     let crypto = AuditedCryptoProvider::new();
 
-    // 1. Raw outer LMSL Per-File Slot Seal envelope fuzzing (header + XChaCha20-Poly1305 unseal).
+    // 1. Raw outer LMSL Per-File Slot Seal frame fuzzing (header + XChaCha20-Poly1305 unseal).
     let (expected_crc, expected_bind, payload) =
         if let Some((head, tail)) = data.split_at_checked(36) {
             let mut bind = [0u8; 32];

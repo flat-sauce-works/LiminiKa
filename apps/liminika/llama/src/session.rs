@@ -237,7 +237,12 @@ pub struct PublicTurnResult {
     pub aborted_events_emitted: u32,
     /// Sum of HTTP response payload bytes read across early-aborted attempts.
     pub aborted_body_bytes: u64,
-    /// Combined logical-turn wall-clock milliseconds (`aborted_elapsed_ms + transport.elapsed_ms`).
+    /// Count of failed transient HTTP `429` / `503` retry attempts executed before completion.
+    pub transient_retry_count: u8,
+    /// Sum of wall-clock milliseconds spent across failed transient HTTP `429` / `503` retries.
+    pub transient_retry_elapsed_ms: u32,
+    /// Combined logical-turn wall-clock milliseconds
+    /// (`transport.elapsed_ms + aborted_elapsed_ms + transient_retry_elapsed_ms`, saturating).
     pub total_elapsed_ms: u32,
     /// Latest normalized latency pressure sample derived from transport timings.
     pub latency_sample: LatencyPressureSample,

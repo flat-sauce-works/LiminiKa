@@ -137,7 +137,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 4. Structure-aware `integrity.lmnkhash` / `signature.lmnksig` 8 B CryptoEnvelopeHeader v1
+    // 4. Structure-aware `integrity.lmnkhash` / `signature.lmnksig` 8 B CryptoFrameHeader v1
     //    framing-boundary & legacy-name rejection + multi-parent `parents = a:p0 | b:1` pack.
     let hash_slice = &body[..body.len().min(64)];
     let sig_slice = &body[body.len() / 2..body.len().min(body.len() / 2 + 96)];

@@ -84,7 +84,7 @@ impl TestSealedStore {
         let phys = match receipt.slot {
             SlotId::SlotA => path_a,
             SlotId::SlotB => path_b,
-            SlotId::Export => return Err(SlotSealError::MalformedEnvelope),
+            SlotId::Export => return Err(SlotSealError::MalformedFrame),
         };
         let target = validate_confined_relative_path(&self.root_dir, &phys)?;
         Ok((target, receipt))

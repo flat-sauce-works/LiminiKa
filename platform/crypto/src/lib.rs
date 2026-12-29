@@ -407,7 +407,7 @@ mod tests {
     use super::*;
     use liminika_codec::{
         ARCHIVE_ENTRY_HASH, ARCHIVE_ENTRY_SIGNATURE, IntegrityPolicy, IntegrityTrustLevel,
-        SignatureStatus, digest_to_hex, encode_hash_envelope, encode_signature_envelope,
+        SignatureStatus, digest_to_hex, encode_hash_frame, encode_signature_frame,
         parse_hex_digest, verify_lmnkp_with_port,
     };
 
@@ -514,9 +514,9 @@ mod tests {
 
         // Duplicate archive integrity entries fail closed.
         let fake_hash =
-            encode_hash_envelope(HashScheme::Blake3, &[0xAAu8; CONTENT_HASH_BYTES]).unwrap();
+            encode_hash_frame(HashScheme::Blake3, &[0xAAu8; CONTENT_HASH_BYTES]).unwrap();
         let fake_sig =
-            encode_signature_envelope(SigScheme::Ed25519, &[0xBBu8; SIGNATURE_BYTES]).unwrap();
+            encode_signature_frame(SigScheme::Ed25519, &[0xBBu8; SIGNATURE_BYTES]).unwrap();
         for dup_entries in [
             vec![
                 ("source.lmnk", b"lmnk 1.0\nspace r {}\n" as &[u8]),

@@ -10,7 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "Official LiminiKa loopback HTTP/1.1 + SSE + StreamArbiter Llama sidecar client over platform/net"
+description = "Official LiminiKa loopback HTTP/1.1 + SSE + Public/Confined stream-arbiter Llama sidecar client over platform/net"
 
 [lib]
 name = "liminika_llama"

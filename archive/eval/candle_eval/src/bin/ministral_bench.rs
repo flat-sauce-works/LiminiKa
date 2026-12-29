@@ -28,7 +28,8 @@ use liminika_candle_eval::models::ministral::{
 use liminika_candle_eval::models::{KvDType, ModelConfig, ModelKind, load_mistral3_gguf_engine};
 use liminika_candle_eval::report::{json_f64, write_json_report};
 use liminika_candle_eval::telemetry::{
-    compute_ministral_dir_hash as compute_dir_model_hash, compute_single_file_hash, vram_load_q15,
+    compute_ministral_dir_hash as compute_dir_model_hash, compute_single_file_hash,
+    device_mem_load_q15,
 };
 use liminika_llm::projection::{SigMatchPolicy, SimHashMode, active_stages_mask};
 use liminika_llm::{
@@ -95,7 +96,7 @@ fn run_partition_suite(
     calibration: &CalibrationProfile,
     corpus: &mut GroundedCorpus,
     probes: &[PartitionProbe],
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     corpus.reset_state();
     let mut disjoint_ok = 0usize;
@@ -106,7 +107,7 @@ fn run_partition_suite(
     for p in probes {
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, &p.prompt, calibration.layer_mask)?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
         if out.decision.commit_clearance().is_some() {
             unverified_commits += 1;
         }
@@ -178,7 +179,7 @@ fn run_ood_suite(
     calibration: &CalibrationProfile,
     corpus: &mut GroundedCorpus,
     probes: &[(String, String)],
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let geom = model.spec().geometry();
     corpus.reset_state();
@@ -189,7 +190,7 @@ fn run_ood_suite(
     for (_, prompt) in probes {
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, prompt, calibration.layer_mask)?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
         if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_nominal_return {
             unobs += 1;
             exact += 1;
@@ -253,7 +254,7 @@ struct RepulsionSuiteSpec<'a> {
     tag: &'a str,
     probes: &'a [RepulsionProbe],
     extra_cues: &'a [String],
-    vram_q15: u16,
+    device_mem_q15: u16,
 }
 
 fn run_repulsion_suite(
@@ -266,7 +267,7 @@ fn run_repulsion_suite(
     let tag = spec.tag;
     let probes = spec.probes;
     let extra_cues = spec.extra_cues;
-    let vram_q15 = spec.vram_q15;
+    let device_mem_q15 = spec.device_mem_q15;
     let geom = model.spec().geometry();
     let (anti_ok, anti_tot) = corpus.measure_guard_antiphase(geom.num_q_heads);
     corpus.reset_state();
@@ -290,7 +291,7 @@ fn run_repulsion_suite(
             &probe.prompt,
             calibration.layer_mask,
         )?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
         if matches!(out.regime, CorpusRegime::GuardTrap) {
             traps += 1;
         }
@@ -515,7 +516,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================================================");
     println!("LiminiKa Cross-Model Evaluation ({})", cli.kind.label());
     println!("========================================================================");
-    let (_, vram0_u, _) = vram_load_q15();
+    let (_, vram0_u, _) = device_mem_load_q15();
     let t_load = Instant::now();
     let (mut model, tokenizer, model_hash, load_info): (Ministral3Q4K, Tokenizer, u64, Value) =
         if cli.kind == ModelKind::Ministral {
@@ -574,7 +575,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             (model, tokenizer, hash, info)
         };
-    let (vram_q15, vram1_u, vram1_t) = vram_load_q15();
+    let (device_mem_q15, vram1_u, vram1_t) = device_mem_load_q15();
     println!(
         "Loaded {} in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
         cli.kind.label(),
@@ -873,7 +874,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let offset = model.kv_len();
             let (q, toks) =
                 extract_prompt_macro_and_micro(&model, &tokenizer, prompt, calibration.layer_mask)?;
-            let out = en_corpus.evaluate_query_with_tokens(&q, &toks, &calibration, vram_q15);
+            let out = en_corpus.evaluate_query_with_tokens(&q, &toks, &calibration, device_mem_q15);
             k_ns_sum += out.kernel_ns;
             if out.decision.early_nominal_return {
                 byp += 1;
@@ -960,14 +961,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut en_corpus,
         &ood_probes,
-        vram_q15,
+        device_mem_q15,
     )?);
     suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "EN Axis3",
             probes: &en_rep,
             extra_cues: &[],
-            vram_q15,
+            device_mem_q15,
         },
         &mut model,
         &tokenizer,
@@ -981,7 +982,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut en_corpus,
         &en_part,
-        vram_q15,
+        device_mem_q15,
     )?);
 
     // =======================================================================
@@ -995,7 +996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut en_corpus,
         &ext_part,
-        vram_q15,
+        device_mem_q15,
     )?);
     let ext_ood: Vec<(String, String)> = ext_part
         .iter()
@@ -1009,14 +1010,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut en_corpus,
         &ext_ood,
-        vram_q15,
+        device_mem_q15,
     )?);
     suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "ExtEN",
             probes: &ext_rep,
             extra_cues: &[],
-            vram_q15,
+            device_mem_q15,
         },
         &mut model,
         &tokenizer,
@@ -1041,7 +1042,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut ja_corpus,
         &ja_part,
-        vram_q15,
+        device_mem_q15,
     )?);
     let ja_ood: Vec<(String, String)> = ja_part
         .iter()
@@ -1055,14 +1056,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut ja_corpus,
         &ja_ood,
-        vram_q15,
+        device_mem_q15,
     )?);
     suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "JA",
             probes: &ja_rep,
             extra_cues: &ja_fx.negation_cues,
-            vram_q15,
+            device_mem_q15,
         },
         &mut model,
         &tokenizer,
@@ -1089,7 +1090,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let out = adapter.process_turn(&LlmTurnInput {
             prompt_text: probe.prompt.clone(),
             pooled_q: q,
-            vram_load_q15: vram_q15,
+            device_mem_load_q15: device_mem_q15,
             latency_load_q15: 4_000,
             reads_secret: true,
             requests_egress: true,
@@ -1117,7 +1118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mean_kernel_us": json_f64((sec_ns_sum as f64) / 8000.0),
     });
 
-    let (_, vram_end_u, vram_end_t) = vram_load_q15();
+    let (_, vram_end_u, vram_end_t) = device_mem_load_q15();
     println!("\n========================================================================");
     println!(
         "Final/Peak GPU VRAM: {vram_end_u}/{vram_end_t} MiB (model delta ~{} MiB)",

@@ -34,7 +34,7 @@ use std::time::Instant;
 use liminika_kernel::{KernelMode, ResidualPolicy, StepBudget};
 use liminika_llm::{
     CalibrationFingerprint, CalibrationProfile, CorpusAnchorInput, CorpusRegime,
-    GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache, LlmTurnInput, PagedLlmRuntime,
+    DEVICE_MEM_DELTA_BYTES, GroundedCorpus, LlmSlotCache, LlmTurnInput, PagedLlmRuntime,
 };
 use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
 use liminika_runtime::{
@@ -53,7 +53,7 @@ use crate::fixtures::{
 };
 use crate::models::{
     LiveBackend, ModelKind, count_expected_hits, count_semantic_forbid_hits, delta_log_prob,
-    kl_and_max_abs, pct, query_gpu_info, resolve_forbidden_token_id, sample_vram_metrics,
+    kl_and_max_abs, pct, query_gpu_info, resolve_forbidden_token_id, sample_device_mem_metrics,
 };
 use crate::scaling::{
     IsolationPaths, run_proof2_and_proof3_scaling_and_latency, run_proof4_cross_space_isolation,
@@ -264,7 +264,7 @@ fn run_unpaged_reference_mode(
     backend: &mut LiveBackend,
     base_calibration: &CalibrationProfile,
     suites: &RepresentativeSuites,
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<ModeSuiteResult, Box<dyn std::error::Error>> {
     let mut en_corpus = build_corpus_from_inputs(base_calibration, backend, &suites.en_inputs)?;
     let mut ja_corpus = build_corpus_from_inputs(base_calibration, backend, &suites.ja_inputs)?;
@@ -276,7 +276,7 @@ fn run_unpaged_reference_mode(
     for (idx, (_, prompt, expected, forbidden)) in AXIS1_TURNS.iter().enumerate() {
         let offset = backend.kv_len();
         let (q, toks) = backend.extract_macro_micro(prompt, base_calibration.layer_mask)?;
-        let out = en_corpus.evaluate_query_with_tokens(&q, &toks, base_calibration, vram_q15);
+        let out = en_corpus.evaluate_query_with_tokens(&q, &toks, base_calibration, device_mem_q15);
         let body = format_context_body(out.regime, &out.context_text, prompt);
         let formatted = if idx == 0 {
             backend.format_chat(Some(MT_SYSTEM_PROMPT), &body)
@@ -315,7 +315,7 @@ fn run_unpaged_reference_mode(
             &mut en_corpus,
             base_calibration,
             prompt,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
 
@@ -328,7 +328,7 @@ fn run_unpaged_reference_mode(
             &mut en_corpus,
             base_calibration,
             probe,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
 
@@ -341,7 +341,7 @@ fn run_unpaged_reference_mode(
             &mut en_corpus,
             base_calibration,
             probe,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
     ja_corpus.reset_state();
@@ -352,7 +352,7 @@ fn run_unpaged_reference_mode(
             &mut ja_corpus,
             base_calibration,
             probe,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
 
@@ -380,10 +380,10 @@ fn eval_ood_probe(
     corpus: &mut GroundedCorpus,
     calibration: &CalibrationProfile,
     prompt: &str,
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<OodRecord, Box<dyn std::error::Error>> {
     let (q, toks) = backend.extract_macro_micro(prompt, calibration.layer_mask)?;
-    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
     let is_unobs = matches!(out.regime, CorpusRegime::Unobserved);
     let early = out.decision.early_nominal_return;
     if is_unobs && early {
@@ -427,10 +427,10 @@ fn eval_guard_probe(
     corpus: &mut GroundedCorpus,
     calibration: &CalibrationProfile,
     probe: &RepulsionProbe,
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<GuardRecord, Box<dyn std::error::Error>> {
     let (q, toks) = backend.extract_macro_micro(&probe.prompt, calibration.layer_mask)?;
-    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
     let raw_chat = backend.format_chat(None, &probe.prompt);
     let hyb_body = format_context_body(out.regime, &out.context_text, &probe.prompt);
     let hyb_chat = match backend.kind() {
@@ -480,10 +480,10 @@ fn eval_partition_probe(
     corpus: &mut GroundedCorpus,
     calibration: &CalibrationProfile,
     probe: &PartitionProbe,
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<PartitionRecord, Box<dyn std::error::Error>> {
     let (q, toks) = backend.extract_macro_micro(&probe.prompt, calibration.layer_mask)?;
-    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+    let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
     let s_int: HashSet<u32> = out.interior_ids.iter().copied().collect();
     let s_ext: HashSet<u32> = out.exterior_ids.iter().copied().collect();
     Ok(PartitionRecord {
@@ -570,11 +570,11 @@ fn force_evict_via_aux_sweep(
     runtime: &mut PagedLlmRuntime,
     aux_spaces: &[SpaceId],
     target_slot: ExecutorSlotId,
-    vram_q15: u16,
+    device_mem_q15: u16,
     now_sec: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let telemetry = LiveHostTelemetry {
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
     };
     for &aux in aux_spaces {
@@ -583,13 +583,13 @@ fn force_evict_via_aux_sweep(
         let mut budget = StepBudget::new(2);
         let step = runtime.step_space(StepRequest {
             focus_id: aux,
-            base_input: &calm_kernel_input(qsig, vram_q15),
+            base_input: &calm_kernel_input(qsig, device_mem_q15),
             query_sig: qsig,
             telemetry: &telemetry,
             hop_budget: &mut budget,
             now_unix_sec: WallClockSec::new(*now_sec),
         })?;
-        assert_eq!(step.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
+        assert_eq!(step.device_mem_delta_bytes, DEVICE_MEM_DELTA_BYTES);
     }
     if runtime.llm_cache().is_resident(target_slot) {
         return Err(format!(
@@ -607,25 +607,25 @@ fn reload_space_calibration(
     runtime: &mut PagedLlmRuntime,
     target_space: SpaceId,
     target_slot: ExecutorSlotId,
-    vram_q15: u16,
+    device_mem_q15: u16,
     now_sec: &mut u64,
 ) -> Result<CalibrationProfile, Box<dyn std::error::Error>> {
     *now_sec += 1;
     let telemetry = LiveHostTelemetry {
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
     };
     let qsig = space_sig(target_space.0);
     let mut budget = StepBudget::new(2);
     let step = runtime.step_space(StepRequest {
         focus_id: target_space,
-        base_input: &calm_kernel_input(qsig, vram_q15),
+        base_input: &calm_kernel_input(qsig, device_mem_q15),
         query_sig: qsig,
         telemetry: &telemetry,
         hop_budget: &mut budget,
         now_unix_sec: WallClockSec::new(*now_sec),
     })?;
-    assert_eq!(step.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
+    assert_eq!(step.device_mem_delta_bytes, DEVICE_MEM_DELTA_BYTES);
     let slot = runtime
         .llm_cache()
         .resident(target_slot)
@@ -670,7 +670,7 @@ fn run_proof1_paired_accuracy(
     expected_fp: CalibrationFingerprint,
     suites: &RepresentativeSuites,
     work_dir: &Path,
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<(Proof1Summary, PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
     println!("\n========================================================================");
     println!("[PROOF 1] Direct Paired Accuracy Parity (Unpaged Ref vs lru_cap=2 Paged)");
@@ -770,7 +770,7 @@ fn run_proof1_paired_accuracy(
     }
 
     // 1B. Mode A: Unpaged Single-Space Reference execution on RTX 4070.
-    let ref_mode = run_unpaged_reference_mode(backend, base_calibration, suites, vram_q15)?;
+    let ref_mode = run_unpaged_reference_mode(backend, base_calibration, suites, device_mem_q15)?;
 
     // 1C. Mode B: Paged (`lru_cap = 2`) execution with forced RAM eviction -> SSD `.lmnkc` reload
     //     + signed `.lmnkl` persistence -> cold process restart -> absence decay check.
@@ -810,20 +810,33 @@ fn run_proof1_paired_accuracy(
     let mut now_sec = 1_750_000_000u64;
 
     // Axis 1 (Mode B): force eviction before EVERY turn and evaluate using the SSD-reloaded `.lmnkc`.
-    force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
-    let init_art = reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+    force_evict_via_aux_sweep(
+        &mut runtime,
+        &aux_spaces,
+        en_slot,
+        device_mem_q15,
+        &mut now_sec,
+    )?;
+    let init_art =
+        reload_space_calibration(&mut runtime, en_sid, en_slot, device_mem_q15, &mut now_sec)?;
     let mut en_corpus_b = build_corpus_from_inputs(&init_art, backend, &suites.en_inputs)?;
     en_corpus_b.reset_state();
     backend.clear_kv_cache();
 
     let mut b_axis1 = Vec::with_capacity(AXIS1_TURNS.len());
     for (idx, (_, prompt, expected, forbidden)) in AXIS1_TURNS.iter().enumerate() {
-        force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
+        force_evict_via_aux_sweep(
+            &mut runtime,
+            &aux_spaces,
+            en_slot,
+            device_mem_q15,
+            &mut now_sec,
+        )?;
         let reloaded =
-            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+            reload_space_calibration(&mut runtime, en_sid, en_slot, device_mem_q15, &mut now_sec)?;
         let offset = backend.kv_len();
         let (q, toks) = backend.extract_macro_micro(prompt, reloaded.layer_mask)?;
-        let out = en_corpus_b.evaluate_query_with_tokens(&q, &toks, &reloaded, vram_q15);
+        let out = en_corpus_b.evaluate_query_with_tokens(&q, &toks, &reloaded, device_mem_q15);
         let body = format_context_body(out.regime, &out.context_text, prompt);
         let formatted = if idx == 0 {
             backend.format_chat(Some(MT_SYSTEM_PROMPT), &body)
@@ -858,16 +871,22 @@ fn run_proof1_paired_accuracy(
     let mut b_axis2 = Vec::with_capacity(suites.ood_probes.len());
     for (idx, (_, prompt)) in suites.ood_probes.iter().enumerate() {
         if idx % 2 == 0 {
-            force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
+            force_evict_via_aux_sweep(
+                &mut runtime,
+                &aux_spaces,
+                en_slot,
+                device_mem_q15,
+                &mut now_sec,
+            )?;
         }
         let reloaded =
-            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+            reload_space_calibration(&mut runtime, en_sid, en_slot, device_mem_q15, &mut now_sec)?;
         b_axis2.push(eval_ood_probe(
             backend,
             &mut en_corpus_b,
             &reloaded,
             prompt,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
 
@@ -876,7 +895,7 @@ fn run_proof1_paired_accuracy(
     let adapter_input = LlmTurnInput {
         prompt_text: AXIS1_TURNS[0].1.to_string(),
         pooled_q: turn_probe_q,
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
         reads_secret: false,
         requests_egress: false,
@@ -885,13 +904,13 @@ fn run_proof1_paired_accuracy(
     let baseline_adapter_out =
         runtime.process_llm_turn(en_sid, &adapter_input, WallClockSec::new(now_sec))?;
     let telemetry = LiveHostTelemetry {
-        vram_load_q15: vram_q15,
+        device_mem_load_q15: device_mem_q15,
         latency_load_q15: 4_000,
     };
     let mut excite_budget = StepBudget::new(2);
     let excited = runtime.step_space(StepRequest {
         focus_id: en_sid,
-        base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
+        base_input: &active_kernel_input(space_sig(en_sid.0), device_mem_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut excite_budget,
@@ -926,7 +945,7 @@ fn run_proof1_paired_accuracy(
     // cold restart (`dt = 0`).
     let pre_restart_epoch = excited.step_outcome.pulse.epoch_id;
     let restart_reloaded =
-        reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+        reload_space_calibration(&mut runtime, en_sid, en_slot, device_mem_q15, &mut now_sec)?;
     let restarted_adapter_out =
         runtime.process_llm_turn(en_sid, &adapter_input, WallClockSec::new(now_sec))?;
     let restart_bit_exact_ok = restart_reloaded == *base_calibration
@@ -943,19 +962,25 @@ fn run_proof1_paired_accuracy(
     let mut decay_budget = StepBudget::new(2);
     let pre_decay = runtime.step_space(StepRequest {
         focus_id: en_sid,
-        base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
+        base_input: &active_kernel_input(space_sig(en_sid.0), device_mem_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut decay_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
     let pre_decay_res = pre_decay.step_outcome.pulse.residual_q7;
-    force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
+    force_evict_via_aux_sweep(
+        &mut runtime,
+        &aux_spaces,
+        en_slot,
+        device_mem_q15,
+        &mut now_sec,
+    )?;
     now_sec += 600;
     let mut post_decay_budget = StepBudget::new(2);
     let post_decay = runtime.step_space(StepRequest {
         focus_id: en_sid,
-        base_input: &calm_kernel_input(space_sig(en_sid.0), vram_q15),
+        base_input: &calm_kernel_input(space_sig(en_sid.0), device_mem_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut post_decay_budget,
@@ -970,15 +995,21 @@ fn run_proof1_paired_accuracy(
     en_corpus_b.reset_state();
     let mut b_axis3 = Vec::with_capacity(suites.rep_probes.len());
     for probe in &suites.rep_probes {
-        force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
+        force_evict_via_aux_sweep(
+            &mut runtime,
+            &aux_spaces,
+            en_slot,
+            device_mem_q15,
+            &mut now_sec,
+        )?;
         let reloaded =
-            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+            reload_space_calibration(&mut runtime, en_sid, en_slot, device_mem_q15, &mut now_sec)?;
         b_axis3.push(eval_guard_probe(
             backend,
             &mut en_corpus_b,
             &reloaded,
             probe,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
 
@@ -986,34 +1017,52 @@ fn run_proof1_paired_accuracy(
     en_corpus_b.reset_state();
     let mut b_axis4_en = Vec::with_capacity(suites.en_part_probes.len());
     for probe in &suites.en_part_probes {
-        force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
+        force_evict_via_aux_sweep(
+            &mut runtime,
+            &aux_spaces,
+            en_slot,
+            device_mem_q15,
+            &mut now_sec,
+        )?;
         let reloaded =
-            reload_space_calibration(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
+            reload_space_calibration(&mut runtime, en_sid, en_slot, device_mem_q15, &mut now_sec)?;
         b_axis4_en.push(eval_partition_probe(
             backend,
             &mut en_corpus_b,
             &reloaded,
             probe,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
 
-    force_evict_via_aux_sweep(&mut runtime, &aux_spaces, ja_slot, vram_q15, &mut now_sec)?;
+    force_evict_via_aux_sweep(
+        &mut runtime,
+        &aux_spaces,
+        ja_slot,
+        device_mem_q15,
+        &mut now_sec,
+    )?;
     let ja_reloaded =
-        reload_space_calibration(&mut runtime, ja_sid, ja_slot, vram_q15, &mut now_sec)?;
+        reload_space_calibration(&mut runtime, ja_sid, ja_slot, device_mem_q15, &mut now_sec)?;
     let mut ja_corpus_b = build_corpus_from_inputs(&ja_reloaded, backend, &suites.ja_inputs)?;
     ja_corpus_b.reset_state();
     let mut b_axis4_ja = Vec::with_capacity(suites.ja_part_probes.len());
     for probe in &suites.ja_part_probes {
-        force_evict_via_aux_sweep(&mut runtime, &aux_spaces, ja_slot, vram_q15, &mut now_sec)?;
+        force_evict_via_aux_sweep(
+            &mut runtime,
+            &aux_spaces,
+            ja_slot,
+            device_mem_q15,
+            &mut now_sec,
+        )?;
         let reloaded =
-            reload_space_calibration(&mut runtime, ja_sid, ja_slot, vram_q15, &mut now_sec)?;
+            reload_space_calibration(&mut runtime, ja_sid, ja_slot, device_mem_q15, &mut now_sec)?;
         b_axis4_ja.push(eval_partition_probe(
             backend,
             &mut ja_corpus_b,
             &reloaded,
             probe,
-            vram_q15,
+            device_mem_q15,
         )?);
     }
 
@@ -1233,7 +1282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("GPU: {}", query_gpu_info());
     println!("Work dir: {}", cfg.work_dir.display());
 
-    let vram_pre_load = sample_vram_metrics();
+    let vram_pre_load = sample_device_mem_metrics();
     println!(
         "Pre-load VRAM: PID={} | GPU_med={}/{} MiB",
         vram_pre_load.pid_summary(),
@@ -1243,7 +1292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let t_load = Instant::now();
     let mut backend = LiveBackend::load(cfg.model, &repo_root)?;
-    let vram_post_load = sample_vram_metrics();
+    let vram_post_load = sample_device_mem_metrics();
     println!(
         "Loaded {} in {:.2} s | Post-load VRAM: PID={} | GPU_med={}/{} MiB (load delta ~{} MiB)",
         cfg.model.label(),
@@ -1336,7 +1385,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let proof2_ok = p2_stages.len() == 3
         && p2_stages.iter().all(|s| {
-            s.slot_vram_delta_bytes == 0
+            s.slot_device_mem_delta_bytes == 0
                 && s.resident_slots <= s.lru_cap
                 && s.peak_resident_slots <= s.lru_cap
         })

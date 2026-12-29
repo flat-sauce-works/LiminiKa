@@ -10,7 +10,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use crate::metrics::LatencySummary;
-use crate::telemetry::VramSample;
+use crate::telemetry::DeviceMemSample;
 
 /// Best-effort Git provenance metadata stamped automatically into `--json-out` reports.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -98,9 +98,9 @@ pub fn latency_to_json(lat: LatencySummary) -> Value {
     })
 }
 
-/// Converts a [`VramSample`] into a structured JSON object.
+/// Converts a [`DeviceMemSample`] into a structured JSON object.
 #[must_use]
-pub fn vram_to_json(sample: VramSample) -> Value {
+pub fn device_mem_to_json(sample: DeviceMemSample) -> Value {
     json!({
         "pid": sample.pid,
         "pid_mib": sample.pid_mib,

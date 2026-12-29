@@ -743,7 +743,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmsr_isolation() {
             &cipher
         )
         .err(),
-        Some(TraceCodecError::MalformedEnvelope)
+        Some(TraceCodecError::MalformedFrame)
     );
     let raw_lmsr =
         liminika_runtime::LocalBlobStore::get_blob(&blobs, "replay/session0.lmsr", 1_048_576)
@@ -759,7 +759,7 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmsr_isolation() {
             &cipher,
         )
         .err(),
-        Some(SlotSealError::MalformedEnvelope)
+        Some(SlotSealError::MalformedFrame)
     );
 
     // Fire EVERY VerifyError variant through real replay calls (zero manual array literals).

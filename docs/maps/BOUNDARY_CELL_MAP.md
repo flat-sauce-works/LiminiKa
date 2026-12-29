@@ -14,7 +14,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 | `MC-R0-0` | `1. System R0 (Abstraction)` | `1.0` | `4` | R0 Liminal Semilattice, Width-4 Frame & Folding Laws | `5` | [`CELL-05`](#cell-r0-lacuna-clearance), [`CELL-06`](#cell-r0-width4-rule-table), [`CELL-07`](#cell-r0-reject-filter-pathless), [`CELL-08`](#cell-r0-cross-space-folding), [`CELL-09`](#cell-r0-ffi-width4-shadow) |
 | `MC-R0-1` | `1. System R0 (Abstraction)` | `1.1` | `3` | R0 Kernel Topology, Taint Triad & Affine Clearance | `3` | [`CELL-10`](#cell-r0-validated-topology), [`CELL-11`](#cell-r0-taint-triad-kernel), [`CELL-12`](#cell-r0-affine-verified-link-clearance-seal) |
 | `MC-R0-2` | `1. System R0 (Abstraction)` | `1.2` | `3` | R0 Core Container Framing & Authorized Scaling | `1` | [`CELL-13`](#cell-r0-container-vector-scale) |
-| `MC-R1-0` | `2. System R1 (Interpretation)` | `2.0` | `3` | R1 Specification & Cryptographic Codec Framing | `4` | [`CELL-14`](#cell-r1-four-root-domains), [`CELL-15`](#cell-r1-spec-detach-local), [`CELL-16`](#cell-r1-axiom-crypto-framing-gate-and-v1-envelopes), [`CELL-17`](#cell-r1-r2-port-codecs) |
+| `MC-R1-0` | `2. System R1 (Interpretation)` | `2.0` | `3` | R1 Specification & Cryptographic Codec Framing | `4` | [`CELL-14`](#cell-r1-four-root-domains), [`CELL-15`](#cell-r1-spec-detach-local), [`CELL-16`](#cell-r1-axiom-crypto-framing-gate-and-v1-frames), [`CELL-17`](#cell-r1-r2-port-codecs) |
 | `MC-R1-1` | `2. System R1 (Interpretation)` | `2.1` | `4` | R1 Runtime Confinement, Transactional Execution & Replay | `10` | [`CELL-18`](#cell-r1-frame-boundary-release), [`CELL-19`](#cell-r1-public-non-interference), [`CELL-20`](#cell-r1-confinement-biba-broadcast), [`CELL-21`](#cell-r1-ephemeral-overlay-commit), [`CELL-22`](#cell-r1-shadow-cas-zero-alloc), [`CELL-23`](#cell-r1-multiparent-dag-provenance-pin4), [`CELL-24`](#cell-r1-window-frame-zone-recall), [`CELL-25`](#cell-r1-trace-zone-zero-alloc), [`CELL-26`](#cell-r1-verify-replay-ddmin-map), [`CELL-40`](#cell-r1-folded-retained-archive-lmsn-and-0x0405-trace) |
 | `MC-R1-2` | `2. System R1 (Interpretation)` | `2.2` | `3` | R1 C-ABI Boundary Gate, Prefix-Compat & Manifest IR | `3` | [`CELL-27`](#cell-ffi-prefix-compat-atomicity), [`CELL-28`](#cell-ffi-public-eval-table), [`CELL-29`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) |
 | `MC-R1-3` | `2. System R1 (Interpretation)` | `2.3` | `3` | R1 Workload & Autonomous Search Adapters | `2` | [`CELL-30`](#cell-adapter-llm-confinement), [`CELL-31`](#cell-adapter-shadow-zone-tree-and-mirror-commit) |
@@ -40,7 +40,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 | [`CELL-13`](#cell-r0-container-vector-scale) | `MC-R0-2` | `1.2.0` | `3. R0 <-> R1` | `PhysicalEnvelope` | `Abstract (R0)` | `State` | `liminika-core` | `CRC32 exact, padding == 0, authorized(Clearance)` |
 | [`CELL-14`](#cell-r1-four-root-domains) | `MC-R1-0` | `2.0.0` | `1. Human <-> Envelope` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-spec` | `root=state, child=inherit, Active -/-> Passive` |
 | [`CELL-15`](#cell-r1-spec-detach-local) | `MC-R1-0` | `2.0.1` | `1. Human <-> Envelope` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-spec` | `detach_local(doc) strips zone = confined, 0 float` |
-| [`CELL-16`](#cell-r1-axiom-crypto-framing-gate-and-v1-envelopes) | `MC-R1-0` | `2.0.2` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-codec` | `8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first` |
+| [`CELL-16`](#cell-r1-axiom-crypto-framing-gate-and-v1-frames) | `MC-R1-0` | `2.0.2` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-codec` | `8 B CryptoFrameHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first` |
 | [`CELL-17`](#cell-r1-r2-port-codecs) | `MC-R1-0` | `2.0.3` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject` |
 | [`CELL-18`](#cell-r1-frame-boundary-release) | `MC-R1-1` | `2.1.0.0` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Src != Dst, A::Undefined == B::Unobserved, HumanWitness` |
 | [`CELL-19`](#cell-r1-public-non-interference) | `MC-R1-1` | `2.1.0.1` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `PublicOnly cap Confined == empty (0-bit delta)` |
@@ -188,12 +188,12 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **Positive Witness**: [`parses_six_orthogonal_axes_resources_and_detaches_confined_cleanly`](../../substrate/interpretation/spec/src/lib.rs)
 - **Veto Witness**: [`rejects_portable_child_under_confined_parent_and_float_literals`](../../substrate/interpretation/spec/src/lib.rs)
 
-### <a id="cell-r1-axiom-crypto-framing-gate-and-v1-envelopes"></a>`CELL-16` — Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Envelopes
+### <a id="cell-r1-axiom-crypto-framing-gate-and-v1-frames"></a>`CELL-16` — Axiom-Subordinate Crypto Framing Gate (Unclassified x Lacuna) & Self-Framed v1 Frames
 
 - **Position**: MacroCell `MC-R1-0` (`2.0.2`) | Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `Verify` | Crate `liminika-codec`
-- **RuleMask**: `8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first`
-- **Boundary Duality**: Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches
-- **Positive Witness**: [`crypto_envelope_gate_classifies_all_four_lacuna_states`](../../substrate/interpretation/codec/src/framing.rs)
+- **RuleMask**: `8 B CryptoFrameHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first`
+- **Boundary Duality**: Admits Interior frames (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches
+- **Positive Witness**: [`crypto_frame_gate_classifies_all_four_lacuna_states`](../../substrate/interpretation/codec/src/framing.rs)
 - **Veto Witness**: [`seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade`](../../substrate/interpretation/codec/src/framing.rs)
 
 ### <a id="cell-r1-r2-port-codecs"></a>`CELL-17` — R1 Per-File Slot Seal (.a/.b.lmnkl) & .lmnkp Codecs Over Copy 0-String Ports

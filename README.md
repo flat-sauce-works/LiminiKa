@@ -123,7 +123,7 @@ let mut adapter = LlmKernelAdapter::from_calibration(&artifact, LlmAdapterConfig
 let outcome = adapter.process_turn(&LlmTurnInput {
     prompt_text: "Summarize the verified archive entry.".to_string(),
     pooled_q,
-    vram_load_q15: 12_000,
+    device_mem_load_q15: 12_000,
     latency_load_q15: 6_000,
     reads_secret: false,
     requests_egress: false,

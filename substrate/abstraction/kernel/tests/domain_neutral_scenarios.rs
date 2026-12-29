@@ -1,7 +1,7 @@
-// name: substrate/abstraction/kernel/tests/non_llm_domains.rs
+// name: substrate/abstraction/kernel/tests/domain_neutral_scenarios.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Domain-agnostic non-LLM integration tests proving `Lv.0 liminal -> Lv.1 kernel` operates
+//! Domain-agnostic integration tests proving `Lv.0 liminal -> Lv.1 kernel` operates
 //! cleanly across unrelated physical, security, and multi-sensor control domains:
 //! - Scenario A: System control & secret isolation (3-Way Turn-Taint TCAM + EGRESS_SINK guard)
 //! - Scenario B: Physical resource telemetry & continuous decay (2-clock bound vs budget + modes)

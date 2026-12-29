@@ -14,16 +14,16 @@
 
 use liminika_runtime::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
-    CONTAINER_PROFILE_TRACE, ContainerError, ContainerView, CryptoEnvelopeKind,
-    CryptoEnvelopePolicy, FramingReject, HashScheme, IngressEventKind, IngressSkeletonEntry,
-    IntegrityError, IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE,
-    LMSL_BUCKET_ALIGNMENT, LMSL_HEADER_BYTES, LMSL_MAGIC, LMSL_MAX_BUCKET_BYTES, LMSL_TAG_BYTES,
+    CONTAINER_PROFILE_TRACE, ContainerError, ContainerView, CryptoFrameKind, CryptoFramePolicy,
+    FramingReject, HashScheme, IngressEventKind, IngressSkeletonEntry, IntegrityError,
+    IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE, LMSL_BUCKET_ALIGNMENT,
+    LMSL_HEADER_BYTES, LMSL_MAGIC, LMSL_MAX_BUCKET_BYTES, LMSL_TAG_BYTES,
     LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Lacuna, Level1ShadowTraceBundle, Level1TraceBundle,
     Level2ReplayPayload, LmnkPackageBuilder, SEAL_SCHEME_XCHACHA20_POLY1305,
     SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
     SECTION_KIND_SIGNATURE, SealFramePolicy, SectionInput, ShadowTraceRecord, SigScheme,
     SignatureStatus, SigningKeyPort, SlotId, SlotKek, SlotKeyRing, SlotSealError, TraceChannel,
-    Unclassified, VerifyingPublicKey, classify_crypto_envelope, classify_seal_frame,
+    Unclassified, VerifyingPublicKey, classify_crypto_frame, classify_seal_frame,
     decode_level1_shadow_trace_container_with_policy, encode_container,
     encode_level1_shadow_trace_container_signed, find_host_path_fragment, required_container_len,
     seal_container_sections_with_port, seal_level2_replay_snapshot, seal_slot_bytes,
@@ -583,10 +583,10 @@ impl<B: IntegrityTargetBackend> IntegrityVerifyTarget<B> {
         pq_hash_env.extend_from_slice(&[1u8, 0x10, 0, 0]);
         pq_hash_env.extend_from_slice(&64u32.to_le_bytes());
         pq_hash_env.extend_from_slice(&[0xABu8; 64]);
-        let hash_res = classify_crypto_envelope(
+        let hash_res = classify_crypto_frame(
             Some(Unclassified::new(pq_hash_env.as_slice())),
-            CryptoEnvelopePolicy {
-                kind: CryptoEnvelopeKind::Hash,
+            CryptoFramePolicy {
+                kind: CryptoFrameKind::Hash,
                 min_scheme: 1,
                 pinned_scheme: None,
                 required: true,

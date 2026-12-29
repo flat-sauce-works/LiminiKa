@@ -718,8 +718,80 @@ fn transient_429_503_retry_deducts_elapsed_ms_from_shared_logical_turn_deadline(
         )
         .expect("arbitrated turn recovers within remaining 15 ms");
     assert_eq!(out.text, "Safe");
+    assert_eq!(out.attempts, 3);
+    assert_eq!(out.rewinds_performed, 1);
+    assert_eq!(out.aborted_attempts, 1);
+    assert_eq!(out.aborted_elapsed_ms, 30);
+    assert_eq!(out.transient_retry_count, 1);
+    assert_eq!(out.transient_retry_elapsed_ms, 55);
+    assert_eq!(out.transport.elapsed_ms, 10);
+    assert_eq!(
+        out.total_elapsed_ms,
+        out.transport
+            .elapsed_ms
+            .saturating_add(out.aborted_elapsed_ms)
+            .saturating_add(out.transient_retry_elapsed_ms)
+    );
+    assert_eq!(out.total_elapsed_ms, 95);
     assert_eq!(
         arb_client.transport().captured_deadlines,
         vec![Some(100), Some(45), Some(15)]
+    );
+
+    // 3. Non-arbitrated public turn recovery separates 429/503 elapsed time from aborted_elapsed_ms
+    //    while summing honestly into total_elapsed_ms.
+    let mut rec_tr = DeterministicMockTransport::new(Some(100));
+    rec_tr.push(ScriptedAttempt {
+        events: Vec::new(),
+        elapsed_ms: 25,
+        ttft_ms: None,
+        itl_ms: None,
+        id_slot: None,
+        transient_status: Some(429),
+    });
+    rec_tr.push(ScriptedAttempt {
+        events: Vec::new(),
+        elapsed_ms: 15,
+        ttft_ms: None,
+        itl_ms: None,
+        id_slot: None,
+        transient_status: Some(503),
+    });
+    rec_tr.push(ScriptedAttempt {
+        events: vec![(
+            "Recovered".to_string(),
+            Some(FinishReason::Stop),
+            sharp_lps(),
+        )],
+        elapsed_ms: 20,
+        ttft_ms: Some(10),
+        itl_ms: Some(5),
+        id_slot: Some(0),
+        transient_status: None,
+    });
+    let mut rec_client = LlamaSidecarClient::new(rec_tr, SidecarClientConfig::new(axis));
+    let rec_out = rec_client
+        .run_public_turn(&req, mint_test_public_permit(), &mut sink)
+        .expect("non-arbitrated turn recovers after bounded 429/503 retries");
+    assert_eq!(rec_out.text, "Recovered");
+    assert_eq!(rec_out.attempts, 3);
+    assert_eq!(rec_out.rewinds_performed, 0);
+    assert_eq!(rec_out.aborted_attempts, 0);
+    assert_eq!(rec_out.aborted_elapsed_ms, 0);
+    assert_eq!(rec_out.transient_retry_count, 2);
+    assert_eq!(rec_out.transient_retry_elapsed_ms, 40);
+    assert_eq!(rec_out.transport.elapsed_ms, 20);
+    assert_eq!(
+        rec_out.total_elapsed_ms,
+        rec_out
+            .transport
+            .elapsed_ms
+            .saturating_add(rec_out.aborted_elapsed_ms)
+            .saturating_add(rec_out.transient_retry_elapsed_ms)
+    );
+    assert_eq!(rec_out.total_elapsed_ms, 60);
+    assert_eq!(
+        rec_client.transport().captured_deadlines,
+        vec![Some(100), Some(75), Some(60)]
     );
 }

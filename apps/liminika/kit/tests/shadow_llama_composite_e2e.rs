@@ -1563,10 +1563,22 @@ fn real_tcp_retained_mediation_ir_and_public_stream_arbiter_greedy_rewind_e2e() 
     assert_eq!(outcome.inference.text, "Orchard plan confirmed.");
     assert_eq!(outcome.inference.rewinds_performed, 1);
     assert_eq!(outcome.inference.aborted_attempts, 1);
-    assert!(outcome.inference.total_elapsed_ms >= outcome.inference.transport.elapsed_ms);
+    assert_eq!(outcome.inference.transient_retry_count, 0);
+    assert_eq!(outcome.inference.transient_retry_elapsed_ms, 0);
+    assert_eq!(
+        outcome.inference.total_elapsed_ms,
+        outcome
+            .inference
+            .transport
+            .elapsed_ms
+            .saturating_add(outcome.inference.aborted_elapsed_ms)
+            .saturating_add(outcome.inference.transient_retry_elapsed_ms)
+    );
 
     let ndjson = format_unified_llama_turn_ndjson(&UnifiedLlamaTurnTelemetry::new(&outcome));
     assert!(ndjson.contains("\"aborted_attempts\":1"));
+    assert!(ndjson.contains("\"transient_retry_count\":0"));
+    assert!(ndjson.contains("\"transient_retry_elapsed_ms\":0"));
     assert!(ndjson.contains("\"total_elapsed_ms\":"));
     assert!(ndjson.contains("\"host_device_mem_used_mib\":null"));
     assert!(!ndjson.contains("host_vram_"));

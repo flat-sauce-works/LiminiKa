@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use liminika_codec::{
     AeadCipherPort, AeadScheme, CoreCryptoError, CounterNonceSource, DecayUnitSec, DigestPort,
     DormantSpaceState, HashScheme, HumanExportWitness, IntegrityPolicy, KEYWRAP_FLAG_RECOVERY,
-    KeyProvider, KeyWrapEntry, LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES, LMSL_MAX_ENVELOPE_BYTES,
+    KeyProvider, KeyWrapEntry, LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES, LMSL_MAX_FRAME_BYTES,
     LmslHeader, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP,
     RawSlotStore, RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
     SealedSlotPipeline, SigScheme, SignatureVerifierPort, SlotHealth, SlotId, SlotKek, SlotKeyRing,
@@ -236,7 +236,7 @@ fn mk_exp(crc: u32, bind: [u8; 32]) -> StateLoadExpectation {
 }
 
 fn rd(s: &impl RawSlotStore, rel: &str) -> Vec<u8> {
-    s.read_confined_slot(rel, LMSL_MAX_ENVELOPE_BYTES)
+    s.read_confined_slot(rel, LMSL_MAX_FRAME_BYTES)
         .unwrap()
         .unwrap()
 }

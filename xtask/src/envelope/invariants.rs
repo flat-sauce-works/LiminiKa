@@ -313,7 +313,7 @@ const G_DEAD: &str = "xtask/src/gates/dead_audit.rs";
 const F_LIM_AX: &str = "substrate/abstraction/liminal/src/axiom.rs";
 const F_LIM_PU: &str = "substrate/abstraction/liminal/src/pulse.rs";
 const F_KRN_ZA: &str = "substrate/abstraction/kernel/tests/zero_alloc.rs";
-const F_KRN_NL: &str = "substrate/abstraction/kernel/tests/non_llm_domains.rs";
+const F_KRN_DN: &str = "substrate/abstraction/kernel/tests/domain_neutral_scenarios.rs";
 const F_KRN_TD: &str = "substrate/abstraction/kernel/tests/kernel_taint_diff.rs";
 const F_COR_ZA: &str = "substrate/abstraction/core/tests/zero_alloc_and_bench.rs";
 const F_COR_FI: &str = "substrate/abstraction/core/tests/container_fault_injection.rs";
@@ -445,7 +445,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         Law / R0R1, CiAndFuzz, [C, C, C, C, C, C],
         "SECRET + UNTRUSTED_IN + EGRESS_SINK grants Action/Commit clearance or bypasses recall taint.",
         [
-            t(F_KRN_NL, "scenario_a_system_control_secret_isolation_and_egress_guard"),
+            t(F_KRN_DN, "scenario_a_system_control_secret_isolation_and_egress_guard"),
             t(F_KRN_TD, "inv08_kernel_taint_independent_reference_differential_sweep"),
             t(F_RT_DST, "dst_taint_confinement_check"),
             t(F_FFI_PA, "category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision"),
@@ -606,8 +606,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         ]
     },
     inv! {
-        "INV-19", "zero-vram-ram-dedup",
-        "Zero-VRAM Space Scaling & Shared-Model RAM Deduplication", "Runtime + LLM Adapter",
+        "INV-19", "zero-device-mem-ram-dedup",
+        "Zero-Device-Memory Space Scaling & Shared-Model RAM Deduplication", "Runtime + LLM Adapter",
         Physical / R2Physical, CiPlusLocalGpu, [C, NA, NA, NA, NA, C],
         "Additional spaces grow GPU device-memory footprint or duplicate Arc<CalibrationProfile> profiles in RAM.",
         [

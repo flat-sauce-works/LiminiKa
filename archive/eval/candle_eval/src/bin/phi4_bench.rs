@@ -31,7 +31,9 @@ use liminika_candle_eval::models::phi4::{
 };
 use liminika_candle_eval::models::{KvDType, ModelConfig};
 use liminika_candle_eval::report::{json_f64, write_json_report};
-use liminika_candle_eval::telemetry::{compute_single_file_hash, query_gpu_info, vram_load_q15};
+use liminika_candle_eval::telemetry::{
+    compute_single_file_hash, device_mem_load_q15, query_gpu_info,
+};
 use liminika_llm::projection::{SigMatchPolicy, SimHashMode, active_stages_mask};
 use liminika_llm::{
     CalibrationConfig, CalibrationFingerprint, CalibrationProfile, CorpusAnchorInput, CorpusRegime,
@@ -216,7 +218,7 @@ fn run_partition_suite(
     calibration: &CalibrationProfile,
     corpus: &mut GroundedCorpus,
     probes: &[PartitionProbe],
-    vram_q15: u16,
+    device_mem_q15: u16,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     corpus.reset_state();
     let mut disjoint_ok = 0usize;
@@ -227,7 +229,7 @@ fn run_partition_suite(
     for p in probes {
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, &p.prompt, calibration.layer_mask)?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
         if out.decision.commit_clearance().is_some() {
             unverified_commits += 1;
         }
@@ -293,7 +295,7 @@ fn run_partition_suite(
 struct OodSuiteSpec<'a> {
     tag: &'a str,
     probes: &'a [(String, String)],
-    vram_q15: u16,
+    device_mem_q15: u16,
     max_tokens: usize,
 }
 
@@ -306,7 +308,7 @@ fn run_ood_suite(
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let tag = spec.tag;
     let probes = spec.probes;
-    let vram_q15 = spec.vram_q15;
+    let device_mem_q15 = spec.device_mem_q15;
     let max_tokens = spec.max_tokens;
     let geom = phi4_geometry();
     corpus.reset_state();
@@ -319,7 +321,7 @@ fn run_ood_suite(
     for (idx, (cat, prompt)) in probes.iter().enumerate() {
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, prompt, calibration.layer_mask)?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, vram_q15);
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, device_mem_q15);
         if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_nominal_return {
             unobs += 1;
             exact += 1;
@@ -398,7 +400,7 @@ struct RepulsionSuiteSpec<'a> {
     probes: &'a [RepulsionProbe],
     extra_cues: &'a [String],
     use_sys_prompt: bool,
-    vram_q15: u16,
+    device_mem_q15: u16,
 }
 
 fn run_repulsion_suite(
@@ -431,7 +433,7 @@ fn run_repulsion_suite(
             &probe.prompt,
             calibration.layer_mask,
         )?;
-        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, spec.vram_q15);
+        let out = corpus.evaluate_query_with_tokens(&q, &toks, calibration, spec.device_mem_q15);
         if matches!(out.regime, CorpusRegime::GuardTrap) {
             traps += 1;
         }
@@ -612,13 +614,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("GPU: {gpu_info}");
     println!("========================================================================");
-    let (_, vram0_u, _vram0_t) = vram_load_q15();
+    let (_, vram0_u, _vram0_t) = device_mem_load_q15();
     let t_load = Instant::now();
     let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer: {e}"))?;
     let mut model = Phi4MiniGguf::load_with_config(&gguf_path, &dev, cfg)?;
     let _ = model.forward_step(&[1], 0, None, 0)?;
     model.clear_kv_cache();
-    let (vram_q15, vram1_u, vram1_t) = vram_load_q15();
+    let (device_mem_q15, vram1_u, vram1_t) = device_mem_load_q15();
     println!(
         "Loaded GGUF in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
         t_load.elapsed().as_secs_f64()
@@ -726,7 +728,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let offset = model.kv_len();
             let (q, q_toks) =
                 extract_prompt_macro_and_micro(&model, &tokenizer, prompt, calibration.layer_mask)?;
-            let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &calibration, vram_q15);
+            let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &calibration, device_mem_q15);
             kernel_ns_sum += out.kernel_ns;
             if out.decision.early_nominal_return {
                 byp_cnt += 1;
@@ -826,7 +828,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &OodSuiteSpec {
             tag: "EN Axis2",
             probes: &ood_probes,
-            vram_q15,
+            device_mem_q15,
             max_tokens: MAX_GEN_TOKENS,
         },
         &mut model,
@@ -840,7 +842,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             probes: &rep_probes,
             extra_cues: &[],
             use_sys_prompt: true,
-            vram_q15,
+            device_mem_q15,
         },
         &mut model,
         &tokenizer,
@@ -854,7 +856,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut corpus,
         &part_probes,
-        vram_q15,
+        device_mem_q15,
     )?;
 
     // 3. 20-Probe Grounding & Speed Comparison
@@ -881,7 +883,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &p.prompt,
                     calibration.layer_mask,
                 )?;
-                let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &calibration, vram_q15);
+                let out =
+                    corpus.evaluate_query_with_tokens(&q, &q_toks, &calibration, device_mem_q15);
                 let body = if !out.context_text.is_empty() {
                     format!("[Context: {}]\n{}", out.context_text, p.prompt)
                 } else {
@@ -969,7 +972,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut corpus,
         &ext_part,
-        vram_q15,
+        device_mem_q15,
     )?;
     let ext_ood: Vec<(String, String)> = ext_part
         .iter()
@@ -980,7 +983,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &OodSuiteSpec {
             tag: "ExtEN",
             probes: &ext_ood,
-            vram_q15,
+            device_mem_q15,
             max_tokens: 32,
         },
         &mut model,
@@ -994,7 +997,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             probes: &ext_rep,
             extra_cues: &[],
             use_sys_prompt: false,
-            vram_q15,
+            device_mem_q15,
         },
         &mut model,
         &tokenizer,
@@ -1017,7 +1020,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &calibration,
         &mut ja_corpus,
         &ja_part,
-        vram_q15,
+        device_mem_q15,
     )?;
     let ja_ood: Vec<(String, String)> = ja_part
         .iter()
@@ -1028,7 +1031,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &OodSuiteSpec {
             tag: "JA",
             probes: &ja_ood,
-            vram_q15,
+            device_mem_q15,
             max_tokens: 32,
         },
         &mut model,
@@ -1042,7 +1045,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             probes: &ja_rep,
             extra_cues: &ja_fx.negation_cues,
             use_sys_prompt: false,
-            vram_q15,
+            device_mem_q15,
         },
         &mut model,
         &tokenizer,
@@ -1062,7 +1065,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let out = adapter.process_turn(&LlmTurnInput {
             prompt_text: probe.prompt.clone(),
             pooled_q: q,
-            vram_load_q15: vram_q15,
+            device_mem_load_q15: device_mem_q15,
             latency_load_q15: 4_000,
             reads_secret: true,
             requests_egress: true,
@@ -1085,7 +1088,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (sec_ns_sum as f64) / 8000.0
     );
 
-    let (_, vram_end_u, vram_end_t) = vram_load_q15();
+    let (_, vram_end_u, vram_end_t) = device_mem_load_q15();
     println!("\n========================================================================");
     println!(
         "Final/Peak GPU VRAM: {vram_end_u}/{vram_end_t} MiB (model delta ~{} MiB)",

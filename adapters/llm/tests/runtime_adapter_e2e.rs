@@ -5,7 +5,7 @@
 //! synchronization across single-SSOT `Runtime` (`liminika-runtime`) and `LlmSlotCache`
 //! (`liminika-llm`):
 //! 1. Multi-space on-demand paging (`32` spaces, `lru_cap = 4`) keeps RAM-resident `LlmSlot`s
-//!    strictly `<= lru_cap` with synchronous eviction on page-out and `0 B` GPU VRAM delta.
+//!    strictly `<= lru_cap` with synchronous eviction on page-out and `0 B` device-memory delta.
 //! 2. Evicted spaces reload from SSD `.lmnkc` with zero accuracy degradation (bit-exact
 //!    `CalibrationProfile`, identical `AlignedRademacher` SimHash bits, identical turn features).
 //! 3. Replacing a `.lmnkc` on disk with an artifact calibrated for a different model hash fails
@@ -34,7 +34,7 @@ use liminika_liminal::{
 };
 use liminika_llm::{
     CalibrationConfig, CalibrationError, CalibrationFingerprint, CalibrationProfile,
-    GPU_VRAM_DELTA_BYTES, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, LANE_NOMINAL_PASS,
+    DEVICE_MEM_DELTA_BYTES, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, LANE_NOMINAL_PASS,
     LlmRuntimeError, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, RopeGeometry, SidecarTurnInput,
     SlotMatchConfig, build_confined_llm_topology, build_public_llm_topology, calibrate_from_probes,
     sidecar_text_locality_sig,
@@ -213,7 +213,7 @@ fn llm_turn(prompt: &str, q: Vec<f32>, secret: bool, egress: bool, fault: bool) 
     LlmTurnInput {
         prompt_text: prompt.to_string(),
         pooled_q: q,
-        vram_load_q15: 4_096,
+        device_mem_load_q15: 4_096,
         latency_load_q15: 4_096,
         reads_secret: secret,
         requests_egress: egress,
@@ -238,7 +238,7 @@ fn sidecar_in(
         guard_excess_q7: 0,
         reads_secret: secret_egress.0,
         requests_egress: secret_egress.1,
-        vram_load_q15: 2_048,
+        device_mem_load_q15: 2_048,
         latency_load_q15: 2_048,
         external_fault: false,
     }
@@ -373,7 +373,7 @@ fn single_slot_cache(
 }
 
 #[test]
-fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_guard() {
+fn multi_space_lru_paging_preserves_exact_accuracy_zero_device_mem_and_fingerprint_guard() {
     let geom = rope_geom(32, 2, 2, 4);
     let probes = make_probes("neutral probe", 12);
     let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
@@ -389,8 +389,11 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
     let (llm_cache, original_artifacts) =
         populate_32_slots(model_hash, geom, &refs, 0x1000, "spaces", lru_cap);
     assert_eq!(
-        (llm_cache.resident_count(), llm_cache.gpu_vram_delta_bytes()),
-        (0, GPU_VRAM_DELTA_BYTES)
+        (
+            llm_cache.resident_count(),
+            llm_cache.device_mem_delta_bytes()
+        ),
+        (0, DEVICE_MEM_DELTA_BYTES)
     );
 
     let mut rt = PagedLlmRuntime::new(dr, llm_cache);
@@ -415,7 +418,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
     )
     .unwrap();
     assert!(
-        init.gpu_vram_delta_bytes == 0 && init.contour.nominal_bypass && init.steered.is_none()
+        init.device_mem_delta_bytes == 0 && init.contour.nominal_bypass && init.steered.is_none()
     );
     assert!(rt.llm_cache().is_resident(target_slot));
 
@@ -437,7 +440,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         )
         .unwrap();
         assert!(step.resident_spaces <= lru_cap && step.resident_llm_slots <= lru_cap);
-        assert!(step.gpu_vram_delta_bytes == 0 && step.resident_llm_ram_bytes > 0);
+        assert!(step.device_mem_delta_bytes == 0 && step.resident_llm_ram_bytes > 0);
     }
     let stats = rt.llm_cache().stats();
     assert!(
@@ -454,7 +457,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         origin.saturating_add_sec(500),
     )
     .unwrap();
-    assert_eq!(reloaded.gpu_vram_delta_bytes, 0);
+    assert_eq!(reloaded.device_mem_delta_bytes, 0);
     let slot5 = rt.llm_cache().resident(target_slot).unwrap();
     assert_eq!(slot5.artifact(), &original_artifacts[5]);
     assert_eq!(slot5.simhash().encode(&query_vec), baseline_sig);
@@ -552,7 +555,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         (
             out1.resident_spaces,
             out1.resident_llm_slots,
-            out1.gpu_vram_delta_bytes
+            out1.device_mem_delta_bytes
         ),
         (3, 3, 0)
     );
@@ -578,7 +581,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     assert!(
         out2.resident_llm_slots <= lru_cap
             && rt.llm_cache().stats().peak_resident_slots <= lru_cap
-            && out2.gpu_vram_delta_bytes == 0
+            && out2.device_mem_delta_bytes == 0
     );
 }
 
@@ -1395,7 +1398,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     let loc = TelemetryScope::LocalInclusive;
     for &(sid, prompt, lac, cn, dt) in &script {
         let mut inp = sidecar_in(prompt, None, lac, cn, (false, false));
-        (inp.vram_load_q15, inp.latency_load_q15) = (4_096, 4_096);
+        (inp.device_mem_load_q15, inp.latency_load_q15) = (4_096, 4_096);
         let t = origin.saturating_add_sec(dt);
         let (op, ou) = (sc(&mut sc_p, sid, &inp, t), sc(&mut sc_u, sid, &inp, t));
         if dt == 3 {
@@ -1431,13 +1434,13 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         assert_eq!(
             (
                 op.resident_llm_slots,
-                op.gpu_vram_delta_bytes,
+                op.device_mem_delta_bytes,
                 sc_p.llm_cache().resident_count(),
                 sc_p.llm_cache().shared_model_count(),
                 sc_p.llm_cache().stats().disk_loads,
                 sc_p.llm_cache().resident_ram_bytes(),
             ),
-            (0, GPU_VRAM_DELTA_BYTES, 0, 0, 0, 0)
+            (0, DEVICE_MEM_DELTA_BYTES, 0, 0, 0, 0)
         );
     }
     assert!(observed_cold_eviction);
@@ -1510,7 +1513,11 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             (0, 96),
             (true, false),
         );
-        (ci.guard_excess_q7, ci.vram_load_q15, ci.latency_load_q15) = (20, 4_096, 4_096);
+        (
+            ci.guard_excess_q7,
+            ci.device_mem_load_q15,
+            ci.latency_load_q15,
+        ) = (20, 4_096, 4_096);
         let _ = sc(&mut world_b, 3, &ci, origin.saturating_add_sec(1 + k));
     }
     let pub_inp = sidecar_in(
@@ -1547,7 +1554,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     // (d) `process_llm_turn` stays fail-closed while `process_sidecar_turn` succeeds with 0 loads.
     let mut mixed = PagedLlmRuntime::new_sidecar(eph_rt(&make_bp(true), 8, d60, origin));
     let mut req_turn = llm_turn("requires calibration", vec![0.1; 16], false, false, false);
-    (req_turn.vram_load_q15, req_turn.latency_load_q15) = (0, 0);
+    (req_turn.device_mem_load_q15, req_turn.latency_load_q15) = (0, 0);
     assert!(matches!(
         mixed.process_llm_turn(SpaceId(0), &req_turn, origin),
         Err(LlmRuntimeError::UnregisteredSlot { .. })
@@ -1581,7 +1588,11 @@ fn anchored_sidecar(prompt: &str, sig: u32, nov: u8, secret: bool) -> SidecarTur
         (64, nov),
         (secret, false),
     );
-    (inp.anchor_sig, inp.vram_load_q15, inp.latency_load_q15) = (Some(0x1111_2222), 0, 0);
+    (
+        inp.anchor_sig,
+        inp.device_mem_load_q15,
+        inp.latency_load_q15,
+    ) = (Some(0x1111_2222), 0, 0);
     inp
 }
 

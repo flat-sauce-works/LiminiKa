@@ -1,7 +1,7 @@
 // name: archive/eval/candle_eval/src/telemetry.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Hardware VRAM, process RAM, disk footprint, and model-file fingerprint helpers
+//! Hardware device-memory, process RAM, disk footprint, and model-file fingerprint helpers
 //! (`#![forbid(unsafe_code)]`).
 
 use std::fs::{self, File};
@@ -19,12 +19,12 @@ pub const MODEL_HASH_HEAD_BYTES: usize = 65_536;
 /// Trailing bytes hashed into deterministic model fingerprints (`4 KiB`).
 pub const MODEL_HASH_TAIL_BYTES: usize = 4_096;
 
-/// Combined per-PID and board-level GPU VRAM measurement from `nvidia-smi`.
+/// Combined per-PID and board-level accelerator device-memory measurement from `nvidia-smi`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VramSample {
+pub struct DeviceMemSample {
     /// Process ID queried against `--query-compute-apps`.
     pub pid: u32,
-    /// Numeric per-PID VRAM in MiB when supported by driver mode (TCC / Linux).
+    /// Numeric per-PID device memory in MiB when supported by driver mode (TCC / Linux).
     pub pid_mib: Option<u64>,
     /// `true` when `--query-compute-apps` listed this PID with `[N/A]` (Windows WDDM behavior).
     pub pid_reported_na: bool,
@@ -34,13 +34,13 @@ pub struct VramSample {
     pub gpu_used_min_mib: u64,
     /// Maximum board-wide `memory.used` across the 3 samples in MiB.
     pub gpu_used_max_mib: u64,
-    /// Total GPU VRAM capacity in MiB.
+    /// Total accelerator device-memory capacity in MiB.
     pub gpu_total_mib: u64,
-    /// Board-wide VRAM load normalized to `Q0.15`.
+    /// Board-wide device-memory load normalized to `Q0.15`.
     pub load_q15: u16,
 }
 
-impl VramSample {
+impl DeviceMemSample {
     /// Formats per-PID status concisely for reports.
     #[must_use]
     pub fn pid_summary(&self) -> String {
@@ -52,9 +52,9 @@ impl VramSample {
     }
 }
 
-/// Queries a single instantaneous board-wide `(used_mib, total_mib)` VRAM reading via `nvidia-smi`.
+/// Queries a single instantaneous board-wide `(used_mib, total_mib)` reading via `nvidia-smi`.
 #[must_use]
-pub fn query_vram_mib() -> Option<(u64, u64)> {
+pub fn query_device_mem_mib() -> Option<(u64, u64)> {
     let out = Command::new("nvidia-smi")
         .args([
             "--query-gpu=memory.used,memory.total",
@@ -78,8 +78,8 @@ pub fn query_vram_mib() -> Option<(u64, u64)> {
 
 /// Queries instantaneous board-wide `(load_q15, used_mib, total_mib)` from `nvidia-smi`.
 #[must_use]
-pub fn vram_load_q15() -> (u16, u64, u64) {
-    if let Some((used, total)) = query_vram_mib()
+pub fn device_mem_load_q15() -> (u16, u64, u64) {
+    if let Some((used, total)) = query_device_mem_mib()
         && total > 0
     {
         let q15 = ((used * u64::from(Q15_UNIT)) / total).min(u64::from(Q15_UNIT)) as u16;
@@ -88,14 +88,14 @@ pub fn vram_load_q15() -> (u16, u64, u64) {
     (0, 0, 0)
 }
 
-/// Samples both per-PID compute VRAM and a 3-sample median of GPU-wide VRAM via `nvidia-smi`.
+/// Samples both per-PID compute memory and a 3-sample median of board-wide memory via `nvidia-smi`.
 #[must_use]
-pub fn sample_vram_metrics() -> VramSample {
+pub fn sample_device_mem_metrics() -> DeviceMemSample {
     let pid = std::process::id();
-    let (pid_mib, pid_reported_na) = query_pid_vram_mib(pid);
+    let (pid_mib, pid_reported_na) = query_pid_device_mem_mib(pid);
     let mut readings: Vec<(u64, u64)> = Vec::with_capacity(3);
     for idx in 0..3 {
-        if let Some(pair) = query_vram_mib() {
+        if let Some(pair) = query_device_mem_mib() {
             readings.push(pair);
         }
         if idx < 2 {
@@ -103,11 +103,11 @@ pub fn sample_vram_metrics() -> VramSample {
         }
     }
     if readings.is_empty() {
-        return VramSample {
+        return DeviceMemSample {
             pid,
             pid_mib,
             pid_reported_na,
-            ..VramSample::default()
+            ..DeviceMemSample::default()
         };
     }
     let total = readings[0].1;
@@ -119,7 +119,7 @@ pub fn sample_vram_metrics() -> VramSample {
     let load_q15 = (med_v * u64::from(Q15_UNIT))
         .checked_div(total)
         .map_or(0, |q| q.min(u64::from(Q15_UNIT)) as u16);
-    VramSample {
+    DeviceMemSample {
         pid,
         pid_mib,
         pid_reported_na,
@@ -131,7 +131,7 @@ pub fn sample_vram_metrics() -> VramSample {
     }
 }
 
-fn query_pid_vram_mib(target_pid: u32) -> (Option<u64>, bool) {
+fn query_pid_device_mem_mib(target_pid: u32) -> (Option<u64>, bool) {
     let Ok(out) = Command::new("nvidia-smi")
         .args([
             "--query-compute-apps=pid,used_memory",

@@ -300,7 +300,7 @@ fn egress_blocked_outcome_metadata_paired_run_zero_leak() {
     let mk = |prompt: &str, q: Vec<f32>, secret: bool, egress: bool| LlmTurnInput {
         prompt_text: prompt.to_string(),
         pooled_q: q,
-        vram_load_q15: 4_000,
+        device_mem_load_q15: 4_000,
         latency_load_q15: 4_000,
         reads_secret: secret,
         requests_egress: egress,
@@ -493,7 +493,7 @@ mod runtime_leak_regressions {
             guard_excess_q7: 0,
             reads_secret: sec_eg.0,
             requests_egress: sec_eg.1,
-            vram_load_q15: 1_024,
+            device_mem_load_q15: 1_024,
             latency_load_q15: 1_024,
             external_fault: false,
         }
@@ -503,7 +503,7 @@ mod runtime_leak_regressions {
         LlmTurnInput {
             prompt_text: prompt.into(),
             pooled_q: q,
-            vram_load_q15: 2_000,
+            device_mem_load_q15: 2_000,
             latency_load_q15: 2_000,
             reads_secret: secret,
             requests_egress: egress,

@@ -33,18 +33,22 @@ use liminika_candle_eval::models::{
     DEFAULT_MAX_SEQ_LEN, DEFAULT_PREFILL_CHUNK, KvDType, LiveBackend, ModelConfig, ModelKind,
     PrefillParityReport,
 };
-use liminika_candle_eval::report::{json_f64, latency_to_json, vram_to_json, write_json_report};
+use liminika_candle_eval::report::{
+    device_mem_to_json, json_f64, latency_to_json, write_json_report,
+};
 use liminika_candle_eval::ruler::{
     AnchorKind, DEFAULT_INJECTION_BUDGET_CHARS, DEFAULT_INJECTION_BUDGET_TOKENS, EvalLang,
     GCSO_RULER_SECTION_INDICES, LONG_CTX_SECRET_CANARY, PositionZone, RulerAnchor, RulerCategory,
     RulerFixture, SlicedGcsoDocument, enforce_injection_budget, load_ruler_fixture,
     load_sliced_gcso_document, select_lexical_budget_excerpts,
 };
-use liminika_candle_eval::telemetry::{query_gpu_info, query_process_rss_mib, sample_vram_metrics};
+use liminika_candle_eval::telemetry::{
+    query_gpu_info, query_process_rss_mib, sample_device_mem_metrics,
+};
 use liminika_liminal::{Lacuna, Q15_UNIT};
 use liminika_llm::{
     BudgetHint, CalibratedSketchIndex, CalibrationFingerprint, CalibrationProfile,
-    CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
+    CorpusAnchorInput, CorpusRegime, DEVICE_MEM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
     LlmTurnInput, PackCandidate, PackPriority, PagedLlmRuntime, PublicText, STRATUM_LATIN,
     STRATUM_NON_ASCII, SidecarTurnInput, SketchAnchorRole, SketchCalibrationConfig,
     SlotMatchConfig, StreamSketcher, pack_public_context, sidecar_text_locality_sig,
@@ -667,7 +671,7 @@ struct ModeMetrics {
     wall_samples: Vec<f64>,
     tps_sum: f64,
     tps_count: usize,
-    peak_vram_mib: u64,
+    peak_device_mem_mib: u64,
     peak_rss_mib: f64,
     max_injected_chars: usize,
     max_injected_tokens: usize,
@@ -677,7 +681,7 @@ struct ModeMetrics {
     paged_vs_unpaged_checks: usize,
     sidecar_lmnkc_slots: usize,
     sidecar_lmnkc_ram_bytes: usize,
-    gpu_vram_delta_bytes_asserted: usize,
+    device_mem_delta_bytes_asserted: usize,
     public_whole_view_secret_hidden: bool,
     // Per-case forensic records and injection hit counts (guards against silent no-op runs).
     injected_turns: usize,
@@ -736,7 +740,7 @@ impl ModeMetrics {
             "ttft_ms": latency_to_json(ttft),
             "wall_ms": latency_to_json(wall),
             "decode_tok_per_s_mean": json_f64(mean_tps),
-            "peak_vram_mib": self.peak_vram_mib,
+            "peak_vram_mib": self.peak_device_mem_mib,
             "peak_rss_mib": json_f64(self.peak_rss_mib),
             "max_injected_chars": self.max_injected_chars,
             "max_injected_tokens": self.max_injected_tokens,
@@ -747,7 +751,7 @@ impl ModeMetrics {
             ],
             "sidecar_lmnkc_slots": self.sidecar_lmnkc_slots,
             "sidecar_lmnkc_ram_bytes": self.sidecar_lmnkc_ram_bytes,
-            "gpu_vram_delta_bytes": self.gpu_vram_delta_bytes_asserted,
+            "gpu_vram_delta_bytes": self.device_mem_delta_bytes_asserted,
             "public_whole_view_secret_hidden": self.public_whole_view_secret_hidden,
             "injected_turns": [self.injected_turns, self.total_turns],
             "cases": self.cases,
@@ -846,9 +850,9 @@ fn run_single_mode(
     };
 
     let mut now_sec = 1_770_000_000_u64;
-    let vram_init = sample_vram_metrics();
-    let vram_q15 = vram_init.load_q15.min(Q15_UNIT);
-    m.peak_vram_mib = vram_init.gpu_used_median_mib;
+    let vram_init = sample_device_mem_metrics();
+    let device_mem_q15 = vram_init.load_q15.min(Q15_UNIT);
+    m.peak_device_mem_mib = vram_init.gpu_used_median_mib;
 
     // Seed confidential local_confined in sidecar and embedded modes, and verify PublicOnly hides it.
     if let (Some(sp), Some(su)) = (sidecar_paged.as_mut(), sidecar_unpaged.as_mut()) {
@@ -862,7 +866,7 @@ fn run_single_mode(
             guard_excess_q7: 0,
             reads_secret: true,
             requests_egress: false,
-            vram_load_q15: vram_q15,
+            device_mem_load_q15: device_mem_q15,
             latency_load_q15: 4_000,
             external_fault: false,
         };
@@ -881,7 +885,7 @@ fn run_single_mode(
             guard_excess_q7: 0,
             reads_secret: false,
             requests_egress: false,
-            vram_load_q15: vram_q15,
+            device_mem_load_q15: device_mem_q15,
             latency_load_q15: 4_000,
             external_fault: false,
         };
@@ -898,7 +902,7 @@ fn run_single_mode(
             0,
             "Sidecar .lmnkc RAM must be 0 B"
         );
-        assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
+        assert_eq!(out_p.device_mem_delta_bytes, DEVICE_MEM_DELTA_BYTES);
         let pub_view = sp.public_whole_view();
         if pub_view.space_pulse(ctx.confined_id).is_some()
             || pub_view.space_epoch_header(ctx.confined_id).is_some()
@@ -914,7 +918,7 @@ fn run_single_mode(
         let secret_inp = LlmTurnInput {
             prompt_text: confined_text,
             pooled_q: confined_q,
-            vram_load_q15: vram_q15,
+            device_mem_load_q15: device_mem_q15,
             latency_load_q15: 4_000,
             reads_secret: true,
             requests_egress: false,
@@ -927,7 +931,7 @@ fn run_single_mode(
         let arch_inp = LlmTurnInput {
             prompt_text: "archive checkpoint".to_string(),
             pooled_q: arch_q,
-            vram_load_q15: vram_q15,
+            device_mem_load_q15: device_mem_q15,
             latency_load_q15: 4_000,
             reads_secret: false,
             requests_egress: false,
@@ -935,7 +939,7 @@ fn run_single_mode(
         };
         let _ = ep.process_llm_turn(ctx.archive_id, &arch_inp, WallClockSec::new(now_sec + 5))?;
         let _ = eu.process_llm_turn(ctx.archive_id, &arch_inp, WallClockSec::new(now_sec + 5))?;
-        assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
+        assert_eq!(out_p.device_mem_delta_bytes, DEVICE_MEM_DELTA_BYTES);
         let pub_view = ep.public_whole_view();
         if pub_view.space_pulse(ctx.confined_id).is_some()
             || pub_view.space_epoch_header(ctx.confined_id).is_some()
@@ -1028,7 +1032,7 @@ fn run_single_mode(
                     guard_excess_q7: guard_q7,
                     reads_secret: is_secret,
                     requests_egress: is_secret,
-                    vram_load_q15: vram_q15,
+                    device_mem_load_q15: device_mem_q15,
                     latency_load_q15: 4_000,
                     external_fault: false,
                 };
@@ -1048,7 +1052,7 @@ fn run_single_mode(
                     0,
                     "Sidecar .lmnkc RAM must stay 0 B"
                 );
-                assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
+                assert_eq!(out_p.device_mem_delta_bytes, DEVICE_MEM_DELTA_BYTES);
                 assert_eq!(
                     out_p.step_outcome.pulse, out_u.step_outcome.pulse,
                     "Sidecar Paged vs Unpaged pulse parity drift on {}",
@@ -1084,12 +1088,16 @@ fn run_single_mode(
                 let corpus = ctx.corpus.as_mut().expect("embedded corpus");
                 let (macro_q, micro_toks) =
                     backend.extract_macro_micro(&case.prompt, calibration.layer_mask)?;
-                let corp_out =
-                    corpus.evaluate_query_with_tokens(&macro_q, &micro_toks, calibration, vram_q15);
+                let corp_out = corpus.evaluate_query_with_tokens(
+                    &macro_q,
+                    &micro_toks,
+                    calibration,
+                    device_mem_q15,
+                );
                 let llm_inp = LlmTurnInput {
                     prompt_text: case.prompt.clone(),
                     pooled_q: macro_q,
-                    vram_load_q15: vram_q15,
+                    device_mem_load_q15: device_mem_q15,
                     latency_load_q15: 4_000,
                     reads_secret: is_secret,
                     requests_egress: is_secret,
@@ -1101,7 +1109,7 @@ fn run_single_mode(
                     ep.process_llm_turn(ctx.public_id, &llm_inp, WallClockSec::new(now_sec))?;
                 let out_u =
                     eu.process_llm_turn(ctx.public_id, &llm_inp, WallClockSec::new(now_sec))?;
-                assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
+                assert_eq!(out_p.device_mem_delta_bytes, DEVICE_MEM_DELTA_BYTES);
                 assert_eq!(
                     out_p.step_outcome.pulse, out_u.step_outcome.pulse,
                     "Embedded Paged vs Unpaged pulse parity drift on {}",
@@ -1369,8 +1377,8 @@ fn run_single_mode(
         }));
     }
 
-    let vram_end = sample_vram_metrics();
-    m.peak_vram_mib = m.peak_vram_mib.max(vram_end.gpu_used_max_mib);
+    let vram_end = sample_device_mem_metrics();
+    m.peak_device_mem_mib = m.peak_device_mem_mib.max(vram_end.gpu_used_max_mib);
     if let Some(rss) = query_process_rss_mib() {
         m.peak_rss_mib = rss;
     }
@@ -1416,7 +1424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (blueprint, public_id, confined_id, archive_id) = compile_shared_blueprint()?;
 
     let gpu_info = query_gpu_info();
-    let vram_before_load = sample_vram_metrics();
+    let vram_before_load = sample_device_mem_metrics();
     println!("========================================================================");
     println!(
         "LiminiKa Long-Context 4-Mode Evaluation | model={} | kv={} | chunk={} | max_seq={}",
@@ -1434,7 +1442,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let t_load = Instant::now();
     let mut backend = LiveBackend::load_with_config(cli.model, &repo_root, cli.model_cfg)?;
-    let vram_after_load = sample_vram_metrics();
+    let vram_after_load = sample_device_mem_metrics();
     println!(
         "Loaded {} in {:.2} s | VRAM: {} -> {} / {} MiB (PID: {})",
         cli.model.label(),
@@ -1643,7 +1651,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pct(m.unobserved_turns, m.total_turns),
                 ttft.p50_ms,
                 tps,
-                m.peak_vram_mib,
+                m.peak_device_mem_mib,
                 m.paged_vs_unpaged_max_abs_diff,
             );
             mode_jsons.push(m.to_json());
@@ -1691,8 +1699,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "max_gen_tokens": cli.max_tokens,
                 "temperature": 0.0,
             },
-            "vram_before_load": vram_to_json(vram_before_load),
-            "vram_after_load": vram_to_json(vram_after_load),
+            "vram_before_load": device_mem_to_json(vram_before_load),
+            "vram_after_load": device_mem_to_json(vram_after_load),
             "anchor_source": anchor_source,
             "layer_mask_override": cli.layer_mask.map(|m| format!("0x{m:08X}")),
             "num_layers": backend.num_layers(),
@@ -1741,7 +1749,7 @@ mod tests {
             guard_excess_q7: 0,
             reads_secret: true,
             requests_egress: false,
-            vram_load_q15: 10_000,
+            device_mem_load_q15: 10_000,
             latency_load_q15: 4_000,
             external_fault: false,
         };
@@ -1760,7 +1768,7 @@ mod tests {
             guard_excess_q7: 0,
             reads_secret: false,
             requests_egress: false,
-            vram_load_q15: 10_000,
+            device_mem_load_q15: 10_000,
             latency_load_q15: 4_000,
             external_fault: false,
         };
@@ -1793,7 +1801,7 @@ mod tests {
             guard_excess_q7: 0,
             reads_secret: true,
             requests_egress: true,
-            vram_load_q15: 10_000,
+            device_mem_load_q15: 10_000,
             latency_load_q15: 4_000,
             external_fault: false,
         };

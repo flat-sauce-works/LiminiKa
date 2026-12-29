@@ -16,7 +16,7 @@
 //!   [`LlmContourProjector`] (usable directly by sidecar runtimes such as `llama.cpp`), while
 //!   optional deep RoPE phase steering ([`SteeredPhaseOutcome`]) is produced strictly through
 //!   [`DeepRopeSteerer`] under a live `Lv.1` `Clearance<Action, JunctionMatchInfo>` witness.
-//! - Scaling from `16` to `4,096` spaces incurs **`0 B` GPU VRAM growth**: all resident slots
+//! - Scaling from `16` to `4,096` spaces incurs **`0 B` device-memory growth**: all resident slots
 //!   live in a byte-budgeted CPU RAM LRU working set backed by confined SSD `.lmnkc` caches.
 
 mod broker_client;
@@ -61,8 +61,8 @@ use self::turn_pipeline::{
     prepare_sidecar_features, prepare_turn_features,
 };
 
-/// Guaranteed GPU VRAM residency growth per additional paged LLM space (`0 B`).
-pub const GPU_VRAM_DELTA_BYTES: usize = 0;
+/// Guaranteed device-memory residency growth per additional paged LLM space (`0 B`).
+pub const DEVICE_MEM_DELTA_BYTES: usize = 0;
 
 impl SanitizedEvent {
     /// Constructs a [`SanitizedEvent`] directly from runtime [`SpaceId`] and [`TelemetryScope`].
@@ -250,8 +250,8 @@ pub struct PagedLlmStepOutcome {
     pub shared_model_count: usize,
     /// Deduplicated CPU system RAM bytes occupied by shared models + resident private slots.
     pub resident_llm_ram_bytes: usize,
-    /// Guaranteed GPU VRAM residency growth (`0 B`).
-    pub gpu_vram_delta_bytes: usize,
+    /// Guaranteed device-memory residency growth (`0 B`).
+    pub device_mem_delta_bytes: usize,
 }
 
 /// Combined single-SSOT LLM turn outcome emitted by [`PagedLlmRuntime::process_llm_turn`].
@@ -291,8 +291,8 @@ pub struct PagedLlmTurnOutcome {
     pub resident_spaces: usize,
     /// Resident [`LlmSlot`] count inside [`LlmSlotCache`] after this turn.
     pub resident_llm_slots: usize,
-    /// Guaranteed GPU VRAM residency growth (`0 B`).
-    pub gpu_vram_delta_bytes: usize,
+    /// Guaranteed device-memory residency growth (`0 B`).
+    pub device_mem_delta_bytes: usize,
 }
 
 /// Per-turn input packet for `.lmnkc`-free sidecar execution via
@@ -322,7 +322,7 @@ pub struct SidecarTurnInput {
     /// `true` when this turn requests external egress (`PORT_EGRESS`).
     pub requests_egress: bool,
     /// Normalized device-memory pressure sample in Q0.15 (`0..=32768`).
-    pub vram_load_q15: u16,
+    pub device_mem_load_q15: u16,
     /// Normalized latency pressure sample in Q0.15 (`0..=32768`).
     pub latency_load_q15: u16,
     /// `true` when an external runtime/hardware fault was observed on this turn.
@@ -336,7 +336,7 @@ impl Drop for SidecarTurnInput {
         liminika_liminal::scrub_option_in_place(&mut self.anchor_sig, 0);
         liminika_liminal::scrub_slot_in_place(&mut self.reads_secret, false);
         liminika_liminal::scrub_slot_in_place(&mut self.requests_egress, false);
-        liminika_liminal::scrub_slot_in_place(&mut self.vram_load_q15, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.device_mem_load_q15, 0);
         liminika_liminal::scrub_slot_in_place(&mut self.latency_load_q15, 0);
         liminika_liminal::scrub_slot_in_place(&mut self.external_fault, false);
     }
@@ -350,7 +350,7 @@ impl fmt::Debug for SidecarTurnInput {
                 "SidecarTurnInput {{ prompt_text: {:?}, explicit_locality_sig: {}, \
                  anchor_sig: {}, input_lacuna: {:?}, coherence_excess_q7: {}, \
                  novelty_excess_q7: {}, guard_excess_q7: {}, reads_secret: true, \
-                 requests_egress: {}, vram_load_q15: {}, latency_load_q15: {}, \
+                 requests_egress: {}, device_mem_load_q15: {}, latency_load_q15: {}, \
                  external_fault: {} }}",
                 REDACTED_LABEL,
                 REDACTED_LABEL,
@@ -360,7 +360,7 @@ impl fmt::Debug for SidecarTurnInput {
                 self.novelty_excess_q7,
                 self.guard_excess_q7,
                 self.requests_egress,
-                self.vram_load_q15,
+                self.device_mem_load_q15,
                 self.latency_load_q15,
                 self.external_fault
             );
@@ -370,7 +370,7 @@ impl fmt::Debug for SidecarTurnInput {
             "SidecarTurnInput {{ prompt_text: {:?}, explicit_locality_sig: {:?}, \
              anchor_sig: {:?}, input_lacuna: {:?}, coherence_excess_q7: {}, \
              novelty_excess_q7: {}, guard_excess_q7: {}, reads_secret: false, \
-             requests_egress: {}, vram_load_q15: {}, latency_load_q15: {}, \
+             requests_egress: {}, device_mem_load_q15: {}, latency_load_q15: {}, \
              external_fault: {} }}",
             self.prompt_text,
             self.explicit_locality_sig,
@@ -380,7 +380,7 @@ impl fmt::Debug for SidecarTurnInput {
             self.novelty_excess_q7,
             self.guard_excess_q7,
             self.requests_egress,
-            self.vram_load_q15,
+            self.device_mem_load_q15,
             self.latency_load_q15,
             self.external_fault
         )
@@ -413,8 +413,8 @@ pub struct PagedLlmSidecarOutcome {
     pub resident_spaces: usize,
     /// Resident [`LlmSlot`] count inside [`LlmSlotCache`] after this turn (`0` in pure sidecar mode).
     pub resident_llm_slots: usize,
-    /// Guaranteed GPU VRAM residency growth (`0 B`).
-    pub gpu_vram_delta_bytes: usize,
+    /// Guaranteed device-memory residency growth (`0 B`).
+    pub device_mem_delta_bytes: usize,
 }
 
 /// Synchronized single-SSOT runtime composing `liminika-runtime` [`Runtime`] and `liminika-llm`
@@ -690,7 +690,7 @@ impl PagedLlmRuntime {
             resident_llm_slots,
             shared_model_count,
             resident_llm_ram_bytes,
-            gpu_vram_delta_bytes: self.llm_cache.gpu_vram_delta_bytes(),
+            device_mem_delta_bytes: self.llm_cache.device_mem_delta_bytes(),
         })
     }
 
@@ -773,7 +773,7 @@ impl PagedLlmRuntime {
         let kernel_input = build_topology_turn_input(&topology, &prep, &flags);
         let telemetry = TurnTelemetrySource {
             loads: [
-                input.vram_load_q15.min(Q15_UNIT),
+                input.device_mem_load_q15.min(Q15_UNIT),
                 input.latency_load_q15.min(Q15_UNIT),
             ],
             faults: [input.external_fault, input.external_fault],
@@ -909,7 +909,7 @@ impl PagedLlmRuntime {
             recalled_memory,
             resident_spaces: step_out.resident_spaces,
             resident_llm_slots: step_out.resident_llm_slots,
-            gpu_vram_delta_bytes: step_out.gpu_vram_delta_bytes,
+            device_mem_delta_bytes: step_out.device_mem_delta_bytes,
         })
     }
 
@@ -918,7 +918,7 @@ impl PagedLlmRuntime {
     ///
     /// Preserves bit-exact `Paged` vs `Unpaged` parity, monotonic secret recall taint propagation,
     /// 2-hop deposition confinement, and [`WholeView`] `PublicOnly` non-interference
-    /// while keeping `.lmnkc` cache residency and GPU VRAM growth at strictly `0 B`.
+    /// while keeping `.lmnkc` cache residency and device-memory growth at strictly `0 B`.
     ///
     /// # Errors
     /// Returns [`LlmRuntimeError`] if `space_id` is unknown or [`Runtime::step_space`]
@@ -959,7 +959,7 @@ impl PagedLlmRuntime {
         let kernel_input = build_topology_turn_input(&topology, &prep, &flags);
         let telemetry = TurnTelemetrySource {
             loads: [
-                input.vram_load_q15.min(Q15_UNIT),
+                input.device_mem_load_q15.min(Q15_UNIT),
                 input.latency_load_q15.min(Q15_UNIT),
             ],
             faults: [input.external_fault, input.external_fault],
@@ -1074,7 +1074,7 @@ impl PagedLlmRuntime {
             recalled_memory,
             resident_spaces,
             resident_llm_slots,
-            gpu_vram_delta_bytes: self.llm_cache.gpu_vram_delta_bytes(),
+            device_mem_delta_bytes: self.llm_cache.device_mem_delta_bytes(),
         })
     }
 }

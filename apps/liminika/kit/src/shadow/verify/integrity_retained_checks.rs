@@ -437,7 +437,7 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
         backend,
     )
     .err()
-        != Some(RetainedStoreError::MalformedEnvelope)
+        != Some(RetainedStoreError::MalformedFrame)
         || unseal_confined_retained_node(
             &zero_pl,
             LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -448,7 +448,7 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
             backend,
         )
         .err()
-            != Some(RetainedStoreError::MalformedEnvelope)
+            != Some(RetainedStoreError::MalformedFrame)
     {
         return Err(fail(
             InvariantCheckKind::FailClosedConfinement,

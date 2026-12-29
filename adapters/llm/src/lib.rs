@@ -53,7 +53,7 @@ pub mod packer;
 /// Multilingual startup prior probes and script-family stratification over `liminika-projection`.
 pub mod pooling;
 /// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle adapter (`LlmSlotCache`, `LlmBrokerClient`,
-/// `PagedLlmRuntime` over single-SSOT `Runtime`) at `0 B` GPU VRAM delta.
+/// `PagedLlmRuntime` over single-SSOT `Runtime`) at `0 B` device-memory delta.
 #[cfg(feature = "runtime")]
 pub mod runtime_adapter;
 /// Calibrated multi-scale `Text / Stream Sketcher` with stratified OOD null rejection.
@@ -92,10 +92,11 @@ pub use self::packer::*;
 pub use self::pooling::*;
 #[cfg(feature = "runtime")]
 pub use self::runtime_adapter::{
-    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerClient, LlmRuntimeError,
-    LlmSlot, LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
-    MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome, PagedLlmStepOutcome,
-    PagedLlmTurnOutcome, SidecarTurnInput, SlotMatchConfig, sidecar_text_locality_sig,
+    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, DEVICE_MEM_DELTA_BYTES, LlmBrokerClient,
+    LlmRuntimeError, LlmSlot, LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS,
+    MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome,
+    PagedLlmStepOutcome, PagedLlmTurnOutcome, SidecarTurnInput, SlotMatchConfig,
+    sidecar_text_locality_sig,
 };
 pub use self::sketcher::*;
 pub use self::steerer::*;
@@ -140,7 +141,7 @@ pub mod prelude {
     pub use crate::pooling::{default_startup_prior_probes, fit_null_envelope_from_probes};
     #[cfg(feature = "runtime")]
     pub use crate::runtime_adapter::{
-        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerClient,
+        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, DEVICE_MEM_DELTA_BYTES, LlmBrokerClient,
         LlmRuntimeError, LlmSlot, LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS,
         MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES, PagedLlmRuntime,
         PagedLlmSidecarOutcome, PagedLlmStepOutcome, PagedLlmTurnOutcome, SidecarTurnInput,

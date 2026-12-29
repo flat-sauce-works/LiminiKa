@@ -501,15 +501,15 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> GraphBlueprint {
     }
 }
 
-/// Live host telemetry adapter feeding real sampled GPU VRAM load into `Lv.2 BoundBank`.
+/// Live host telemetry adapter feeding real sampled device-memory load into `Lv.2 BoundBank`.
 pub struct LiveHostTelemetry {
-    pub vram_load_q15: u16,
+    pub device_mem_load_q15: u16,
     pub latency_load_q15: u16,
 }
 
 impl AxisTelemetrySource for LiveHostTelemetry {
     fn sample_q15(&self) -> [u16; 2] {
-        [self.vram_load_q15, self.latency_load_q15]
+        [self.device_mem_load_q15, self.latency_load_q15]
     }
 
     fn faults(&self) -> [bool; 2] {
@@ -518,7 +518,7 @@ impl AxisTelemetrySource for LiveHostTelemetry {
 }
 
 /// Builds a nominal `Lv.1 KernelInput` carrying `query_sig` on anchor port 0.
-pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
+pub fn calm_kernel_input(query_sig: u32, device_mem_q15: u16) -> KernelInput {
     let mut input = KernelInput::empty();
     input.observations[0] = PortObservation {
         locality_sig: query_sig,
@@ -533,7 +533,7 @@ pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         age_epochs: AgeEpochs::ZERO,
         reserved: 0,
     };
-    input.load_sample_q15 = vram_q15;
+    input.load_sample_q15 = device_mem_q15;
     input.scope = ScopeFrame::from_masks(ScopeMasks {
         focal: 1,
         read: 1,
@@ -544,8 +544,8 @@ pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
 
 /// Builds an active (non-zero pressure) `Lv.1 KernelInput` to excite `residual_trace` for
 /// `.lmnkl` persistence and absence-decay verification.
-pub fn active_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
-    let mut input = calm_kernel_input(query_sig, vram_q15);
+pub fn active_kernel_input(query_sig: u32, device_mem_q15: u16) -> KernelInput {
+    let mut input = calm_kernel_input(query_sig, device_mem_q15);
     input.observations[1] = PortObservation {
         locality_sig: query_sig,
         pressure_q15: 28_000,

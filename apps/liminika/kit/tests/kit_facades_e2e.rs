@@ -531,7 +531,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
             &AuditedCryptoProvider,
         )
         .err(),
-        Some(TraceCodecError::MalformedEnvelope)
+        Some(TraceCodecError::MalformedFrame)
     );
     let raw_lmsr = blob_store
         .get_blob("replay/snap.lmsr", 1_048_576)
@@ -547,7 +547,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
             &AuditedCryptoProvider,
         )
         .err(),
-        Some(SlotSealError::MalformedEnvelope)
+        Some(SlotSealError::MalformedFrame)
     );
 
     // 1-bit tamper on real-FS LMSR fails closed with AuthenticationFailed.

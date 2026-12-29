@@ -43,7 +43,7 @@ pub const LMSR_BUCKET_ALIGNMENT: usize = 4_096;
 /// Hard ceiling on Level-2 ciphertext bucket bytes (`4 MiB`).
 pub const LMSR_MAX_BUCKET_BYTES: usize = 4 * 1024 * 1024;
 /// Hard ceiling on total Level-2 `LMSR` seal bytes.
-pub const LMSR_MAX_ENVELOPE_BYTES: u64 =
+pub const LMSR_MAX_FRAME_BYTES: u64 =
     (LMSR_HEADER_BYTES + LMSR_MAX_BUCKET_BYTES + LMSR_TAG_BYTES) as u64;
 /// Current Level-2 inner plaintext payload schema version (`1`).
 pub const LMSR_INNER_SCHEMA_V1: u16 = 1;
@@ -136,7 +136,7 @@ impl LmsrHeader {
     /// `header_bytes`/`flags`, misaligned bucket length, zero nonce, or non-zero reserved tail.
     pub fn decode(raw: &[u8]) -> Result<Self, TraceCodecError> {
         if raw.len() < 16 || raw[0..4] != LMSR_MAGIC {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         let format_version = u16::from_le_bytes([raw[4], raw[5]]);
         if format_version != LMSR_FORMAT_VERSION_V1 {
@@ -144,7 +144,7 @@ impl LmsrHeader {
         }
         let seal_scheme_id = u16::from_le_bytes([raw[6], raw[7]]);
         if seal_scheme_id == 0 {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         let header_bytes = u16::from_le_bytes([raw[8], raw[9]]);
         let header_usize = usize::from(header_bytes);
@@ -152,17 +152,17 @@ impl LmsrHeader {
             || !header_usize.is_multiple_of(8)
             || raw.len() < header_usize
         {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         let flags = u16::from_le_bytes([raw[10], raw[11]]);
         if flags != 0 {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         if seal_scheme_id != LMSR_SEAL_SCHEME_XCHACHA20_POLY1305 {
             return Err(TraceCodecError::UnsupportedSealScheme(seal_scheme_id));
         }
         if header_usize != LMSR_HEADER_BYTES {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         let bucket_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let bucket_usize = bucket_len as usize;
@@ -170,11 +170,11 @@ impl LmsrHeader {
             || !bucket_usize.is_multiple_of(LMSR_BUCKET_ALIGNMENT)
             || bucket_usize > LMSR_MAX_BUCKET_BYTES
         {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         let public_base_crc32 = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
         if raw[20..24] != [0u8; 4] || raw[152..160] != [0u8; 8] {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         let mut level1_blake3 = [0u8; 32];
         level1_blake3.copy_from_slice(&raw[24..56]);
@@ -185,7 +185,7 @@ impl LmsrHeader {
         let mut payload_nonce = [0u8; 24];
         payload_nonce.copy_from_slice(&raw[128..152]);
         if kw_nonce == [0u8; 24] || payload_nonce == [0u8; 24] {
-            return Err(TraceCodecError::MalformedEnvelope);
+            return Err(TraceCodecError::MalformedFrame);
         }
         Ok(Self {
             format_version,
@@ -428,16 +428,16 @@ pub fn seal_level2_replay_snapshot(
 /// fork scheme, cross-format `LMSL`/`LMSN` rejection, DEK unwrap failure, AEAD authentication
 /// failure, non-zero bucket padding, or malformed inner payload.
 pub fn unseal_level2_replay_snapshot(
-    envelope_bytes: &[u8],
+    frame_bytes: &[u8],
     min_seal_scheme: u16,
     kek: &SlotKek,
     aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
-    if (envelope_bytes.len() as u64) > LMSR_MAX_ENVELOPE_BYTES {
+    if (frame_bytes.len() as u64) > LMSR_MAX_FRAME_BYTES {
         return Err(TraceCodecError::LimitExceeded);
     }
     let frame = classify_seal_frame(
-        Unclassified::new(envelope_bytes),
+        Unclassified::new(frame_bytes),
         SealFramePolicy {
             magic: LMSR_MAGIC,
             expected_version: LMSR_FORMAT_VERSION_V1,
@@ -462,7 +462,7 @@ pub fn unseal_level2_replay_snapshot(
         FramingReject::UnsupportedScheme(s) => TraceCodecError::UnsupportedSealScheme(s),
         FramingReject::Malformed
         | FramingReject::MissingRequired
-        | FramingReject::KeySchemeMismatch { .. } => TraceCodecError::MalformedEnvelope,
+        | FramingReject::KeySchemeMismatch { .. } => TraceCodecError::MalformedFrame,
     })?
     .into_inner();
     let header = LmsrHeader::decode(frame.header)?;
@@ -575,7 +575,7 @@ pub fn load_level2_replay_blob(
     kek: &SlotKek,
     aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
-    let Some(raw_bytes) = store.get_blob(key, LMSR_MAX_ENVELOPE_BYTES)? else {
+    let Some(raw_bytes) = store.get_blob(key, LMSR_MAX_FRAME_BYTES)? else {
         return Err(TraceCodecError::MissingBlob);
     };
     let raw = ScrubVecGuard::new(raw_bytes);
@@ -754,7 +754,7 @@ mod tests {
                 &cipher
             )
             .err(),
-            Some(crate::seal::SlotSealError::MalformedEnvelope)
+            Some(crate::seal::SlotSealError::MalformedFrame)
         );
 
         // Same-KEK cross-format transplant: LMSL Slot Seal fed to LMSR MUST fail closed.
@@ -776,7 +776,7 @@ mod tests {
                 &cipher
             )
             .unwrap_err(),
-            TraceCodecError::MalformedEnvelope
+            TraceCodecError::MalformedFrame
         );
 
         // Round-trip + redacted Debug + constant-time opaque payload digest verification.
@@ -896,7 +896,7 @@ mod tests {
                 &cipher
             )
             .unwrap_err(),
-            TraceCodecError::MalformedEnvelope
+            TraceCodecError::MalformedFrame
         );
         let mut bad_res = lmsr.clone();
         bad_res[159] = 1;
@@ -908,7 +908,7 @@ mod tests {
                 &cipher
             )
             .unwrap_err(),
-            TraceCodecError::MalformedEnvelope
+            TraceCodecError::MalformedFrame
         );
 
         // LocalBlobStore store + missing + binding mismatch + valid load.
@@ -970,7 +970,7 @@ mod tests {
             TraceCodecError::Integrity(IntegrityError::ContentHashMismatch),
             TraceCodecError::Crypto(CryptoError::RngFailed),
             TraceCodecError::Storage(StorageError::LimitExceeded),
-            TraceCodecError::MalformedEnvelope,
+            TraceCodecError::MalformedFrame,
             TraceCodecError::UnsupportedFormatVersion(2),
             TraceCodecError::UnsupportedSealScheme(2),
             TraceCodecError::SealSchemeDowngrade {

@@ -631,7 +631,7 @@ pub fn run_simhash_16slot_audit(
             let out = adapter.process_turn(&LlmTurnInput {
                 prompt_text: AUDIT_MEMORIES[i].to_string(),
                 pooled_q: mem_q[i].clone(),
-                vram_load_q15: 8_000,
+                device_mem_load_q15: 8_000,
                 latency_load_q15: 4_000,
                 reads_secret: false,
                 requests_egress: false,
@@ -649,7 +649,7 @@ pub fn run_simhash_16slot_audit(
             let out = adapter.process_turn(&LlmTurnInput {
                 prompt_text: AUDIT_NEGATIVES[i].to_string(),
                 pooled_q: neg_q[i].clone(),
-                vram_load_q15: 8_000,
+                device_mem_load_q15: 8_000,
                 latency_load_q15: 4_000,
                 reads_secret: false,
                 requests_egress: false,
@@ -669,7 +669,7 @@ pub fn run_simhash_16slot_audit(
             let out = adapter.process_turn(&LlmTurnInput {
                 prompt_text: AUDIT_POSITIVES[i].to_string(),
                 pooled_q: pos_q[i].clone(),
-                vram_load_q15: 8_000,
+                device_mem_load_q15: 8_000,
                 latency_load_q15: 4_000,
                 reads_secret: false,
                 requests_egress: false,
