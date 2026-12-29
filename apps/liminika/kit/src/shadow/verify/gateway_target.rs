@@ -22,7 +22,7 @@ use liminika_shadow::{
 };
 
 use crate::gateway::{
-    ConfinedBearerToken, ExpectedLoopbackHost, Http1Config, InboundSecurityPolicy,
+    ConfinedInboundBearerToken, ExpectedLoopbackHost, Http1Config, InboundSecurityPolicy,
     MemoryExchangeHandle, MemoryGatewayPort, serve_gateway_sequential,
 };
 use crate::shadow::control::{
@@ -81,7 +81,7 @@ fn execute_gateway_world(
 ) -> Result<GatewayWorldOutput, VerifyViolation> {
     let host = ExpectedLoopbackHost::ipv4_loopback(8080)
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, 0, 0, 350))?;
-    let bearer = ConfinedBearerToken::from_str_checked(VERIFY_MEM_BEARER)
+    let bearer = ConfinedInboundBearerToken::from_str_checked(VERIFY_MEM_BEARER)
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, 0, 0, 351))?;
     let policy = InboundSecurityPolicy::new(host, bearer, 1024)
         .map_err(|_| violation(InvariantCheckKind::FailClosedConfinement, 0, 0, 352))?;

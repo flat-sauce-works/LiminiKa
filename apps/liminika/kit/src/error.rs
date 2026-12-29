@@ -10,8 +10,9 @@ use std::fmt;
 use liminika_llama::LlamaClientError;
 use liminika_runtime::{
     BroadcastError, IntegrityError, IntegrityFailureKind, LmnkPackageError, NetError,
-    PathGuardError, ProcessError, RuntimeError, SlotRecoveryAction, SlotSealError,
-    SpecCompileError, SpecCompileFailure, StorageError, TraceCodecError, VerifyError,
+    PathGuardError, ProcessError, RetainedStoreError, RuntimeError, SlotRecoveryAction,
+    SlotSealError, SpecCompileError, SpecCompileFailure, StorageError, TraceCodecError,
+    VerifyError,
 };
 use liminika_shadow::{ShadowBridgeError, ShadowSearchError};
 
@@ -53,8 +54,10 @@ pub enum KitError {
     Runtime(RuntimeError),
     /// Irreversible `PublicOnly` broadcast lockout or graph-binding check failed.
     Broadcast(BroadcastError),
-    /// Level-1 `LMNK` or Level-2 `LMR2` trace/replay codec operation failed.
+    /// Level-1 `LMNK` or Level-2 `LMSR` trace/replay codec operation failed.
     TraceCodec(TraceCodecError),
+    /// Domain-agnostic `4^d` folded retained store (`.lmnkb` / `LMSN`) operation failed.
+    Retained(RetainedStoreError),
     /// Offline deterministic Replay or `Verify` engine operation failed.
     Verify(VerifyError),
     /// Loopback egress permit validation or socket transport failed.
@@ -73,7 +76,7 @@ pub enum KitError {
 }
 
 impl KitError {
-    /// Returns the coarse UI/CLI-actionable [`SlotRecoveryAction`] when this error originated from
+    /// Returns the coarse caller-actionable [`SlotRecoveryAction`] when this error originated from
     /// Per-File Slot Seal (`Some(...)` for [`KitError::SlotSeal`], `None` otherwise).
     #[inline]
     #[must_use]
@@ -145,6 +148,7 @@ impl fmt::Display for KitError {
             Self::Runtime(e) => write!(f, "{e}"),
             Self::Broadcast(e) => write!(f, "{e}"),
             Self::TraceCodec(e) => write!(f, "{e}"),
+            Self::Retained(e) => write!(f, "{e}"),
             Self::Verify(e) => write!(f, "{e}"),
             Self::Net(e) => write!(f, "{e}"),
             Self::Process(e) => write!(f, "{e}"),
@@ -216,6 +220,12 @@ impl From<BroadcastError> for KitError {
 impl From<TraceCodecError> for KitError {
     fn from(e: TraceCodecError) -> Self {
         Self::TraceCodec(e)
+    }
+}
+
+impl From<RetainedStoreError> for KitError {
+    fn from(e: RetainedStoreError) -> Self {
+        Self::Retained(e)
     }
 }
 

@@ -16,6 +16,7 @@
 pub mod ablation;
 /// Colorless WASM-compatible [`ShadowCompositeBoard`] execution engine.
 pub mod board;
+mod exclusion_profile;
 /// Non-LLM `Shadow` HTTP/1.1 and finite safe SSE [`crate::GatewayHandler`] implementation.
 pub mod handler;
 /// Thin `Shadow` x `Llama` 6-stage composite bridge (`feature = "llama"`).
@@ -26,9 +27,10 @@ mod llama_projection;
 /// Lightweight bracket-free LLM lowering for [`mediation_ir::PublicMediationIr`] (`feature = "llama"`).
 #[cfg(feature = "llama")]
 pub mod llm_lowering;
-/// Modality-agnostic in-memory four-lane mediation IR (`feature = "llama"`).
-#[cfg(feature = "llama")]
+/// Modality-agnostic WASM-compatible in-memory four-lane mediation IR (`0` LLM dependency).
 pub mod mediation_ir;
+/// WASM-compatible dual-zone `Shadow` folded retained session (`0` LLM dependency).
+pub mod retained_session;
 /// Physical loopback `Shadow` serve runner facade (`feature = "serve"`).
 #[cfg(feature = "serve")]
 pub mod serve_runner;
@@ -40,7 +42,7 @@ pub use self::handler::*;
 pub use self::llama_bridge::*;
 #[cfg(feature = "llama")]
 pub use self::llm_lowering::*;
-#[cfg(feature = "llama")]
 pub use self::mediation_ir::*;
+pub use self::retained_session::*;
 #[cfg(feature = "serve")]
 pub use self::serve_runner::*;

@@ -180,6 +180,36 @@ fn wasm_integrity_target_four_pillars_and_custom_selector_fail_closed() {
     assert_eq!(r5.ddmin.minimal_len, 1);
     assert_1_minimal(&broken_align, 11, &r5);
 
+    // Stage 3 positive controls: 3-way LMSN cross-transplant (code 480) and stripped 0x0405 (481).
+    let broken_lmsn =
+        IntegrityVerifyTarget::with_mock_fault(IntegrityMockFault::AcceptCrossTransplantedLmsn);
+    let r6 = run_conformance_for_target(&broken_lmsn, 11, 24, DEFAULT_CONFORMANCE_DDMIN_EVALS)
+        .expect("cross-transplanted LMSN control must fail");
+    assert_eq!(
+        r6.violated_invariant,
+        InvariantCheckKind::FailClosedConfinement
+    );
+    assert_eq!(r6.first_divergence_cell.failure_code, 480);
+    assert_eq!(r6.ddmin.minimal_len, 1);
+    assert_eq!(r6.minimal_ops[0].kind, ProbeOpKind::RequiredGuardVeto);
+    assert_1_minimal(&broken_lmsn, 11, &r6);
+
+    let broken_0405 =
+        IntegrityVerifyTarget::with_mock_fault(IntegrityMockFault::AcceptStrippedRetainedRefs);
+    let r7 = run_conformance_for_target(&broken_0405, 11, 24, DEFAULT_CONFORMANCE_DDMIN_EVALS)
+        .expect("stripped 0x0405 retained-refs control must fail");
+    assert_eq!(
+        r7.violated_invariant,
+        InvariantCheckKind::FailClosedConfinement
+    );
+    assert_eq!(r7.first_divergence_cell.failure_code, 481);
+    assert_eq!(r7.ddmin.minimal_len, 1);
+    assert_eq!(
+        r7.minimal_ops[0].kind,
+        ProbeOpKind::SyntheticConfinedIntervention
+    );
+    assert_1_minimal(&broken_0405, 11, &r7);
+
     // PQ LMSL 64-byte tag future scheme classifies as Exterior (not Undefined).
     let mut pq_64_tag = vec![0u8; LMSL_HEADER_BYTES + 4_096 + 64];
     pq_64_tag[0..4].copy_from_slice(&LMSL_MAGIC);

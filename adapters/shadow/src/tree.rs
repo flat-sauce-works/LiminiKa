@@ -68,10 +68,11 @@ use core::fmt;
 use liminika_liminal::{
     ConfinedShadowFrame, ConfinedShadowVerdict, Lacuna, PublicShadowFrame, PublicShadowVerdict,
     SHADOW_BRANCH_FLAG_CONFINED, SHADOW_BRANCH_FLAG_MASKED, SHADOW_BRANCH_FLAG_VETOED,
-    SHADOW_MAX_BRANCHES, ScopeFrame, ShadowBranch,
+    SHADOW_MAX_BRANCHES, ScopeFrame, ShadowBranch, scrub_option_in_place, scrub_slice_in_place,
+    scrub_slot_in_place,
 };
 
-use crate::budget::ExpansionBudget;
+use crate::budget::{ExpansionBudget, SlotStrategy};
 use crate::error::ShadowSearchError;
 use crate::lineage::{
     RouteLineage, SHADOW_TREE_MAX_NODES, SHADOW_TREE_MAX_WIDTH, SealedConstraintHandle,
@@ -213,13 +214,11 @@ fn alloc_boxed_tree_nodes() -> Box<[TreeNodeRecord]> {
     vec![TreeNodeRecord::zeroed(); SHADOW_TREE_MAX_NODES].into_boxed_slice()
 }
 
-/// Deterministic `EA-04` in-place scrubber clearing every element of a slice.
+/// Deterministic `EA-04` in-place scrubber clearing every element of a slice via
+/// [`scrub_slice_in_place`] (`black_box(&mut ...)` + `SeqCst` compiler fence).
 #[inline]
 fn zero_scrub<T: Copy>(buf: &mut [T], zero_val: T) {
-    for slot in buf.iter_mut() {
-        *slot = zero_val;
-    }
-    let _ = core::hint::black_box(buf);
+    scrub_slice_in_place(buf, zero_val);
 }
 
 /// One candidate promoted into the final width-4 surviving frontier for continuation planning or
@@ -405,7 +404,8 @@ impl ConfinedFrontier {
         self.active_mask().count_ones() as u8
     }
 
-    /// Evaluates this frontier strictly through `Lv.0` [`ConfinedShadowFrame`].
+    /// Evaluates this frontier strictly through `Lv.0` [`ConfinedShadowFrame::eval_ref`] without
+    /// staging a by-value frame copy and scrubs the temporary branch buffer before returning.
     ///
     /// # Errors
     /// Returns [`ShadowSearchError::ShadowFrame`] if any `Lv.0` invariant fails.
@@ -422,8 +422,10 @@ impl ConfinedFrontier {
                 branches[i] = c.as_lv0_branch(flag);
             }
         }
-        let frame = ConfinedShadowFrame::try_new(branches, self.active_mask(), self.required_mask)?;
-        Ok(frame.select_best())
+        let res = ConfinedShadowFrame::eval_ref(&branches, self.active_mask(), self.required_mask)
+            .map_err(ShadowSearchError::from);
+        scrub_slice_in_place(&mut branches, ShadowBranch::inactive());
+        res
     }
 }
 
@@ -433,8 +435,7 @@ impl Drop for ConfinedFrontier {
         // builds cannot skip payload zeroization by clearing only the `Option` discriminant.
         zero_scrub(&mut self.slots, Some(FrontierCandidate::zeroed()));
         zero_scrub(&mut self.slots, None);
-        self.required_mask = 0;
-        let _ = core::hint::black_box(self.required_mask);
+        scrub_slot_in_place(&mut self.required_mask, 0);
     }
 }
 
@@ -954,7 +955,11 @@ impl PublicShadowTree {
         }
         let constraint = self.constraint;
         zero_scrub(&mut self.nodes, TreeNodeRecord::zeroed());
-        self.len = 0;
+        scrub_slot_in_place(&mut self.len, 0);
+        scrub_option_in_place(
+            &mut self.constraint,
+            SealedConstraintHandle::zeroed_for_scrub(),
+        );
         ConfinedShadowTree {
             nodes: confined_nodes,
             len,
@@ -1123,8 +1128,9 @@ impl ConfinedShadowTree {
                 }
             }
         }
-        let frame = ConfinedShadowFrame::try_new(branches, active_mask, required_mask)?;
-        let verdict = frame.select_best();
+        let eval = ConfinedShadowFrame::eval_ref(&branches, active_mask, required_mask);
+        scrub_slice_in_place(&mut branches, ShadowBranch::inactive());
+        let verdict = eval?;
         if prune_non_winners {
             for (s, &cid) in child_slots.iter().enumerate() {
                 if cid == EMPTY_CHILD_SLOT {
@@ -1156,10 +1162,11 @@ impl ConfinedShadowTree {
     #[cfg(test)]
     pub(crate) fn scrub_and_inspect_zeroed(&mut self) -> bool {
         zero_scrub(&mut self.nodes, TreeNodeRecord::zeroed());
-        self.len = 0;
-        self.constraint = Some(SealedConstraintHandle::zeroed_for_scrub());
-        let _ = core::hint::black_box(&mut self.constraint);
-        self.constraint = None;
+        scrub_slot_in_place(&mut self.len, 0);
+        scrub_option_in_place(
+            &mut self.constraint,
+            SealedConstraintHandle::zeroed_for_scrub(),
+        );
         self.nodes.iter().all(|n| {
             n.signal.locality_sig == 0 && n.effective_cost == 0 && n.signal.policy_tag == 0
         })
@@ -1169,12 +1176,24 @@ impl ConfinedShadowTree {
 impl Drop for ConfinedShadowTree {
     fn drop(&mut self) {
         zero_scrub(&mut self.nodes, TreeNodeRecord::zeroed());
-        self.len = 0;
-        // Overwrite `Option<SealedConstraintHandle>` payload before clearing tag.
-        self.constraint = Some(SealedConstraintHandle::zeroed_for_scrub());
-        let _ = core::hint::black_box(&mut self.constraint);
-        self.constraint = None;
-        let _ = core::hint::black_box(&mut self.constraint);
+        scrub_slot_in_place(&mut self.len, 0);
+        scrub_slot_in_place(
+            &mut self.budget,
+            ExpansionBudget {
+                width: 0,
+                depth: 0,
+                max_nodes: 0,
+                max_chunks: 0,
+                slot_strategy: SlotStrategy::SharedSingleSlot,
+                early_stop_margin: 0,
+                eps_interior_q7: 0,
+                confined_degraded: false,
+            },
+        );
+        scrub_option_in_place(
+            &mut self.constraint,
+            SealedConstraintHandle::zeroed_for_scrub(),
+        );
     }
 }
 

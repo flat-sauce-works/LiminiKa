@@ -18,11 +18,15 @@ use liminika_liminal::{
     TemporalKind,
 };
 use liminika_runtime::{
-    DEFAULT_LRU_CAPACITY, DecayUnitSec, GraphBlueprint, INGRESS_RING_DEFAULT_CAPACITY,
-    NoopStateStore, PageLocator, Runtime, ShadowBranchRequest, ShadowStepRequest, SpaceBlueprint,
-    SpaceId, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY, TRACE_ROUTINE_CAPACITY,
-    VerifyError, WallClockSec, ddmin_minimize_level1_segments,
-    encode_level1_shadow_trace_container, replay_level1_segments, replay_level1_skeleton_with_lru,
+    BaseArtifactPolicy, DEFAULT_LRU_CAPACITY, DecayUnitSec, GraphBlueprint,
+    INGRESS_RING_DEFAULT_CAPACITY, LocalBlobStore, MemoryBlobStore, NoopStateStore, PageLocator,
+    PublicRetainedStore, RETAINED_REF_RING_CAPACITY, RetainedRecordInput, RetainedRecordKind,
+    RetainedStoreConfig, RetainedStoreError, Runtime, ShadowBranchRequest, ShadowStepRequest,
+    SpaceBlueprint, SpaceId, StaticTelemetrySource, StepRequest, TRACE_CRITICAL_CAPACITY,
+    TRACE_ROUTINE_CAPACITY, TraceCodecError, VerifyError, WallClockSec,
+    ddmin_minimize_level1_segments, encode_level1_shadow_trace_container, public_retained_blob_key,
+    replay_level1_segments, replay_level1_segments_with_retained_store,
+    replay_level1_skeleton_with_lru,
 };
 
 #[derive(Clone, Copy)]
@@ -513,4 +517,315 @@ fn lru_capacity_parity_on_more_than_eight_spaces_and_critical_overflow_fail_clos
     .expect("chained crit replay");
     assert!(crit_rep.critical_overflow_detected);
     assert!(!crit_rep.deterministic_match);
+}
+
+#[test]
+fn chained_10240_turn_replay_with_0x0405_retained_refs_and_step_5000_two_level_ddmin() {
+    let bp = build_multi_space_blueprint(2, true);
+    let origin = WallClockSec::new(1_770_000_000);
+    let tel = StaticTelemetrySource::new([1_024, 1_024]);
+    let digest = DeterministicDigestPort;
+    let confined_sid = SpaceId(2);
+    let ret_domain = 0x8000_0000_0000_0405u64;
+
+    let store = MemoryBlobStore::new();
+    let ret_cfg = RetainedStoreConfig {
+        leaf_record_capacity: 64,
+        max_expand_nodes_per_turn: 4,
+        max_expand_bytes_per_turn: 64 * 1024,
+        max_stored_nodes: 2_048,
+    };
+    let mut ret_store = PublicRetainedStore::new(
+        ret_domain,
+        0x1122_3344,
+        "MIT OR Apache-2.0",
+        "rt-10k",
+        ret_cfg,
+    )
+    .expect("retained store");
+
+    let mut rt_a = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_a");
+    let mut rt_b = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_b");
+
+    // 40 segments x 256 turns = 10,240 continuous turns; inject one required-guard veto at global
+    // Step 5,000 (segment 19, local offset 136).
+    let mut segs_a = Vec::with_capacity(40);
+    let mut global_step = 0u64;
+    let mut first_leaf_digest = None;
+
+    for seg_idx in 0..40usize {
+        for local_i in 0..256usize {
+            let is_fault_step = global_step == 5_000;
+            let focus = SpaceId((global_step & 1) as u32);
+            let sig = 0x1000_0000 + focus.0;
+            let inp = make_exterior_input(sig, 20 + ((local_i % 32) as u8), is_fault_step);
+            let req_mask = if is_fault_step { 0b0001 } else { 0 };
+            let now = origin.saturating_add_sec(10 + global_step);
+
+            for rt in [&mut rt_a, &mut rt_b] {
+                let mut hb = StepBudget::new(4);
+                let _ = rt
+                    .step_shadow_public(
+                        ShadowStepRequest {
+                            branches: [
+                                Some(ShadowBranchRequest {
+                                    focus_id: focus,
+                                    base_input: &inp,
+                                    query_sig: sig,
+                                    cost: 10 + (local_i as u32),
+                                    branch_tag: (global_step as u32) + 1,
+                                    masked: false,
+                                }),
+                                Some(ShadowBranchRequest {
+                                    focus_id: focus,
+                                    base_input: &inp,
+                                    query_sig: sig,
+                                    cost: 400 + (local_i as u32),
+                                    branch_tag: (global_step as u32) + 20_000,
+                                    masked: false,
+                                }),
+                                None,
+                                None,
+                            ],
+                            required_mask: req_mask,
+                            telemetry: &tel,
+                            hop_budget: &mut hb,
+                            now_unix_sec: now,
+                        },
+                        None,
+                    )
+                    .expect("public shadow step");
+            }
+
+            // Append a compact public retained record every 4 turns and record every newly
+            // persisted `.lmnkb` node digest into both runtimes' `0x0405` rings.
+            if global_step % 4 == 0 {
+                let payload = global_step.to_le_bytes();
+                let persisted = ret_store
+                    .append_record(
+                        RetainedRecordInput {
+                            span_id: global_step + 1,
+                            epoch: global_step + 1,
+                            scope_key: 0,
+                            generation: 1,
+                            kind: RetainedRecordKind::Fact,
+                            payload: &payload,
+                        },
+                        &store,
+                        &digest,
+                        None,
+                    )
+                    .expect("append retained");
+                for nref in persisted {
+                    if first_leaf_digest.is_none() && nref.depth == 0 {
+                        first_leaf_digest = Some(nref.node_blake3);
+                    }
+                    assert!(rt_a.record_public_retained_ref(nref.domain_tag, nref.node_blake3));
+                    assert!(rt_b.record_public_retained_ref(nref.domain_tag, nref.node_blake3));
+                }
+            }
+
+            // Interleave confined activity strictly in World B every 32nd turn (`INV-09`).
+            if local_i % 32 == 0 {
+                let mut conf_in = make_exterior_input(0x9000_0001, 40, false);
+                conf_in.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+                let mut chb = StepBudget::new(4);
+                let _ = rt_b.step_space(
+                    StepRequest {
+                        focus_id: confined_sid,
+                        base_input: &conf_in,
+                        query_sig: 0x9000_0001,
+                        telemetry: &tel,
+                        hop_budget: &mut chb,
+                        now_unix_sec: now,
+                    },
+                    None,
+                );
+            }
+
+            global_step += 1;
+        }
+
+        // INV-11 atomicity: failing DigestPort preserves both ingress and `0x0405` rings intact.
+        if seg_idx == 2 {
+            let pre_ret_len = rt_a.public_retained_ref_ring().len();
+            assert!(pre_ret_len > 0);
+            assert!(
+                rt_a.drain_public_trace_segment(&FailingDigestPort, None)
+                    .is_err()
+            );
+            assert_eq!(rt_a.public_retained_ref_ring().len(), pre_ret_len);
+        }
+
+        let drained_a = rt_a
+            .drain_public_trace_segment(&digest, None)
+            .expect("drain A");
+        let drained_b = rt_b
+            .drain_public_trace_segment(&digest, None)
+            .expect("drain B");
+        assert_eq!(drained_a.container_bytes, drained_b.container_bytes);
+        assert_eq!(drained_a.segment_blake3, drained_b.segment_blake3);
+        assert_eq!(
+            drained_a.retained_refs_drained,
+            drained_b.retained_refs_drained
+        );
+        assert_eq!(rt_a.public_retained_ref_ring().len(), 0);
+        segs_a.push(drained_a);
+    }
+
+    let seg_refs: Vec<&[u8]> = segs_a
+        .iter()
+        .map(|s| s.container_bytes.as_slice())
+        .collect();
+    let rep = replay_level1_segments_with_retained_store(
+        &bp,
+        &seg_refs,
+        DEFAULT_LRU_CAPACITY,
+        &store,
+        &BaseArtifactPolicy::RequireContentHash,
+        &digest,
+        None,
+    )
+    .expect("10,240-turn replay with 0x0405 verification");
+    assert!(rep.deterministic_match);
+    assert_eq!(rep.segments_replayed, 40);
+    assert_eq!(rep.total_steps_replayed, 10_240);
+    assert!(!rep.retained_ref_overflow_detected);
+    assert!(rep.retained_refs_verified >= 40);
+
+    // Tampering a referenced `.lmnkb` retained blob fails closed with VerifyError::RetainedNode.
+    let target_digest = first_leaf_digest.expect("at least one leaf digest");
+    let target_key = public_retained_blob_key(&target_digest);
+    let orig_blob = store
+        .get_blob(&target_key, 65_536)
+        .expect("get")
+        .expect("present");
+    let mut bad_blob = orig_blob.clone();
+    bad_blob[64] ^= 0x01;
+    store
+        .put_blob(&target_key, &bad_blob)
+        .expect("put tampered");
+    let tamper_err = replay_level1_segments_with_retained_store(
+        &bp,
+        &seg_refs,
+        DEFAULT_LRU_CAPACITY,
+        &store,
+        &BaseArtifactPolicy::RequireContentHash,
+        &digest,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        tamper_err,
+        VerifyError::RetainedNode(RetainedStoreError::BaseArtifact(_))
+    ));
+    assert!(!tamper_err.to_string().is_empty());
+    store.delete_blob(&target_key).expect("delete");
+    assert_eq!(
+        replay_level1_segments_with_retained_store(
+            &bp,
+            &seg_refs,
+            DEFAULT_LRU_CAPACITY,
+            &store,
+            &BaseArtifactPolicy::RequireContentHash,
+            &digest,
+            None,
+        ),
+        Err(VerifyError::TraceCodec(TraceCodecError::MissingBlob))
+    );
+    store.put_blob(&target_key, &orig_blob).expect("restore");
+
+    // Two-level ddmin shrinks Step 5,000 veto across 40 segments (10,240 turns) to segment [19]
+    // and 1-minimal single step 5,000.
+    let dd = ddmin_minimize_level1_segments(
+        &bp,
+        &seg_refs,
+        DEFAULT_LRU_CAPACITY,
+        256,
+        &digest,
+        |records, _derivs| {
+            records
+                .iter()
+                .any(|r| r.shadow_status == ShadowStatus::Undefined.code())
+        },
+    )
+    .expect("two-level ddmin 10,240T");
+    assert_eq!(dd.original_segment_count, 40);
+    assert_eq!(dd.original_total_steps, 10_240);
+    assert_eq!(dd.minimal_segment_indices, vec![19]);
+    assert_eq!(dd.minimal_steps.len(), 1);
+    assert_eq!(dd.minimal_steps[0].ingress.step_index, 5_000);
+    assert!(!dd.truncated);
+
+    // 0x0405 ring saturation (> RETAINED_REF_RING_CAPACITY) fails closed in replay.
+    let mut rt_sat = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt_sat");
+    let inp = make_exterior_input(0x1000_0000, 20, false);
+    let mut hb = StepBudget::new(4);
+    let _ = rt_sat
+        .step_shadow_public(
+            ShadowStepRequest {
+                branches: [
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(0),
+                        base_input: &inp,
+                        query_sig: 0x1000_0000,
+                        cost: 10,
+                        branch_tag: 1,
+                        masked: false,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+                required_mask: 0,
+                telemetry: &tel,
+                hop_budget: &mut hb,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .expect("step sat");
+    for i in 0..=RETAINED_REF_RING_CAPACITY {
+        let mut d = [0u8; 32];
+        d[0..8].copy_from_slice(&((i + 1) as u64).to_le_bytes());
+        let ok = rt_sat.record_public_retained_ref(ret_domain, d);
+        if i < RETAINED_REF_RING_CAPACITY {
+            assert!(ok);
+        } else {
+            assert!(!ok);
+        }
+    }
+    let drained_sat = rt_sat
+        .drain_public_trace_segment(&digest, None)
+        .expect("drain sat");
+    let sat_rep = replay_level1_segments(
+        &bp,
+        &[drained_sat.container_bytes.as_slice()],
+        DEFAULT_LRU_CAPACITY,
+        &digest,
+    )
+    .expect("replay sat");
+    assert!(sat_rep.retained_ref_overflow_detected);
+    assert!(!sat_rep.deterministic_match);
 }

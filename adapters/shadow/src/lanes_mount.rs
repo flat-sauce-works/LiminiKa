@@ -376,7 +376,7 @@ impl UndirectedFragment {
     /// Rejects empty/whitespace-only inputs, inputs exceeding [`MAX_FRAGMENT_BYTES`] (`4,096 B`),
     /// invalid UTF-8, NUL bytes, disallowed ASCII/C1 control characters, zero-width/invisible
     /// format controls, Unicode BiDi override controls, and BOM codepoints. Normalizes CRLF/CR
-    /// line endings to LF so Windows and Unix `.txt` inputs hash identically.
+    /// line endings to LF so Windows and Unix UTF-8 byte streams hash identically.
     ///
     /// # Errors
     /// Returns [`ShadowSearchError::InvalidFragmentInput`] on any ingress violation.

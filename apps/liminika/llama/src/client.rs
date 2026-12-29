@@ -21,11 +21,11 @@ use liminika_llm::json_stream::{FinishReason, ServerTimings, TokenEvent};
 use liminika_llm::packer::{PackCandidate, ScopedPackOutcome};
 use liminika_llm::stream_arbiter::{ArbiterAction, StreamArbiter};
 use liminika_llm::wire::{
-    ConfinedBearerToken, ConfinedWireBody, LoopbackConfinedRequest, PublicCompletionRequest,
+    ConfinedOutboundBearerToken, ConfinedWireBody, LoopbackConfinedRequest, PublicCompletionRequest,
 };
 use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
 use liminika_platform_net::LoopbackEndpoint;
-use liminika_runtime::{AxisReading, EgressPermit, LoopbackConfinedPermit, LoopbackErasePermit};
+use liminika_runtime::{AxisReading, EgressPermit, LoopbackCleanupPermit, LoopbackConfinedPermit};
 
 use crate::error::{HttpError, LlamaClientError};
 use crate::kv_prefix::PublicStablePrefixHint;
@@ -137,7 +137,7 @@ fn take_next_attempt_permit(
 pub struct LlamaSidecarClient<T: StreamTransport> {
     transport: T,
     config: SidecarClientConfig,
-    auth_token: Option<ConfinedBearerToken>,
+    auth_token: Option<ConfinedOutboundBearerToken>,
     public_session: PublicSessionState,
     confined_session: ConfinedSessionState,
 }
@@ -155,17 +155,17 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         }
     }
 
-    /// Attaches a validated, Move-only [`ConfinedBearerToken`] used to emit
+    /// Attaches a validated, Move-only [`ConfinedOutboundBearerToken`] used to emit
     /// `Authorization: Bearer <token>` inside drop-scrubbed [`ConfinedWireBody`] frames.
     #[must_use]
-    pub fn with_auth_token(mut self, token: ConfinedBearerToken) -> Self {
+    pub fn with_auth_token(mut self, token: ConfinedOutboundBearerToken) -> Self {
         self.auth_token = Some(token);
         self
     }
 
-    /// Replaces or clears the client's [`ConfinedBearerToken`] (immediately drop-scrubbing any prior
+    /// Replaces or clears the client's [`ConfinedOutboundBearerToken`] (immediately drop-scrubbing any prior
     /// token).
-    pub fn set_auth_token(&mut self, token: Option<ConfinedBearerToken>) {
+    pub fn set_auth_token(&mut self, token: Option<ConfinedOutboundBearerToken>) {
         self.auth_token = token;
     }
 
@@ -525,7 +525,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             if let Some(actual_slot) = cleanup_slot
                 && actual_slot != slot_id
             {
-                let secondary = erase_permit.take_secondary_erase_permit();
+                let secondary = erase_permit.take_secondary_cleanup_permit();
                 self.try_erase_kv_slot(endpoint, slot_id, allow_clear, erase_permit, sink);
                 if let Some(secondary_permit) = secondary {
                     // Best-effort cleanup of the unexpected slot the server actually used, while
@@ -1026,7 +1026,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
         allow_clear: bool,
-        permit: LoopbackErasePermit,
+        permit: LoopbackCleanupPermit,
         sink: &mut S,
     ) {
         let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);

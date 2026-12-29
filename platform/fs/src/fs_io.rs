@@ -431,7 +431,7 @@ fn read_bounded_into(
     Ok(())
 }
 
-/// Validates `path` via Track B path guard + `PathOpenGuard` and reads up to `max_bytes` into a
+/// Validates `path` via Local OS Path Guard + `PathOpenGuard` and reads up to `max_bytes` into a
 /// `Vec<u8>`.
 ///
 /// # Errors
@@ -446,7 +446,7 @@ pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Storage
     Ok(buf)
 }
 
-/// Validates `path` via Track B path guard + `PathOpenGuard` (enforcing Windows owner-only ACL
+/// Validates `path` via Local OS Path Guard + `PathOpenGuard` (enforcing Windows owner-only ACL
 /// verification via `acl_enforcer`) and reads up to `max_bytes` directly into caller-owned `out`.
 ///
 /// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
@@ -489,7 +489,7 @@ pub fn read_secret_seed_into(
     read_bounded_into(file, max_bytes, out, true)
 }
 
-/// Validates `path` via Track B path guard + `PathOpenGuard` (enforcing Unix `0o600` owner-only
+/// Validates `path` via Local OS Path Guard + `PathOpenGuard` (enforcing Unix `0o600` owner-only
 /// permissions for secret key files) and reads up to `max_bytes` directly into caller-owned `out`.
 ///
 /// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
@@ -603,7 +603,7 @@ fn write_temp_and_publish(
     Ok(())
 }
 
-/// Validates `path` via Track B path guard and writes `bytes` safely without following symlinks or
+/// Validates `path` via Local OS Path Guard and writes `bytes` safely without following symlinks or
 /// Windows NTFS reparse points.
 ///
 /// # Errors
@@ -622,7 +622,7 @@ pub fn write_atomic_local_file(
     write_temp_and_publish(parent_dir, path, bytes, false, overwrite, nonce_source)
 }
 
-/// Validates `path` via Track B path guard and verifies it is safe to write (rejecting any
+/// Validates `path` via Local OS Path Guard and verifies it is safe to write (rejecting any
 /// symlink/reparse point, directory, or existing file when `overwrite == false`).
 ///
 /// # Errors

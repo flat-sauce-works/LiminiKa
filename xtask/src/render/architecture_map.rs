@@ -315,7 +315,10 @@ fn format_mermaid_node(s: &CrateSummary) -> String {
         badges.push("0 float");
     }
     if s.zero_fs && !s.is_no_std {
-        badges.push("0 fs/WASM");
+        badges.push("0 fs");
+    }
+    if s.wasm_compatible {
+        badges.push("WASM");
     }
     let ext_label = if s.external_dep_count == 0 {
         "0 ext deps".to_string()
@@ -453,7 +456,7 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
         ));
     }
     out.push_str(&format!(
-        "| **Total** | — | — | **{} crates** | — | **{}** | — | Unidirectional 3-tier DAG verified |\n",
+        "| **Total** | — | — | **{} crates** | — | **{}** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |\n",
         summaries.len(),
         total_loc
     ));
@@ -462,7 +465,7 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
          - **Law R1** (Orthogonal Abstraction Isolation): `Rank 0 -> Rank 0` edges stay strictly \
          within the same `AbstractionFamily` (`CoreBoundary` vs `ProjectionMath`).\n\
          - **Law R2** (Realization Thin-Shell Cut): `Rank 2` thin-shell files must not directly \
-         reference `Rank 0` crates (legacy ratchet: `",
+         reference `Rank 0` crates (`",
     );
     out.push_str(
         "0` exceptions across the workspace).\n\

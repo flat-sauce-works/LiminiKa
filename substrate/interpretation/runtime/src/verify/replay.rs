@@ -10,20 +10,23 @@
 //!   `Disabled`), proves bit-exact determinism (`INV-10`), and pinpoints
 //!   [`crate::FirstDivergenceCell`] including `ProvenancePin4` parent-divergence coordinates
 //!   without decrypting Level-2 payloads.
-//! - **Level 2 (Opt-In `LMR2` AEAD Replay)**: verifies Level-1 binding and decrypts the matching
-//!   independent-signature `LMR2` snapshot from [`liminika_codec::LocalBlobStore`] under
+//! - **Level 2 (Opt-In `LMSR` AEAD Replay)**: verifies Level-1 binding and decrypts the matching
+//!   independent-signature `LMSR` snapshot from [`liminika_codec::LocalBlobStore`] under
 //!   [`liminika_codec::SlotKek`], returning an `EA-04` move-only drop-scrubbing
 //!   [`liminika_codec::ConfinedReplaySnapshot`].
 
 use liminika_codec::{
-    AeadCipherPort, ConfinedReplaySnapshot, DigestPort, GraphBlueprint, IngressEventKind,
-    IngressSkeletonEntry, Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle,
-    LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES, RootDomain, ShadowIngressSkeletonEntry,
-    ShadowTraceRecord, SlotKek, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED,
+    AeadCipherPort, BaseArtifactPolicy, ConfinedReplaySnapshot, DigestPort, GraphBlueprint,
+    IngressEventKind, IngressSkeletonEntry, Level1ChainedSegmentBundle, Level1ShadowTraceBundle,
+    Level1TraceBundle, LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES, PUBLIC_RETAINED_LEAF_MAX_BYTES,
+    RejectAllSignatureVerifier, RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord,
+    SignatureVerifierPort, SlotKek, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED,
     TRACE_FLAG_FAULT_ISOLATED, TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE,
-    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_NO_SLOT, TraceCodecError, TraceProvenanceStatus,
-    decode_level1_chained_segment_container, decode_level1_shadow_trace_container,
-    load_level2_replay_blob, root_domain_from_code, shadow_status_from_code,
+    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED, TRACE_NO_SLOT,
+    TraceCodecError, TraceProvenanceStatus, decode_level1_chained_segment_container,
+    decode_level1_shadow_trace_container, decode_public_retained_node_lmnkb,
+    load_level2_replay_blob, public_retained_blob_key, root_domain_from_code,
+    shadow_status_from_code,
 };
 use liminika_kernel::{KernelInput, StepBudget};
 use liminika_liminal::{Lacuna, SHADOW_MAX_BRANCHES, ShadowStatus};
@@ -84,6 +87,10 @@ pub struct ChainedSegmentReplayReport {
     pub critical_overflow_detected: bool,
     /// `true` iff any baseline or replayed segment dropped `RoutineChannel` records.
     pub routine_coalescing_detected: bool,
+    /// `true` iff any segment signaled `TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED` (fail-closed).
+    pub retained_ref_overflow_detected: bool,
+    /// Total valid `0x0405` public retained references verified across all segments.
+    pub retained_refs_verified: usize,
     /// Verified structural `public_base_crc32` common across all segments.
     pub public_base_crc32: u32,
     /// Canonical `0xFF01` BLAKE3 digest of the final segment in the chain.
@@ -670,9 +677,15 @@ pub(crate) fn decode_and_verify_segment_chain(
                 return Err(VerifyError::SegmentChainBroken);
             }
         }
-        expected_step = expected_step
+        let seg_end_step = expected_step
             .checked_add(steps.len() as u64)
             .ok_or(VerifyError::SegmentChainBroken)?;
+        for rref in &bundle.retained_refs {
+            if rref.step_index < expected_step || rref.step_index > seg_end_step {
+                return Err(VerifyError::SegmentChainBroken);
+            }
+        }
+        expected_step = seg_end_step;
         prev_digest = seg_digest;
         decoded.push(DecodedChainedSegment {
             bundle,
@@ -709,7 +722,16 @@ pub fn replay_level1_segments(
     }
     let (observed_crc, decay_unit, decoded) =
         decode_and_verify_segment_chain(bp, segments, digest_port)?;
+    replay_decoded_segments(bp, observed_crc, decay_unit, lru_capacity, &decoded)
+}
 
+fn replay_decoded_segments(
+    bp: &GraphBlueprint,
+    observed_crc: u32,
+    decay_unit: DecayUnitSec,
+    lru_capacity: usize,
+    decoded: &[DecodedChainedSegment],
+) -> Result<ChainedSegmentReplayReport, VerifyError> {
     let first_step = decoded
         .first()
         .and_then(|s| s.steps.first())
@@ -725,9 +747,11 @@ pub fn replay_level1_segments(
     let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
 
     let mut total_steps = 0usize;
+    let mut total_ret_refs = 0usize;
     let mut any_wrapped = false;
     let mut any_crit_ovf = false;
     let mut any_rout_coal = false;
+    let mut any_ret_ref_ovf = false;
     let mut first_divergence: Option<FirstDivergenceCell> = None;
     let mut first_diverging_segment: Option<usize> = None;
     let mut segment_digests = Vec::with_capacity(decoded.len());
@@ -738,12 +762,15 @@ pub fn replay_level1_segments(
             let _ = execute_replay_step(&mut rt, step, &telemetry);
         }
         total_steps = total_steps.saturating_add(seg.steps.len());
+        total_ret_refs = total_ret_refs.saturating_add(seg.bundle.retained_refs.len());
 
         let replayed_records = rt.public_trace_store().snapshot_records();
         let replayed_crit_ovf = rt.public_trace_store().critical_overflow_count();
         let replayed_rout_coal = rt.public_trace_store().routine_coalesced_count();
 
         let seg_wrapped = (seg.bundle.shadow.header_flags & TRACE_HEADER_FLAG_INGRESS_WRAPPED) != 0;
+        let seg_ret_ovf =
+            (seg.bundle.shadow.header_flags & TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED) != 0;
         let seg_crit_ovf =
             seg.bundle.shadow.base.critical_overflow_count > 0 || replayed_crit_ovf > 0;
         let seg_rout_coal = seg.bundle.shadow.base.routine_coalesced_count > 0
@@ -753,6 +780,7 @@ pub fn replay_level1_segments(
         any_wrapped |= seg_wrapped;
         any_crit_ovf |= seg_crit_ovf;
         any_rout_coal |= seg_rout_coal;
+        any_ret_ref_ovf |= seg_ret_ovf;
 
         if first_divergence.is_none()
             && let Some(cell) =
@@ -766,8 +794,11 @@ pub fn replay_level1_segments(
     }
 
     let final_segment_blake3 = segment_digests.last().copied().unwrap_or([0u8; 32]);
-    let deterministic_match =
-        first_divergence.is_none() && !any_wrapped && !any_crit_ovf && !any_rout_coal;
+    let deterministic_match = first_divergence.is_none()
+        && !any_wrapped
+        && !any_crit_ovf
+        && !any_rout_coal
+        && !any_ret_ref_ovf;
 
     Ok(ChainedSegmentReplayReport {
         deterministic_match,
@@ -777,6 +808,8 @@ pub fn replay_level1_segments(
         ingress_history_wrapped: any_wrapped,
         critical_overflow_detected: any_crit_ovf,
         routine_coalescing_detected: any_rout_coal,
+        retained_ref_overflow_detected: any_ret_ref_ovf,
+        retained_refs_verified: total_ret_refs,
         public_base_crc32: observed_crc,
         final_segment_blake3,
         segment_digests,
@@ -785,7 +818,58 @@ pub fn replay_level1_segments(
     })
 }
 
-/// Runs Level-1 skeleton replay and verifies + decrypts the opt-in bound Level-2 `LMR2` AEAD
+/// Verifies hash-chain continuity across `segments` in a single pass, replays every step over a
+/// single continuous [`Runtime`], and cryptographically verifies every `0x0405`
+/// [`liminika_codec::TraceRetainedRefEntry`] against cold `.lmnkb` blobs stored in `blob_store`
+/// (`domain_tag` + `0xFF01` BLAKE3 + optional `0xFF02` signature match, preserving
+/// [`liminika_codec::RetainedStoreError`] `Lacuna::Exterior` vs `Lacuna::Undefined` semantics via
+/// [`VerifyError::RetainedNode`]).
+///
+/// # Errors
+/// Returns [`VerifyError`] on chain/replay error, missing cold `.lmnkb` blob, unknown future PQ
+/// scheme (`Lacuna::Exterior`), tampered node, or `domain_tag` / BLAKE3 digest mismatch.
+pub fn replay_level1_segments_with_retained_store(
+    bp: &GraphBlueprint,
+    segments: &[&[u8]],
+    lru_capacity: usize,
+    blob_store: &dyn LocalBlobStore,
+    base_policy: &BaseArtifactPolicy,
+    digest_port: &dyn DigestPort,
+    sig_port: Option<&dyn SignatureVerifierPort>,
+) -> Result<ChainedSegmentReplayReport, VerifyError> {
+    if lru_capacity == 0 {
+        return Err(VerifyError::SegmentChainBroken);
+    }
+    let (observed_crc, decay_unit, decoded) =
+        decode_and_verify_segment_chain(bp, segments, digest_port)?;
+    let report = replay_decoded_segments(bp, observed_crc, decay_unit, lru_capacity, &decoded)?;
+    let fallback_sig = RejectAllSignatureVerifier;
+    let verifier = sig_port.unwrap_or(&fallback_sig);
+
+    for seg in &decoded {
+        for rref in &seg.bundle.retained_refs {
+            let key = public_retained_blob_key(&rref.node_blake3);
+            let Some(raw) = blob_store
+                .get_blob(&key, PUBLIC_RETAINED_LEAF_MAX_BYTES as u64)
+                .map_err(|e| VerifyError::TraceCodec(TraceCodecError::Storage(e)))?
+            else {
+                return Err(VerifyError::TraceCodec(TraceCodecError::MissingBlob));
+            };
+            decode_public_retained_node_lmnkb(
+                &raw,
+                rref.domain_tag,
+                Some(&rref.node_blake3),
+                base_policy,
+                digest_port,
+                verifier,
+            )
+            .map_err(VerifyError::RetainedNode)?;
+        }
+    }
+    Ok(report)
+}
+
+/// Runs Level-1 skeleton replay and verifies + decrypts the opt-in bound Level-2 `LMSR` AEAD
 /// snapshot stored under `blob_key` in `blob_store` using `kek`.
 ///
 /// Returns both the public [`Level1ReplayReport`] and the `EA-04` move-only drop-scrubbing

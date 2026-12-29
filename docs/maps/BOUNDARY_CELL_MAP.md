@@ -34,7 +34,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 | [`CELL-07`](#cell-r0-reject-filter-pathless) | `MC-R0-0` | `1.0.0.2` | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Verify` | `liminika-liminal` | `Base o Filter >= Base, depth <= 4, strip_path()` |
 | [`CELL-08`](#cell-r0-cross-space-folding) | `MC-R0-0` | `1.0.1.0` | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-liminal` | `strip(LOCAL_PRIVILEGE), validate(BoundaryPulse)` |
 | [`CELL-09`](#cell-r0-ffi-width4-shadow) | `MC-R0-0` | `1.0.1.1` | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-liminal` | `width=4, required_mask non-fallback, Public!=Confined, min_size=80/24` |
-| [`CELL-10`](#cell-r0-validated-topology) | `MC-R0-1` | `1.1.0` | `3. R0 <-> R1` | `GateEnvelope` | `Abstract (R0)` | `State` | `liminika-kernel` | `ports <= 16, lanes <= 4, reserved == 0` |
+| [`CELL-10`](#cell-r0-validated-topology) | `MC-R0-1` | `1.1.0` | `3. R0 <-> R1` | `GateEnvelope` | `Abstract (R0)` | `State` | `liminika-kernel` | `ports <= 16, lanes <= 8, reserved == 0` |
 | [`CELL-11`](#cell-r0-taint-triad-kernel) | `MC-R0-1` | `1.1.1` | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-kernel` | `SECRET & UNTRUSTED_IN & EGRESS_SINK => Veto` |
 | [`CELL-12`](#cell-r0-affine-verified-link-clearance-seal) | `MC-R0-1` | `1.1.2` | `3. R0 <-> R1` | `LawEnvelope` | `Abstract (R0)` | `Contact` | `liminika-kernel` | `VerifiedLink sealed, non-Copy/Clone JunctionLink, move-only mint(self)` |
 | [`CELL-13`](#cell-r0-container-vector-scale) | `MC-R0-2` | `1.2.0` | `3. R0 <-> R1` | `PhysicalEnvelope` | `Abstract (R0)` | `State` | `liminika-core` | `CRC32 exact, padding == 0, authorized(Clearance)` |
@@ -50,7 +50,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 | [`CELL-23`](#cell-r1-multiparent-dag-provenance-pin4) | `MC-R1-1` | `2.1.1.2` | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `parents <= 4, required_parent_mask non-fallback, Protected vs Frozen pin` |
 | [`CELL-24`](#cell-r1-window-frame-zone-recall) | `MC-R1-1` | `2.1.2.0` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `rel_depth in -4..=4, Undefined precedes release, PublicRecall != ConfinedRecall` |
 | [`CELL-25`](#cell-r1-trace-zone-zero-alloc) | `MC-R1-1` | `2.1.2.1` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `64 B record, 2-zone IngressRing, Skip/Nominal 0-emit, 0 B abort, Public!=Confined` |
-| [`CELL-26`](#cell-r1-verify-replay-ddmin-map) | `MC-R1-1` | `2.1.2.2` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map` |
+| [`CELL-26`](#cell-r1-verify-replay-ddmin-map) | `MC-R1-1` | `2.1.2.2` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `L1 LMNK profile=3, L2 LMSR!=LMSL, parent-slot coords, bounded ddmin --map` |
 | [`CELL-27`](#cell-ffi-prefix-compat-atomicity) | `MC-R1-2` | `2.2.0` | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `align <= 8, Case A/B Miri 0 UB, 0 B error delta` |
 | [`CELL-28`](#cell-ffi-public-eval-table) | `MC-R1-2` | `2.2.1` | `3. R0 <-> R1` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `0 alloc, 0 runtime dep, O(1) ALLOWED[max_in]` |
 | [`CELL-29`](#cell-ffi-single-ssot-abi-manifest-and-topology-finalize) | `MC-R1-2` | `2.2.2` | `5. R2 <-> Physical` | `PhysicalEnvelope` | `Interpret (R1)` | `Contact` | `liminika-ffi` | `18 exports, 36 PODs, 13 align(8) %8==0, 24 B ptr-free SectionView, 18 unsafe` |
@@ -142,7 +142,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 ### <a id="cell-r0-validated-topology"></a>`CELL-10` — Lv.1 ValidatedTopology & Zero-Reserved-Bit Admission
 
 - **Position**: MacroCell `MC-R0-1` (`1.1.0`) | Ring `3. R0 <-> R1` | Branch `GateEnvelope` | Axis `Abstract (R0)` | Domain `State` | Crate `liminika-kernel`
-- **RuleMask**: `ports <= 16, lanes <= 4, reserved == 0`
+- **RuleMask**: `ports <= 16, lanes <= 8, reserved == 0`
 - **Boundary Duality**: Admits verified topology matrices into hot-path stepping; rejects invalid masks, clauses, and nonzero reserved bytes
 - **Positive Witness**: [`topology_validation_enforces_masks_and_clauses`](../../substrate/abstraction/kernel/src/topology.rs)
 - **Veto Witness**: [`validated_topology_all_six_errors_and_all_reserved_bytes_fail_closed`](../../substrate/abstraction/kernel/src/topology.rs)
@@ -191,7 +191,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 
 - **Position**: MacroCell `MC-R1-0` (`2.0.2`) | Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `Verify` | Crate `liminika-codec`
 - **RuleMask**: `8 B CryptoEnvelopeHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first`
-- **Boundary Duality**: Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMR2) through Clearance<Observed>; rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches
+- **Boundary Duality**: Admits Interior envelopes (0xFF01/0xFF02/lmnkhash/lmnksig/LMSL/LMSR/LMSN) via Clearance<Observed>; rejects future-PQ Exterior, legacy names, fork bands, scheme downgrades, and key mismatches
 - **Positive Witness**: [`crypto_envelope_gate_classifies_all_four_lacuna_states`](../../substrate/interpretation/codec/src/framing.rs)
 - **Veto Witness**: [`seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade`](../../substrate/interpretation/codec/src/framing.rs)
 
@@ -201,7 +201,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 - **RuleMask**: `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
 - **Boundary Duality**: Admits authenticated A/B sealed slots and portable archives over abstract ports; rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries
 - **Positive Witness**: [`exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline.rs)
-- **Veto Witness**: [`canonical_zip_option_a1_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)
+- **Veto Witness**: [`canonical_store_zip_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)
 
 ### <a id="cell-r1-frame-boundary-release"></a>`CELL-18` — FrameBoundary<Src, Dst> & Residency vs Persistent Release
 
@@ -267,12 +267,12 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 - **Positive Witness**: [`trace_zone_separation_paired_world_zero_bit_ni_and_broadcast_scrub`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
 - **Veto Witness**: [`trace_critical_pinning_saturation_routine_coalescing_and_shadow_eval_emission`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
 
-### <a id="cell-r1-verify-replay-ddmin-map"></a>`CELL-26` — Two-Level Ingress-Snapshot Replay (LMR2), FirstDivergenceCell & ddmin --map
+### <a id="cell-r1-verify-replay-ddmin-map"></a>`CELL-26` — Two-Level Ingress-Snapshot Replay (LMSR), FirstDivergenceCell & ddmin --map
 
 - **Position**: MacroCell `MC-R1-1` (`2.1.2.2`) | Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `Verify` | Crate `liminika-runtime`
-- **RuleMask**: `L1 LMNK profile=3, L2 LMR2!=LMSL, parent-slot coords, bounded ddmin --map`
-- **Boundary Duality**: Admits deterministic L1/L2 replay, parent-divergence pinpointing, and 0-bit NI ddmin maps; rejects same-KEK LMSL<->LMR2 transplants, tampered snapshots, and unbounded shrinking
-- **Positive Witness**: [`verify_two_level_replay_first_divergence_parent_coord_and_lmr2_isolation`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
+- **RuleMask**: `L1 LMNK profile=3, L2 LMSR!=LMSL, parent-slot coords, bounded ddmin --map`
+- **Boundary Duality**: Admits deterministic L1/L2 replay, parent-divergence pinpointing, and 0-bit NI ddmin maps; rejects same-KEK LMSL<->LMSR transplants, tampered snapshots, and unbounded shrinking
+- **Positive Witness**: [`verify_two_level_replay_first_divergence_parent_coord_and_lmsr_isolation`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
 - **Veto Witness**: [`verify_ddmin_map_positive_controls_shrink_multi_parent_and_secret_egress_with_public_ni`](../../substrate/interpretation/runtime/tests/trace_verify_replay.rs)
 
 ### <a id="cell-ffi-prefix-compat-atomicity"></a>`CELL-27` — C-ABI 0x0000_0B00 Bidirectional Prefix-Compat & Error Atomicity
@@ -351,7 +351,7 @@ Summary: **39 / 256** curated architectural boundary cells across **10** `MacroC
 
 - **Position**: MacroCell `MC-R2-1` (`3.1.0`) | Ring `5. R2 <-> Physical` | Branch `GateEnvelope` | Axis `Realize (R2)` | Domain `Contact` | Crate `liminika-kit`
 - **RuleMask**: `0 OS-I/O in kit/src, Law R2=0, Copy KitError, 0 synthetic Clearance, LoopbackTarget==LoopbackEndpoint`
-- **Boundary Duality**: Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; rejects internal-memory clearance forgery, Slot Seal chimeras, and endpoint parser drift
+- **Boundary Duality**: Admits five real-OS facades over authentic Lv.1 clearances and pure R1 wire parsing; rejects internal-memory clearance forgery, mixed-slot seal blends, and endpoint parser drift
 - **Positive Witness**: [`facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e`](../../apps/liminika/kit/tests/kit_five_facades_e2e.rs)
 - **Veto Witness**: [`loopback_endpoint_and_target_have_zero_differential_interpretation`](../../apps/liminika/llama/tests/wire_replay.rs)
 

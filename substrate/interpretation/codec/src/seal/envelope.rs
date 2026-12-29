@@ -6,58 +6,31 @@
 
 use liminika_liminal::Unclassified;
 
+use crate::aead_seal::{SealCryptoReject, SealDek};
 use crate::framing::{
     AeadCipherPort, AeadScheme, FramingReject, MAX_SEAL_HEADER_BYTES, SealFramePolicy,
     classify_seal_frame,
 };
-use crate::ports::{CryptoError, KeyProvider, TempNonceSource, ct_eq_32, ct_is_zero_32};
+use crate::ports::{CryptoError, KeyProvider, TempNonceSource, ct_eq_32};
 use crate::seal::{
     DOMAIN_KEYWRAP_AAD, DOMAIN_SEAL_PAYLOAD_AAD, KEYWRAP_FLAG_PRIMARY, KEYWRAP_FLAG_RECOVERY,
     KEYWRAP_KNOWN_FLAGS, LMSL_BUCKET_ALIGNMENT, LMSL_FORMAT_VERSION_V1, LMSL_HEADER_BYTES,
     LMSL_KEYWRAP_ENTRY_BYTES, LMSL_MAGIC, LMSL_MAX_BUCKET_BYTES, LMSL_TAG_BYTES,
     SEAL_SCHEME_XCHACHA20_POLY1305, SlotId, SlotSealError,
 };
-use crate::state_store::{ScrubBytesGuard, ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
+use crate::state_store::{
+    ScrubBytesGuard, ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_vec_capacity,
+};
 
 const KEYWRAP_AAD_BYTES: usize = 62;
 const PAYLOAD_AAD_BYTES: usize = 17 + LMSL_HEADER_BYTES;
 
-/// Move-only zero-scrubbing 256-bit per-save Data Encryption Key (DEK).
-struct DataEncryptionKey {
-    bytes: [u8; 32],
-}
-
-impl DataEncryptionKey {
-    fn generate(nonce_source: &dyn TempNonceSource) -> Result<Self, SlotSealError> {
-        let mut raw = nonce_source.next_random_32()?;
-        if ct_is_zero_32(&raw) {
-            scrub_bytes(&mut raw);
-            return Err(SlotSealError::Crypto(crate::ports::CryptoError::RngFailed));
-        }
-        let dek = Self { bytes: raw };
-        scrub_bytes(&mut raw);
-        Ok(dek)
-    }
-
-    fn from_unwrapped_zeroizing(raw: &mut [u8; 32]) -> Result<Self, SlotSealError> {
-        if ct_is_zero_32(raw) {
-            scrub_bytes(raw);
-            return Err(SlotSealError::KeyUnwrapFailed);
-        }
-        let dek = Self { bytes: *raw };
-        scrub_bytes(raw);
-        Ok(dek)
-    }
-
-    #[inline(always)]
-    const fn as_bytes(&self) -> &[u8; 32] {
-        &self.bytes
-    }
-}
-
-impl Drop for DataEncryptionKey {
-    fn drop(&mut self) {
-        scrub_bytes(&mut self.bytes);
+fn map_seal_reject(reject: SealCryptoReject) -> SlotSealError {
+    match reject {
+        SealCryptoReject::Crypto(err) => SlotSealError::Crypto(err),
+        SealCryptoReject::KeyUnwrapFailed => SlotSealError::KeyUnwrapFailed,
+        SealCryptoReject::AuthenticationFailed => SlotSealError::AuthenticationFailed,
+        SealCryptoReject::LimitExceeded => SlotSealError::MalformedEnvelope,
     }
 }
 
@@ -242,6 +215,9 @@ pub struct UnsealedSlot {
 impl Drop for UnsealedSlot {
     fn drop(&mut self) {
         scrub_vec_capacity(&mut self.inner_lmnk);
+        scrub_bytes(&mut self.header.space_binding_blake3);
+        scrub_slot_in_place(&mut self.header.save_seq, 0);
+        scrub_slot_in_place(&mut self.used_recovery_only, false);
     }
 }
 
@@ -281,7 +257,7 @@ fn wrap_dek(
     aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
     kek_bytes: &[u8; 32],
-    dek: &DataEncryptionKey,
+    dek: &SealDek,
     wrap_index: u8,
     ctx: KeyWrapContext<'_>,
 ) -> Result<KeyWrapEntry, SlotSealError> {
@@ -324,7 +300,7 @@ fn try_unwrap_dek(
     entry: &KeyWrapEntry,
     wrap_index: u8,
     header: &LmslHeader,
-) -> Result<DataEncryptionKey, SlotSealError> {
+) -> Result<SealDek, SlotSealError> {
     let aad = build_keywrap_aad(
         header.format_version,
         header.seal_scheme_id,
@@ -350,7 +326,7 @@ fn try_unwrap_dek(
     {
         return Err(SlotSealError::KeyUnwrapFailed);
     }
-    DataEncryptionKey::from_unwrapped_zeroizing(buf.as_mut_array())
+    SealDek::from_unwrapped_zeroizing(buf.as_mut_array()).map_err(map_seal_reject)
 }
 
 /// Seals `inner_lmnk` into a 4 KiB padded `LMSL` outer envelope authenticated under `KeyWrap[2]`
@@ -391,7 +367,7 @@ pub fn seal_slot_bytes(
         return Err(SlotSealError::MalformedEnvelope);
     }
 
-    let dek = DataEncryptionKey::generate(nonce_source)?;
+    let dek = SealDek::generate(nonce_source).map_err(map_seal_reject)?;
     let wrap_ctx = KeyWrapContext {
         slot_id,
         save_seq,
@@ -552,7 +528,7 @@ pub fn unseal_slot_bytes(
     let has_kw0 = (header.keywrap_flags & KEYWRAP_FLAG_PRIMARY) != 0;
     let has_kw1 = (header.keywrap_flags & KEYWRAP_FLAG_RECOVERY) != 0;
 
-    let mut unwrapped: Option<(DataEncryptionKey, bool)> = None;
+    let mut unwrapped: Option<(SealDek, bool)> = None;
     if expected_slot != SlotId::Export
         && has_kw0
         && let Some(primary) = keys.primary_kek()

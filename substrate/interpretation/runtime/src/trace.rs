@@ -17,15 +17,14 @@
 //!   buffers or counters. [`ConfinedTraceStore`] is move-only, redacted in `Debug`, and scrubbed
 //!   across full capacity on `Drop` and on [`crate::Runtime::lock_broadcast_profile`].
 
-use core::hint::black_box;
 use std::fmt;
 
 use liminika_codec::{
     IngressEventKind, IngressSkeletonEntry, Level1ShadowTraceBundle, Level1TraceBundle,
     ShadowIngressSkeletonEntry, ShadowTraceRecord, TraceChannel, TraceProvenanceStatus,
-    shadow_status_from_code,
+    scrub_vec_full_capacity, shadow_status_from_code,
 };
-use liminika_liminal::{ShadowStatus, scrub_bytes_in_place};
+use liminika_liminal::{ShadowStatus, scrub_slice_in_place, scrub_slot_in_place};
 
 /// Fixed non-dropping pinned slot capacity of `CriticalChannel` (`32 * 64 B = 2,048 B`).
 pub const TRACE_CRITICAL_CAPACITY: usize = 32;
@@ -53,24 +52,6 @@ pub const fn should_emit_trace_record(
     !(is_quiet_status
         && trace_flags == 0
         && matches!(provenance_status, TraceProvenanceStatus::Valid))
-}
-
-#[inline(always)]
-fn scrub_trace_record(slot: &mut ShadowTraceRecord) {
-    let mut zero_probe = [0u8; 8];
-    scrub_bytes_in_place(&mut zero_probe);
-    let _ = black_box(&zero_probe);
-    *slot = black_box(ShadowTraceRecord::empty());
-    let _ = black_box(&*slot);
-}
-
-#[inline(always)]
-fn scrub_ingress_entry(slot: &mut IngressSkeletonEntry) {
-    let mut zero_probe = [0u8; 8];
-    scrub_bytes_in_place(&mut zero_probe);
-    let _ = black_box(&zero_probe);
-    *slot = black_box(IngressSkeletonEntry::empty());
-    let _ = black_box(&*slot);
 }
 
 fn collect_ordered_ingress(
@@ -353,14 +334,9 @@ impl ConfinedTraceBatch {
 
     /// Deterministically scrubs every slot across the full allocated vector capacity.
     pub fn zero_scrub(&mut self) {
-        let cap = self.records.capacity();
-        self.records.resize(cap, ShadowTraceRecord::empty());
-        for slot in &mut self.records {
-            scrub_trace_record(slot);
-        }
-        self.records.clear();
-        self.critical_overflow_count = 0;
-        self.routine_coalesced_count = 0;
+        scrub_vec_full_capacity(&mut self.records, ShadowTraceRecord::empty());
+        scrub_slot_in_place(&mut self.critical_overflow_count, 0);
+        scrub_slot_in_place(&mut self.routine_coalesced_count, 0);
     }
 }
 
@@ -496,18 +472,14 @@ impl ConfinedTraceStore {
     /// Deterministically zeroes every slot in both channels across full fixed capacity and resets
     /// all counters (invoked on `Drop` and `BroadcastProfile::lock_broadcast_profile`).
     pub fn zero_scrub(&mut self) {
-        for slot in self.critical.iter_mut() {
-            scrub_trace_record(slot);
-        }
-        for slot in self.routine.iter_mut() {
-            scrub_trace_record(slot);
-        }
-        self.critical_len = 0;
-        self.routine_len = 0;
-        self.routine_head = 0;
-        self.total_emitted = 0;
-        self.critical_overflow_count = 0;
-        self.routine_coalesced_count = 0;
+        scrub_slice_in_place(&mut self.critical, ShadowTraceRecord::empty());
+        scrub_slice_in_place(&mut self.routine, ShadowTraceRecord::empty());
+        scrub_slot_in_place(&mut self.critical_len, 0);
+        scrub_slot_in_place(&mut self.routine_len, 0);
+        scrub_slot_in_place(&mut self.routine_head, 0);
+        scrub_slot_in_place(&mut self.total_emitted, 0);
+        scrub_slot_in_place(&mut self.critical_overflow_count, 0);
+        scrub_slot_in_place(&mut self.routine_coalesced_count, 0);
     }
 }
 
@@ -892,14 +864,9 @@ impl ConfinedIngressBatch {
 
     /// Deterministically scrubs every slot across the full allocated vector capacity.
     pub fn zero_scrub(&mut self) {
-        let cap = self.entries.capacity();
-        self.entries.resize(cap, IngressSkeletonEntry::empty());
-        for slot in &mut self.entries {
-            scrub_ingress_entry(slot);
-        }
-        self.entries.clear();
-        self.total_recorded = 0;
-        self.dropped_count = 0;
+        scrub_vec_full_capacity(&mut self.entries, IngressSkeletonEntry::empty());
+        scrub_slot_in_place(&mut self.total_recorded, 0);
+        scrub_slot_in_place(&mut self.dropped_count, 0);
     }
 }
 
@@ -1041,13 +1008,11 @@ impl ConfinedIngressRing {
     /// Deterministically zeroes every slot across full fixed capacity and resets all counters
     /// (invoked on `Drop`, `Runtime::new_public_in_memory`, and `Runtime::lock_broadcast_profile`).
     pub fn zero_scrub(&mut self) {
-        for slot in self.entries.iter_mut() {
-            scrub_ingress_entry(slot);
-        }
-        self.head = 0;
-        self.len = 0;
-        self.total_recorded = 0;
-        self.dropped_count = 0;
+        scrub_slice_in_place(&mut self.entries, IngressSkeletonEntry::empty());
+        scrub_slot_in_place(&mut self.head, 0);
+        scrub_slot_in_place(&mut self.len, 0);
+        scrub_slot_in_place(&mut self.total_recorded, 0);
+        scrub_slot_in_place(&mut self.dropped_count, 0);
     }
 }
 

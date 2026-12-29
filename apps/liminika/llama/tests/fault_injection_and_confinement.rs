@@ -12,7 +12,7 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedBearerToken, FinishReason,
+    ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedOutboundBearerToken, FinishReason,
     HttpError, JsonError, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest,
     LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES,
     PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamArbiter, StreamControl,
@@ -136,8 +136,8 @@ impl StreamTransport for MockScriptTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
-        _auth: Option<&ConfinedBearerToken>,
-        _permit: liminika_runtime::LoopbackErasePermit,
+        _auth: Option<&ConfinedOutboundBearerToken>,
+        _permit: liminika_runtime::LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError> {
         self.erase_calls.push(slot_id);
         self.erase_statuses.pop_front().unwrap_or(Ok(404))
@@ -147,7 +147,7 @@ impl StreamTransport for MockScriptTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
-        _auth: Option<&ConfinedBearerToken>,
+        _auth: Option<&ConfinedOutboundBearerToken>,
         permit: liminika_runtime::EgressPermit,
     ) -> Result<u16, LlamaClientError> {
         if !permit.is_public_only() {

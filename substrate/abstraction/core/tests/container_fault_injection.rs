@@ -221,9 +221,9 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
     );
     hits.err_invalid_arg += 1;
 
-    // 4. Exhaustive 100% Silent Bitrot across EVERY byte of Container v3 (header 0..64, section
-    //    table entries including `kind` and `flags` via `section_table_crc32`, table padding, and
-    //    all payload bytes).
+    // 4. Exhaustive 100% Silent Bitrot across EVERY byte of the LMNK container (header 0..64,
+    //    section table entries including `kind` and `flags` via `section_table_crc32`, table
+    //    padding, and all payload bytes).
     let table_end = CONTAINER_HEADER_BYTES + 3 * SECTION_ENTRY_BYTES;
     let table_pad_end = (table_end + 63) & !63;
 

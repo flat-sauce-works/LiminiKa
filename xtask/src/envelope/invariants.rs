@@ -302,6 +302,7 @@ const G_VER: &str = "xtask/src/gates/verification.rs";
 const G_INT: &str = "xtask/src/gates/integrity_audit.rs";
 const G_PUR: &str = "xtask/src/gates/purity.rs";
 const G_AX: &str = "xtask/src/gates/axioms.rs";
+const G_AX_EA04: &str = "xtask/src/gates/axioms_ea04.rs";
 const G_CON: &str = "xtask/src/gates/constitution.rs";
 const G_CHP: &str = "xtask/src/gates/c_header_parity.rs";
 const G_WIRE: &str = "xtask/src/gates/wire_audit.rs";
@@ -351,7 +352,7 @@ const F_FFI_CMK: &str = "ffi/tests/CMakeLists.txt";
 pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     inv! {
         "INV-01", "dag-zero-dep",
-        "Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity", "Workspace",
+        "Unidirectional 5-Tier (R0/R1/R2) Workspace DAG & Core Zero-Ext Purity", "Workspace",
         Static / EnvelopeSystem, EveryCi, [C, NA, NA, NA, NA, C],
         "Core crate depends on adapter/external crate, or reverse layer edge appears in Cargo.toml/Cargo.lock.",
         [
@@ -628,7 +629,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         [
             g("verification_envelope", G_VER), g("envelope_axioms", G_AX),
             t(G_AX, "adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_ea01_ea03_ea05"),
-            t(G_AX, "adversarial_positive_and_negative_controls_for_axiom_ea04"),
+            t(G_AX_EA04, "adversarial_positive_and_negative_controls_for_axiom_ea04"),
             g("tree_audit", G_TREE), g("workflow_audit", G_WF), g("boundary_coverage", G_BC),
             g("excisions", G_EXC),
             g("allowlist_ratchet", G_ALW), g("design_rationale_freshness", G_ALW),

@@ -196,13 +196,15 @@ datasets/*
 # LiminiKa Runtime State & Binary Containers (Universal 4-Extension Model)
 # -----------------------------------------------------------------------------
 # Tracked: *.lmnk (portable declarative boundary blueprint, UTF-8 text)
-# Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package), *.lmr2 (Level-2 replay)
+# Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package), *.lmsr (Level-2 replay), *.lmsn (confined retained node)
 *.lmnkl
 *.lmnkl.*
 *.lmnkc
 *.lmnkp
-*.lmr2
-*.lmr2.*
+*.lmsr
+*.lmsr.*
+*.lmsn
+*.lmsn.*
 *.corrupt
 *.corrupt.*
 *.lmnk.tmp

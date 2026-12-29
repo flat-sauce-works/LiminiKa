@@ -41,8 +41,8 @@ const BANNED_NON_DISK_PREFIX_VARIANTS: &[&str] =
 const AFFINE_PERMIT_AND_WITNESS_TYPES: &[&str] = &[
     "EgressPermit",
     "LoopbackConfinedPermit",
-    "LoopbackInferencePermit",
-    "LoopbackErasePermit",
+    "LoopbackPrimaryPermit",
+    "LoopbackCleanupPermit",
     "VerifiedLaunchPermit",
     "HumanExportWitness",
     "HumanPersistentReleaseWitness",
@@ -1220,12 +1220,12 @@ mod tests {
                 "LoopbackConfinedPermit",
             ),
             (
-                "pub fn infer<'a>(p: &'a liminika_codec::LoopbackInferencePermit) {}",
-                "LoopbackInferencePermit",
+                "pub fn primary<'a>(p: &'a liminika_codec::LoopbackPrimaryPermit) {}",
+                "LoopbackPrimaryPermit",
             ),
             (
-                "pub fn erase(p: Option<&LoopbackErasePermit>) {}",
-                "LoopbackErasePermit",
+                "pub fn cleanup(p: Option<&LoopbackCleanupPermit>) {}",
+                "LoopbackCleanupPermit",
             ),
             (
                 "pub fn spawn(p: Result<&'static VerifiedLaunchPermit, ()>) {}",

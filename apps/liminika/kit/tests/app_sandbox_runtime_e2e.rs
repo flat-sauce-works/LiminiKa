@@ -1413,7 +1413,7 @@ fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recove
     use liminika_llm::http::{StreamCompletionSummary, StreamControl};
     use liminika_llm::json_stream::TokenEvent;
     use liminika_platform_net::LoopbackEndpoint;
-    use liminika_runtime::{EgressPermit, LoopbackErasePermit};
+    use liminika_runtime::{EgressPermit, LoopbackCleanupPermit};
 
     struct SimulatedClockTransport {
         script: VecDeque<(Option<u32>, Option<u32>)>,
@@ -1451,8 +1451,8 @@ fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recove
             &mut self,
             _endpoint: LoopbackEndpoint,
             _slot_id: u32,
-            _auth: Option<&liminika_llm::wire::ConfinedBearerToken>,
-            _permit: LoopbackErasePermit,
+            _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
+            _permit: LoopbackCleanupPermit,
         ) -> Result<u16, LlamaClientError> {
             Ok(200)
         }
@@ -1461,7 +1461,7 @@ fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recove
             &mut self,
             _endpoint: LoopbackEndpoint,
             _slot_id: u32,
-            _auth: Option<&liminika_llm::wire::ConfinedBearerToken>,
+            _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
             _permit: EgressPermit,
         ) -> Result<u16, LlamaClientError> {
             Ok(200)

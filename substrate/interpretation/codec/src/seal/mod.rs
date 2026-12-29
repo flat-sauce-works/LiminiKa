@@ -289,12 +289,12 @@ impl SealedExportLease {
 impl Drop for SealedExportLease {
     fn drop(&mut self) {
         scrub_vec_capacity(&mut self.capsule_bytes);
-        self.save_seq = 0;
+        crate::state_store::scrub_slot_in_place(&mut self.save_seq, 0);
         crate::state_store::scrub_bytes(&mut self.space_binding_blake3);
     }
 }
 
-/// Coarse UI/CLI-actionable recovery classification derived from [`SlotSealError`] (`Copy`,
+/// Coarse caller-actionable recovery classification derived from [`SlotSealError`] (`Copy`,
 /// zero raw strings, `#[non_exhaustive]`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -407,7 +407,7 @@ pub enum SlotSealError {
 
 impl SlotSealError {
     /// Classifies this structured slot-seal failure into an actionable [`SlotRecoveryAction`]
-    /// suitable for UI dialogs, `liminika-kit`, and machine-readable CLI diagnostics.
+    /// suitable for caller workflows and machine-readable diagnostics.
     #[inline]
     #[must_use]
     pub const fn recovery_action(&self) -> SlotRecoveryAction {
@@ -495,7 +495,7 @@ impl fmt::Display for SlotSealError {
             }
             Self::NoDegradedSlot => f.write_str("no degraded corrupt peer slot to heal"),
             Self::AlreadyExists => {
-                f.write_str("target A/B slot already exists; refusing chimera import")
+                f.write_str("target A/B slot already exists; refusing mixed-slot import")
             }
             Self::NotFound => f.write_str("no persisted slot state found for space"),
         }

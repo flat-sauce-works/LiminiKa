@@ -8,8 +8,8 @@
 //! cold-path NDJSON emission, and single-commit `Runtime` execution.
 
 use liminika_runtime::{
-    LACUNA_CODE_EXTERIOR, Runtime, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget,
-    TelemetryScope, TxLifecycleState, WallClockSec,
+    BroadcastProfile, LACUNA_CODE_EXTERIOR, Runtime, ScopeMasks, SpaceId, StaticTelemetrySource,
+    StepBudget, TelemetryScope, TxLifecycleState, WallClockSec,
 };
 use liminika_shadow::pareto::evaluate_public_box_pareto_with_peers;
 use liminika_shadow::{
@@ -201,6 +201,36 @@ impl ShadowCompositeBoard {
     #[must_use]
     pub fn runtime(&self) -> Option<&Runtime> {
         self.runtime.as_ref().map(|(rt, _)| rt)
+    }
+
+    /// Records one strictly public `0x0405` retained node reference into the attached
+    /// [`Runtime`]'s pre-allocated `PublicRetainedRefRing` (`0 B` hot-path allocation; returns
+    /// `false` when no runtime is attached or the ring is saturated).
+    #[inline]
+    pub fn record_public_retained_ref(&mut self, domain_tag: u64, node_blake3: [u8; 32]) -> bool {
+        self.runtime
+            .as_mut()
+            .is_some_and(|(rt, _)| rt.record_public_retained_ref(domain_tag, node_blake3))
+    }
+
+    /// Irreversibly locks the attached [`Runtime`] into `PublicOnly` broadcast lockout,
+    /// scrubbing all confined transient runtime state and returning the affine
+    /// [`BroadcastProfile`] witness (or `None` when no runtime is attached).
+    #[must_use]
+    pub fn lock_runtime_broadcast_profile(&mut self) -> Option<BroadcastProfile> {
+        self.runtime
+            .as_mut()
+            .map(|(rt, _)| rt.lock_broadcast_profile())
+    }
+
+    /// Returns `true` when an attached [`Runtime`] has latched irreversible `PublicOnly`
+    /// broadcast lockout.
+    #[inline]
+    #[must_use]
+    pub fn is_runtime_broadcast_locked(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|(rt, _)| rt.is_public_only_locked())
     }
 
     /// Removes and returns the attached cold-path telemetry sink, if any.
@@ -433,26 +463,28 @@ impl ShadowCompositeBoard {
             let (sector_key, coord) =
                 derive_public_sector_key_and_coord(req.locality_sig, mediation.as_ref());
             let fold_epoch = self.next_step_seq.min(u64::from(u32::MAX)) as u32;
-            let entry = SectorEntry {
-                key_digest: sector_key,
-                routing_bits: coord.routing_bits(),
-                cost: cand.effective_cost,
-                lacuna: cand.lacuna,
+            let entry = SectorEntry::new(
+                sector_key,
+                coord.routing_bits(),
+                cand.effective_cost,
+                cand.lacuna,
                 fold_epoch,
-            };
+            );
             let dom_count = pareto
                 .and_then(|rep| rep.best())
                 .map_or(0, |best| best.dominates_count);
-            let fold = FoldRecord {
-                turn_seq: fold_epoch,
-                sector_coord: coord,
-                branch_tag: cand.branch_tag,
-                lacuna: cand.lacuna,
-                effective_cost: cand.effective_cost,
-                friction_q7: mediation.map_or(cand.signal.conflict_q7, |m| m.friction_q7),
-                confidence_q7: cand.signal.confidence_q7,
-                dominated_count: dom_count,
-            };
+            let fold = FoldRecord::new(
+                fold_epoch,
+                coord,
+                cand.branch_tag,
+                cand.lacuna,
+                cand.effective_cost,
+                [
+                    mediation.map_or(cand.signal.conflict_q7, |m| m.friction_q7),
+                    cand.signal.confidence_q7,
+                    dom_count,
+                ],
+            );
             Some((entry, fold))
         } else {
             None
@@ -552,9 +584,9 @@ impl ShadowCompositeBoard {
         }
 
         if let Some((entry, fold)) = pending_fold {
-            let _ = self.sector_tree.insert_or_evict_oldest(entry);
+            let _ = self.sector_tree.insert_or_evict_oldest(&entry);
             let _ = self.sector_tree.rebalance_out_of_execution();
-            self.fold_log.push(fold);
+            self.fold_log.push(&fold);
         }
 
         self.telemetry_ring.record_public_event(event);
@@ -606,6 +638,30 @@ impl ShadowCompositeBoard {
         commit_target: Option<SpaceId>,
         now_unix_sec: u64,
     ) -> Result<ConfinedContinuationPlan, KitError> {
+        let mut confined_sectors = ConfinedSectorTree::new();
+        let mut confined_folds = ConfinedFoldLog::new();
+        let res = self.step_confined_isolated_with_scratch(
+            root_spec,
+            children,
+            provider,
+            commit_target,
+            now_unix_sec,
+            (&mut confined_sectors, &mut confined_folds),
+        );
+        confined_sectors.zero_scrub();
+        confined_folds.zero_scrub();
+        res
+    }
+
+    pub(crate) fn step_confined_isolated_with_scratch(
+        &mut self,
+        root_spec: &LocalFrameSpec,
+        children: &[LocalFrameSpec],
+        provider: &dyn ContextProvider,
+        commit_target: Option<SpaceId>,
+        now_unix_sec: u64,
+        (confined_sectors, confined_folds): (&mut ConfinedSectorTree, &mut ConfinedFoldLog),
+    ) -> Result<ConfinedContinuationPlan, KitError> {
         let budget =
             derive_expansion_budget(&self.policy, TelemetryHeadroomInput::UNOBSERVED, true)?;
         let mut tree = ConfinedShadowTree::try_new(budget, root_spec, None)?;
@@ -619,31 +675,28 @@ impl ShadowCompositeBoard {
         let frontier = tree.extract_frontier();
         let plan = decide_confined_continuation(&frontier, &tree.budget())?;
 
-        // Exercise isolated Confined sector/fold buffers (auto-scrubbed on Drop) without touching
-        // any public ring, public fold log, or public sequence number.
-        let mut confined_sectors = ConfinedSectorTree::new();
-        let mut confined_folds = ConfinedFoldLog::new();
         if let Some(slot) = plan.verdict().selected_slot()
             && let Some(cand) = frontier.slots()[usize::from(slot)]
         {
             let coord = SectorCoord::from_lineage(cand.lineage);
-            let _ = confined_sectors.insert_entry(SectorEntry {
-                key_digest: cand.branch_tag,
-                routing_bits: coord.routing_bits(),
-                cost: cand.effective_cost,
-                lacuna: cand.lacuna,
-                fold_epoch: 0,
-            });
-            confined_folds.push(FoldRecord {
-                turn_seq: 0,
-                sector_coord: coord,
-                branch_tag: cand.branch_tag,
-                lacuna: cand.lacuna,
-                effective_cost: cand.effective_cost,
-                friction_q7: cand.signal.conflict_q7,
-                confidence_q7: cand.signal.confidence_q7,
-                dominated_count: 0,
-            });
+            let entry = SectorEntry::new(
+                cand.branch_tag,
+                coord.routing_bits(),
+                cand.effective_cost,
+                cand.lacuna,
+                0,
+            );
+            let _ = confined_sectors.insert_or_evict_oldest(&entry);
+            let _ = confined_sectors.rebalance_out_of_execution();
+            let fold = FoldRecord::new(
+                0,
+                coord,
+                cand.branch_tag,
+                cand.lacuna,
+                cand.effective_cost,
+                [cand.signal.conflict_q7, cand.signal.confidence_q7, 0],
+            );
+            confined_folds.push(&fold);
         }
 
         let halt_fail_closed = matches!(plan.action(), ContinuationAction::HaltFailClosed { .. });

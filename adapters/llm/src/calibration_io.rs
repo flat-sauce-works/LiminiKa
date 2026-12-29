@@ -35,7 +35,7 @@ pub enum CalibrationIntegrityPolicy<'a> {
     /// Permits unsigned `.lmnkc` caches while verifying any `0xFF01` digest present and failing
     /// closed on tampered or standalone `0xFF02` security sections.
     AllowUnsigned,
-    /// Requires a verified `0xFF01` canonical `LMNK-V2-HASH` digest.
+    /// Requires a verified `0xFF01` canonical `LMNK-V1-HASH` digest.
     RequireContentHash,
     /// Requires both a verified `0xFF01` digest and a strictly verified `0xFF02` signature bound
     /// to `(scheme, public_key)`.
@@ -459,7 +459,7 @@ impl CalibrationProfile {
     }
 
     /// Encodes this artifact into a cryptographically sealed `.lmnkc` container carrying canonical
-    /// `LMNK-V2-*` `0xFF01` content hash and optional `0xFF02` signature using strictly `Lv.2`
+    /// `LMNK-V1-*` `0xFF01` content hash and optional `0xFF02` signature using strictly `Lv.2`
     /// [`DigestPort`] (zero `liminika-codec` dependency, `--no-default-features` WASM clean).
     ///
     /// # Errors
@@ -610,7 +610,7 @@ impl CalibrationProfile {
     }
 
     /// Parses an untrusted `Unclassified<&[u8]>` `.lmnkc` container once, verifies its canonical
-    /// `LMNK-V2-*` `0xFF01`/`0xFF02` security sections under `policy` via `Lv.2` [`DigestPort`]
+    /// `LMNK-V1-*` `0xFF01`/`0xFF02` security sections under `policy` via `Lv.2` [`DigestPort`]
     /// and optional [`SignatureVerifierPort`], and decodes the calibration profile fail-closed.
     ///
     /// # Errors

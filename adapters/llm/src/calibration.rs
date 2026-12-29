@@ -185,7 +185,7 @@ pub enum CalibrationError {
     /// Container carries `0xFF01`/`0xFF02` security sections but was passed to CRC-only `decode`
     /// instead of `decode_verified`.
     IntegrityVerificationRequired,
-    /// Embedded `0xFF01` digest disagreed with the recomputed canonical `LMNK-V2-HASH` digest.
+    /// Embedded `0xFF01` digest disagreed with the recomputed canonical `LMNK-V1-HASH` digest.
     ContentHashMismatch,
     /// Embedded `0xFF02` signature failed strict cryptographic verification.
     SignatureVerificationFailed,

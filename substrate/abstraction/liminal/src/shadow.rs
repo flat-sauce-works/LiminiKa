@@ -39,7 +39,7 @@
 use core::fmt;
 use core::mem::{align_of, size_of};
 
-use crate::axiom::Lacuna;
+use crate::axiom::{Lacuna, scrub_slice_in_place, scrub_slot_in_place};
 use crate::frame::{Lanes4, is_valid_raw_lanes4};
 use crate::invariants::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED,
@@ -706,9 +706,9 @@ impl PublicShadowVerdict {
     }
 }
 
-/// Validated strict width-4 confined-zone `Shadow` frame (constant-length redacted `Debug`/
-/// `Display`; cannot be converted into [`PublicShadowFrame`]).
-#[derive(Clone, Copy)]
+/// Validated strict width-4 confined-zone `Shadow` frame (move-only, non-`Copy`, zero-scrubbed
+/// on `Drop`, constant-length redacted `Debug`/`Display`; cannot be converted into
+/// [`PublicShadowFrame`]).
 pub struct ConfinedShadowFrame {
     branches: [ShadowBranch; SHADOW_MAX_BRANCHES],
     active_mask: u8,
@@ -731,6 +731,26 @@ impl ConfinedShadowFrame {
                 branches,
                 active_mask,
                 required_mask,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Validates and evaluates `branches` strictly by shared reference and returns a move-only
+    /// [`ConfinedShadowVerdict`] without staging a by-value [`ConfinedShadowFrame`] copy on the
+    /// caller's stack (`0 alloc`, `0 float`).
+    ///
+    /// # Errors
+    /// Returns [`ShadowError`] under the exact same rules as [`Self::try_new`].
+    #[inline]
+    pub const fn eval_ref(
+        branches: &[ShadowBranch; SHADOW_MAX_BRANCHES],
+        active_mask: u8,
+        required_mask: u8,
+    ) -> Result<ConfinedShadowVerdict, ShadowError> {
+        match validate_shadow_frame(branches, active_mask, required_mask, false) {
+            Ok(()) => Ok(ConfinedShadowVerdict {
+                raw: evaluate_shadow_frame(branches, active_mask, required_mask),
             }),
             Err(e) => Err(e),
         }
@@ -766,6 +786,20 @@ impl ConfinedShadowFrame {
         evaluate_shadow_frame_into(branches, active_mask, required_mask, emit);
         Ok(())
     }
+
+    /// Overwrites all branch slots and masks in place with zeroed defaults (`0 unsafe`, `0 alloc`).
+    #[inline]
+    pub fn zero_scrub(&mut self) {
+        scrub_slice_in_place(&mut self.branches, ShadowBranch::inactive());
+        scrub_slot_in_place(&mut self.active_mask, 0);
+        scrub_slot_in_place(&mut self.required_mask, 0);
+    }
+}
+
+impl Drop for ConfinedShadowFrame {
+    fn drop(&mut self) {
+        self.zero_scrub();
+    }
 }
 
 impl fmt::Debug for ConfinedShadowFrame {
@@ -781,8 +815,8 @@ impl fmt::Display for ConfinedShadowFrame {
 }
 
 /// Confined-zone convergence verdict produced exclusively by [`ConfinedShadowFrame::select_best`]
-/// (constant-length redacted `Debug`/`Display`; exposes no conversion to [`PublicShadowVerdict`]).
-#[derive(Clone, Copy)]
+/// or [`ConfinedShadowFrame::eval_ref`] (move-only, non-`Copy`, zero-scrubbed on `Drop`,
+/// constant-length redacted `Debug`/`Display`; exposes no conversion to [`PublicShadowVerdict`]).
 pub struct ConfinedShadowVerdict {
     raw: RawShadowVerdict,
 }
@@ -791,21 +825,21 @@ impl ConfinedShadowVerdict {
     /// Returns the convergence [`ShadowStatus`].
     #[inline(always)]
     #[must_use]
-    pub const fn status(self) -> ShadowStatus {
+    pub const fn status(&self) -> ShadowStatus {
         self.raw.status
     }
 
     /// Returns the resulting [`Lacuna`] classification.
     #[inline(always)]
     #[must_use]
-    pub const fn outcome_lacuna(self) -> Lacuna {
+    pub const fn outcome_lacuna(&self) -> Lacuna {
         self.raw.outcome_lacuna
     }
 
     /// Returns the winning slot index (`0..=3`), or `None` if no branch was selected.
     #[inline(always)]
     #[must_use]
-    pub const fn selected_slot(self) -> Option<u8> {
+    pub const fn selected_slot(&self) -> Option<u8> {
         self.raw.selected_slot
     }
 
@@ -813,22 +847,44 @@ impl ConfinedShadowVerdict {
     /// (never sets legal runner-up slots that merely lost tie-breaks).
     #[inline(always)]
     #[must_use]
-    pub const fn why_rejected_mask(self) -> u8 {
+    pub const fn why_rejected_mask(&self) -> u8 {
         self.raw.why_rejected_mask
     }
 
     /// Returns the winning branch's integer `cost` (`0` when `selected_slot()` is `None`).
     #[inline(always)]
     #[must_use]
-    pub const fn selected_cost(self) -> u32 {
+    pub const fn selected_cost(&self) -> u32 {
         self.raw.selected_cost
     }
 
     /// Returns the winning branch's `Pathless` `branch_tag` (`0` when `selected_slot()` is `None`).
     #[inline(always)]
     #[must_use]
-    pub const fn selected_branch_tag(self) -> u32 {
+    pub const fn selected_branch_tag(&self) -> u32 {
         self.raw.selected_branch_tag
+    }
+
+    /// Overwrites all verdict members in place with zeroed defaults (`0 unsafe`, `0 alloc`).
+    #[inline]
+    pub fn zero_scrub(&mut self) {
+        scrub_slot_in_place(
+            &mut self.raw,
+            RawShadowVerdict {
+                status: ShadowStatus::Skip,
+                outcome_lacuna: Lacuna::Unobserved,
+                selected_slot: None,
+                why_rejected_mask: 0,
+                selected_cost: 0,
+                selected_branch_tag: 0,
+            },
+        );
+    }
+}
+
+impl Drop for ConfinedShadowVerdict {
+    fn drop(&mut self) {
+        self.zero_scrub();
     }
 }
 

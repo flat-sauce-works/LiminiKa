@@ -332,6 +332,13 @@ pub struct SidecarTurnInput {
 impl Drop for SidecarTurnInput {
     fn drop(&mut self) {
         scrub_string_capacity(&mut self.prompt_text);
+        liminika_liminal::scrub_option_in_place(&mut self.explicit_locality_sig, 0);
+        liminika_liminal::scrub_option_in_place(&mut self.anchor_sig, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.reads_secret, false);
+        liminika_liminal::scrub_slot_in_place(&mut self.requests_egress, false);
+        liminika_liminal::scrub_slot_in_place(&mut self.vram_load_q15, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.latency_load_q15, 0);
+        liminika_liminal::scrub_slot_in_place(&mut self.external_fault, false);
     }
 }
 

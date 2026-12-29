@@ -20,7 +20,7 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use liminika_kit::serve_gateway_threaded;
 use liminika_kit::{
-    ConfinedBearerToken, ConfinedByteBuffer, DEFAULT_MAX_BODY_BYTES, ExpectedLoopbackHost,
+    ConfinedByteBuffer, ConfinedInboundBearerToken, DEFAULT_MAX_BODY_BYTES, ExpectedLoopbackHost,
     GatewayError, GatewayHandler, GatewayRequest, GatewayResponder, HARD_MAX_BODY_BYTES,
     Http1Config, HttpMethod, InboundRequestMeta, InboundSecurityPolicy, InboundStream, KitError,
     MANDATORY_SECURITY_HEADERS, MemoryGatewayPort, MemoryInboundStream, SecurityReject,
@@ -147,7 +147,7 @@ impl Read for FailingReader {
 #[test]
 fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
     let host = ExpectedLoopbackHost::ipv4_loopback(18_080).expect("valid host");
-    let token = ConfinedBearerToken::from_str_checked(SHARED_BEARER).expect("valid bearer");
+    let token = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("valid bearer");
     let policy = InboundSecurityPolicy::new(host, token, 64).expect("valid policy");
     assert_eq!(MANDATORY_SECURITY_HEADERS.len(), 2);
     assert_eq!(DEFAULT_MAX_BODY_BYTES, 64 * 1024);
@@ -179,7 +179,7 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
         let t_handle =
             t_port.push_raw_connection(build_shared_keepalive_sequence("127.0.0.1:18080"));
         t_port.push_saturated();
-        let t_tok = ConfinedBearerToken::from_str_checked(SHARED_BEARER).expect("tok");
+        let t_tok = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("tok");
         let t_pol = Arc::new(InboundSecurityPolicy::new(host, t_tok, 64).expect("pol"));
         let t_stats = serve_gateway_threaded(
             &t_port,
@@ -200,12 +200,12 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
     assert_eq!(err_ep, KitError::Gateway(GatewayError::InvalidEndpoint));
     assert!(!err_ep.to_string().is_empty());
 
-    let bad_tok: KitError = ConfinedBearerToken::from_str_checked("has space")
+    let bad_tok: KitError = ConfinedInboundBearerToken::from_str_checked("has space")
         .unwrap_err()
         .into();
     assert_eq!(bad_tok, KitError::Gateway(GatewayError::InvalidBearerToken));
 
-    let tok_cfg = ConfinedBearerToken::from_str_checked("cfg-ok").expect("tok");
+    let tok_cfg = ConfinedInboundBearerToken::from_str_checked("cfg-ok").expect("tok");
     let bad_cfg = InboundSecurityPolicy::new(host, tok_cfg, HARD_MAX_BODY_BYTES + 1).unwrap_err();
     assert_eq!(bad_cfg, GatewayError::InvalidConfig);
 
@@ -437,7 +437,7 @@ fn gateway_real_loopback_tcp_keepalive_sse_parity_and_clean_shutdown_e2e() {
     let expected_host = port.expected_host();
     assert_eq!(expected_host.canonical_host_header(), host_str);
 
-    let token = ConfinedBearerToken::from_str_checked(SHARED_BEARER).expect("valid token");
+    let token = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("valid token");
     let policy = Arc::new(
         InboundSecurityPolicy::new(expected_host, token, DEFAULT_MAX_BODY_BYTES).expect("policy"),
     );
@@ -554,7 +554,7 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     let expected_host = port.expected_host();
     let shutdown = port.shutdown_handle();
 
-    let token = ConfinedBearerToken::from_str_checked(SHARED_BEARER).expect("token");
+    let token = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("token");
     let policy = Arc::new(InboundSecurityPolicy::new(expected_host, token, 32).expect("policy"));
     let srv_pol = Arc::clone(&policy);
     let server = thread::spawn(move || {
@@ -721,7 +721,7 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     let sat_host = sat_port.local_endpoint().host_header_value();
     let sat_expected = sat_port.expected_host();
     let sat_shutdown = sat_port.shutdown_handle();
-    let sat_token = ConfinedBearerToken::from_str_checked(SHARED_BEARER).expect("sat token");
+    let sat_token = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("sat token");
     let sat_policy =
         Arc::new(InboundSecurityPolicy::new(sat_expected, sat_token, 32).expect("sat policy"));
     let sat_server = thread::spawn(move || {

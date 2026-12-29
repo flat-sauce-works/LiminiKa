@@ -1,103 +1,77 @@
 // name: substrate/interpretation/codec/src/replay_codec.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure `R1` independent-magic `LMR2` two-tier DEK-wrap AEAD Level-2 replay snapshot codec
+//! Pure `R1` independent-magic `LMSR` two-tier DEK-wrap AEAD Level-2 replay snapshot codec
 //! (`0 unsafe`, `0 float`, `0 std::fs`, `0` external deps, WASM-compatible).
 //!
 //! Operates over [`DigestPort`], [`AeadCipherPort`], [`TempNonceSource`], [`SlotKek`], and
-//! [`LocalBlobStore`], strictly isolated from Per-File Slot Seal (`LMSL`) even under an identical
-//! [`SlotKek`].
+//! [`LocalBlobStore`], strictly isolated from Per-File Slot Seal (`LMSL`) and confined retained
+//! nodes (`LMSN`) even under an identical [`SlotKek`].
 
 use std::fmt;
 
 use liminika_liminal::Unclassified;
 
+use crate::aead_seal::{
+    AEAD_TAG_BYTES, SealCryptoReject, SealDek, compute_padded_bucket_len,
+    generate_nonzero_nonce_24, open_padded_bucket_xchacha20, seal_prepared_bucket_xchacha20,
+    unwrap_dek_xchacha20, wrap_dek_xchacha20,
+};
 use crate::framing::{
-    AeadCipherPort, AeadScheme, DigestPort, FramingReject, HashScheme, MAX_SEAL_HEADER_BYTES,
-    SealFramePolicy, classify_seal_frame,
+    AeadCipherPort, DigestPort, FramingReject, HashScheme, MAX_SEAL_HEADER_BYTES, SealFramePolicy,
+    classify_seal_frame,
 };
-use crate::ports::{
-    CryptoError, LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32, ct_is_zero_32,
-};
+use crate::ports::{LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32};
 use crate::state_store::{ScrubBytesGuard, ScrubVecGuard, scrub_bytes, scrub_vec_capacity};
 use crate::trace_codec::{
     MAX_LEVEL1_TRACE_RECORDS, SHADOW_TRACE_RECORD_BYTES, ShadowTraceRecord, TraceCodecError,
 };
 
-/// Independent 4-byte magic for Level-2 AEAD sealed replay snapshots (`b"LMR2"`), strictly
-/// disjoint from Per-File Slot Seal (`b"LMSL"`).
-pub const LMR2_MAGIC: [u8; 4] = *b"LMR2";
-/// Active Level-2 `LMR2` outer envelope format version (`1`).
-pub const LMR2_FORMAT_VERSION_V1: u16 = 1;
-/// Active Level-2 `LMR2` AEAD seal scheme (`1 = XChaCha20-Poly1305`).
-pub const LMR2_SEAL_SCHEME_XCHACHA20_POLY1305: u16 = 1;
-/// Exact wire byte size of the naturally 8-byte-aligned `LMR2` plaintext header (`160 B`).
-pub const LMR2_HEADER_BYTES: usize = 160;
+/// Independent 4-byte magic for Level-2 AEAD sealed replay snapshots (`b"LMSR"`), strictly
+/// disjoint from Per-File Slot Seal (`b"LMSL"`) and confined retained nodes (`b"LMSN"`).
+pub const LMSR_MAGIC: [u8; 4] = *b"LMSR";
+/// Active Level-2 `LMSR` outer seal format version (`1`).
+pub const LMSR_FORMAT_VERSION_V1: u16 = 1;
+/// Active Level-2 `LMSR` AEAD seal scheme (`1 = XChaCha20-Poly1305`).
+pub const LMSR_SEAL_SCHEME_XCHACHA20_POLY1305: u16 = 1;
+/// Exact wire byte size of the naturally 8-byte-aligned `LMSR` plaintext header (`160 B`).
+pub const LMSR_HEADER_BYTES: usize = 160;
 /// Detached Poly1305 authentication tag byte length (`16 B`).
-pub const LMR2_TAG_BYTES: usize = 16;
+pub const LMSR_TAG_BYTES: usize = AEAD_TAG_BYTES;
 /// Fixed 4 KiB payload bucket alignment granularity for Level-2 replay snapshots (`4,096 B`).
-pub const LMR2_BUCKET_ALIGNMENT: usize = 4_096;
+pub const LMSR_BUCKET_ALIGNMENT: usize = 4_096;
 /// Hard ceiling on Level-2 ciphertext bucket bytes (`4 MiB`).
-pub const LMR2_MAX_BUCKET_BYTES: usize = 4 * 1024 * 1024;
-/// Hard ceiling on total Level-2 `LMR2` envelope bytes.
-pub const LMR2_MAX_ENVELOPE_BYTES: u64 =
-    (LMR2_HEADER_BYTES + LMR2_MAX_BUCKET_BYTES + LMR2_TAG_BYTES) as u64;
+pub const LMSR_MAX_BUCKET_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling on total Level-2 `LMSR` seal bytes.
+pub const LMSR_MAX_ENVELOPE_BYTES: u64 =
+    (LMSR_HEADER_BYTES + LMSR_MAX_BUCKET_BYTES + LMSR_TAG_BYTES) as u64;
 /// Current Level-2 inner plaintext payload schema version (`1`).
-pub const LMR2_INNER_SCHEMA_V1: u16 = 1;
+pub const LMSR_INNER_SCHEMA_V1: u16 = 1;
 /// Fixed header bytes inside Level-2 inner plaintext (`12 B`).
-const LMR2_INNER_HEADER_BYTES: usize = 12;
+const LMSR_INNER_HEADER_BYTES: usize = 12;
 
-/// Domain separator for Level-2 `LMR2` DEK-wrap AEAD associated data (`21 B`).
+/// Domain separator for Level-2 `LMSR` DEK-wrap AEAD associated data (`21 B`).
 pub const DOMAIN_REPLAY_L2_KW_AAD: &[u8] = b"LMNK-V1-REPLAY-L2-KW\0";
-/// Domain separator for Level-2 `LMR2` payload AEAD associated data (`18 B`).
+/// Domain separator for Level-2 `LMSR` payload AEAD associated data (`18 B`).
 pub const DOMAIN_REPLAY_L2_PAYLOAD_AAD: &[u8] = b"LMNK-V1-REPLAY-L2\0";
 
-const LMR2_KW_AAD_BYTES: usize = 21 + 2 + 2 + 4 + 32;
-const LMR2_PAYLOAD_AAD_BYTES: usize = 18 + LMR2_HEADER_BYTES;
+const LMSR_KW_AAD_BYTES: usize = 21 + 2 + 2 + 4 + 32;
+const LMSR_PAYLOAD_AAD_BYTES: usize = 18 + LMSR_HEADER_BYTES;
 
-struct Lmr2Dek {
-    bytes: [u8; 32],
-}
-
-impl Lmr2Dek {
-    fn generate(nonce_source: &dyn TempNonceSource) -> Result<Self, TraceCodecError> {
-        let mut raw = nonce_source.next_random_32()?;
-        if ct_is_zero_32(&raw) {
-            scrub_bytes(&mut raw);
-            return Err(TraceCodecError::Crypto(CryptoError::RngFailed));
-        }
-        let dek = Self { bytes: raw };
-        scrub_bytes(&mut raw);
-        Ok(dek)
-    }
-
-    fn from_unwrapped_zeroizing(raw: &mut [u8; 32]) -> Result<Self, TraceCodecError> {
-        if ct_is_zero_32(raw) {
-            scrub_bytes(raw);
-            return Err(TraceCodecError::KeyUnwrapFailed);
-        }
-        let dek = Self { bytes: *raw };
-        scrub_bytes(raw);
-        Ok(dek)
-    }
-
-    #[inline(always)]
-    const fn as_bytes(&self) -> &[u8; 32] {
-        &self.bytes
+fn map_seal_reject(e: SealCryptoReject) -> TraceCodecError {
+    match e {
+        SealCryptoReject::Crypto(c) => TraceCodecError::Crypto(c),
+        SealCryptoReject::KeyUnwrapFailed => TraceCodecError::KeyUnwrapFailed,
+        SealCryptoReject::AuthenticationFailed => TraceCodecError::AuthenticationFailed,
+        SealCryptoReject::LimitExceeded => TraceCodecError::LimitExceeded,
     }
 }
 
-impl Drop for Lmr2Dek {
-    fn drop(&mut self) {
-        scrub_bytes(&mut self.bytes);
-    }
-}
-
-/// Parsed `160 B` naturally 8-byte-aligned `LMR2` plaintext outer header (zero host paths, zero
-/// wall-clock timestamps, strictly disjoint from `LMSL`).
+/// Parsed `160 B` naturally 8-byte-aligned `LMSR` plaintext outer header (zero host paths, zero
+/// wall-clock timestamps, strictly disjoint from `LMSL` and `LMSN`).
 ///
 /// Wire layout (`160 B`, self-framed for PQ expansion):
-/// - `@0..4`: `b"LMR2"`
+/// - `@0..4`: `b"LMSR"`
 /// - `@4..6`: `format_version: u16` (`1`)
 /// - `@6..8`: `seal_scheme_id: u16` (`1 = XChaCha20-Poly1305`)
 /// - `@8..10`: `header_bytes: u16` (`160`, `% 8 == 0`, `<= 8,192`)
@@ -111,8 +85,8 @@ impl Drop for Lmr2Dek {
 /// - `@128..152`: `payload_nonce: [u8; 24]`
 /// - `@152..160`: `reserved: [u8; 8]` (`[0; 8]`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Lmr2Header {
-    /// Outer envelope format version (`1`).
+pub struct LmsrHeader {
+    /// Outer seal format version (`1`).
     pub format_version: u16,
     /// AEAD seal scheme identifier (`1 = XChaCha20-Poly1305`).
     pub seal_scheme_id: u16,
@@ -134,12 +108,12 @@ pub struct Lmr2Header {
     pub payload_nonce: [u8; 24],
 }
 
-impl Lmr2Header {
+impl LmsrHeader {
     /// Serializes this header into its exact `160 B` canonical little-endian wire layout.
     #[must_use]
-    pub fn encode(&self) -> [u8; LMR2_HEADER_BYTES] {
-        let mut out = [0u8; LMR2_HEADER_BYTES];
-        out[0..4].copy_from_slice(&LMR2_MAGIC);
+    pub fn encode(&self) -> [u8; LMSR_HEADER_BYTES] {
+        let mut out = [0u8; LMSR_HEADER_BYTES];
+        out[0..4].copy_from_slice(&LMSR_MAGIC);
         out[4..6].copy_from_slice(&self.format_version.to_le_bytes());
         out[6..8].copy_from_slice(&self.seal_scheme_id.to_le_bytes());
         out[8..10].copy_from_slice(&self.header_bytes.to_le_bytes());
@@ -155,17 +129,17 @@ impl Lmr2Header {
         out
     }
 
-    /// Parses and structurally validates a self-framed `160 B` `LMR2` header fail-closed.
+    /// Parses and structurally validates a self-framed `160 B` `LMSR` header fail-closed.
     ///
     /// # Errors
     /// Returns [`TraceCodecError`] on magic mismatch, unsupported version/scheme, invalid
     /// `header_bytes`/`flags`, misaligned bucket length, zero nonce, or non-zero reserved tail.
     pub fn decode(raw: &[u8]) -> Result<Self, TraceCodecError> {
-        if raw.len() < 16 || raw[0..4] != LMR2_MAGIC {
+        if raw.len() < 16 || raw[0..4] != LMSR_MAGIC {
             return Err(TraceCodecError::MalformedEnvelope);
         }
         let format_version = u16::from_le_bytes([raw[4], raw[5]]);
-        if format_version != LMR2_FORMAT_VERSION_V1 {
+        if format_version != LMSR_FORMAT_VERSION_V1 {
             return Err(TraceCodecError::UnsupportedFormatVersion(format_version));
         }
         let seal_scheme_id = u16::from_le_bytes([raw[6], raw[7]]);
@@ -184,17 +158,17 @@ impl Lmr2Header {
         if flags != 0 {
             return Err(TraceCodecError::MalformedEnvelope);
         }
-        if seal_scheme_id != LMR2_SEAL_SCHEME_XCHACHA20_POLY1305 {
+        if seal_scheme_id != LMSR_SEAL_SCHEME_XCHACHA20_POLY1305 {
             return Err(TraceCodecError::UnsupportedSealScheme(seal_scheme_id));
         }
-        if header_usize != LMR2_HEADER_BYTES {
+        if header_usize != LMSR_HEADER_BYTES {
             return Err(TraceCodecError::MalformedEnvelope);
         }
         let bucket_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let bucket_usize = bucket_len as usize;
-        if bucket_usize < LMR2_BUCKET_ALIGNMENT
-            || !bucket_usize.is_multiple_of(LMR2_BUCKET_ALIGNMENT)
-            || bucket_usize > LMR2_MAX_BUCKET_BYTES
+        if bucket_usize < LMSR_BUCKET_ALIGNMENT
+            || !bucket_usize.is_multiple_of(LMSR_BUCKET_ALIGNMENT)
+            || bucket_usize > LMSR_MAX_BUCKET_BYTES
         {
             return Err(TraceCodecError::MalformedEnvelope);
         }
@@ -229,13 +203,7 @@ impl Lmr2Header {
 }
 
 fn scrub_trace_records_vec(records: &mut Vec<ShadowTraceRecord>) {
-    let cap = records.capacity();
-    records.resize(cap, ShadowTraceRecord::empty());
-    for rec in records.iter_mut() {
-        *rec = ShadowTraceRecord::empty();
-        core::hint::black_box(&mut *rec);
-    }
-    records.clear();
+    crate::state_store::scrub_vec_full_capacity(records, ShadowTraceRecord::empty());
 }
 
 /// Move-only, redacted, zero-scrubbing Level-2 decrypted replay snapshot (`EA-04`).
@@ -313,7 +281,7 @@ impl ConfinedReplaySnapshot {
         scrub_trace_records_vec(&mut self.confined_records);
         scrub_vec_capacity(&mut self.opaque_payload);
         scrub_bytes(&mut self.level1_blake3);
-        self.public_base_crc32 = 0;
+        crate::state_store::scrub_slot_in_place(&mut self.public_base_crc32, 0);
     }
 }
 
@@ -329,13 +297,13 @@ impl Drop for ConfinedReplaySnapshot {
     }
 }
 
-fn build_lmr2_kw_aad(
+fn build_lmsr_kw_aad(
     format_version: u16,
     seal_scheme_id: u16,
     public_base_crc32: u32,
     level1_blake3: &[u8; 32],
-) -> [u8; LMR2_KW_AAD_BYTES] {
-    let mut aad = [0u8; LMR2_KW_AAD_BYTES];
+) -> [u8; LMSR_KW_AAD_BYTES] {
+    let mut aad = [0u8; LMSR_KW_AAD_BYTES];
     aad[0..21].copy_from_slice(DOMAIN_REPLAY_L2_KW_AAD);
     aad[21..23].copy_from_slice(&format_version.to_le_bytes());
     aad[23..25].copy_from_slice(&seal_scheme_id.to_le_bytes());
@@ -344,10 +312,10 @@ fn build_lmr2_kw_aad(
     aad
 }
 
-fn build_lmr2_payload_aad(header_raw: &[u8; LMR2_HEADER_BYTES]) -> [u8; LMR2_PAYLOAD_AAD_BYTES] {
-    let mut aad = [0u8; LMR2_PAYLOAD_AAD_BYTES];
+fn build_lmsr_payload_aad(header_raw: &[u8; LMSR_HEADER_BYTES]) -> [u8; LMSR_PAYLOAD_AAD_BYTES] {
+    let mut aad = [0u8; LMSR_PAYLOAD_AAD_BYTES];
     aad[0..18].copy_from_slice(DOMAIN_REPLAY_L2_PAYLOAD_AAD);
-    aad[18..LMR2_PAYLOAD_AAD_BYTES].copy_from_slice(header_raw);
+    aad[18..LMSR_PAYLOAD_AAD_BYTES].copy_from_slice(header_raw);
     aad
 }
 
@@ -365,8 +333,8 @@ pub struct Level2ReplayPayload<'a> {
     pub opaque_payload: &'a [u8],
 }
 
-/// Seals a Level-2 confined replay snapshot into an independent-magic `LMR2` two-tier DEK-wrap
-/// 4 KiB padded AEAD envelope.
+/// Seals a Level-2 confined replay snapshot into an independent-magic `LMSR` two-tier DEK-wrap
+/// 4 KiB padded AEAD frame.
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] on record/ceiling validation failure, RNG error, or AEAD failure.
@@ -387,57 +355,31 @@ pub fn seal_level2_replay_snapshot(
         .len()
         .checked_mul(SHADOW_TRACE_RECORD_BYTES)
         .ok_or(TraceCodecError::LimitExceeded)?;
-    let inner_len = LMR2_INNER_HEADER_BYTES
+    let inner_len = LMSR_INNER_HEADER_BYTES
         .checked_add(rec_bytes_len)
         .and_then(|v| v.checked_add(opaque_payload.len()))
         .ok_or(TraceCodecError::LimitExceeded)?;
-    let raw_framed = inner_len
-        .checked_add(4)
-        .ok_or(TraceCodecError::LimitExceeded)?;
-    let bucket_len = raw_framed
-        .div_ceil(LMR2_BUCKET_ALIGNMENT)
-        .checked_mul(LMR2_BUCKET_ALIGNMENT)
-        .ok_or(TraceCodecError::LimitExceeded)?;
-    if bucket_len > LMR2_MAX_BUCKET_BYTES {
-        return Err(TraceCodecError::LimitExceeded);
-    }
+    let bucket_len =
+        compute_padded_bucket_len(inner_len, LMSR_BUCKET_ALIGNMENT, LMSR_MAX_BUCKET_BYTES)
+            .map_err(map_seal_reject)?;
 
-    let dek = Lmr2Dek::generate(nonce_source)?;
-    let kw_nonce = nonce_source.next_nonce_24()?;
-    let payload_nonce = nonce_source.next_nonce_24()?;
-    if kw_nonce == [0u8; 24] || payload_nonce == [0u8; 24] {
-        return Err(TraceCodecError::Crypto(CryptoError::RngFailed));
-    }
+    let dek = SealDek::generate(nonce_source).map_err(map_seal_reject)?;
+    let kw_nonce = generate_nonzero_nonce_24(nonce_source).map_err(map_seal_reject)?;
+    let payload_nonce = generate_nonzero_nonce_24(nonce_source).map_err(map_seal_reject)?;
 
-    let kw_aad = build_lmr2_kw_aad(
-        LMR2_FORMAT_VERSION_V1,
-        LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+    let kw_aad = build_lmsr_kw_aad(
+        LMSR_FORMAT_VERSION_V1,
+        LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
         public_base_crc32,
         &level1_blake3,
     );
-    let mut kw_ct = ScrubBytesGuard::new(*dek.as_bytes());
-    let mut kw_tag = [0u8; LMR2_TAG_BYTES];
-    let kw_tag_len = aead
-        .seal_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            kek.as_bytes(),
-            &kw_nonce,
-            &kw_aad,
-            kw_ct.as_mut_array(),
-            &mut kw_tag,
-        )
-        .map_err(|e| TraceCodecError::Crypto(CryptoError::from(e)))?;
-    if kw_tag_len != LMR2_TAG_BYTES {
-        return Err(TraceCodecError::Crypto(CryptoError::MalformedPayload));
-    }
-    let mut kw_ct_and_tag = [0u8; 48];
-    kw_ct_and_tag[0..32].copy_from_slice(kw_ct.as_slice());
-    kw_ct_and_tag[32..48].copy_from_slice(&kw_tag);
+    let kw_ct_and_tag =
+        wrap_dek_xchacha20(kek, aead, &kw_nonce, &kw_aad, &dek).map_err(map_seal_reject)?;
 
-    let header = Lmr2Header {
-        format_version: LMR2_FORMAT_VERSION_V1,
-        seal_scheme_id: LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
-        header_bytes: LMR2_HEADER_BYTES as u16,
+    let header = LmsrHeader {
+        format_version: LMSR_FORMAT_VERSION_V1,
+        seal_scheme_id: LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+        header_bytes: LMSR_HEADER_BYTES as u16,
         flags: 0,
         bucket_len: bucket_len as u32,
         public_base_crc32,
@@ -447,16 +389,16 @@ pub fn seal_level2_replay_snapshot(
         payload_nonce,
     };
     let header_raw = header.encode();
-    let payload_aad = build_lmr2_payload_aad(&header_raw);
+    let payload_aad = build_lmsr_payload_aad(&header_raw);
 
     let mut bucket = ScrubVecGuard::zeroed(bucket_len);
     bucket[0..4].copy_from_slice(&(inner_len as u32).to_le_bytes());
     let mut cursor = 4usize;
-    bucket[cursor..cursor + 2].copy_from_slice(&LMR2_INNER_SCHEMA_V1.to_le_bytes());
+    bucket[cursor..cursor + 2].copy_from_slice(&LMSR_INNER_SCHEMA_V1.to_le_bytes());
     bucket[cursor + 2..cursor + 4].copy_from_slice(&0u16.to_le_bytes());
     bucket[cursor + 4..cursor + 8].copy_from_slice(&(confined_records.len() as u32).to_le_bytes());
     bucket[cursor + 8..cursor + 12].copy_from_slice(&(opaque_payload.len() as u32).to_le_bytes());
-    cursor += LMR2_INNER_HEADER_BYTES;
+    cursor += LMSR_INNER_HEADER_BYTES;
     for rec in confined_records {
         let encoded = ScrubBytesGuard::new(rec.to_le_bytes()?);
         bucket[cursor..cursor + SHADOW_TRACE_RECORD_BYTES].copy_from_slice(encoded.as_slice());
@@ -464,57 +406,45 @@ pub fn seal_level2_replay_snapshot(
     }
     bucket[cursor..cursor + opaque_payload.len()].copy_from_slice(opaque_payload);
 
-    let mut tag = [0u8; LMR2_TAG_BYTES];
-    let tag_len = aead
-        .seal_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            dek.as_bytes(),
-            &payload_nonce,
-            &payload_aad,
-            &mut bucket,
-            &mut tag,
-        )
-        .map_err(|e| TraceCodecError::Crypto(CryptoError::from(e)))?;
-    if tag_len != LMR2_TAG_BYTES {
-        return Err(TraceCodecError::Crypto(CryptoError::MalformedPayload));
-    }
+    let tag = seal_prepared_bucket_xchacha20(&dek, aead, &payload_nonce, &payload_aad, &mut bucket)
+        .map_err(map_seal_reject)?;
 
-    let mut out = Vec::with_capacity(LMR2_HEADER_BYTES + bucket_len + LMR2_TAG_BYTES);
+    let mut out = Vec::with_capacity(LMSR_HEADER_BYTES + bucket_len + LMSR_TAG_BYTES);
     out.extend_from_slice(&header_raw);
     out.extend_from_slice(&bucket);
     out.extend_from_slice(&tag);
     Ok(out)
 }
 
-/// Verifies and decrypts a Level-2 `LMR2` replay snapshot under `kek` and `min_seal_scheme`
+/// Verifies and decrypts a Level-2 `LMSR` replay snapshot under `kek` and `min_seal_scheme`
 /// through the single `framing::classify_seal_frame` gate, scrubbing all temporary plaintext
 /// buffers on any failure.
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] on framing mismatch, scheme downgrade, unsupported future PQ or
-/// fork scheme, cross-format `LMSL` rejection, DEK unwrap failure, AEAD authentication failure,
-/// non-zero bucket padding, or malformed inner payload.
+/// fork scheme, cross-format `LMSL`/`LMSN` rejection, DEK unwrap failure, AEAD authentication
+/// failure, non-zero bucket padding, or malformed inner payload.
 pub fn unseal_level2_replay_snapshot(
     envelope_bytes: &[u8],
     min_seal_scheme: u16,
     kek: &SlotKek,
     aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
-    if (envelope_bytes.len() as u64) > LMR2_MAX_ENVELOPE_BYTES {
+    if (envelope_bytes.len() as u64) > LMSR_MAX_ENVELOPE_BYTES {
         return Err(TraceCodecError::LimitExceeded);
     }
     let frame = classify_seal_frame(
         Unclassified::new(envelope_bytes),
         SealFramePolicy {
-            magic: LMR2_MAGIC,
-            expected_version: LMR2_FORMAT_VERSION_V1,
-            active_scheme: LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
-            active_header_bytes: LMR2_HEADER_BYTES,
+            magic: LMSR_MAGIC,
+            expected_version: LMSR_FORMAT_VERSION_V1,
+            active_scheme: LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+            active_header_bytes: LMSR_HEADER_BYTES,
             require_zero_flags: true,
             min_seal_scheme,
-            bucket_alignment: LMR2_BUCKET_ALIGNMENT,
-            max_bucket_bytes: LMR2_MAX_BUCKET_BYTES,
-            tag_bytes: LMR2_TAG_BYTES,
+            bucket_alignment: LMSR_BUCKET_ALIGNMENT,
+            max_bucket_bytes: LMSR_MAX_BUCKET_BYTES,
+            tag_bytes: LMSR_TAG_BYTES,
         },
     )
     .map_err(|rej| match rej {
@@ -532,65 +462,31 @@ pub fn unseal_level2_replay_snapshot(
         | FramingReject::KeySchemeMismatch { .. } => TraceCodecError::MalformedEnvelope,
     })?
     .into_inner();
-    let header = Lmr2Header::decode(frame.header)?;
+    let header = LmsrHeader::decode(frame.header)?;
 
-    let kw_aad = build_lmr2_kw_aad(
+    let kw_aad = build_lmsr_kw_aad(
         header.format_version,
         header.seal_scheme_id,
         header.public_base_crc32,
         &header.level1_blake3,
     );
-    let mut kw_buf = ScrubBytesGuard::zeroed();
-    kw_buf
-        .as_mut_array()
-        .copy_from_slice(&header.kw_ct_and_tag[0..32]);
-    let mut kw_tag = [0u8; 16];
-    kw_tag.copy_from_slice(&header.kw_ct_and_tag[32..48]);
-    if aead
-        .open_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            kek.as_bytes(),
-            &header.kw_nonce,
-            &kw_aad,
-            kw_buf.as_mut_array(),
-            &kw_tag,
-        )
-        .is_err()
-    {
-        return Err(TraceCodecError::KeyUnwrapFailed);
-    }
-    let dek = Lmr2Dek::from_unwrapped_zeroizing(kw_buf.as_mut_array())?;
+    let dek = unwrap_dek_xchacha20(kek, aead, &header.kw_nonce, &kw_aad, &header.kw_ct_and_tag)
+        .map_err(map_seal_reject)?;
 
-    let mut header_raw = [0u8; LMR2_HEADER_BYTES];
+    let mut header_raw = [0u8; LMSR_HEADER_BYTES];
     header_raw.copy_from_slice(frame.header);
-    let payload_aad = build_lmr2_payload_aad(&header_raw);
+    let payload_aad = build_lmsr_payload_aad(&header_raw);
 
-    let mut bucket = ScrubVecGuard::from_slice(frame.bucket);
-    let mut payload_tag = [0u8; 16];
-    payload_tag.copy_from_slice(frame.tag);
-
-    if aead
-        .open_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            dek.as_bytes(),
-            &header.payload_nonce,
-            &payload_aad,
-            &mut bucket,
-            &payload_tag,
-        )
-        .is_err()
-    {
-        return Err(TraceCodecError::AuthenticationFailed);
-    }
-
-    let inner_len = u32::from_le_bytes([bucket[0], bucket[1], bucket[2], bucket[3]]) as usize;
-    let payload_end = match 4usize.checked_add(inner_len) {
-        Some(end) if inner_len >= LMR2_INNER_HEADER_BYTES && end <= bucket.len() => end,
-        _ => return Err(TraceCodecError::AuthenticationFailed),
-    };
-    if bucket[payload_end..].iter().any(|&b| b != 0) {
-        return Err(TraceCodecError::AuthenticationFailed);
-    }
+    let (mut bucket, payload_end) = open_padded_bucket_xchacha20(
+        &dek,
+        aead,
+        &header.payload_nonce,
+        &payload_aad,
+        frame.bucket,
+        frame.tag,
+        LMSR_INNER_HEADER_BYTES,
+    )
+    .map_err(map_seal_reject)?;
 
     let (rec_count, opaque_len) = {
         let inner = &bucket[4..payload_end];
@@ -600,9 +496,9 @@ pub fn unseal_level2_replay_snapshot(
         let opaque_len = u32::from_le_bytes([inner[8], inner[9], inner[10], inner[11]]) as usize;
         let expected_inner = rec_count
             .checked_mul(SHADOW_TRACE_RECORD_BYTES)
-            .and_then(|v| v.checked_add(LMR2_INNER_HEADER_BYTES))
+            .and_then(|v| v.checked_add(LMSR_INNER_HEADER_BYTES))
             .and_then(|v| v.checked_add(opaque_len));
-        if schema != LMR2_INNER_SCHEMA_V1
+        if schema != LMSR_INNER_SCHEMA_V1
             || res != 0
             || rec_count > MAX_LEVEL1_TRACE_RECORDS
             || expected_inner != Some(inner.len())
@@ -620,7 +516,7 @@ pub fn unseal_level2_replay_snapshot(
     }
 
     let mut confined_records = ScrubRecordsGuard(Vec::with_capacity(rec_count));
-    let mut cursor = 4 + LMR2_INNER_HEADER_BYTES;
+    let mut cursor = 4 + LMSR_INNER_HEADER_BYTES;
     for _ in 0..rec_count {
         let rec =
             ShadowTraceRecord::from_le_bytes(&bucket[cursor..cursor + SHADOW_TRACE_RECORD_BYTES])?;
@@ -643,7 +539,7 @@ pub fn unseal_level2_replay_snapshot(
     })
 }
 
-/// Seals and persists a Level-2 `LMR2` replay snapshot via [`LocalBlobStore`] (owner-only ACL +
+/// Seals and persists a Level-2 `LMSR` replay snapshot via [`LocalBlobStore`] (owner-only ACL +
 /// `PathGuard` enforced by the physical realization).
 ///
 /// # Errors
@@ -663,7 +559,7 @@ pub fn store_level2_replay_blob(
 }
 
 /// Loads, verifies binding against `(expected_public_base_crc32, expected_level1_blake3)`, and
-/// decrypts a Level-2 `LMR2` replay snapshot from [`LocalBlobStore`].
+/// decrypts a Level-2 `LMSR` replay snapshot from [`LocalBlobStore`].
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] if the blob is missing, fails AEAD/framing verification, or does
@@ -676,11 +572,11 @@ pub fn load_level2_replay_blob(
     kek: &SlotKek,
     aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
-    let Some(raw_bytes) = store.get_blob(key, LMR2_MAX_ENVELOPE_BYTES)? else {
+    let Some(raw_bytes) = store.get_blob(key, LMSR_MAX_ENVELOPE_BYTES)? else {
         return Err(TraceCodecError::MissingBlob);
     };
     let raw = ScrubVecGuard::new(raw_bytes);
-    let snap = unseal_level2_replay_snapshot(&raw, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, kek, aead)?;
+    let snap = unseal_level2_replay_snapshot(&raw, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, kek, aead)?;
     drop(raw);
     if snap.public_base_crc32 != expected_public_base_crc32
         || !ct_eq_32(&snap.level1_blake3, &expected_level1_blake3)
@@ -700,7 +596,8 @@ mod tests {
     use crate::seal::{SlotId, seal_slot_bytes, unseal_slot_bytes};
     use crate::trace_codec::TraceChannel;
 
-    use crate::framing::CoreCryptoError;
+    use crate::framing::{AeadScheme, CoreCryptoError};
+    use crate::ports::CryptoError;
 
     /// Pure deterministic test-only cipher implementing `DigestPort` + `AeadCipherPort` for `R1`
     /// replay codec unit tests (real XChaCha20-Poly1305 + BLAKE3 E2E lives in
@@ -810,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn level2_lmr2_isolates_from_lmsl_under_same_kek_and_fires_all_error_variants() {
+    fn level2_lmsr_isolates_from_lmsl_under_same_kek_and_fires_all_error_variants() {
         let cipher = TestReplayCipher;
         let nonces = CounterNonceSource::new(100);
         let mut kek_raw_1 = [0xA5u8; 32];
@@ -840,13 +737,13 @@ mod tests {
             confined_records: &[rec],
             opaque_payload: secret_payload,
         };
-        let lmr2 =
-            seal_level2_replay_snapshot(&l2_payload, &kek, &cipher, &nonces).expect("seal LMR2");
+        let lmsr =
+            seal_level2_replay_snapshot(&l2_payload, &kek, &cipher, &nonces).expect("seal LMSR");
 
-        // Same-KEK cross-format transplant: LMR2 fed to LMSL Slot Seal MUST fail closed.
+        // Same-KEK cross-format transplant: LMSR fed to LMSL Slot Seal MUST fail closed.
         assert_eq!(
             unseal_slot_bytes(
-                &lmr2,
+                &lmsr,
                 SlotId::SlotA,
                 [0x77u8; 32],
                 crate::seal::SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -857,7 +754,7 @@ mod tests {
             Some(crate::seal::SlotSealError::MalformedEnvelope)
         );
 
-        // Same-KEK cross-format transplant: LMSL Slot Seal fed to LMR2 MUST fail closed.
+        // Same-KEK cross-format transplant: LMSL Slot Seal fed to LMSR MUST fail closed.
         let lmsl = seal_slot_bytes(
             b"inner-lmnk-placeholder",
             SlotId::SlotA,
@@ -871,7 +768,7 @@ mod tests {
         assert_eq!(
             unseal_level2_replay_snapshot(
                 &lmsl,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek,
                 &cipher
             )
@@ -881,12 +778,12 @@ mod tests {
 
         // Round-trip + redacted Debug + constant-time opaque payload digest verification.
         let snap = unseal_level2_replay_snapshot(
-            &lmr2,
-            LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            &lmsr,
+            LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
             &kek,
             &cipher,
         )
-        .expect("unseal LMR2");
+        .expect("unseal LMSR");
         assert_eq!(format!("{snap:?}"), "ConfinedReplaySnapshot([REDACTED])");
         assert_eq!(snap.public_base_crc32(), 0xCAFE_BABE);
         assert!(snap.verify_level1_blake3(&l1_digest));
@@ -907,7 +804,7 @@ mod tests {
 
         // Scheme downgrade (min_seal_scheme = 2 vs active 1) -> SealSchemeDowngrade.
         assert_eq!(
-            unseal_level2_replay_snapshot(&lmr2, 2, &kek, &cipher).unwrap_err(),
+            unseal_level2_replay_snapshot(&lmsr, 2, &kek, &cipher).unwrap_err(),
             TraceCodecError::SealSchemeDowngrade {
                 min_required: 2,
                 found: 1,
@@ -917,16 +814,16 @@ mod tests {
         // Future PQ expanded header (scheme=2, header_bytes=2048) & fork band (0x8001) -> Exterior
         // UnsupportedSealScheme.
         for ext_scheme in [2u16, 0x8001u16] {
-            let mut future = vec![0u8; 2048 + LMR2_BUCKET_ALIGNMENT + LMR2_TAG_BYTES];
-            future[0..4].copy_from_slice(&LMR2_MAGIC);
-            future[4..6].copy_from_slice(&LMR2_FORMAT_VERSION_V1.to_le_bytes());
+            let mut future = vec![0u8; 2048 + LMSR_BUCKET_ALIGNMENT + LMSR_TAG_BYTES];
+            future[0..4].copy_from_slice(&LMSR_MAGIC);
+            future[4..6].copy_from_slice(&LMSR_FORMAT_VERSION_V1.to_le_bytes());
             future[6..8].copy_from_slice(&ext_scheme.to_le_bytes());
             future[8..10].copy_from_slice(&2048u16.to_le_bytes());
-            future[12..16].copy_from_slice(&(LMR2_BUCKET_ALIGNMENT as u32).to_le_bytes());
+            future[12..16].copy_from_slice(&(LMSR_BUCKET_ALIGNMENT as u32).to_le_bytes());
             assert_eq!(
                 unseal_level2_replay_snapshot(
                     &future,
-                    LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                    LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                     &kek,
                     &cipher
                 )
@@ -938,8 +835,8 @@ mod tests {
         // Wrong KEK -> KeyUnwrapFailed.
         assert_eq!(
             unseal_level2_replay_snapshot(
-                &lmr2,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                &lmsr,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &wrong_kek,
                 &cipher
             )
@@ -948,12 +845,12 @@ mod tests {
         );
 
         // 1-bit flip in ciphertext -> AuthenticationFailed.
-        let mut tamper_ct = lmr2.clone();
-        tamper_ct[LMR2_HEADER_BYTES + 12] ^= 0x01;
+        let mut tamper_ct = lmsr.clone();
+        tamper_ct[LMSR_HEADER_BYTES + 12] ^= 0x01;
         assert_eq!(
             unseal_level2_replay_snapshot(
                 &tamper_ct,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek,
                 &cipher
             )
@@ -962,48 +859,48 @@ mod tests {
         );
 
         // Unsupported version / scheme / non-zero flags / non-zero reserved tail.
-        let mut bad_ver = lmr2.clone();
+        let mut bad_ver = lmsr.clone();
         bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
         assert_eq!(
             unseal_level2_replay_snapshot(
                 &bad_ver,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek,
                 &cipher
             )
             .unwrap_err(),
             TraceCodecError::UnsupportedFormatVersion(99)
         );
-        let mut bad_scheme = lmr2.clone();
+        let mut bad_scheme = lmsr.clone();
         bad_scheme[6..8].copy_from_slice(&7u16.to_le_bytes());
         assert_eq!(
             unseal_level2_replay_snapshot(
                 &bad_scheme,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek,
                 &cipher
             )
             .unwrap_err(),
             TraceCodecError::UnsupportedSealScheme(7)
         );
-        let mut bad_flags = lmr2.clone();
+        let mut bad_flags = lmsr.clone();
         bad_flags[10..12].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(
             unseal_level2_replay_snapshot(
                 &bad_flags,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek,
                 &cipher
             )
             .unwrap_err(),
             TraceCodecError::MalformedEnvelope
         );
-        let mut bad_res = lmr2.clone();
+        let mut bad_res = lmsr.clone();
         bad_res[159] = 1;
         assert_eq!(
             unseal_level2_replay_snapshot(
                 &bad_res,
-                LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+                LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
                 &kek,
                 &cipher
             )
@@ -1016,7 +913,7 @@ mod tests {
         assert_eq!(
             load_level2_replay_blob(
                 &blobs,
-                "replay/missing.lmr2",
+                "replay/missing.lmsr",
                 0xCAFE_BABE,
                 l1_digest,
                 &kek,
@@ -1027,18 +924,18 @@ mod tests {
         );
         let stored_len = store_level2_replay_blob(
             &blobs,
-            "replay/r0.lmr2",
+            "replay/r0.lmsr",
             &l2_payload,
             &kek,
             &cipher,
             &nonces,
         )
         .expect("store blob");
-        assert_eq!(stored_len, lmr2.len());
+        assert_eq!(stored_len, lmsr.len());
         assert_eq!(
             load_level2_replay_blob(
                 &blobs,
-                "replay/r0.lmr2",
+                "replay/r0.lmsr",
                 0xDEAD_BEEF,
                 l1_digest,
                 &kek,
@@ -1049,7 +946,7 @@ mod tests {
         );
         let mut loaded = load_level2_replay_blob(
             &blobs,
-            "replay/r0.lmr2",
+            "replay/r0.lmsr",
             0xCAFE_BABE,
             l1_digest,
             &kek,

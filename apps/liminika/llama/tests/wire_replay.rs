@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Deterministic 100% offline (`0 std::net`, `0` secrets) replay tests covering all 6 real
-//! `llama-server` protocol compatibility dialects plus fail-closed fault and `ConfinedBearerToken`
+//! `llama-server` protocol compatibility dialects plus fail-closed fault and `ConfinedOutboundBearerToken`
 //! zero-leak invariants.
 
 use std::collections::VecDeque;
@@ -12,10 +12,10 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ConfinedBearerToken, FinishReason, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget, PublicCompletionRequest,
-    SidecarClientConfig, SsePostParams, StreamControl, StreamTransport, TokenEvent,
-    TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
+    ConfinedOutboundBearerToken, FinishReason, HttpError, JsonError, LlamaClientError,
+    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTarget,
+    PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamControl, StreamTransport,
+    TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError, loopback_endpoint_to_target,
     loopback_target_to_endpoint, parse_sse_json_event, read_http_control_status, stream_http_sse,
     write_http_post_empty_with_auth, write_http_post_request_with_auth,
 };
@@ -79,8 +79,8 @@ impl StreamTransport for ReplayTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-        auth: Option<&ConfinedBearerToken>,
-        _permit: liminika_runtime::LoopbackErasePermit,
+        auth: Option<&ConfinedOutboundBearerToken>,
+        _permit: liminika_runtime::LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError> {
         let target = loopback_endpoint_to_target(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");
@@ -99,7 +99,7 @@ impl StreamTransport for ReplayTransport {
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-        auth: Option<&ConfinedBearerToken>,
+        auth: Option<&ConfinedOutboundBearerToken>,
         permit: liminika_runtime::EgressPermit,
     ) -> Result<u16, LlamaClientError> {
         if !permit.is_public_only() {
@@ -354,7 +354,8 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
         "abc\tdef",
         "tok-\u{00E9}",
     ] {
-        let err = ConfinedBearerToken::new(bad).expect_err("invalid auth token must fail closed");
+        let err =
+            ConfinedOutboundBearerToken::new(bad).expect_err("invalid auth token must fail closed");
         assert_eq!(err, WireProtocolError::Http(HttpError::HeaderInjection));
         assert!(!format!("{err:?}").contains(bad) || bad.is_empty());
     }
@@ -362,7 +363,8 @@ fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_
     // 2. Valid token redacts Debug/Display completely and attaches Authorization header on both
     //    public turns, confined turns, and /slots/{id}?action=erase without leaking into outputs,
     //    EventSink, or errors.
-    let token = ConfinedBearerToken::new(token_canary).expect("valid visible ASCII bearer token");
+    let token =
+        ConfinedOutboundBearerToken::new(token_canary).expect("valid visible ASCII bearer token");
     assert_eq!(format!("{token:?}"), REDACTED_LABEL);
     assert_eq!(format!("{token}"), REDACTED_LABEL);
     assert!(!format!("{token:?}").contains(token_canary));

@@ -109,18 +109,14 @@ impl<T: Copy, const N: usize> InlineList<T, N> {
     }
 
     /// Overwrites every inline slot and every spill slot (including spare `Vec` capacity) with
-    /// `zero_fill`, passing through [`core::hint::black_box`] to discourage dead-store
-    /// elimination. When `release_spill` is `true`, drops any heap spill buffer completely.
+    /// `zero_fill` via [`liminika_liminal::scrub_slice_in_place`] (`black_box(&mut ...)` +
+    /// `SeqCst` compiler fence). When `release_spill` is `true`, drops any heap spill buffer
+    /// completely.
     pub(crate) fn zero_scrub_with(&mut self, zero_fill: T, release_spill: bool) {
-        self.inline = [zero_fill; N];
-        self.len = 0;
-        let _ = core::hint::black_box(&mut self.inline);
+        liminika_liminal::scrub_slice_in_place(&mut self.inline, zero_fill);
+        liminika_liminal::scrub_slot_in_place(&mut self.len, 0);
         if let Some(vec) = &mut self.spill {
-            let cap = vec.capacity();
-            vec.clear();
-            vec.resize(cap, zero_fill);
-            let _ = core::hint::black_box(vec.as_mut_slice());
-            vec.clear();
+            liminika_codec::scrub_vec_full_capacity(vec, zero_fill);
             if release_spill {
                 vec.shrink_to_fit();
             }

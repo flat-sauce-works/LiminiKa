@@ -18,12 +18,12 @@ use core::fmt;
 use core::hint::black_box;
 use std::io::Read;
 
-use liminika_runtime::{scrub_bytes, scrub_vec_capacity};
+use liminika_runtime::{scrub_bytes, scrub_slot_in_place, scrub_vec_capacity};
 
 use crate::gateway::GatewayError;
 
-/// Maximum permitted length in bytes for a [`ConfinedBearerToken`].
-pub const MAX_BEARER_TOKEN_BYTES: usize = 256;
+/// Maximum permitted length in bytes for a [`ConfinedInboundBearerToken`].
+pub const MAX_INBOUND_BEARER_TOKEN_BYTES: usize = 256;
 
 /// Default maximum permitted request body size (`64 KiB`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
@@ -263,10 +263,10 @@ impl fmt::Display for ExpectedLoopbackHost {
 /// 1. Move-only ownership prevents accidental copying (`E0382`):
 ///
 /// ```compile_fail,E0382
-/// use liminika_kit::ConfinedBearerToken;
+/// use liminika_kit::ConfinedInboundBearerToken;
 ///
-/// fn consume(_: ConfinedBearerToken) {}
-/// fn reject_reuse(tok: ConfinedBearerToken) {
+/// fn consume(_: ConfinedInboundBearerToken) {}
+/// fn reject_reuse(tok: ConfinedInboundBearerToken) {
 ///     consume(tok);
 ///     consume(tok);
 /// }
@@ -275,20 +275,20 @@ impl fmt::Display for ExpectedLoopbackHost {
 /// 2. Short-circuit equality (`PartialEq`) is intentionally absent (`E0369`):
 ///
 /// ```compile_fail,E0369
-/// use liminika_kit::ConfinedBearerToken;
+/// use liminika_kit::ConfinedInboundBearerToken;
 ///
-/// fn reject_eq(a: ConfinedBearerToken, b: ConfinedBearerToken) -> bool {
+/// fn reject_eq(a: ConfinedInboundBearerToken, b: ConfinedInboundBearerToken) -> bool {
 ///     a == b
 /// }
 /// ```
-pub struct ConfinedBearerToken {
-    bytes: [u8; MAX_BEARER_TOKEN_BYTES],
+pub struct ConfinedInboundBearerToken {
+    bytes: [u8; MAX_INBOUND_BEARER_TOKEN_BYTES],
     len: usize,
 }
 
-impl ConfinedBearerToken {
-    /// Constructs a validated [`ConfinedBearerToken`] from owned UTF-8/ASCII token bytes
-    /// (`1..=MAX_BEARER_TOKEN_BYTES`, visible ASCII `0x21..=0x7E` only).
+impl ConfinedInboundBearerToken {
+    /// Constructs a validated [`ConfinedInboundBearerToken`] from owned UTF-8/ASCII token bytes
+    /// (`1..=MAX_INBOUND_BEARER_TOKEN_BYTES`, visible ASCII `0x21..=0x7E` only).
     ///
     /// Copies the validated secret into a fixed-length stack/struct buffer and immediately scrubs
     /// the caller's `Vec<u8>` across its full allocation capacity on both success and failure.
@@ -298,20 +298,20 @@ impl ConfinedBearerToken {
     /// control, or non-ASCII bytes.
     pub fn from_bytes(mut bytes: Vec<u8>) -> Result<Self, GatewayError> {
         let valid = !bytes.is_empty()
-            && bytes.len() <= MAX_BEARER_TOKEN_BYTES
+            && bytes.len() <= MAX_INBOUND_BEARER_TOKEN_BYTES
             && bytes.iter().all(|&b| (0x21..=0x7E).contains(&b));
         if !valid {
             scrub_vec_capacity(&mut bytes);
             return Err(GatewayError::InvalidBearerToken);
         }
-        let mut fixed = [0u8; MAX_BEARER_TOKEN_BYTES];
+        let mut fixed = [0u8; MAX_INBOUND_BEARER_TOKEN_BYTES];
         let len = bytes.len();
         fixed[..len].copy_from_slice(&bytes);
         scrub_vec_capacity(&mut bytes);
         Ok(Self { bytes: fixed, len })
     }
 
-    /// Constructs a validated [`ConfinedBearerToken`] directly from a `&str` slice with zero
+    /// Constructs a validated [`ConfinedInboundBearerToken`] directly from a `&str` slice with zero
     /// intermediate heap copy of the secret.
     ///
     /// # Errors
@@ -319,12 +319,12 @@ impl ConfinedBearerToken {
     pub fn from_str_checked(raw: &str) -> Result<Self, GatewayError> {
         let bytes = raw.as_bytes();
         let valid = !bytes.is_empty()
-            && bytes.len() <= MAX_BEARER_TOKEN_BYTES
+            && bytes.len() <= MAX_INBOUND_BEARER_TOKEN_BYTES
             && bytes.iter().all(|&b| (0x21..=0x7E).contains(&b));
         if !valid {
             return Err(GatewayError::InvalidBearerToken);
         }
-        let mut fixed = [0u8; MAX_BEARER_TOKEN_BYTES];
+        let mut fixed = [0u8; MAX_INBOUND_BEARER_TOKEN_BYTES];
         let len = bytes.len();
         fixed[..len].copy_from_slice(bytes);
         Ok(Self { bytes: fixed, len })
@@ -338,16 +338,16 @@ impl ConfinedBearerToken {
         let cand_len = candidate.len();
         let mut diff: usize = expected_len ^ cand_len;
 
-        // Always scan MAX_BEARER_TOKEN_BYTES iterations reading `self.bytes[i]` unconditionally
-        // (zero-padded past `self.len`) so secret length never controls a branch.
+        // Always scan MAX_INBOUND_BEARER_TOKEN_BYTES iterations reading `self.bytes[i]`
+        // unconditionally (zero-padded past `self.len`) so secret length never controls a branch.
         let mut i = 0usize;
-        while i < MAX_BEARER_TOKEN_BYTES {
+        while i < MAX_INBOUND_BEARER_TOKEN_BYTES {
             let e = self.bytes[i];
             let c = if i < cand_len { candidate[i] } else { 0 };
             diff |= usize::from(e ^ c);
             i += 1;
         }
-        black_box(diff) == 0 && expected_len > 0 && cand_len <= MAX_BEARER_TOKEN_BYTES
+        black_box(diff) == 0 && expected_len > 0 && cand_len <= MAX_INBOUND_BEARER_TOKEN_BYTES
     }
 
     /// Verifies an HTTP `Authorization` header (`Bearer <secret>`) in constant time.
@@ -369,17 +369,16 @@ impl ConfinedBearerToken {
     }
 }
 
-impl fmt::Debug for ConfinedBearerToken {
+impl fmt::Debug for ConfinedInboundBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ConfinedBearerToken([REDACTED])")
+        f.write_str("ConfinedInboundBearerToken([REDACTED])")
     }
 }
 
-impl Drop for ConfinedBearerToken {
+impl Drop for ConfinedInboundBearerToken {
     fn drop(&mut self) {
         scrub_bytes(&mut self.bytes);
-        self.len = 0;
-        let _ = black_box(self.len);
+        scrub_slot_in_place(&mut self.len, 0);
     }
 }
 
@@ -398,13 +397,21 @@ impl ConfinedByteBuffer {
         }
     }
 
-    /// Appends one byte if `self.len() < limit`.
+    /// Appends one byte if `self.len() < limit`, scrubbing any replaced heap allocation if the
+    /// buffer must grow.
     ///
     /// # Errors
     /// Returns [`GatewayError::HeaderLimitExceeded`] when `self.len() >= limit`.
     pub fn push_byte(&mut self, byte: u8, limit: usize) -> Result<(), GatewayError> {
         if self.buf.len() >= limit {
             return Err(GatewayError::HeaderLimitExceeded);
+        }
+        if self.buf.len() == self.buf.capacity() {
+            let next_cap = self.buf.capacity().saturating_mul(2).max(64).min(limit);
+            let mut grown = Vec::with_capacity(next_cap);
+            grown.extend_from_slice(&self.buf);
+            let mut old = core::mem::replace(&mut self.buf, grown);
+            scrub_vec_capacity(&mut old);
         }
         self.buf.push(byte);
         Ok(())
@@ -423,6 +430,10 @@ impl ConfinedByteBuffer {
         self.scrub_and_reset();
         if len == 0 {
             return Ok(());
+        }
+        if len > self.buf.capacity() {
+            let mut old = core::mem::replace(&mut self.buf, Vec::with_capacity(len));
+            scrub_vec_capacity(&mut old);
         }
         self.buf.resize(len, 0);
         let mut read_total = 0usize;
@@ -521,7 +532,7 @@ pub struct AuthorizedRequestGuard {
 /// before reading any body bytes.
 pub struct InboundSecurityPolicy {
     expected_host: ExpectedLoopbackHost,
-    bearer_token: ConfinedBearerToken,
+    bearer_token: ConfinedInboundBearerToken,
     max_body_bytes: usize,
 }
 
@@ -533,7 +544,7 @@ impl InboundSecurityPolicy {
     /// Returns [`GatewayError::InvalidConfig`] when `max_body_bytes > HARD_MAX_BODY_BYTES`.
     pub fn new(
         expected_host: ExpectedLoopbackHost,
-        bearer_token: ConfinedBearerToken,
+        bearer_token: ConfinedInboundBearerToken,
         max_body_bytes: usize,
     ) -> Result<Self, GatewayError> {
         if max_body_bytes > HARD_MAX_BODY_BYTES {
@@ -758,8 +769,9 @@ mod tests {
         assert!(cbuf.is_empty());
         assert_eq!(cbuf.buf.capacity(), 32);
 
-        // Verify drop-path scrubbing on ConfinedBearerToken directly via explicit scrub call.
-        let mut tok = ConfinedBearerToken::from_str_checked("canary-bearer-xyz").expect("tok");
+        // Verify drop-path scrubbing on ConfinedInboundBearerToken directly via explicit scrub call.
+        let mut tok =
+            ConfinedInboundBearerToken::from_str_checked("canary-bearer-xyz").expect("tok");
         assert!(tok.verify_authorization_header(Some("Bearer canary-bearer-xyz")));
         assert!(!tok.verify_authorization_header(None));
         assert!(!tok.verify_authorization_header(Some("Basic Zm9vOmJhcg==")));

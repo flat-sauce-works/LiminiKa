@@ -826,25 +826,22 @@ fn autonomous_lanes_pareto_partition_sector_mirrors_zero_bit_0x0403_and_ni() {
         let win_slot = out.verdict.selected_slot().expect("winner");
         let win_cand = frontier.slots()[win_slot as usize].expect("win cand");
         let coord = SectorCoord::from_lineage(win_cand.lineage);
-        let _ = sector_tree
-            .insert_entry(SectorEntry::from_digest(
-                win_cand.branch_tag,
-                win_cand.effective_cost,
-                win_cand.lacuna,
-                1,
-            ))
-            .expect("sector entry");
+        let entry = SectorEntry::from_digest(
+            win_cand.branch_tag,
+            win_cand.effective_cost,
+            win_cand.lacuna,
+            1,
+        );
+        let _ = sector_tree.insert_entry(&entry).expect("sector entry");
         let mut fold_log = PublicFoldLog::new();
-        fold_log.push(FoldRecord {
-            turn_seq: 1,
-            sector_coord: coord,
-            branch_tag: win_cand.branch_tag,
-            lacuna: win_cand.lacuna,
-            effective_cost: win_cand.effective_cost,
-            friction_q7: verdict_clean.friction_q7,
-            confidence_q7: win_cand.signal.confidence_q7,
-            dominated_count: 1,
-        });
+        fold_log.push(&FoldRecord::new(
+            1,
+            coord,
+            win_cand.branch_tag,
+            win_cand.lacuna,
+            win_cand.effective_cost,
+            [verdict_clean.friction_q7, win_cand.signal.confidence_q7, 1],
+        ));
         assert_eq!(fold_log.len(), 1);
 
         let bundle = rt
@@ -864,25 +861,18 @@ fn autonomous_lanes_pareto_partition_sector_mirrors_zero_bit_0x0403_and_ni() {
     // World B: Parallel ConfinedSectorTree + ConfinedFoldLog + ConfinedShadowTree commit -> 0-bit NI.
     let mut rt_b = make_runtime(&bp);
     let mut conf_sector = ConfinedSectorTree::new();
-    let _ = conf_sector
-        .insert_entry(SectorEntry::from_digest(
-            0xCAFE_0001,
-            42,
-            liminika_liminal::Lacuna::Interior,
-            1,
-        ))
-        .expect("conf sector");
+    let conf_entry =
+        SectorEntry::from_digest(0xCAFE_0001, 42, liminika_liminal::Lacuna::Interior, 1);
+    let _ = conf_sector.insert_entry(&conf_entry).expect("conf sector");
     let mut conf_log = ConfinedFoldLog::new();
-    conf_log.push(FoldRecord {
-        turn_seq: 1,
-        sector_coord: SectorCoord::ROOT,
-        branch_tag: 0xDEAD_BEEF,
-        lacuna: liminika_liminal::Lacuna::Interior,
-        effective_cost: 42,
-        friction_q7: 0,
-        confidence_q7: 120,
-        dominated_count: 0,
-    });
+    conf_log.push(&FoldRecord::new(
+        1,
+        SectorCoord::ROOT,
+        0xDEAD_BEEF,
+        liminika_liminal::Lacuna::Interior,
+        42,
+        [0, 120, 0],
+    ));
     let conf_view = rt_b.whole_view(TelemetryScope::LocalInclusive);
     let conf_budget =
         derive_budget_from_whole_view(&ExpansionPolicy::DEFAULT, &conf_view, None, true)

@@ -129,9 +129,9 @@ pub const FIX_EXCLUDED_DIRS: &[&str] = words! {
 
 /// Binary or platform-CRLF extensions skipped during LF and text scans.
 pub const BINARY_OR_NON_LF_EXTS: &[&str] = words! {
-    "lmnkb", "lmnkc", "lmnkl", "lmnkp", "safetensors", "gguf", "bin", "spv", "png", "jpg", "jpeg",
-    "gif", "ico", "pdf", "zip", "tar", "gz", "wasm", "a", "lib", "so", "dll", "dylib", "exe", "o",
-    "obj", "pdb", "bat", "cmd",
+    "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmsr", "lmsn", "safetensors", "gguf", "bin", "spv",
+    "png", "jpg", "jpeg", "gif", "ico", "pdf", "zip", "tar", "gz", "wasm", "a", "lib", "so",
+    "dll", "dylib", "exe", "o", "obj", "pdb", "bat", "cmd",
 };
 
 /// File extensions requiring `// name: <rel>` + `// SPDX-License-Identifier:` headers.
@@ -188,7 +188,8 @@ pub const DOMAIN_LLM_BANNED_WORDS: &[&str] = words! {
     "rotary", "persona", "personas", "vocab", "gguf", "ggml", "safetensors", "candle", "llm",
     "llms", "attention", "transformer", "transformers", "embedding", "embeddings", "cka", "rank1",
     "lora", "finetune", "finetuning", "perplexity", "chatml", "cuda", "cublas", "vram", "tensor",
-    "tensors", "onnx", "pytorch", "huggingface", "softmax", "bpe",
+    "tensors", "onnx", "pytorch", "huggingface", "softmax", "bpe", "chatbot", "copilot", "ollama",
+    "vllm", "llamacpp", "openai", "anthropic", "mcp",
 };
 
 /// (b) Network / Web / RPC / P2P vocabulary banned across domain-agnostic `substrate/*`.
@@ -202,6 +203,7 @@ pub const DOMAIN_NET_BANNED_WORDS: &[&str] = words! {
 pub const DOMAIN_DB_BANNED_WORDS: &[&str] = words! {
     "sql", "sqlite", "postgres", "postgresql", "mysql", "mariadb", "redis", "mongodb", "rocksdb",
     "lmdb", "duckdb", "nosql", "parquet", "cassandra", "dynamodb", "clickhouse", "leveldb",
+    "vectordb", "qdrant", "milvus", "pinecone", "chromadb",
 };
 
 /// (d) GUI / desktop / game / media vocabulary banned across domain-agnostic `substrate/*`.
@@ -620,7 +622,8 @@ pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
 /// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`).
 pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = words! {
     "a", "bak", "bearer", "bin", "bk", "ckpt", "corrupt", "crt", "dll", "dylib", "exe", "ggml",
-    "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmr2", "log",
+    "gguf", "gz", "jsonl", "key", "lcov", "lib", "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmr2",
+    "lmsn", "lmsr", "log",
     "ndjson", "o", "obj", "onnx", "p12", "pdb", "pem", "pfx", "profdata", "profraw", "pt", "pth",
     "pub", "safetensors", "sec", "secret", "secrets", "so", "swo", "swp", "tar", "tmp", "token",
     "zip",
@@ -724,6 +727,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("substrate/interpretation/codec/src/state_io.rs", "StateIoError");
     strict("substrate/interpretation/codec/src/state_io.rs", "StateSectionFailure");
     strict("substrate/interpretation/codec/src/seal/mod.rs", "SlotSealError");
+    strict("substrate/interpretation/codec/src/retained_seal.rs", "RetainedStoreError");
     strict("substrate/interpretation/codec/src/trace_codec.rs", "TraceCodecError");
     strict("substrate/interpretation/runtime/src/pager.rs", "PagerError");
     strict("substrate/interpretation/runtime/src/pager.rs", "SlotHookErrorKind");

@@ -56,7 +56,7 @@ use liminika_runtime::{
 };
 use liminika_runtime::{
     DecayUnitSec, DigestPort, HashScheme, HumanExportWitness, IntegrityPolicy, KernelInput,
-    LACUNA_CODE_INTERIOR, LMR2_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore,
+    LACUNA_CODE_INTERIOR, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore,
     MapFilter, PersistenceMode, RawSlotStore, RootDomain, SEAL_SCHEME_XCHACHA20_POLY1305,
     ScopeFrame, ScopeMasks, ShadowBranchRequest, ShadowStepRequest, SimulationProbe, SlotHealth,
     SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId, StateLoadExpectation,
@@ -468,14 +468,14 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         confined_records: &[],
         opaque_payload: b"kit-e2e-confined-replay-payload",
     };
-    let written = store_level2_snapshot(&blob_store, "replay/snap.lmr2", &l2_payload, &l2_kek)
+    let written = store_level2_snapshot(&blob_store, "replay/snap.lmsr", &l2_payload, &l2_kek)
         .expect("store L2 snapshot");
     assert!(written > 160);
     let (l2_l1, l2_snap) = replay_level2_snapshot(
         &session_checked.blueprint,
         &l1_bytes,
         &blob_store,
-        "replay/snap.lmr2",
+        "replay/snap.lmsr",
         &l2_kek,
     )
     .expect("replay L2 snapshot");
@@ -501,7 +501,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
             &session_checked.blueprint,
             &l1_bytes,
             &blob_store,
-            "replay/snap.lmr2",
+            "replay/snap.lmsr",
             &wrong_kek,
         )
         .err(),
@@ -510,7 +510,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         )))
     );
 
-    // Real XChaCha20-Poly1305 same-KEK LMSL <-> LMR2 cross-format transplant rejection.
+    // Real XChaCha20-Poly1305 same-KEK LMSL <-> LMSR cross-format transplant rejection.
     let same_ring = SlotKeyRing::new(test_kek(0x77), None).expect("same ring");
     let nonces = OsNonceSource::new();
     let lmsl_bytes = seal_slot_bytes(
@@ -526,20 +526,20 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     assert_eq!(
         unseal_level2_replay_snapshot(
             &lmsl_bytes,
-            LMR2_SEAL_SCHEME_XCHACHA20_POLY1305,
+            LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
             &l2_kek,
             &AuditedCryptoProvider,
         )
         .err(),
         Some(TraceCodecError::MalformedEnvelope)
     );
-    let raw_lmr2 = blob_store
-        .get_blob("replay/snap.lmr2", 1_048_576)
-        .expect("read raw LMR2")
-        .expect("LMR2 present");
+    let raw_lmsr = blob_store
+        .get_blob("replay/snap.lmsr", 1_048_576)
+        .expect("read raw LMSR")
+        .expect("LMSR present");
     assert_eq!(
         unseal_slot_bytes(
-            &raw_lmr2,
+            &raw_lmsr,
             SlotId::SlotA,
             [0x99u8; 32],
             SEAL_SCHEME_XCHACHA20_POLY1305,
@@ -550,19 +550,19 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         Some(SlotSealError::MalformedEnvelope)
     );
 
-    // 1-bit tamper on real-FS LMR2 fails closed with AuthenticationFailed.
-    let mut tampered_lmr2 = raw_lmr2;
-    let last_off = tampered_lmr2.len() - 32;
-    tampered_lmr2[last_off] ^= 0x01;
+    // 1-bit tamper on real-FS LMSR fails closed with AuthenticationFailed.
+    let mut tampered_lmsr = raw_lmsr;
+    let last_off = tampered_lmsr.len() - 32;
+    tampered_lmsr[last_off] ^= 0x01;
     blob_store
-        .put_blob("replay/snap.lmr2", &tampered_lmr2)
-        .expect("overwrite tampered LMR2");
+        .put_blob("replay/snap.lmsr", &tampered_lmsr)
+        .expect("overwrite tampered LMSR");
     assert_eq!(
         replay_level2_snapshot(
             &session_checked.blueprint,
             &l1_bytes,
             &blob_store,
-            "replay/snap.lmr2",
+            "replay/snap.lmsr",
             &l2_kek,
         )
         .err(),

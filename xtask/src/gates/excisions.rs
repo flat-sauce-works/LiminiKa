@@ -858,7 +858,7 @@ mod tests {
         assert!(parse_semver_core("0.9.0-").is_err());
         assert!(parse_semver_core(" 0.9.0").is_err());
 
-        // Live EXCISIONS passes through 0.11.x (v0.11.0 migrations pruned) and fails at 1.0.0.
+        // Live EXCISIONS passes through 0.11.x (pre-1.0 migrations active) and fails at 1.0.0.
         assert!(audit_excision_lifecycle(EXCISIONS, "0.9.0").is_empty());
         assert!(audit_excision_lifecycle(EXCISIONS, "0.10.0").is_empty());
         assert!(audit_excision_lifecycle(EXCISIONS, "0.11.0-alpha.1").is_empty());

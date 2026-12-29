@@ -13,8 +13,8 @@
 //!   clearance-gated `KernelDecision` bridge (`scale_authorized`).
 //! - [`container`]: Fail-closed 64B-aligned generic binary container codec.
 //! - [`crypto_port`]: Zero-dependency `#![no_std]` slice-based verification ports and canonical
-//!   `LMNK-V2-*` container transcript feeders.
-//! - [`trace_bank`]: Long-term consumptive decay memory bank [`TraceBank`].
+//!   `LMNK-V1-*` container transcript feeders.
+//! - [`trace_bank`]: Fixed-capacity (16-slot, 256 B) consumptive decay trace bank [`TraceBank`].
 //! - [`bound_bank`]: Multi-axis turn-cadence physical bound bank [`BoundBank`].
 
 #![no_std]
@@ -35,7 +35,7 @@ mod crc32_lut;
 pub mod crypto_port;
 /// Single ledger of irreducible `Lv.2` mathematical, structural, and framing invariants.
 pub mod invariants;
-/// Long-term consumptive decay memory bank.
+/// Fixed-capacity (16-slot, 256 B) consumptive decay trace bank.
 pub mod trace_bank;
 /// Single-vector 64-element signed Q0.7/Q0.15 headroom scaler and `KernelDecision` bridge.
 pub mod vector_scale;

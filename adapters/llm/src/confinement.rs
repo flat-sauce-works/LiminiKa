@@ -68,9 +68,7 @@ pub(crate) fn scrub_f32_vec_capacity(buf: &mut Vec<f32>) {
     let cap = buf.capacity();
     if cap > 0 {
         buf.resize(cap, 0.0);
-        buf.fill(0.0);
-        let _ = core::hint::black_box(buf.as_mut_slice());
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        liminika_liminal::scrub_slice_in_place(buf.as_mut_slice(), 0.0);
     }
     buf.clear();
 }

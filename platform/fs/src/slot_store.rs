@@ -379,20 +379,20 @@ mod tests {
             store.put_blob("../escape.blob", b"bad"),
             Err(StorageError::PathGuard(_))
         ));
-        assert_eq!(store.get_blob("replay/missing.lmr2", 64).unwrap(), None);
+        assert_eq!(store.get_blob("replay/missing.lmsr", 64).unwrap(), None);
         store
-            .put_blob("replay/snap0.lmr2", b"sealed-l2-blob")
+            .put_blob("replay/snap0.lmsr", b"sealed-l2-blob")
             .expect("put_blob");
         assert_eq!(
-            store.get_blob("replay/snap0.lmr2", 64).unwrap(),
+            store.get_blob("replay/snap0.lmsr", 64).unwrap(),
             Some(b"sealed-l2-blob".to_vec())
         );
         assert_eq!(
-            store.get_blob("replay/snap0.lmr2", 4),
+            store.get_blob("replay/snap0.lmsr", 4),
             Err(StorageError::LimitExceeded)
         );
-        store.delete_blob("replay/snap0.lmr2").expect("delete_blob");
-        assert_eq!(store.get_blob("replay/snap0.lmr2", 64).unwrap(), None);
+        store.delete_blob("replay/snap0.lmsr").expect("delete_blob");
+        assert_eq!(store.get_blob("replay/snap0.lmsr", 64).unwrap(), None);
     }
 
     #[test]

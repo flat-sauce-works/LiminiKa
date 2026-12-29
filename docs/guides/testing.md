@@ -145,8 +145,8 @@ cargo test --locked --release -p liminika-kit --test verify_conformance_controls
 cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e
 cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 
-# Standalone --release integrity conformance suite (also covered in debug by `cargo test --workspace`)
-cargo test --locked --release -p liminika-kit --test integrity_verify_conformance
+# Standalone --release integrity conformance & 10,000-turn pure-Rust retained-archive stress suites (also covered in debug by `cargo test --workspace`)
+cargo test --locked --release -p liminika-kit --test integrity_verify_conformance --test retained_long_horizon_stress
 
 # AVX2 + FMA SIMD auto-vectorization check (x86_64; unset RUSTFLAGS immediately after)
 RUSTFLAGS="-C target-feature=+avx2,+fma" \
@@ -215,7 +215,7 @@ done
 `fuzz/` is an isolated Cargo workspace defining seven `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
 - `lmnk_spec`: Structure-aware `.lmnk 1.0` multi-parent DAG lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyGraph::from_blueprint()`.
-- `lmnkc_container`: Structure-aware untrusted unified `LMNK` Container (`0x0000_0200`) binary container parsing (`ContainerView::parse`), standalone `.lmnkb` + `ArtifactProvenance` decoding and admission policy evaluation, `.lmnkc` v1 calibration decoding, Level-1 `LMNK` (`profile = 3`) traces, and Level-2 `LMR2` AEAD replay snapshots (including `LMSL <-> LMR2` cross-format transplant rejection).
+- `lmnkc_container`: Structure-aware untrusted unified `LMNK` Container (`0x0000_0200`) binary container parsing (`ContainerView::parse`), standalone `.lmnkb` + `ArtifactProvenance` + `0x0500`/`0x0501` folded retained node decoding and admission policy evaluation, `.lmnkc` v1 calibration decoding, Level-1 `LMNK` (`profile = 3`, incl. `0x0404`/`0x0405`) traces, Level-2 `LMSR` AEAD replay snapshots, and `LMSN` confined retained node seals (including 3-way `LMSL <-> LMSR <-> LMSN` cross-format transplant rejection).
 - `lmnkl_state`: Structure-aware untrusted `LMSL` Per-File Slot Seal and inner `.lmnkl` dormant state decoding, self-framing, downgrade, and 3-section epoch parity checks.
 - `lmnkp_package`: Structure-aware untrusted 4-element `.lmnkp` Store-ZIP parsing (`source.lmnk`, optional 64 B-aligned `base.lmnkb`, `resources/*.bin`, `integrity.lmnkhash` / `signature.lmnksig` framing and legacy rejection) and three-stage validation check (including Stage 1 `.lmnkl`/`.lmnkc` rejection).
 - `kernel_taint_diff`: Differential `Lv.1` kernel taint & confinement verification against an independent naive set model (`INV-08`).

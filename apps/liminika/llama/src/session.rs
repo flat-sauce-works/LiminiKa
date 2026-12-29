@@ -11,10 +11,12 @@ use liminika_llm::diagnostics::{
 use liminika_llm::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
 use liminika_llm::json_stream::{FinishReason, ServerTimings, TokenEvent};
 use liminika_llm::packer::PackCandidate;
-use liminika_llm::wire::{ConfinedBearerToken, PublicCompletionRequest};
+use liminika_llm::wire::{ConfinedOutboundBearerToken, PublicCompletionRequest};
 use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::LoopbackEndpoint;
-use liminika_runtime::{AxisId, EgressPermit, LoopbackErasePermit, LoopbackInferencePermit};
+use liminika_runtime::{
+    AxisId, EgressPermit, LoopbackCleanupPermit, LoopbackPrimaryPermit, scrub_slot_in_place,
+};
 
 use crate::error::LlamaClientError;
 use crate::kv_prefix::{PublicKvPrefixState, PublicStablePrefixHint};
@@ -103,7 +105,7 @@ pub enum LoopbackAttemptPermit {
     /// Public-zone loopback egress authorization.
     Public(EgressPermit),
     /// Confined numeric-loopback inference authorization.
-    ConfinedInference(LoopbackInferencePermit),
+    ConfinedInference(LoopbackPrimaryPermit),
 }
 
 impl LoopbackAttemptPermit {
@@ -126,7 +128,7 @@ pub struct SsePostParams<'a> {
     /// Serialized JSON request payload bytes.
     pub body: &'a [u8],
     /// Optional validated Move-only bearer authentication token.
-    pub auth: Option<&'a ConfinedBearerToken>,
+    pub auth: Option<&'a ConfinedOutboundBearerToken>,
     /// Move-only zone-typed Clearance-minted permit authorizing this loopback socket connection.
     pub permit: LoopbackAttemptPermit,
     /// Target inference streaming dialect.
@@ -139,7 +141,7 @@ pub struct SsePostParams<'a> {
 /// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
 pub trait StreamTransport: Send {
     /// Sends a `POST` request described by `params` (consuming a Clearance-minted
-    /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedBearerToken`]) and streams decoded
+    /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedOutboundBearerToken`]) and streams decoded
     /// [`TokenEvent`] chunks to `on_event`.
     fn execute_sse_post(
         &mut self,
@@ -148,24 +150,24 @@ pub trait StreamTransport: Send {
     ) -> Result<TransportTurnTiming, LlamaClientError>;
 
     /// Sends a `POST /slots/{slot_id}?action=erase` control call by consuming a move-only
-    /// [`LoopbackErasePermit`] with optional [`ConfinedBearerToken`] bearer header, returning the
+    /// [`LoopbackCleanupPermit`] with optional [`ConfinedOutboundBearerToken`] bearer header, returning the
     /// raw HTTP status.
     fn post_slot_erase(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-        auth: Option<&ConfinedBearerToken>,
-        permit: LoopbackErasePermit,
+        auth: Option<&ConfinedOutboundBearerToken>,
+        permit: LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError>;
 
     /// Sends a strictly public `POST /slots/{slot_id}?action=erase` control call by consuming an
-    /// affine public [`EgressPermit`] with optional [`ConfinedBearerToken`] bearer header,
+    /// affine public [`EgressPermit`] with optional [`ConfinedOutboundBearerToken`] bearer header,
     /// returning the raw HTTP status (never clears confined KV taint latches).
     fn post_public_slot_erase(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
-        auth: Option<&ConfinedBearerToken>,
+        auth: Option<&ConfinedOutboundBearerToken>,
         permit: EgressPermit,
     ) -> Result<u16, LlamaClientError>;
 }
@@ -286,5 +288,23 @@ impl ConfinedSessionState {
             kv_taint_permanent: false,
             turn_epoch: 0,
         }
+    }
+
+    /// Deterministically zeroes all confined-partition taint latches, latency filter state, and
+    /// turn counters in place (`EA-04`, `black_box(&mut ...)` + `SeqCst` compiler fence).
+    pub(crate) fn zero_scrub(&mut self) {
+        scrub_slot_in_place(
+            &mut self.latency_filter,
+            LatencyPressureFilter::new(LatencyPressureConfig::default()),
+        );
+        scrub_slot_in_place(&mut self.kv_tainted_by_confined, false);
+        scrub_slot_in_place(&mut self.kv_taint_permanent, false);
+        scrub_slot_in_place(&mut self.turn_epoch, 0);
+    }
+}
+
+impl Drop for ConfinedSessionState {
+    fn drop(&mut self) {
+        self.zero_scrub();
     }
 }

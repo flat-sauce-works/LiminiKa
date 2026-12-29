@@ -4,12 +4,13 @@
 //! Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`, `0 unsafe`,
 //! `0 float`, `0 std::fs`, `0` external deps, WASM-compatible).
 //!
-//! Routes all six cryptographic and integrity wire formats through one uniform four-state
+//! Routes all seven cryptographic and integrity wire formats through one uniform four-state
 //! [`liminika_liminal::Lacuna`] classifier prior to any cryptographic verification or decryption:
 //! - `.lmnkp` archive entries: `integrity.lmnkhash` (`40 B`) and `signature.lmnksig` (`72 B`)
 //! - `LMNK` container security sections: `0xFF01` (`40 B`) and `0xFF02` (`72 B`)
-//! - Sealed AEAD envelopes: `LMSL` (`.lmnkl` Per-File Slot Seal, `header_bytes: u16`) and
-//!   `LMR2` (Level-2 replay snapshot, `header_bytes: u16` + `flags: u16`)
+//! - Sealed AEAD frames: `LMSL` (`.lmnkl` Per-File Slot Seal, `header_bytes: u16`), `LMSR`
+//!   (Level-2 replay snapshot, `header_bytes: u16` + `flags: u16`), and `LMSN` (confined folded
+//!   retained node, `header_bytes: u16` + `flags: u16`)
 //!
 //! Classification contract:
 //! - [`liminika_liminal::Lacuna::Unobserved`]: absent optional envelope (permitted only when
@@ -43,7 +44,7 @@ pub const CRYPTO_ENVELOPE_HEADER_BYTES: usize = 8;
 /// Active [`CryptoEnvelopeHeader`] wire version (`1`).
 pub const CRYPTO_ENVELOPE_VERSION_V1: u8 = 1;
 
-/// Hard upper bound on self-framed sealed AEAD outer headers (`LMSL` / `LMR2`, `8,192 B`).
+/// Hard upper bound on self-framed sealed AEAD outer headers (`LMSL` / `LMSR` / `LMSN`, `8,192 B`).
 pub const MAX_SEAL_HEADER_BYTES: usize = 8_192;
 
 /// Exact wire byte length of a `v1` BLAKE3 crypto envelope (`8 B` header + `32 B` digest = `40 B`).
@@ -164,7 +165,7 @@ pub enum FramingReject {
     /// Truncated, oversized, misaligned, non-zero reserved bits, trailing bytes, or zero scheme
     /// (`Lacuna::Undefined`).
     Malformed,
-    /// Unsupported outer format version on `LMSL` or `LMR2` (`Lacuna::Undefined`).
+    /// Unsupported outer format version on `LMSL`, `LMSR`, or `LMSN` (`Lacuna::Undefined`).
     UnsupportedVersion(u16),
     /// Wire scheme fell below the caller's `min_scheme` floor (`Lacuna::Undefined`).
     SchemeDowngrade {
@@ -387,10 +388,10 @@ pub fn classify_crypto_envelope<'a>(
     }
 }
 
-/// Caller policy for self-framed AEAD envelopes (`LMSL` and `LMR2`) passed to
+/// Caller policy for self-framed AEAD seals (`LMSL`, `LMSR`, and `LMSN`) passed to
 /// [`classify_seal_frame`].
 ///
-/// Both `LMSL` and `LMR2` share an identical canonical first 16-byte wire prefix:
+/// All three formats share an identical canonical first 16-byte wire prefix:
 /// - `@0..4`: `magic`
 /// - `@4..6`: `format_version: u16`
 /// - `@6..8`: `seal_scheme_id: u16`
@@ -399,21 +400,22 @@ pub fn classify_crypto_envelope<'a>(
 /// - `@12..16`: `bucket_len: u32`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealFramePolicy {
-    /// Expected 4-byte outer envelope magic (`b"LMSL"` or `b"LMR2"`).
+    /// Expected 4-byte outer seal tag (`b"LMSL"`, `b"LMSR"`, or `b"LMSN"`).
     pub magic: [u8; 4],
     /// Expected `format_version: u16` at `@4..6` (`1`).
     pub expected_version: u16,
     /// Active audited `seal_scheme_id: u16` at `@6..8` (`1 = XChaCha20-Poly1305`).
     pub active_scheme: u16,
-    /// Exact outer header byte length required for `active_scheme` (`224` for `LMSL`, `160` for `LMR2`).
+    /// Exact outer header byte length required for `active_scheme` (`224` for `LMSL`, `160` for
+    /// `LMSR` and `LMSN`).
     pub active_header_bytes: usize,
-    /// When `true`, enforces `@10..12` (`flags: u16`) strictly equal to `0` (`LMR2`).
+    /// When `true`, enforces `@10..12` (`flags: u16`) strictly equal to `0` (`LMSR` / `LMSN`).
     pub require_zero_flags: bool,
     /// Minimum acceptable `seal_scheme_id` enforced before scheme support check.
     pub min_seal_scheme: u16,
     /// Mandatory ciphertext bucket alignment granularity (`4,096 B`).
     pub bucket_alignment: usize,
-    /// Hard upper bound on ciphertext bucket bytes (`64 MiB` for `LMSL`, `4 MiB` for `LMR2`).
+    /// Hard upper bound on ciphertext bucket bytes (`64 MiB` for `LMSL`, `4 MiB` for `LMSR`/`LMSN`).
     pub max_bucket_bytes: usize,
     /// Detached AEAD authentication tag byte length for `active_scheme` (`16 B`).
     pub tag_bytes: usize,
@@ -428,7 +430,7 @@ pub struct ValidatedSealFrame<'a> {
     pub format_version: u16,
     /// Verified active `seal_scheme_id` (`1`).
     pub seal_scheme_id: u16,
-    /// Verified self-framed `header_bytes` (`224` for `LMSL`, `160` for `LMR2`).
+    /// Verified self-framed `header_bytes` (`224` for `LMSL`, `160` for `LMSR`/`LMSN`).
     pub header_bytes: u16,
     /// Verified aligned ciphertext `bucket_len`.
     pub bucket_len: u32,
@@ -517,7 +519,7 @@ fn inspect_seal_bytes(raw: &[u8], policy: SealFramePolicy) -> SealInspect {
     }
 }
 
-/// Classifies an untrusted `Unclassified<&[u8]>` sealed AEAD envelope (`LMSL` or `LMR2`) through
+/// Classifies an untrusted `Unclassified<&[u8]>` sealed AEAD frame (`LMSL`, `LMSR`, or `LMSN`) through
 /// the four-state `Lacuna` gate.
 ///
 /// Only `Lacuna::Interior` yields `Ok(Clearance<Observed, ValidatedSealFrame<'a>>)` eligible for
@@ -714,7 +716,7 @@ mod tests {
     #[test]
     fn seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade() {
         let policy = SealFramePolicy {
-            magic: *b"LMR2",
+            magic: *b"LMSR",
             expected_version: 1,
             active_scheme: 1,
             active_header_bytes: 160,
@@ -728,7 +730,7 @@ mod tests {
         // Future PQ expanded header with 16 B, 32 B, and 64 B tags -> Exterior (never Malformed).
         for pq_tag_len in [16usize, 32, MAX_AEAD_TAG_BYTES] {
             let mut future_pq = vec![0u8; 2048 + 4096 + pq_tag_len];
-            future_pq[0..4].copy_from_slice(b"LMR2");
+            future_pq[0..4].copy_from_slice(b"LMSR");
             future_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
             future_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
             future_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
@@ -747,7 +749,7 @@ mod tests {
         // Future PQ with zero tag or oversized tag (> MAX_AEAD_TAG_BYTES) -> Undefined Malformed.
         for bad_tag_len in [0usize, 15, MAX_AEAD_TAG_BYTES + 1] {
             let mut bad_pq = vec![0u8; 2048 + 4096 + bad_tag_len];
-            bad_pq[0..4].copy_from_slice(b"LMR2");
+            bad_pq[0..4].copy_from_slice(b"LMSR");
             bad_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
             bad_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
             bad_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
@@ -759,7 +761,7 @@ mod tests {
 
         // Unaligned header_bytes (2050 % 8 != 0) -> Undefined Malformed.
         let mut unaligned = vec![0u8; 2050 + 4096 + 16];
-        unaligned[0..4].copy_from_slice(b"LMR2");
+        unaligned[0..4].copy_from_slice(b"LMSR");
         unaligned[4..6].copy_from_slice(&1u16.to_le_bytes());
         unaligned[6..8].copy_from_slice(&2u16.to_le_bytes());
         unaligned[8..10].copy_from_slice(&2050u16.to_le_bytes());
@@ -771,7 +773,7 @@ mod tests {
 
         // Downgrade (min_seal_scheme = 2, found = 1) -> Undefined SchemeDowngrade.
         let mut active = vec![0u8; 160 + 4096 + 16];
-        active[0..4].copy_from_slice(b"LMR2");
+        active[0..4].copy_from_slice(b"LMSR");
         active[4..6].copy_from_slice(&1u16.to_le_bytes());
         active[6..8].copy_from_slice(&1u16.to_le_bytes());
         active[8..10].copy_from_slice(&160u16.to_le_bytes());

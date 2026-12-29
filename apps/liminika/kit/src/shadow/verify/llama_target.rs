@@ -19,11 +19,11 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 
 use liminika_llama::{
-    ConfinedBearerToken, ConfinedTurnResult, GbnfGrammar, GuidedPrefill, LlamaClientError,
-    LlamaSidecarClient, LoopbackAttemptPermit, LoopbackConfinedRequest, LoopbackEndpoint,
-    LoopbackErasePermit, LoopbackTarget, PublicCompletionRequest, SidecarClientConfig,
-    SsePostParams, StopSequences, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming,
-    WireDialect, stream_http_sse,
+    ConfinedOutboundBearerToken, ConfinedTurnResult, GbnfGrammar, GuidedPrefill, LlamaClientError,
+    LlamaSidecarClient, LoopbackAttemptPermit, LoopbackCleanupPermit, LoopbackConfinedRequest,
+    LoopbackEndpoint, LoopbackTarget, PublicCompletionRequest, SidecarClientConfig, SsePostParams,
+    StopSequences, StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
+    stream_http_sse,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{CoalescingEventRing, EventSink};
@@ -398,8 +398,8 @@ impl StreamTransport for DeterministicLlamaTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
-        _auth: Option<&ConfinedBearerToken>,
-        _permit: LoopbackErasePermit,
+        _auth: Option<&ConfinedOutboundBearerToken>,
+        _permit: LoopbackCleanupPermit,
     ) -> Result<u16, LlamaClientError> {
         self.record_erase_call(slot_id)
     }
@@ -408,7 +408,7 @@ impl StreamTransport for DeterministicLlamaTransport {
         &mut self,
         _endpoint: LoopbackEndpoint,
         slot_id: u32,
-        _auth: Option<&ConfinedBearerToken>,
+        _auth: Option<&ConfinedOutboundBearerToken>,
         permit: liminika_runtime::EgressPermit,
     ) -> Result<u16, LlamaClientError> {
         if !permit.is_public_only() {

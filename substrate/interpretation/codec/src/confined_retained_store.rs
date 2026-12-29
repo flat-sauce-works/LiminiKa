@@ -1,0 +1,1264 @@
+// name: substrate/interpretation/codec/src/confined_retained_store.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Confined-zone `4^d` folded retained store backed strictly by orthogonal `LMSN` AEAD frames in
+//! [`LocalBlobStore`] (`0 unsafe`, `0 float`, `0 std::fs`, `0` external deps, WASM-compatible).
+//!
+//! Enforces `EA-04` move-only full-capacity `Drop` scrubbing, 3-depth `Release` (Depth 1 Scope
+//! Mask, Depth 2 RAM scrub, Depth 3 cold `delete_blob` before RAM scrub), and irreversible
+//! `BroadcastProfile` lockout.
+//!
+//! ```compile_fail,E0599
+//! use liminika_codec::ConfinedRetainedStore;
+//!
+//! fn cannot_clone(s: ConfinedRetainedStore) {
+//!     let _ = s.clone();
+//! }
+//! ```
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::framing::{AeadCipherPort, DigestPort};
+use crate::ports::{LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32};
+use crate::retained_seal::{
+    ConfinedRecordSlot, ConfinedRetainedNode, ConfinedRetainedSealInput, LMSN_MAX_SEAL_BYTES,
+    LMSN_SEAL_SCHEME_XCHACHA20_POLY1305, MAX_RETAINED_STORE_DEPTH, RetainedNodeDigest,
+    RetainedRecordKind, RetainedRecordMeta, RetainedStoreError, compute_opaque_payload_digest,
+    seal_confined_retained_node, unseal_confined_retained_node, validate_distinct_nonzero_digests,
+};
+use crate::retained_store::{
+    ConfinedExpansionSummary, MAX_EXPAND_INTERNAL_NODES_PER_TURN, RETAINED_STORE_WIDTH,
+    RetainedNodeRef, RetainedRecordInput, RetainedStoreConfig, ScopeWatermark,
+    confined_retained_blob_key, update_watermarks_from_meta,
+};
+use crate::state_store::{
+    ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_string_capacity, scrub_vec_capacity,
+    scrub_vec_full_capacity,
+};
+
+struct ConfinedExpandState<'a> {
+    store: &'a dyn LocalBlobStore,
+    kek: &'a SlotKek,
+    aead: &'a dyn AeadCipherPort,
+    digest_port: &'a dyn DigestPort,
+    epoch_filter: Option<(u64, u64)>,
+    internal_nodes_visited: usize,
+    cumulative_bytes: usize,
+    opened_leaves: Vec<ConfinedRetainedNode>,
+}
+
+/// One-hop verified inspection of an internal confined `LMSN` rollup node (`depth >= 1`) enabling
+/// bounded `O(d)` drill-down without exposing any confined plaintext payloads (non-`Copy`,
+/// zero-scrubbed on `Drop`).
+pub struct ConfinedRollupInspection {
+    /// Hierarchy depth (`1..=8`).
+    pub depth: u8,
+    /// Inclusive minimum epoch covered by this rollup node.
+    pub min_epoch: u64,
+    /// Inclusive maximum epoch covered by this rollup node.
+    pub max_epoch: u64,
+    /// Number of valid child digests (`1..=4`).
+    pub child_count: u8,
+    child_digests: [[u8; 32]; RETAINED_STORE_WIDTH],
+}
+
+impl ConfinedRollupInspection {
+    /// Returns the `index`-th child digest (`0..child_count`).
+    #[inline]
+    #[must_use]
+    pub fn child_digest_at(&self, index: usize) -> Option<RetainedNodeDigest> {
+        if index < usize::from(self.child_count) {
+            Some(RetainedNodeDigest(self.child_digests[index]))
+        } else {
+            None
+        }
+    }
+
+    /// Zero-scrubs all child digests and scalar headers in place (`black_box(&mut ...)` +
+    /// `SeqCst`).
+    pub fn zero_scrub(&mut self) {
+        scrub_slot_in_place(&mut self.depth, 0);
+        scrub_slot_in_place(&mut self.min_epoch, 0);
+        scrub_slot_in_place(&mut self.max_epoch, 0);
+        scrub_slot_in_place(&mut self.child_count, 0);
+        for d in &mut self.child_digests {
+            scrub_bytes(d);
+        }
+    }
+}
+
+impl fmt::Debug for ConfinedRollupInspection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfinedRollupInspection([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedRollupInspection {
+    fn drop(&mut self) {
+        self.zero_scrub();
+    }
+}
+
+/// Move-only, redacted, `EA-04` full-capacity `Drop`-scrubbing batch of decrypted
+/// [`ConfinedRetainedNode`] leaves returned by [`ConfinedRetainedStore::expand_nodes`].
+pub struct ConfinedExpansionBatch {
+    nodes: Vec<ConfinedRetainedNode>,
+    summary: ConfinedExpansionSummary,
+}
+
+impl ConfinedExpansionBatch {
+    /// Returns the number of decrypted leaf nodes in this batch.
+    #[inline(always)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` when zero leaf nodes were opened.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Borrows the decrypted [`ConfinedRetainedNode`] at `index`, if present.
+    #[inline(always)]
+    #[must_use]
+    pub fn node_at(&self, index: usize) -> Option<&ConfinedRetainedNode> {
+        self.nodes.get(index)
+    }
+
+    /// Borrows the scalar expansion summary counts.
+    #[inline(always)]
+    #[must_use]
+    pub const fn summary(&self) -> &ConfinedExpansionSummary {
+        &self.summary
+    }
+
+    /// Deterministically zeroes every owned [`ConfinedRetainedNode`] and summary scalar in place.
+    pub fn zero_scrub(&mut self) {
+        for node in &mut self.nodes {
+            node.zero_scrub();
+        }
+        self.nodes.clear();
+        self.summary.zero_scrub();
+    }
+}
+
+impl fmt::Debug for ConfinedExpansionBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfinedExpansionBatch([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedExpansionBatch {
+    fn drop(&mut self) {
+        self.zero_scrub();
+    }
+}
+
+/// Move-only, redacted, `EA-04` full-capacity `Drop`-scrubbing confined `4^d` folded retained
+/// store backed strictly by orthogonal `LMSN` AEAD frames in [`LocalBlobStore`].
+pub struct ConfinedRetainedStore {
+    domain_tag: u64,
+    space_binding_blake3: [u8; 32],
+    config: RetainedStoreConfig,
+    active_leaf: Vec<ConfinedRecordSlot>,
+    frontier: Vec<Vec<RetainedNodeRef>>,
+    leaf_index: Vec<RetainedNodeRef>,
+    persisted_blob_keys: Vec<String>,
+    scope_watermarks: BTreeMap<u64, ScopeWatermark>,
+    total_nodes_stored: usize,
+    total_records_appended: u64,
+    broadcast_locked: bool,
+}
+
+impl ConfinedRetainedStore {
+    /// Creates an empty confined `4^d` retained store bound to `(domain_tag,
+    /// space_binding_blake3)`.
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError::LimitExceeded`] if `config` fails validation.
+    pub fn new(
+        domain_tag: u64,
+        space_binding_blake3: [u8; 32],
+        config: RetainedStoreConfig,
+    ) -> Result<Self, RetainedStoreError> {
+        config.validate()?;
+        Ok(Self {
+            domain_tag,
+            space_binding_blake3,
+            config,
+            active_leaf: Vec::with_capacity(config.leaf_record_capacity),
+            frontier: vec![Vec::new(); usize::from(MAX_RETAINED_STORE_DEPTH) + 1],
+            leaf_index: Vec::new(),
+            persisted_blob_keys: Vec::new(),
+            scope_watermarks: BTreeMap::new(),
+            total_nodes_stored: 0,
+            total_records_appended: 0,
+            broadcast_locked: false,
+        })
+    }
+
+    /// Returns `true` when irreversible `BroadcastProfile` lockout has been latched.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_broadcast_locked(&self) -> bool {
+        self.broadcast_locked
+    }
+
+    /// Returns total persisted confined `LMSN` nodes currently tracked.
+    #[inline(always)]
+    #[must_use]
+    pub const fn total_nodes_stored(&self) -> usize {
+        self.total_nodes_stored
+    }
+
+    /// Returns count of currently buffered confined active-leaf records.
+    #[inline(always)]
+    #[must_use]
+    pub fn active_leaf_len(&self) -> usize {
+        self.active_leaf.len()
+    }
+
+    /// Returns total confined records appended across this store's lifetime.
+    #[inline(always)]
+    #[must_use]
+    pub const fn total_records_appended(&self) -> u64 {
+        self.total_records_appended
+    }
+
+    /// Returns the total active frontier node reference count across all depths.
+    #[must_use]
+    pub fn frontier_ref_count(&self) -> usize {
+        self.frontier.iter().map(Vec::len).sum()
+    }
+
+    /// Returns the highest active hierarchy depth containing at least one frontier node (`0` when
+    /// broadcast-locked).
+    #[must_use]
+    pub fn max_active_depth(&self) -> u8 {
+        if self.broadcast_locked {
+            return 0;
+        }
+        for d in (0..self.frontier.len()).rev() {
+            if !self.frontier[d].is_empty() {
+                return d as u8;
+            }
+        }
+        0
+    }
+
+    /// Returns the `index`-th tracked frontier node digest at `depth` (`None` when
+    /// broadcast-locked or out of bounds).
+    #[inline]
+    #[must_use]
+    pub fn frontier_digest_at(&self, depth: u8, index: usize) -> Option<RetainedNodeDigest> {
+        if self.broadcast_locked {
+            return None;
+        }
+        self.frontier
+            .get(usize::from(depth))
+            .and_then(|lvl| lvl.get(index))
+            .map(|r| RetainedNodeDigest(r.node_blake3))
+    }
+
+    /// Returns the count of tracked cold leaf nodes (`0` when broadcast-locked).
+    #[inline(always)]
+    #[must_use]
+    pub fn leaf_count(&self) -> usize {
+        if self.broadcast_locked {
+            0
+        } else {
+            self.leaf_index.len()
+        }
+    }
+
+    /// Returns the `index`-th tracked cold leaf BLAKE3 digest (`None` when broadcast-locked or out
+    /// of bounds).
+    #[inline(always)]
+    #[must_use]
+    pub fn leaf_digest_at(&self, index: usize) -> Option<RetainedNodeDigest> {
+        if self.broadcast_locked {
+            return None;
+        }
+        self.leaf_index
+            .get(index)
+            .map(|r| RetainedNodeDigest(r.node_blake3))
+    }
+
+    /// Atomically appends one confined opaque record, sealing full leaves and `4^d` rollups as
+    /// orthogonal `LMSN` frames in `store` (`INV-11`: zero in-memory mutation on any sealing,
+    /// ceiling, or storage failure).
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError::BroadcastLockoutActive`] if broadcast-locked, or any seal /
+    /// limit / storage error.
+    pub fn append_record(
+        &mut self,
+        input: RetainedRecordInput<'_>,
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        digest_port: &dyn DigestPort,
+        nonce_source: &dyn TempNonceSource,
+    ) -> Result<usize, RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        if input.payload.len() > self.config.max_expand_bytes_per_turn {
+            return Err(RetainedStoreError::LimitExceeded);
+        }
+        let payload_digest = compute_opaque_payload_digest(digest_port, input.payload)?;
+        let meta = RetainedRecordMeta {
+            span_id: input.span_id,
+            epoch: input.epoch,
+            scope_key: input.scope_key,
+            generation: input.generation,
+            kind: input.kind,
+            payload_digest,
+        };
+        let next_slot = ConfinedRecordSlot {
+            meta,
+            payload: input.payload.to_vec(),
+        };
+
+        if self.active_leaf.len() + 1 < self.config.leaf_record_capacity {
+            update_watermarks_from_meta(&mut self.scope_watermarks, &next_slot.meta);
+            self.active_leaf.push(next_slot);
+            self.total_records_appended = self.total_records_appended.saturating_add(1);
+            return Ok(0);
+        }
+
+        let created = self.stage_and_commit_flush(
+            Some(&next_slot),
+            store,
+            kek,
+            aead,
+            digest_port,
+            nonce_source,
+        )?;
+        update_watermarks_from_meta(&mut self.scope_watermarks, &next_slot.meta);
+        self.total_records_appended = self.total_records_appended.saturating_add(1);
+        Ok(created)
+    }
+
+    /// Atomically flushes any buffered confined records into a sealed `LMSN` cold blob and
+    /// performs deterministic `4^d` rollups (`INV-11`), returning the count of newly sealed nodes.
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] on broadcast lockout, ceiling, sealing, or storage failure.
+    pub fn flush_active_leaf(
+        &mut self,
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        digest_port: &dyn DigestPort,
+        nonce_source: &dyn TempNonceSource,
+    ) -> Result<usize, RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        if self.active_leaf.is_empty() {
+            return Ok(0);
+        }
+        self.stage_and_commit_flush(None, store, kek, aead, digest_port, nonce_source)
+    }
+
+    fn stage_and_commit_flush(
+        &mut self,
+        extra_slot: Option<&ConfinedRecordSlot>,
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        digest_port: &dyn DigestPort,
+        nonce_source: &dyn TempNonceSource,
+    ) -> Result<usize, RetainedStoreError> {
+        let mut borrowed: Vec<(RetainedRecordMeta, &[u8])> =
+            Vec::with_capacity(self.active_leaf.len() + usize::from(extra_slot.is_some()));
+        let mut min_epoch = u64::MAX;
+        let mut max_epoch = 0u64;
+        for rec in self.active_leaf.iter().chain(extra_slot) {
+            min_epoch = min_epoch.min(rec.meta.epoch);
+            max_epoch = max_epoch.max(rec.meta.epoch);
+            borrowed.push((rec.meta, rec.payload.as_slice()));
+        }
+        if borrowed.is_empty() {
+            return Ok(0);
+        }
+
+        struct FlushStagingGuard {
+            frontier: Vec<Vec<RetainedNodeRef>>,
+            blobs: Vec<(String, Vec<u8>, RetainedNodeRef)>,
+        }
+        impl Drop for FlushStagingGuard {
+            fn drop(&mut self) {
+                for level in &mut self.frontier {
+                    scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
+                }
+                for (key, bytes, node_ref) in &mut self.blobs {
+                    scrub_string_capacity(key);
+                    scrub_vec_capacity(bytes);
+                    scrub_slot_in_place(node_ref, RetainedNodeRef::ZEROED);
+                }
+                self.blobs.clear();
+            }
+        }
+
+        let mut staging = FlushStagingGuard {
+            frontier: self.frontier.clone(),
+            blobs: Vec::new(),
+        };
+        let mut next_total_nodes = self.total_nodes_stored;
+
+        if next_total_nodes >= self.config.max_stored_nodes {
+            return Err(RetainedStoreError::LimitExceeded);
+        }
+        let leaf_seal_in = ConfinedRetainedSealInput {
+            domain_tag: self.domain_tag,
+            space_binding_blake3: self.space_binding_blake3,
+            depth: 0,
+            min_epoch,
+            max_epoch,
+            child_digests: &[],
+            records: &borrowed,
+        };
+        let leaf_sealed = seal_confined_retained_node(&leaf_seal_in, kek, aead, nonce_source)?;
+        drop(leaf_seal_in);
+        let leaf_record_count = borrowed.len() as u32;
+        drop(borrowed);
+        let leaf_digest = compute_opaque_payload_digest(digest_port, &leaf_sealed)?;
+        let leaf_ref = RetainedNodeRef {
+            depth: 0,
+            min_epoch,
+            max_epoch,
+            domain_tag: self.domain_tag,
+            node_blake3: leaf_digest,
+            record_count: leaf_record_count,
+        };
+        staging.blobs.push((
+            confined_retained_blob_key(&leaf_digest),
+            leaf_sealed,
+            leaf_ref,
+        ));
+        staging.frontier[0].push(leaf_ref);
+        next_total_nodes = next_total_nodes.saturating_add(1);
+
+        let mut depth = 0usize;
+        while depth < usize::from(MAX_RETAINED_STORE_DEPTH)
+            && staging.frontier[depth].len() >= RETAINED_STORE_WIDTH
+        {
+            if next_total_nodes >= self.config.max_stored_nodes {
+                return Err(RetainedStoreError::LimitExceeded);
+            }
+            let children: [RetainedNodeRef; RETAINED_STORE_WIDTH] = [
+                staging.frontier[depth][0],
+                staging.frontier[depth][1],
+                staging.frontier[depth][2],
+                staging.frontier[depth][3],
+            ];
+            let child_digests: [[u8; 32]; RETAINED_STORE_WIDTH] = [
+                children[0].node_blake3,
+                children[1].node_blake3,
+                children[2].node_blake3,
+                children[3].node_blake3,
+            ];
+            let p_min_epoch = children.iter().map(|c| c.min_epoch).min().unwrap_or(0);
+            let p_max_epoch = children.iter().map(|c| c.max_epoch).max().unwrap_or(0);
+            let total_records: u32 = children
+                .iter()
+                .fold(0u32, |acc, c| acc.saturating_add(c.record_count));
+            let next_depth = (depth + 1) as u8;
+            let seal_in = ConfinedRetainedSealInput {
+                domain_tag: self.domain_tag,
+                space_binding_blake3: self.space_binding_blake3,
+                depth: next_depth,
+                min_epoch: p_min_epoch,
+                max_epoch: p_max_epoch,
+                child_digests: &child_digests,
+                records: &[],
+            };
+            let sealed = seal_confined_retained_node(&seal_in, kek, aead, nonce_source)?;
+            let node_blake3 = compute_opaque_payload_digest(digest_port, &sealed)?;
+            let parent_ref = RetainedNodeRef {
+                depth: next_depth,
+                min_epoch: p_min_epoch,
+                max_epoch: p_max_epoch,
+                domain_tag: self.domain_tag,
+                node_blake3,
+                record_count: total_records,
+            };
+            staging
+                .blobs
+                .push((confined_retained_blob_key(&node_blake3), sealed, parent_ref));
+            staging.frontier[depth].drain(0..RETAINED_STORE_WIDTH);
+            staging.frontier[depth + 1].push(parent_ref);
+            next_total_nodes = next_total_nodes.saturating_add(1);
+            depth += 1;
+        }
+
+        let mut written_keys: Vec<&str> = Vec::with_capacity(staging.blobs.len());
+        for (key, bytes, _) in &staging.blobs {
+            if let Err(err) = store.put_blob(key, bytes) {
+                for written in written_keys.iter().rev() {
+                    let _ = store.delete_blob(written);
+                }
+                return Err(RetainedStoreError::from(err));
+            }
+            written_keys.push(key.as_str());
+        }
+
+        let created = staging.blobs.len();
+        self.scrub_active_leaf_only();
+        let next_frontier = core::mem::take(&mut staging.frontier);
+        let committed_blobs = core::mem::take(&mut staging.blobs);
+        for (key, mut bytes, mut node_ref) in committed_blobs {
+            scrub_vec_capacity(&mut bytes);
+            scrub_slot_in_place(&mut node_ref, RetainedNodeRef::ZEROED);
+            self.persisted_blob_keys.push(key);
+        }
+        for level in &mut self.frontier {
+            scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
+        }
+        self.frontier = next_frontier;
+        self.leaf_index.push(leaf_ref);
+        self.total_nodes_stored = next_total_nodes;
+        Ok(created)
+    }
+
+    /// Verifies and decrypts one internal confined `LMSN` rollup node (`depth >= 1`) and returns
+    /// its redacted child digest listing for bounded `O(d)` drill-down.
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] on broadcast lockout, missing blob, tamper, scheme
+    /// downgrade, domain/space mismatch, or leaf node input (`depth == 0`).
+    pub fn inspect_node_children(
+        &self,
+        node_digest: &[u8; 32],
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        digest_port: &dyn DigestPort,
+    ) -> Result<ConfinedRollupInspection, RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        let key = confined_retained_blob_key(node_digest);
+        let Some(raw_bytes) = store.get_blob(&key, LMSN_MAX_SEAL_BYTES)? else {
+            return Err(RetainedStoreError::MissingNode);
+        };
+        let raw = ScrubVecGuard::new(raw_bytes);
+        let actual_digest = compute_opaque_payload_digest(digest_port, &raw)?;
+        if !ct_eq_32(&actual_digest, node_digest) {
+            return Err(RetainedStoreError::DigestMismatch);
+        }
+        let node = unseal_confined_retained_node(
+            &raw,
+            LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+            self.domain_tag,
+            &self.space_binding_blake3,
+            kek,
+            aead,
+            digest_port,
+        )?;
+        drop(raw);
+        if node.depth() == 0 {
+            return Err(RetainedStoreError::MalformedPayload);
+        }
+        let (min_epoch, max_epoch) = node.epoch_bounds();
+        let child_count = node.child_count();
+        let mut child_digests = [[0u8; 32]; RETAINED_STORE_WIDTH];
+        for (i, dst) in child_digests
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(child_count))
+        {
+            if let Some(d) = node.child_digest_at(i) {
+                *dst = d.0;
+            }
+        }
+        Ok(ConfinedRollupInspection {
+            depth: node.depth(),
+            min_epoch,
+            max_epoch,
+            child_count,
+            child_digests,
+        })
+    }
+
+    /// Atomically verifies and decrypts `1..=max_expand_nodes_per_turn` distinct confined `LMSN`
+    /// node digests from `store`, enforcing strict descending depth, epoch containment, dual
+    /// `(domain_tag, space_binding_blake3)` AAD binding, cumulative byte caps, and structural
+    /// scope revocation (merging both in-RAM and in-batch decoded watermarks).
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] on broadcast lockout, duplicate target, missing/I/O, tamper,
+    /// scheme downgrade, cross-domain/cross-space mismatch, cycle, or cap violation.
+    pub fn expand_nodes(
+        &self,
+        target_digests: &[[u8; 32]],
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        digest_port: &dyn DigestPort,
+    ) -> Result<ConfinedExpansionBatch, RetainedStoreError> {
+        self.expand_internal(target_digests, None, store, kek, aead, digest_port)
+    }
+
+    /// Atomically drills through arbitrary `depth >= 2` confined `LMSN` rollup roots, pruning
+    /// subtrees disjoint from `[epoch_range.0, epoch_range.1]` while enforcing strict descending
+    /// depth, epoch containment, internal-node visit ceilings (`<= 32`), and leaf/byte caps.
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] on broadcast lockout, inverted range, duplicate target,
+    /// missing blob, tamper, cycle/epoch containment violation, or cap overflow.
+    pub fn expand_subtree_in_epoch_range(
+        &self,
+        root_digests: &[[u8; 32]],
+        epoch_range: (u64, u64),
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        digest_port: &dyn DigestPort,
+    ) -> Result<ConfinedExpansionBatch, RetainedStoreError> {
+        if epoch_range.0 > epoch_range.1 {
+            return Err(RetainedStoreError::CycleOrDepthViolation);
+        }
+        self.expand_internal(
+            root_digests,
+            Some(epoch_range),
+            store,
+            kek,
+            aead,
+            digest_port,
+        )
+    }
+
+    fn expand_internal(
+        &self,
+        target_digests: &[[u8; 32]],
+        epoch_filter: Option<(u64, u64)>,
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        digest_port: &dyn DigestPort,
+    ) -> Result<ConfinedExpansionBatch, RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        if target_digests.len() > self.config.max_expand_nodes_per_turn {
+            return Err(RetainedStoreError::LimitExceeded);
+        }
+        validate_distinct_nonzero_digests(target_digests)?;
+
+        let mut state = ConfinedExpandState {
+            store,
+            kek,
+            aead,
+            digest_port,
+            epoch_filter,
+            internal_nodes_visited: 0,
+            cumulative_bytes: 0,
+            opened_leaves: Vec::with_capacity(self.config.max_expand_nodes_per_turn),
+        };
+        for &digest in target_digests {
+            self.expand_confined_recursive(digest, None, &mut state)?;
+        }
+
+        // Merge in-RAM scope watermarks with any Constraint/RevocationTombstone decoded from the
+        // opened cold leaves so cold-restart expansion never resurrects revoked constraints.
+        let mut merged_watermarks = self.scope_watermarks.clone();
+        for node in &state.opened_leaves {
+            for idx in 0..node.record_count() {
+                if let Some(meta) = node.record_meta_at(idx) {
+                    update_watermarks_from_meta(&mut merged_watermarks, &meta);
+                }
+            }
+        }
+
+        let mut active_records = 0usize;
+        let mut filtered_out_count = 0usize;
+        for node in &state.opened_leaves {
+            for idx in 0..node.record_count() {
+                if let Some(meta) = node.record_meta_at(idx) {
+                    if let Some((min_e, max_e)) = epoch_filter
+                        && (meta.epoch < min_e || meta.epoch > max_e)
+                    {
+                        continue;
+                    }
+                    match meta.kind {
+                        RetainedRecordKind::RevocationTombstone => {
+                            filtered_out_count = filtered_out_count.saturating_add(1);
+                        }
+                        RetainedRecordKind::Constraint if meta.scope_key != 0 => {
+                            let keep = merged_watermarks
+                                .get(&meta.scope_key)
+                                .is_none_or(|wm| wm.allows_constraint(meta.generation));
+                            if keep {
+                                active_records = active_records.saturating_add(1);
+                            } else {
+                                filtered_out_count = filtered_out_count.saturating_add(1);
+                            }
+                        }
+                        RetainedRecordKind::Fact | RetainedRecordKind::Constraint => {
+                            active_records = active_records.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        let summary = ConfinedExpansionSummary {
+            leaf_nodes_opened: state.opened_leaves.len(),
+            active_records,
+            filtered_out_count,
+            total_payload_bytes: state.cumulative_bytes,
+        };
+        Ok(ConfinedExpansionBatch {
+            nodes: state.opened_leaves,
+            summary,
+        })
+    }
+
+    fn expand_confined_recursive(
+        &self,
+        expected_digest: [u8; 32],
+        parent_bounds: Option<(u8, u64, u64)>,
+        state: &mut ConfinedExpandState<'_>,
+    ) -> Result<(), RetainedStoreError> {
+        let key = confined_retained_blob_key(&expected_digest);
+        let Some(raw_bytes) = state.store.get_blob(&key, LMSN_MAX_SEAL_BYTES)? else {
+            return Err(RetainedStoreError::MissingNode);
+        };
+        let raw = ScrubVecGuard::new(raw_bytes);
+        let actual_digest = compute_opaque_payload_digest(state.digest_port, &raw)?;
+        if !ct_eq_32(&actual_digest, &expected_digest) {
+            return Err(RetainedStoreError::DigestMismatch);
+        }
+        let node = unseal_confined_retained_node(
+            &raw,
+            LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+            self.domain_tag,
+            &self.space_binding_blake3,
+            state.kek,
+            state.aead,
+            state.digest_port,
+        )?;
+        drop(raw);
+
+        let (n_min, n_max) = node.epoch_bounds();
+        if let Some((p_depth, p_min, p_max)) = parent_bounds
+            && (node.depth() >= p_depth || n_min < p_min || n_max > p_max)
+        {
+            return Err(RetainedStoreError::CycleOrDepthViolation);
+        }
+        if let Some((req_min, req_max)) = state.epoch_filter
+            && (n_max < req_min || n_min > req_max)
+        {
+            return Ok(());
+        }
+
+        if node.depth() == 0 {
+            if state.opened_leaves.len() >= self.config.max_expand_nodes_per_turn {
+                return Err(RetainedStoreError::LimitExceeded);
+            }
+            state.cumulative_bytes = state
+                .cumulative_bytes
+                .checked_add(node.total_payload_bytes())
+                .ok_or(RetainedStoreError::LimitExceeded)?;
+            if state.cumulative_bytes > self.config.max_expand_bytes_per_turn {
+                return Err(RetainedStoreError::LimitExceeded);
+            }
+            state.opened_leaves.push(node);
+            return Ok(());
+        }
+
+        state.internal_nodes_visited = state.internal_nodes_visited.saturating_add(1);
+        if state.internal_nodes_visited > MAX_EXPAND_INTERNAL_NODES_PER_TURN {
+            return Err(RetainedStoreError::LimitExceeded);
+        }
+        let child_count = usize::from(node.child_count());
+        let bounds = (node.depth(), n_min, n_max);
+        for idx in 0..child_count {
+            if let Some(child_digest) = node.child_digest_at(idx) {
+                if state.epoch_filter.is_none()
+                    && state.opened_leaves.len() >= self.config.max_expand_nodes_per_turn
+                {
+                    return Err(RetainedStoreError::LimitExceeded);
+                }
+                self.expand_confined_recursive(child_digest.0, Some(bounds), state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// **Depth 1 Release (Scope Mask)**: marks `scope_key` revoked up to `generation` without
+    /// erasing persisted encrypted cold blobs.
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError::BroadcastLockoutActive`] if broadcast-locked.
+    pub fn release_depth1_mask_scope(
+        &mut self,
+        scope_key: u64,
+        generation: u64,
+    ) -> Result<(), RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        if scope_key != 0 {
+            self.scope_watermarks
+                .entry(scope_key)
+                .and_modify(|wm| wm.observe(generation, RetainedRecordKind::RevocationTombstone))
+                .or_insert(ScopeWatermark {
+                    latest_generation: generation,
+                    revoked: true,
+                });
+        }
+        Ok(())
+    }
+
+    /// **Depth 2 Release (RAM Scrub)**: deterministically scrubs all active RAM confined record
+    /// buffers in place while keeping encrypted cold blobs untouched.
+    pub fn release_depth2_scrub_ram(&mut self) {
+        self.scrub_active_leaf_only();
+    }
+
+    /// **Depth 3 Release (Persistent Purge)**: deletes every tracked cold `LMSN` blob from `store`
+    /// **before** irreversibly scrubbing all RAM state, frontiers, and watermarks.
+    ///
+    /// # Errors
+    /// Returns the first [`RetainedStoreError`] encountered while deleting cold blobs (RAM is
+    /// still unconditionally scrubbed).
+    pub fn release_depth3_purge_persistent(
+        &mut self,
+        store: &dyn LocalBlobStore,
+    ) -> Result<usize, RetainedStoreError> {
+        let mut deleted = 0usize;
+        let mut first_err: Option<RetainedStoreError> = None;
+        for key in &self.persisted_blob_keys {
+            match store.delete_blob(key) {
+                Ok(()) => deleted = deleted.saturating_add(1),
+                Err(err) if first_err.is_none() => first_err = Some(RetainedStoreError::from(err)),
+                Err(_) => {}
+            }
+        }
+        self.zero_scrub();
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(deleted),
+        }
+    }
+
+    /// Latches irreversible `BroadcastProfile` lockout and immediately scrubs all confined RAM
+    /// buffers, frontiers, and scope watermarks (`0` unlock path).
+    pub fn lock_broadcast_irreversible(&mut self) {
+        self.broadcast_locked = true;
+        self.zero_scrub();
+    }
+
+    fn scrub_active_leaf_only(&mut self) {
+        for slot in &mut self.active_leaf {
+            slot.zero_scrub();
+        }
+        self.active_leaf.clear();
+    }
+
+    /// Deterministically zeroes all confined RAM buffers, node references, keys, watermarks,
+    /// binding metadata, and scalar state across full capacity (`black_box(&mut ...)` + `SeqCst`).
+    pub fn zero_scrub(&mut self) {
+        self.scrub_active_leaf_only();
+        scrub_slot_in_place(&mut self.domain_tag, 0);
+        scrub_bytes(&mut self.space_binding_blake3);
+        for level in &mut self.frontier {
+            scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
+        }
+        scrub_vec_full_capacity(&mut self.leaf_index, RetainedNodeRef::ZEROED);
+        for key in &mut self.persisted_blob_keys {
+            scrub_string_capacity(key);
+        }
+        self.persisted_blob_keys.clear();
+        for wm in self.scope_watermarks.values_mut() {
+            scrub_slot_in_place(
+                wm,
+                ScopeWatermark {
+                    latest_generation: 0,
+                    revoked: false,
+                },
+            );
+        }
+        self.scope_watermarks.clear();
+        scrub_slot_in_place(&mut self.total_nodes_stored, 0);
+        scrub_slot_in_place(&mut self.total_records_appended, 0);
+    }
+}
+
+impl fmt::Debug for ConfinedRetainedStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfinedRetainedStore([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedRetainedStore {
+    fn drop(&mut self) {
+        self.zero_scrub();
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ConfinedRollupInspection>();
+    assert_send_sync::<ConfinedExpansionBatch>();
+    assert_send_sync::<ConfinedRetainedStore>();
+};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::base_artifact::BaseArtifactError;
+    use crate::framing::{AeadScheme, CoreCryptoError, HashScheme};
+    use crate::ports::{CounterNonceSource, CryptoError, MemoryBlobStore, StorageError};
+
+    struct TestConfinedCrypto;
+
+    fn fnv_mix(seed: u64, data: &[u8]) -> u64 {
+        let mut h = seed ^ 0xcbf2_9ce4_8422_2325;
+        for &b in data {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
+    impl TestConfinedCrypto {
+        fn digest_32(&self, chunks: &[&[u8]]) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (lane, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let mut h =
+                    0x517c_c1b7_2722_0a95u64.wrapping_add((lane as u64).wrapping_mul(0x9e37));
+                for c in chunks {
+                    h = fnv_mix(h, c);
+                    h = fnv_mix(h, &(c.len() as u64).to_le_bytes());
+                }
+                dst.copy_from_slice(&h.to_le_bytes());
+            }
+            out
+        }
+    }
+
+    impl DigestPort for TestConfinedCrypto {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
+            out[..32].copy_from_slice(&self.digest_32(chunks));
+            Ok(need)
+        }
+    }
+
+    impl AeadCipherPort for TestConfinedCrypto {
+        fn seal_in_place(
+            &self,
+            scheme: AeadScheme,
+            key: &[u8],
+            nonce: &[u8],
+            aad: &[u8],
+            buffer: &mut [u8],
+            tag_out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            if key.len() != scheme.key_len() {
+                return Err(CoreCryptoError::InvalidKey);
+            }
+            if nonce.len() != scheme.nonce_len() {
+                return Err(CoreCryptoError::InvalidNonce);
+            }
+            if tag_out.len() < scheme.tag_len() {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
+            let ks = self.digest_32(&[b"KS", key, nonce]);
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b ^= ks[i % 32] ^ ((i.wrapping_mul(29)) as u8);
+            }
+            let mac = self.digest_32(&[b"MAC", key, nonce, aad, buffer]);
+            tag_out[..16].copy_from_slice(&mac[..16]);
+            Ok(16)
+        }
+
+        fn open_in_place(
+            &self,
+            scheme: AeadScheme,
+            key: &[u8],
+            nonce: &[u8],
+            aad: &[u8],
+            buffer: &mut [u8],
+            tag: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            if key.len() != scheme.key_len() {
+                return Err(CoreCryptoError::InvalidKey);
+            }
+            if nonce.len() != scheme.nonce_len() {
+                return Err(CoreCryptoError::InvalidNonce);
+            }
+            if tag.len() != scheme.tag_len() {
+                return Err(CoreCryptoError::InvalidLength);
+            }
+            let mac = self.digest_32(&[b"MAC", key, nonce, aad, buffer]);
+            if mac[..16] != *tag {
+                scrub_bytes(buffer);
+                return Err(CoreCryptoError::AuthenticationFailed);
+            }
+            let ks = self.digest_32(&[b"KS", key, nonce]);
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b ^= ks[i % 32] ^ ((i.wrapping_mul(29)) as u8);
+            }
+            Ok(())
+        }
+    }
+
+    struct FailingDeleteStore;
+    impl LocalBlobStore for FailingDeleteStore {
+        fn put_blob(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+            Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted))
+        }
+        fn get_blob(&self, _: &str, _: u64) -> Result<Option<Vec<u8>>, StorageError> {
+            Err(StorageError::TransientIo(std::io::ErrorKind::NotFound))
+        }
+        fn delete_blob(&self, _: &str) -> Result<(), StorageError> {
+            Err(StorageError::PathGuard(
+                crate::path_policy::PathGuardError::EmptyPath,
+            ))
+        }
+    }
+
+    struct FailOnNthPutStore {
+        inner: MemoryBlobStore,
+        fail_on: usize,
+        puts: AtomicUsize,
+    }
+    impl LocalBlobStore for FailOnNthPutStore {
+        fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+            let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.fail_on {
+                return Err(StorageError::TransientIo(std::io::ErrorKind::WriteZero));
+            }
+            self.inner.put_blob(key, bytes)
+        }
+        fn get_blob(&self, key: &str, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get_blob(key, max)
+        }
+        fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+            self.inner.delete_blob(key)
+        }
+    }
+
+    #[test]
+    fn confined_store_cold_watermark_merge_depth2_atomicity_release_and_error_variants() {
+        let crypto = TestConfinedCrypto;
+        let nonces = CounterNonceSource::new(101);
+        let store = MemoryBlobStore::new();
+        let mut raw_kek = [0x6Bu8; 32];
+        let kek = SlotKek::from_bytes_zeroizing(&mut raw_kek).expect("kek");
+        let space_bind = [0x33u8; 32];
+        let cfg = RetainedStoreConfig {
+            leaf_record_capacity: 2,
+            max_expand_nodes_per_turn: 4,
+            max_expand_bytes_per_turn: 8_192,
+            max_stored_nodes: 256,
+        };
+        let mut conf = ConfinedRetainedStore::new(0x7001, space_bind, cfg).expect("conf store");
+        assert_eq!(format!("{conf:?}"), "ConfinedRetainedStore([REDACTED])");
+
+        // Build 16 confined leaves -> depth-2 rollup, with scope 55 gen=1 revoked at record 4.
+        for i in 0u64..32 {
+            let (scope_key, generation, kind) = match i {
+                0 => (55, 1, RetainedRecordKind::Constraint),
+                3 => (55, 2, RetainedRecordKind::RevocationTombstone),
+                _ => (0, 1, RetainedRecordKind::Fact),
+            };
+            let _ = conf
+                .append_record(
+                    RetainedRecordInput {
+                        span_id: i + 1,
+                        epoch: i + 1,
+                        scope_key,
+                        generation,
+                        kind,
+                        payload: b"secret-confined-constraint",
+                    },
+                    &store,
+                    &kek,
+                    &crypto,
+                    &crypto,
+                    &nonces,
+                )
+                .expect("append confined");
+        }
+        assert_eq!(conf.leaf_count(), 16);
+        assert_eq!(conf.max_active_depth(), 2);
+        let depth2_root = conf.frontier_digest_at(2, 0).expect("depth2").0;
+        let leaf0 = conf.leaf_digest_at(0).expect("leaf 0").0;
+        let leaf1 = conf.leaf_digest_at(1).expect("leaf 1").0;
+
+        // Cold-restart test: a fresh ConfinedRetainedStore with empty RAM watermarks expands
+        // leaf0 (Constraint scope=55 gen=1) + leaf1 (RevocationTombstone scope=55 gen=2) and
+        // MUST merge in-batch watermarks so the revoked constraint is filtered out.
+        let cold_restarted =
+            ConfinedRetainedStore::new(0x7001, space_bind, cfg).expect("cold restart");
+        let cold_batch = cold_restarted
+            .expand_nodes(&[leaf0, leaf1], &store, &kek, &crypto, &crypto)
+            .expect("cold expand");
+        assert_eq!(cold_batch.len(), 2);
+        assert_eq!(cold_batch.summary().filtered_out_count, 2);
+        assert_eq!(cold_batch.summary().active_records, 2);
+
+        // Depth-2 inspection + epoch-range expansion on confined store.
+        let insp = conf
+            .inspect_node_children(&depth2_root, &store, &kek, &crypto, &crypto)
+            .expect("inspect depth2");
+        assert_eq!(format!("{insp:?}"), "ConfinedRollupInspection([REDACTED])");
+        assert_eq!(insp.depth, 2);
+        assert_eq!(insp.child_count, 4);
+        assert!(insp.child_digest_at(0).is_some());
+
+        let ranged = conf
+            .expand_subtree_in_epoch_range(&[depth2_root], (1, 4), &store, &kek, &crypto, &crypto)
+            .expect("depth2 range expand");
+        assert_eq!(ranged.len(), 2);
+        assert_eq!(ranged.summary().filtered_out_count, 2);
+
+        // INV-11 atomicity on storage failure during flush.
+        let fail_store = FailOnNthPutStore {
+            inner: MemoryBlobStore::new(),
+            fail_on: 1,
+            puts: AtomicUsize::new(0),
+        };
+        let mut atomic_conf =
+            ConfinedRetainedStore::new(0x7001, space_bind, cfg).expect("atomic conf");
+        let _ = atomic_conf
+            .append_record(
+                RetainedRecordInput {
+                    span_id: 1,
+                    epoch: 1,
+                    scope_key: 1,
+                    generation: 1,
+                    kind: RetainedRecordKind::Fact,
+                    payload: b"buffered",
+                },
+                &fail_store,
+                &kek,
+                &crypto,
+                &crypto,
+                &nonces,
+            )
+            .expect("first buffered");
+        let err = atomic_conf
+            .append_record(
+                RetainedRecordInput {
+                    span_id: 2,
+                    epoch: 2,
+                    scope_key: 1,
+                    generation: 2,
+                    kind: RetainedRecordKind::Constraint,
+                    payload: b"triggers-flush-fail",
+                },
+                &fail_store,
+                &kek,
+                &crypto,
+                &crypto,
+                &nonces,
+            )
+            .unwrap_err();
+        assert!(matches!(err, RetainedStoreError::StorageIo(_)));
+        assert_eq!(atomic_conf.active_leaf_len(), 1);
+        assert_eq!(atomic_conf.total_records_appended(), 1);
+        assert_eq!(atomic_conf.total_nodes_stored(), 0);
+
+        // Depth 1, 2, 3 Release + Broadcast lockout.
+        conf.release_depth1_mask_scope(55, 10).expect("depth 1");
+        conf.release_depth2_scrub_ram();
+        assert_eq!(conf.active_leaf_len(), 0);
+        let deleted = conf
+            .release_depth3_purge_persistent(&store)
+            .expect("depth 3");
+        assert_eq!(deleted, 21);
+        assert_eq!(
+            store
+                .get_blob(&confined_retained_blob_key(&leaf0), LMSN_MAX_SEAL_BYTES)
+                .expect("probe deleted"),
+            None
+        );
+
+        let mut fail_del =
+            ConfinedRetainedStore::new(0x7001, space_bind, cfg).expect("fail del store");
+        let _ = fail_del
+            .append_record(
+                RetainedRecordInput {
+                    span_id: 1,
+                    epoch: 1,
+                    scope_key: 0,
+                    generation: 1,
+                    kind: RetainedRecordKind::Fact,
+                    payload: b"a",
+                },
+                &store,
+                &kek,
+                &crypto,
+                &crypto,
+                &nonces,
+            )
+            .expect("a");
+        let _ = fail_del
+            .flush_active_leaf(&store, &kek, &crypto, &crypto, &nonces)
+            .expect("flush");
+        assert!(matches!(
+            fail_del.release_depth3_purge_persistent(&FailingDeleteStore),
+            Err(RetainedStoreError::PathGuard(_))
+        ));
+        assert_eq!(fail_del.total_nodes_stored(), 0);
+
+        conf.lock_broadcast_irreversible();
+        assert!(conf.is_broadcast_locked());
+        assert_eq!(conf.leaf_count(), 0);
+        assert!(conf.leaf_digest_at(0).is_none());
+        assert_eq!(
+            conf.expand_nodes(&[leaf0], &store, &kek, &crypto, &crypto)
+                .unwrap_err(),
+            RetainedStoreError::BroadcastLockoutActive
+        );
+
+        // Fire Display across all RetainedStoreError variants.
+        for e in [
+            RetainedStoreError::StorageIo(std::io::ErrorKind::Interrupted),
+            RetainedStoreError::MissingNode,
+            RetainedStoreError::UnsupportedSealScheme(2),
+            RetainedStoreError::BaseArtifact(BaseArtifactError::MissingProvenance),
+            RetainedStoreError::SealSchemeDowngrade {
+                min_required: 2,
+                found: 1,
+            },
+            RetainedStoreError::UnsupportedFormatVersion(2),
+            RetainedStoreError::MalformedEnvelope,
+            RetainedStoreError::KeyUnwrapFailed,
+            RetainedStoreError::AuthenticationFailed,
+            RetainedStoreError::DomainTagMismatch,
+            RetainedStoreError::SpaceBindingMismatch,
+            RetainedStoreError::DigestMismatch,
+            RetainedStoreError::CycleOrDepthViolation,
+            RetainedStoreError::MalformedPayload,
+            RetainedStoreError::LimitExceeded,
+            RetainedStoreError::Crypto(CryptoError::RngFailed),
+            RetainedStoreError::PathGuard(crate::path_policy::PathGuardError::EmptyPath),
+            RetainedStoreError::BroadcastLockoutActive,
+        ] {
+            assert!(!e.to_string().is_empty());
+        }
+    }
+}

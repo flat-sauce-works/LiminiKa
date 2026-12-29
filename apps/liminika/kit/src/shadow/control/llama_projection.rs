@@ -143,7 +143,7 @@ pub(crate) fn project_shadow_plan_to_request(
         return Ok((wire_req, None));
     }
 
-    let ir = PublicMediationIr::build(input, shadow);
+    let ir = PublicMediationIr::from_llama_turn(input, shadow);
     apply_selected_branch_prefill(input, shadow, &mut wire_req);
     let lowered = ir.lower_for_llm();
 
@@ -223,7 +223,7 @@ pub(crate) fn project_shadow_plan_to_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shadow::control::llama_bridge::ShadowLaneFragment;
+    use crate::shadow::control::mediation_ir::ShadowLaneFragment;
 
     #[test]
     fn excise_denied_spans_handles_ascii_case_insensitive_and_japanese_utf8_safely() {

@@ -16,7 +16,10 @@
 
 use std::collections::BTreeMap;
 
-use liminika_liminal::{Lacuna, Q7_MAX, scrub_bytes_in_place};
+use liminika_liminal::{
+    Lacuna, Q7_MAX, scrub_bytes_in_place, scrub_option_in_place, scrub_slice_in_place,
+    scrub_slot_in_place,
+};
 use liminika_projection::{NullCalibrationEnvelope, ScalarNullFloor};
 
 use crate::confinement::{BoundaryTextItem, PublicText};
@@ -248,11 +251,25 @@ impl Drop for StreamSketcher {
     fn drop(&mut self) {
         scrub_bytes_in_place(&mut self.ascii_buf);
         scrub_bytes_in_place(&mut self.script_run_buf);
-        self.ascii_len = 0;
-        self.script_run_len = 0;
-        self.script_run_chars = 0;
-        self.non_ascii_prev = [None, None];
-        self.sig_acc.fill(0.0);
+        scrub_slot_in_place(&mut self.ascii_len, 0);
+        scrub_slot_in_place(&mut self.script_run_len, 0);
+        scrub_slot_in_place(&mut self.script_run_chars, 0);
+        scrub_option_in_place(&mut self.non_ascii_prev[0], '\0');
+        scrub_option_in_place(&mut self.non_ascii_prev[1], '\0');
+        scrub_slot_in_place(&mut self.script_run_kind, NonAsciiScript::None);
+        scrub_slot_in_place(&mut self.ascii_alnum_chars, 0);
+        scrub_slot_in_place(&mut self.non_ascii_alnum_chars, 0);
+        scrub_slot_in_place(&mut self.primary_atoms, 0);
+        scrub_slice_in_place(&mut self.sig_acc, 0.0);
+        for feat in self.features.values_mut() {
+            scrub_slot_in_place(
+                feat,
+                SketchFeature {
+                    kind: FeatureKind::ExactSymbol,
+                    tf: 0.0,
+                },
+            );
+        }
         self.features.clear();
     }
 }

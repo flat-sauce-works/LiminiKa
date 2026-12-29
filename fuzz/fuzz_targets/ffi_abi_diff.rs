@@ -1,6 +1,8 @@
 // name: fuzz/fuzz_targets/ffi_abi_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! Differential libFuzzer target checking 1:1 parity between C-ABI exports and Rust `Lv.0..=Lv.2`.
+
 #![no_main]
 
 use core::mem::size_of;

@@ -1,12 +1,12 @@
 // name: platform/fs/src/path_guard.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Local filesystem path sanitizer and confined-directory symlink/reparse guard (Track B).
+//! Local OS path guard and confined-directory symlink/reparse sanitizer.
 //!
-//! Pure-string Track A validation ([`validate_archive_relative_path`], [`PathGuardError`],
-//! [`is_windows_reserved_device_name`], [`validate_path_segment`]) is defined in
-//! `liminika_codec::path_policy` (zero `std::fs`, WASM-compatible) and re-exported here alongside
-//! local filesystem Track B checks.
+//! Pure-string Archive-Relative Path Policy validation ([`validate_archive_relative_path`],
+//! [`PathGuardError`], [`is_windows_reserved_device_name`], [`validate_path_segment`]) is defined
+//! in `liminika_codec::path_policy` (zero `std::fs`, WASM-compatible) and re-exported here
+//! alongside Local OS Path Guard checks.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -23,7 +23,7 @@ const fn is_allowed_disk_prefix(prefix: Prefix<'_>) -> bool {
     matches!(prefix, Prefix::Disk(_) | Prefix::VerbatimDisk(_))
 }
 
-/// **Track B**: Validates a local filesystem output file path via `Path::components()`.
+/// **Local OS Path Guard**: Validates a local filesystem output file path via `Path::components()`.
 ///
 /// # Errors
 /// Returns [`PathGuardError`] when any path component fails safety validation.
@@ -204,7 +204,7 @@ pub fn reject_symlink_or_reparse_at(path: &Path, depth: usize) -> Result<(), Pat
 
 /// Outcome of [`validate_confined_relative_path_checked`] exposing the validated target path and
 /// fresh (uncached) filesystem existence state observed during the single top-down walk.
-pub(crate) struct ConfinedPathCheck {
+pub(crate) struct ScopedPathCheck {
     pub(crate) path: PathBuf,
     pub(crate) target_exists: bool,
     pub(crate) parent_exists: bool,
@@ -380,7 +380,7 @@ fn check_dir_case_folding_collision(dir: &Path, segment: &str) -> Result<(), Pat
 pub(crate) fn validate_confined_relative_path_checked(
     root: &Path,
     relative: &str,
-) -> Result<ConfinedPathCheck, PathGuardError> {
+) -> Result<ScopedPathCheck, PathGuardError> {
     validate_archive_relative_path(relative)?;
     let (mut cur, mut cur_meta) =
         validate_and_probe_confined_root(root, relative.len().saturating_add(1))?;
@@ -438,7 +438,7 @@ pub(crate) fn validate_confined_relative_path_checked(
         }
     }
 
-    Ok(ConfinedPathCheck {
+    Ok(ScopedPathCheck {
         path: cur,
         target_exists,
         parent_exists: parent_exists_for_leaf,
@@ -452,10 +452,11 @@ pub(crate) fn validate_confined_relative_path_checked(
 /// existing symlink or Windows NTFS reparse-point prefix on `root` itself or beneath `root`.
 ///
 /// # Errors
-/// Returns [`PathGuardError`] (`Copy`, zero raw path strings) if `relative` fails Track A
-/// validation, `root` is empty or a symlink/reparse point, the combined path fails Track B
-/// validation, any existing sibling or intermediate directory collides via ASCII case-folding or
-/// file/directory mismatch, or any existing component beneath `root` is a symlink/reparse point.
+/// Returns [`PathGuardError`] (`Copy`, zero raw path strings) if `relative` fails Archive-Relative
+/// Path Policy validation, `root` is empty or a symlink/reparse point, the combined path fails
+/// Local OS Path Guard validation, any existing sibling or intermediate directory collides via
+/// ASCII case-folding or file/directory mismatch, or any existing component beneath `root` is a
+/// symlink/reparse point.
 pub fn validate_confined_relative_path(
     root: &Path,
     relative: &str,

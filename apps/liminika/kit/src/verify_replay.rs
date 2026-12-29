@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Bounded in-memory simulation, Level-1 `LMNK` (`profile = 3`) and opt-in Level-2
-//! `LMR2` AEAD Replay (`feature = "native"`), and single-run `ddmin --map` diagnostics
+//! `LMSR` AEAD Replay (`feature = "native"`), and single-run `ddmin --map` diagnostics
 //! (`0 std::fs`, `0 unsafe`, renderers WASM-compatible).
 
 #[cfg(feature = "native")]
@@ -178,7 +178,7 @@ pub fn verify_board_level1_replay(
     verify_runtime_level1_replay(blueprint, rt)
 }
 
-/// Seals and persists an opt-in Level-2 `LMR2` two-tier DEK-wrap AEAD replay snapshot into a
+/// Seals and persists an opt-in Level-2 `LMSR` two-tier DEK-wrap AEAD replay snapshot into a
 /// confined [`FsSlotStore`] via `AuditedCryptoProvider` and `OsNonceSource`.
 ///
 /// # Errors
@@ -200,7 +200,7 @@ pub fn store_level2_snapshot(
     )?)
 }
 
-/// Runs Level-1 skeleton Replay and verifies + decrypts the bound opt-in Level-2 `LMR2` AEAD
+/// Runs Level-1 skeleton Replay and verifies + decrypts the bound opt-in Level-2 `LMSR` AEAD
 /// snapshot stored in `store` under `blob_key`.
 ///
 /// # Errors

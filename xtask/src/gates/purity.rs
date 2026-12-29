@@ -793,6 +793,59 @@ fn scan_vocabulary_in_prod_text(
     violations
 }
 
+/// Scans non-Rust core-domain metadata text (C public headers under `ffi/include/liminika/` and
+/// `substrate/*/*/Cargo.toml` `description` lines) for constitutional and external-domain terms
+/// without enforcing the Rust spatial `field`/`fields` rule on C struct comments.
+pub fn scan_core_domain_metadata_text(text: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let lower = line.to_ascii_lowercase();
+        for &compound in GLOBAL_BANNED_COMPOUNDS
+            .iter()
+            .chain(DOMAIN_BANNED_COMPOUNDS.iter())
+        {
+            if lower.contains(compound) {
+                violations.push(format!(
+                    "Domain-agnostic metadata gate: {rel_path}:{lineno}: disallowed term \
+                     `{compound}`"
+                ));
+            }
+        }
+        let bytes = line.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        while i < n {
+            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                for sub in split_ident_tokens(word) {
+                    if CONSTITUTIONAL_BANNED_VOCAB.contains(&sub.as_str()) {
+                        violations.push(format!(
+                            "Domain-agnostic metadata gate: {rel_path}:{lineno}: disallowed word \
+                             `{sub}` in `{word}`"
+                        ));
+                    } else if let Some(category) = CORE_DOMAIN_CATEGORIES
+                        .iter()
+                        .find_map(|&(cat, words)| words.contains(&sub.as_str()).then_some(cat))
+                    {
+                        violations.push(format!(
+                            "Domain-agnostic metadata gate ({category}): {rel_path}:{lineno}: \
+                             disallowed domain word `{sub}` in `{word}`"
+                        ));
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    violations
+}
+
 /// Scans non-test source in `VocabPolicy::AdapterGlobalOnly` crates for global banned terms.
 #[cfg(test)]
 pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
@@ -1101,6 +1154,35 @@ pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
         }
     }
 
+    // Read-only CoreDomainAgnostic scans across C-ABI public headers and `substrate/` crate
+    // manifest `description` metadata.
+    for file in &tree.files {
+        let rel = file.rel.as_str();
+        if rel.starts_with("ffi/include/liminika/") && rel.ends_with(".h") {
+            match std::fs::read_to_string(repo_root.join(rel)) {
+                Ok(text) => violations.extend(scan_core_domain_metadata_text(&text, rel)),
+                Err(e) => violations.push(format!(
+                    "Domain-agnostic metadata gate: failed reading `{rel}`: {e}"
+                )),
+            }
+        } else if rel.starts_with("substrate/") && rel.ends_with("/Cargo.toml") {
+            match std::fs::read_to_string(repo_root.join(rel)) {
+                Ok(text) => {
+                    for (idx, line) in text.lines().enumerate() {
+                        if line.trim_start().starts_with("description") {
+                            for err in scan_core_domain_metadata_text(line, rel) {
+                                violations.push(err.replace(":1:", &format!(":{}:", idx + 1)));
+                            }
+                        }
+                    }
+                }
+                Err(e) => violations.push(format!(
+                    "Domain-agnostic metadata gate: failed reading `{rel}`: {e}"
+                )),
+            }
+        }
+    }
+
     violations
 }
 
@@ -1126,6 +1208,39 @@ mod tests {
         let errs = check_file_basic_hygiene(&over_cap, rel, "Test gate", false);
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("total lines >"));
+    }
+
+    #[test]
+    fn core_domain_metadata_catches_new_unambiguous_domain_terms_and_ignores_memcpy() {
+        let clean = "/* Safe memcpy transfer over fixed C POD fields */\n\
+                     description = \"Domain-agnostic pure integer substrate\"\n";
+        assert!(
+            scan_core_domain_metadata_text(clean, "ffi/include/liminika/lmnk_abi.h").is_empty()
+        );
+
+        for term in [
+            "chatbot",
+            "copilot",
+            "ollama",
+            "vllm",
+            "llamacpp",
+            "openai",
+            "anthropic",
+            "vectordb",
+            "qdrant",
+            "milvus",
+            "pinecone",
+            "chromadb",
+            "mcp",
+        ] {
+            let dirty = format!("description = \"Bridge for {term} integration\"\n");
+            let hits =
+                scan_core_domain_metadata_text(&dirty, "substrate/abstraction/liminal/Cargo.toml");
+            assert!(
+                hits.iter().any(|h| h.contains(term)),
+                "expected `{term}` hit in {hits:?}"
+            );
+        }
     }
 
     #[test]

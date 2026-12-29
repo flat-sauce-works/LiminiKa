@@ -95,16 +95,16 @@ fn real_kernel_action_clearance_gates_loopback_connect_and_blocks_internal_forge
     assert_eq!(infer_permit.topology_crc32(), TEST_TOPOLOGY_CRC32);
     assert_eq!(erase_permit.topology_crc32(), TEST_TOPOLOGY_CRC32);
     let mut conf_stream = conn
-        .connect_confined_inference(ep, infer_permit)
-        .expect("loopback connect with verified LoopbackInferencePermit must succeed");
+        .connect_confined_primary(ep, infer_permit)
+        .expect("loopback connect with verified LoopbackPrimaryPermit must succeed");
     conf_stream.write_all(b"CONF").expect("write confined ping");
     conf_stream.read_exact(&mut reply).expect("read pong");
     assert_eq!(&reply, b"PONG");
     conf_stream.shutdown_both();
 
     let mut erase_stream = conn
-        .connect_confined_erase(ep, erase_permit)
-        .expect("loopback connect with verified LoopbackErasePermit must succeed");
+        .connect_confined_cleanup(ep, erase_permit)
+        .expect("loopback connect with verified LoopbackCleanupPermit must succeed");
     erase_stream.write_all(b"ERAS").expect("write erase ping");
     erase_stream.read_exact(&mut reply).expect("read pong");
     assert_eq!(&reply, b"PONG");

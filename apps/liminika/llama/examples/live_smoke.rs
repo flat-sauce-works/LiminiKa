@@ -9,7 +9,7 @@
 //! `[127.0.0.1:8080]`
 //!
 //! Optional bearer token: set `LMNK_LLAMA_API_KEY` in the environment (sealed immediately inside
-//! `ConfinedBearerToken` and never printed).
+//! `ConfinedOutboundBearerToken` and never printed).
 
 #![forbid(unsafe_code)]
 
@@ -25,7 +25,7 @@ use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, PolicyTag, PortObservation, Q7_MAX, ScopeFrame, ScopeMasks,
 };
 use liminika_llama::{
-    ConfinedBearerToken, EgressPermit, LlamaSidecarClient, LoopbackEndpoint,
+    ConfinedOutboundBearerToken, EgressPermit, LlamaSidecarClient, LoopbackEndpoint,
     LoopbackTransportConfig, PublicCompletionRequest, SidecarClientConfig, TcpLoopbackTransport,
     WireDialect, loopback_endpoint_to_target,
 };
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     if let Ok(raw_key) = env::var("LMNK_LLAMA_API_KEY")
         && !raw_key.is_empty()
     {
-        match ConfinedBearerToken::new(raw_key) {
+        match ConfinedOutboundBearerToken::new(raw_key) {
             Ok(tok) => client.set_auth_token(Some(tok)),
             Err(err) => {
                 eprintln!("rejected LMNK_LLAMA_API_KEY: {err}");

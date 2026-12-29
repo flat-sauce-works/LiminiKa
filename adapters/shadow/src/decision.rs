@@ -17,8 +17,8 @@
 use core::fmt;
 
 use liminika_liminal::{
-    ConfinedShadowFrame, ConfinedShadowVerdict, Lacuna, PublicShadowVerdict, SHADOW_MAX_BRANCHES,
-    ShadowBranch, ShadowStatus,
+    ConfinedShadowVerdict, Lacuna, PublicShadowVerdict, SHADOW_MAX_BRANCHES, ShadowStatus,
+    scrub_slot_in_place,
 };
 
 use crate::budget::ExpansionBudget;
@@ -95,11 +95,11 @@ pub struct ConfinedContinuationPlan {
 }
 
 impl ConfinedContinuationPlan {
-    /// Returns the redacted `Lv.0` [`ConfinedShadowVerdict`].
+    /// Borrows the redacted `Lv.0` [`ConfinedShadowVerdict`].
     #[inline(always)]
     #[must_use]
-    pub const fn verdict(&self) -> ConfinedShadowVerdict {
-        self.verdict
+    pub const fn verdict(&self) -> &ConfinedShadowVerdict {
+        &self.verdict
     }
 
     /// Returns the selected [`ContinuationAction`].
@@ -110,20 +110,30 @@ impl ConfinedContinuationPlan {
     }
 }
 
-#[inline]
-fn zero_scrub<T: Copy>(slot: &mut T, zero_val: T) {
-    *slot = zero_val;
-    let _ = core::hint::black_box(slot);
-}
-
 impl Drop for ConfinedContinuationPlan {
     fn drop(&mut self) {
-        if let Ok(frame) =
-            ConfinedShadowFrame::try_new([ShadowBranch::inactive(); SHADOW_MAX_BRANCHES], 0, 0)
-        {
-            zero_scrub(&mut self.verdict, frame.select_best());
-        }
-        zero_scrub(
+        self.verdict.zero_scrub();
+        // Overwrite every enum variant payload explicitly so switching to the smaller
+        // `HaltFailClosed` variant cannot leave residual `SpeculativeContinue` or
+        // `BoundedSynthesis` payload bytes behind the discriminant.
+        scrub_slot_in_place(
+            &mut self.action,
+            ContinuationAction::SpeculativeContinue {
+                winner_slot: 0,
+                winner_node: NodeId::ROOT,
+                branch_tag: 0,
+                cost_margin: 0,
+            },
+        );
+        scrub_slot_in_place(
+            &mut self.action,
+            ContinuationAction::BoundedSynthesis {
+                input_slots: [Some(0); SHADOW_MAX_BRANCHES],
+                input_count: 0,
+                reason: SynthesisReason::CloseCompetition,
+            },
+        );
+        scrub_slot_in_place(
             &mut self.action,
             ContinuationAction::HaltFailClosed {
                 reason: HaltReason::NoSurvivingCandidates,

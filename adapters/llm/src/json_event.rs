@@ -4,6 +4,8 @@
 //! Streaming token event data types, full-capacity drop-scrubbing, and multi-subtoken
 //! probability aggregation for [`crate::json_stream`] (`0 std::net`, `0 unsafe`, WASM).
 
+use liminika_liminal::{scrub_option_in_place, scrub_slice_in_place, scrub_slot_in_place};
+
 use crate::confinement::scrub_string_capacity;
 
 /// Hard JSON object/array nesting ceiling enforced on every streaming chunk.
@@ -34,9 +36,7 @@ impl CandidateToken {
             scrub_string_capacity(&mut tok);
         }
         if self.logprob != 0.0 || self.logprob.is_sign_negative() {
-            self.logprob = 0.0;
-            let _ = core::hint::black_box(self.logprob);
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            scrub_slot_in_place(&mut self.logprob, 0.0);
         }
     }
 }
@@ -240,9 +240,7 @@ impl TokenEvent {
         let lp_cap = lps.capacity();
         if lp_cap > 0 {
             lps.resize(lp_cap, 0.0);
-            lps.fill(0.0);
-            let _ = core::hint::black_box(lps.as_mut_slice());
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            scrub_slice_in_place(lps.as_mut_slice(), 0.0);
         }
         let mut cands = core::mem::take(&mut self.top_candidates);
         let cand_cap = cands.capacity();
@@ -260,9 +258,19 @@ impl TokenEvent {
             cands.clear();
         }
         if self.logprob.is_some() {
-            self.logprob = None;
-            let _ = core::hint::black_box(self.logprob);
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            scrub_option_in_place(&mut self.logprob, 0.0);
+        }
+        if self.finish_reason.is_some() {
+            scrub_option_in_place(&mut self.finish_reason, FinishReason::Stop);
+        }
+        if self.is_done_marker {
+            scrub_slot_in_place(&mut self.is_done_marker, false);
+        }
+        if self.id_slot.is_some() {
+            scrub_option_in_place(&mut self.id_slot, 0);
+        }
+        if self.timings.is_some() {
+            scrub_option_in_place(&mut self.timings, ServerTimings::default());
         }
     }
 }
