@@ -19,7 +19,9 @@ use liminika_platform_fs::{
 };
 #[cfg(windows)]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
-use liminika_runtime::{IntegrityError, ScrubBytesGuard, ScrubVecGuard, TempNonceSource as _};
+use liminika_runtime::{
+    IntegrityError, ScrubBytesGuard, ScrubVecGuard, TempNonceSource as _, scrub_bytes,
+};
 
 use crate::error::KitError;
 use crate::gateway::security::ConfinedInboundBearerToken;
@@ -85,11 +87,12 @@ pub fn generate_owner_only_bearer_file(
     ensure_local_output_creatable(path, force)?;
 
     let nonce_src = OsNonceSource::new();
-    let entropy = ScrubBytesGuard::new(
-        nonce_src
-            .next_random_32()
-            .map_err(|_| KitError::Integrity(IntegrityError::RngFailed))?,
-    );
+    let mut raw_entropy = nonce_src
+        .next_random_32()
+        .map_err(|_| KitError::Integrity(IntegrityError::RngFailed))?;
+    let mut entropy = ScrubBytesGuard::<32>::zeroed();
+    entropy.copy_from_slice(&raw_entropy);
+    scrub_bytes(&mut raw_entropy);
 
     let mut secret_bytes = ScrubVecGuard::new(Vec::with_capacity(GENERATED_BEARER_SECRET_BYTES));
     encode_hex_lowercase_into(entropy.as_slice(), &mut secret_bytes);

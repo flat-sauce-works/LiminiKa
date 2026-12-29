@@ -258,24 +258,26 @@ def probe_gpu_snapshot() -> dict[str, Any]:
         return {"available": False}
 
 
-# Physical safety-margin VRAM thresholds mirrored identically with
-# `apps/liminika/kit/src/shadow/control/ablation.rs::derive_vram_headroom_q7`.
-VRAM_NOMINAL_FREE_MIB: int = 2048
-VRAM_CRITICAL_FREE_MIB: int = 512
+# Physical safety-margin device-memory thresholds mirrored identically with
+# `apps/liminika/kit/src/shadow/control/ablation.rs::derive_device_mem_headroom_q7`.
+DEVICE_MEM_NOMINAL_FREE_MIB: int = 2048
+DEVICE_MEM_CRITICAL_FREE_MIB: int = 512
 
 
-def derive_vram_headroom_q7(vram_free_mib: int, vram_total_mib: int) -> int:
-    """Project anonymous free/total VRAM MiB onto Q0.7 headroom (0..=128) via spill-margin curve."""
-    if vram_total_mib <= 0:
+def derive_device_mem_headroom_q7(
+    device_mem_free_mib: int, device_mem_total_mib: int
+) -> int:
+    """Project anonymous free/total device memory MiB onto Q0.7 headroom (0..=128)."""
+    if device_mem_total_mib <= 0:
         return 0
-    nominal_free = max(1, min(VRAM_NOMINAL_FREE_MIB, vram_total_mib // 2))
-    critical_free = min(VRAM_CRITICAL_FREE_MIB, nominal_free // 2)
-    if vram_free_mib >= nominal_free:
+    nominal_free = max(1, min(DEVICE_MEM_NOMINAL_FREE_MIB, device_mem_total_mib // 2))
+    critical_free = min(DEVICE_MEM_CRITICAL_FREE_MIB, nominal_free // 2)
+    if device_mem_free_mib >= nominal_free:
         return 128
-    if vram_free_mib <= critical_free:
+    if device_mem_free_mib <= critical_free:
         return 0
     span = nominal_free - critical_free
-    above = vram_free_mib - critical_free
+    above = device_mem_free_mib - critical_free
     return max(0, min(128, (above * 128) // span))
 
 
@@ -283,22 +285,35 @@ def build_host_axis_fields(
     gpu_snap: dict[str, Any],
     ram_snap: dict[str, int | None],
 ) -> dict[str, Any]:
-    """Project live numeric VRAM/RAM/thermal probes into anonymous PublicHostAxisSnapshot fields."""
+    """Project live numeric device-memory/RAM/thermal probes into PublicHostAxisSnapshot fields."""
     fields: dict[str, Any] = {}
-    vram_total = gpu_snap.get("vram_total_mib") if gpu_snap.get("available") else None
-    vram_used = gpu_snap.get("vram_used_mib") if gpu_snap.get("available") else None
-    vram_free = gpu_snap.get("vram_free_mib") if gpu_snap.get("available") else None
-    temp_c = gpu_snap.get("temp_c") if gpu_snap.get("available") else None
+    avail = bool(gpu_snap.get("available"))
+    mem_total = (
+        gpu_snap.get("device_mem_total_mib", gpu_snap.get("vram_total_mib"))
+        if avail
+        else None
+    )
+    mem_used = (
+        gpu_snap.get("device_mem_used_mib", gpu_snap.get("vram_used_mib"))
+        if avail
+        else None
+    )
+    mem_free = (
+        gpu_snap.get("device_mem_free_mib", gpu_snap.get("vram_free_mib"))
+        if avail
+        else None
+    )
+    temp_c = gpu_snap.get("temp_c") if avail else None
 
-    if isinstance(vram_total, int) and vram_total > 0 and isinstance(vram_free, int):
-        headroom_q7 = derive_vram_headroom_q7(vram_free, vram_total)
+    if isinstance(mem_total, int) and mem_total > 0 and isinstance(mem_free, int):
+        headroom_q7 = derive_device_mem_headroom_q7(mem_free, mem_total)
         fields["host_headroom_q7"] = headroom_q7
         fields["host_pressured"] = False
         fields["host_ceiling_or_fault"] = False
-    if isinstance(vram_used, int) and vram_used >= 0:
-        fields["host_vram_used_mib"] = vram_used
-    if isinstance(vram_total, int) and vram_total > 0:
-        fields["host_vram_total_mib"] = vram_total
+    if isinstance(mem_used, int) and mem_used >= 0:
+        fields["host_device_mem_used_mib"] = mem_used
+    if isinstance(mem_total, int) and mem_total > 0:
+        fields["host_device_mem_total_mib"] = mem_total
     if isinstance(temp_c, int) and temp_c >= 0:
         fields["host_temp_c"] = temp_c
     if isinstance(ram_snap.get("ram_used_mib"), int):

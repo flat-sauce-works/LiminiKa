@@ -191,6 +191,40 @@ pub struct StepOutcome {
     pub activated_slots: InlineList<ExecutorSlotId, STEP_OUTCOME_INLINE_CAP>,
 }
 
+impl StepOutcome {
+    /// Deterministically zeroes all pulse, decision, unfolded-child, and handle members in place
+    /// (`black_box(&mut ...)` + `SeqCst` compiler fence).
+    pub(crate) fn zero_scrub(&mut self) {
+        use liminika_kernel::{JunctionResolution, LaneSelection};
+        use liminika_liminal::scrub_slot_in_place;
+
+        scrub_slot_in_place(&mut self.decision.pulse, BoundaryPulse::zeroed());
+        scrub_slot_in_place(&mut self.decision.lane, LaneSelection::empty());
+        self.decision.junctions = JunctionResolution::empty();
+        let _ = core::hint::black_box(&mut self.decision.junctions);
+        scrub_slot_in_place(&mut self.decision.turn_taint_vetoed, false);
+        scrub_slot_in_place(&mut self.decision.early_nominal_return, false);
+        scrub_slot_in_place(&mut self.decision.emitted_residual_q7, 0);
+        scrub_slot_in_place(&mut self.decision.budget_remaining, 0);
+        scrub_slot_in_place(&mut self.pulse, BoundaryPulse::zeroed());
+        scrub_slot_in_place(&mut self.tension, CrossKindTension::none());
+        scrub_slot_in_place(&mut self.macro_spread_q7, 0);
+        scrub_slot_in_place(&mut self.absence_ticks, 0);
+        scrub_slot_in_place(&mut self.timeless_links_consulted, 0);
+        self.unfolded_children
+            .zero_scrub_with(UnfoldedChildOutcome::zeroed(), true);
+        scrub_slot_in_place(&mut self.dormant_skipped, 0);
+        scrub_slot_in_place(&mut self.evictions, 0);
+        scrub_slot_in_place(&mut self.budget_remaining, 0);
+        scrub_slot_in_place(&mut self.physical_sec_epoch, 0);
+        scrub_slot_in_place(&mut self.trace_deposited, false);
+        self.evicted_spaces.zero_scrub_with(SpaceId(0), true);
+        self.evicted_slots.zero_scrub_with(ExecutorSlotId(0), true);
+        self.activated_slots
+            .zero_scrub_with(ExecutorSlotId(0), true);
+    }
+}
+
 /// Structured fail-closed error returned by [`Runtime`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -149,7 +149,7 @@ impl EnergyTrace {
 /// Applies deterministic integer half-life attenuation to a Q0.7 signal (`0..=128`) according to
 /// `age_epochs` and `half_life_shift` (`1..=6`, half-life = `1 << shift` epochs).
 ///
-/// When `pinned == true`, attenuation is bypassed so host-pinned memories never decay.
+/// When `pinned == true`, attenuation is bypassed so host-pinned traces never decay.
 #[inline(always)]
 #[must_use]
 pub const fn attenuate_by_age(

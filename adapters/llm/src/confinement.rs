@@ -364,6 +364,73 @@ impl ConfinedText {
         push_str_scrubbing(&mut self.0, fragment);
     }
 
+    /// Returns the UTF-8 byte length of this confined buffer for crate-internal watermark math.
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when this confined buffer is empty.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Scrubs the full allocated capacity and resets this confined buffer to empty.
+    #[inline]
+    pub(crate) fn clear_scrubbing(&mut self) {
+        scrub_string_capacity(&mut self.0);
+    }
+
+    /// Moves all bytes from `other` into `self` with scrubbing growth and scrubs `other`.
+    pub(crate) fn append_confined_scrubbing(&mut self, other: &mut Self) {
+        if !other.0.is_empty() {
+            push_str_scrubbing(&mut self.0, &other.0);
+            scrub_string_capacity(&mut other.0);
+        }
+    }
+
+    /// Moves a UTF-8 char-boundary prefix of at most `max_prefix_bytes` from `self` into `dst`,
+    /// scrubbing any superseded heap allocation on growth or compaction.
+    pub(crate) fn drain_prefix_into(&mut self, dst: &mut Self, max_prefix_bytes: usize) {
+        if max_prefix_bytes == 0 || self.0.is_empty() {
+            return;
+        }
+        let mut split = max_prefix_bytes.min(self.0.len());
+        while split > 0 && !self.0.is_char_boundary(split) {
+            split -= 1;
+        }
+        if split == 0 {
+            return;
+        }
+        if split == self.0.len() {
+            push_str_scrubbing(&mut dst.0, &self.0);
+            scrub_string_capacity(&mut self.0);
+            return;
+        }
+        push_str_scrubbing(&mut dst.0, &self.0[..split]);
+        let mut remainder = String::with_capacity(self.0.len() - split);
+        remainder.push_str(&self.0[split..]);
+        let mut old = core::mem::replace(&mut self.0, remainder);
+        scrub_string_capacity(&mut old);
+    }
+
+    /// Copies the UTF-8 char-boundary tail of `self` (up to `dst.len()` bytes) into `dst`
+    /// without returning any raw string slice.
+    pub(crate) fn copy_utf8_tail_into(&self, dst: &mut [u8]) -> usize {
+        if self.0.is_empty() || dst.is_empty() {
+            return 0;
+        }
+        let mut start = self.0.len().saturating_sub(dst.len());
+        while start < self.0.len() && !self.0.is_char_boundary(start) {
+            start += 1;
+        }
+        let tail = &self.0.as_bytes()[start..];
+        let copy_len = tail.len().min(dst.len());
+        dst[..copy_len].copy_from_slice(&tail[..copy_len]);
+        copy_len
+    }
+
     /// Explicitly audited local-only read accessor for confined text.
     ///
     /// Callers must guarantee the returned slice never leaves local boundaries, never enters

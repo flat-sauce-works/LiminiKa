@@ -18,14 +18,14 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, CompletionResumeMode, GuidedPrefill, HttpError,
-    LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget,
-    LoopbackTransportConfig, PublicArbitratedTurnInput, PublicCompletionRequest,
-    PublicStablePrefixHint, SidecarClientConfig, StreamArbiter, StreamTransport,
+    ArbiterConfig, CompletionResumeMode, GuidedPrefill, HttpError, LlamaClientError,
+    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget, LoopbackTransportConfig,
+    PublicArbiterSession, PublicArbitratedTurnInput, PublicCompletionRequest,
+    PublicStablePrefixHint, PublicStreamArbiter, SidecarClientConfig, StreamTransport,
     TcpLoopbackTransport, WireDialect, default_stream_arbiter_policy,
     default_stream_arbiter_topology, loopback_target_to_endpoint,
 };
-use liminika_llm::confinement::{ConfinedText, PackScope, PublicText};
+use liminika_llm::confinement::{ConfinedText, PublicText};
 use liminika_llm::diagnostics::CoalescingEventRing;
 use liminika_llm::packer::{BudgetHint, PackCandidate, PackPriority};
 use liminika_runtime::AxisId;
@@ -234,22 +234,21 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     assert!(req4.contains("\"cache_prompt\":false"));
 
     // 5. Real TCP stream-arbiter early abort + guard repack recovery.
-    let mut arbiter = StreamArbiter::new(
+    let mut arbiter = PublicStreamArbiter::new(
         default_stream_arbiter_topology().expect("topo"),
         default_stream_arbiter_policy(),
-        ArbiterSession {
+        PublicArbiterSession {
             config: ArbiterConfig::conservative(),
             base_budget: BudgetHint::nominal(256, 256, 64),
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: 0,
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("public arbiter");
     let cands = vec![PackCandidate::public(
         1,
         "Guard: enforce loopback boundary",
-        0.5,
+        500,
         PackPriority::GuardRequired,
     )];
     let r5 = client
@@ -593,22 +592,21 @@ fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invali
 
     // 8-9. Arbitrated rewind with GuidedPrefill + StablePrefix: preserves approved prefix,
     // never re-injects OFFENDING_BAD, and does not duplicate GuidedPrefill.
-    let mut arbiter = StreamArbiter::new(
+    let mut arbiter = PublicStreamArbiter::new(
         default_stream_arbiter_topology().expect("topo"),
         default_stream_arbiter_policy(),
-        ArbiterSession {
+        PublicArbiterSession {
             config: ArbiterConfig::conservative(),
             base_budget: BudgetHint::nominal(256, 256, 64),
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: 0,
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("public arbiter");
     let cands = vec![PackCandidate::public(
         1,
         "Guard: safe continuation only.",
-        0.9,
+        900,
         PackPriority::GuardRequired,
     )];
     let r_arb = client

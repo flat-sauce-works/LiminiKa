@@ -4,6 +4,7 @@
 //! libFuzzer target exercising `LMNK` containers, `.lmnkb`, `LMSR`, `LMSN`, and trace codecs.
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use std::sync::LazyLock;
 
@@ -28,16 +29,17 @@ use liminika_runtime::{
     ConfinedRetainedSealInput, CounterNonceSource, IngressEventKind, IngressSkeletonEntry,
     IntegrityPolicy, LMSN_SEAL_SCHEME_XCHACHA20_POLY1305, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
     Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle, Level2ReplayPayload,
-    OfficialPermissivePolicy, PublicRetainedNodeEncodeInput, RETAINED_NODE_SCHEMA_V1,
-    RetainedNodeHeader, RetainedRecordKind, RetainedRecordMeta, ShadowTraceRecord, SigningKeyPort,
-    SlotId, SlotKek, SlotKeyRing, TraceChannel, TraceRetainedRefEntry, TraceSegmentChainMeta,
-    Unclassified, VerifyingPublicKey, compute_opaque_payload_digest,
-    decode_level1_chained_segment_container, decode_level1_trace_container,
-    decode_public_retained_node_lmnkb, encode_level1_chained_segment_container_signed_with_digest,
-    encode_level1_trace_container, encode_lmnkb_with_port, encode_public_retained_node_lmnkb,
-    seal_confined_retained_node, seal_container_sections_with_port, seal_level2_replay_snapshot,
-    seal_slot_bytes, unseal_confined_retained_node, unseal_level2_replay_snapshot,
-    unseal_slot_bytes, verify_container_integrity_with_port, verify_lmnkb_with_port,
+    LocalBlobStore, OfficialPermissivePolicy, PublicRetainedNodeEncodeInput,
+    RETAINED_NODE_SCHEMA_V1, RetainedNodeHeader, RetainedRecordKind, RetainedRecordMeta,
+    ShadowTraceRecord, SigningKeyPort, SlotId, SlotKek, SlotKeyRing, TraceChannel,
+    TraceRetainedRefEntry, TraceSegmentChainMeta, Unclassified, VerifyingPublicKey,
+    compute_opaque_payload_digest, decode_level1_chained_segment_container,
+    decode_level1_trace_container, decode_public_retained_node_lmnkb,
+    encode_level1_chained_segment_container_signed_with_digest, encode_level1_trace_container,
+    encode_lmnkb_with_port, encode_public_retained_node_lmnkb, seal_confined_retained_node,
+    seal_container_sections_with_port, seal_level2_replay_snapshot, seal_slot_bytes,
+    unseal_confined_retained_node, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    verify_container_integrity_with_port, verify_lmnkb_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> = LazyLock::new(|| {
@@ -156,6 +158,22 @@ fuzz_target!(|data: &[u8]| {
         let _ = unseal_level2_replay_snapshot(data, 1, &fuzz_kek, &crypto);
         let _ =
             unseal_confined_retained_node(data, 1, 0, &[0x11u8; 32], &fuzz_kek, &crypto, &crypto);
+    }
+    let wm_store = liminika_runtime::MemoryBlobStore::new();
+    let _ = wm_store.put_blob(&liminika_runtime::public_retained_watermark_key(0), data);
+    if let Ok(mut pub_ret) = liminika_runtime::PublicRetainedStore::new(
+        0,
+        0,
+        "MIT",
+        "fuzz",
+        liminika_runtime::RetainedStoreConfig::default(),
+    ) {
+        let _ = pub_ret.load_watermarks_checkpoint(
+            &wm_store,
+            &BaseArtifactPolicy::AllowUnsigned,
+            &crypto,
+            &crypto,
+        );
     }
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path carving exact-length
@@ -451,15 +469,14 @@ fuzz_target!(|data: &[u8]| {
                                 payload_digest: pdig,
                             };
                             if let Ok(lmsn) = seal_confined_retained_node(
-                                &ConfinedRetainedSealInput {
-                                    domain_tag: 0x0500,
-                                    space_binding_blake3: [0x11; 32],
-                                    depth: 0,
-                                    min_epoch: 1,
-                                    max_epoch: 1,
-                                    child_digests: &[],
-                                    records: &[(meta, ret_payload)],
-                                },
+                                &ConfinedRetainedSealInput::new(
+                                    0x0500,
+                                    [0x11; 32],
+                                    0,
+                                    (1, 1),
+                                    &[],
+                                    &[(meta, ret_payload)],
+                                ),
                                 &lmsr_kek,
                                 &crypto,
                                 &nonce_src,

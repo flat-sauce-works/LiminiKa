@@ -9,10 +9,11 @@
 
 use liminika_llama::{
     ConfinedTurnResult, LlamaClientError, LlamaSidecarClient, LoopbackTarget,
-    PublicStablePrefixHint, PublicTurnResult, StreamTransport, WireDialect,
+    PublicStablePrefixHint, PublicStreamArbiter, PublicTurnResult, StreamTransport, WireDialect,
 };
 use liminika_llm::confinement::PublicText;
 use liminika_llm::diagnostics::EventSink;
+use liminika_llm::packer::PublicPackedContext;
 use liminika_llm::wire::{GuidedPrefill, LoopbackConfinedRequest, PublicCompletionRequest};
 use liminika_runtime::{Action, Clearance, JunctionMatchInfo, Runtime, SpaceId};
 use liminika_shadow::{
@@ -27,8 +28,14 @@ use crate::shadow::control::ablation::{
     ShadowAblationStage,
 };
 use crate::shadow::control::board::ShadowCompositeBoard;
-use crate::shadow::control::llama_projection::project_shadow_plan_to_request;
+use crate::shadow::control::llama_projection::{
+    estimate_prompt_tokens, project_shadow_plan_to_request, project_shadow_plan_to_request_with_ir,
+};
+use crate::shadow::control::llm_lowering::{
+    collect_public_deny_terms, lower_dynamic_tail_for_rewind,
+};
 use crate::shadow::control::mediation_ir::{RetainedContextSlot, ShadowLaneFragment};
+use crate::shadow::control::retained_session::ShadowRetainedSession;
 
 /// Public turn input composing [`ShadowCompositeBoard`] with [`LlamaSidecarClient`].
 #[derive(Debug, Clone, PartialEq)]
@@ -337,6 +344,255 @@ where
         inference,
         prefix_hint,
     })
+}
+
+/// Borrowed clearance, topology digest, and context-provider bundle for arbitrated and
+/// retained-session Shadow x Llama public turns (keeps call signatures compact with `0` `#[allow]`).
+pub struct ShadowLlamaCallContext<'a> {
+    /// Domain-agnostic context provider supplying `Shadow` search expansions.
+    pub provider: &'a dyn ContextProvider,
+    /// Authentic caller-supplied `Lv.1` public `Clearance` witness.
+    pub clearance: Clearance<Action, JunctionMatchInfo>,
+    /// CRC32 digest of the validated runtime topology binding `clearance`.
+    pub topology_crc32: u32,
+}
+
+/// Executes one strictly public Shadow x Llama composite turn under closed-loop
+/// [`PublicStreamArbiter`] arbitration with `DynamicTail`-only rewind recovery:
+/// - Pre-validates stage, clearance, and request wire constraints before mutating `board`
+///   (`INV-11` atomicity),
+/// - Registers `PublicMediationIr` exclusion boundary terms into `arbiter`'s zero-alloc
+///   trailing deny window (`hold = 1`),
+/// - On bounded rewind, keeps `StablePrefix` (`system_prompt`, `slot_id`, `cache_prompt`,
+///   `n_keep`, `commit_plan`) 100% invariant and re-lowers strictly `DynamicTail` via
+///   [`lower_dynamic_tail_for_rewind`] without echoing forbidden terms so `temperature = 0`
+///   deterministic decoding escapes cleanly.
+///
+/// # Errors
+/// Returns [`KitError`] fail-closed on denied clearance, invalid request parameters, `Shadow`
+/// `HaltFailClosed` / `Unsatisfiable` mediation, arbiter fail-closed abort, or transport failure.
+pub fn execute_shadow_llama_public_arbitrated_turn<T, S>(
+    board: &mut ShadowCompositeBoard,
+    client: &mut LlamaSidecarClient<T>,
+    arbiter: &mut PublicStreamArbiter,
+    input: &ShadowLlamaTurnInput,
+    call: ShadowLlamaCallContext<'_>,
+    llm_sink: &mut S,
+) -> Result<ShadowLlamaTurnOutcome, KitError>
+where
+    T: StreamTransport,
+    S: EventSink,
+{
+    let effective_stage = input
+        .ablation_stage
+        .unwrap_or_else(|| board.ablation_stage());
+    if effective_stage == ShadowAblationStage::Autonomous {
+        return Err(KitError::Llama(LlamaClientError::InvalidRequest));
+    }
+
+    let permit = mint_verified_egress_permit(call.clearance, call.topology_crc32, true)?;
+    let mut base_probe = input.request.clone();
+    if effective_stage == ShadowAblationStage::Passthrough {
+        base_probe.cache_prompt = false;
+        if base_probe.dialect == WireDialect::NativeCompletion {
+            base_probe.n_keep = None;
+        }
+    }
+    let _ = base_probe
+        .encode_json_body(false)
+        .map_err(LlamaClientError::from)?;
+    if effective_stage != ShadowAblationStage::Passthrough
+        && input.request.dialect == WireDialect::NativeCompletion
+    {
+        for pf in input
+            .depth1_branch_prefills
+            .iter()
+            .chain(input.depth2_branch_prefills.iter())
+            .flatten()
+        {
+            base_probe.guided_prefill = Some(pf.clone());
+            let _ = base_probe
+                .encode_json_body(false)
+                .map_err(LlamaClientError::from)?;
+        }
+    }
+
+    let prev_sample = client.latest_latency_sample();
+    let comp_req = CompositeTurnRequest {
+        ablation_stage: Some(effective_stage),
+        locality_sig: derive_public_locality_sig(input),
+        root_pressure_q15: prev_sample.pressure_q15,
+        root_observed_pressure: prev_sample.pressured,
+        root_ceiling_or_fault: prev_sample.ceiling_or_fault,
+        root_deficit_q7: 128u8.saturating_sub(prev_sample.headroom_q7),
+        root_external_score: input.root_external_score,
+        anchor_fragment: input.anchor.as_ref().map(ShadowLaneFragment::fragment),
+        pull_fragment: input.pull.as_ref().map(ShadowLaneFragment::fragment),
+        deny_fragment: input.deny.as_ref().map(ShadowLaneFragment::fragment),
+        depth1_branches: input.depth1_branches,
+        depth2_branches: input.depth2_branches,
+        host_axis: input.host_axis,
+        untrusted_ingress: input.untrusted_ingress,
+        commit_runtime: input.commit_runtime,
+        now_unix_sec: input.now_unix_sec,
+        ..CompositeTurnRequest::default()
+    };
+
+    let shadow = board.step_public(&comp_req, call.provider)?;
+    if shadow.event.decision_kind == TelemetryDecisionKind::HaltFailClosed {
+        return Err(KitError::Llama(LlamaClientError::FailClosedAborted));
+    }
+
+    let (wire_req, prefix_hint, ir_opt) = project_shadow_plan_to_request_with_ir(input, &shadow)?;
+    arbiter.upward_mut().clear_deny_terms();
+    if let Some(ref ir) = ir_opt {
+        for term in collect_public_deny_terms(ir) {
+            let _ = arbiter.upward_mut().register_deny_term(term);
+        }
+    }
+
+    let base_existing_tail = input
+        .request
+        .packed_context
+        .as_ref()
+        .map(|p| p.text.as_str().to_owned());
+    let inference = match client.run_public_arbitrated_turn_with_rewind(
+        &wire_req,
+        prefix_hint,
+        arbiter,
+        permit,
+        |ctx, _arb, _sink| {
+            let new_tail_str = if let Some(ref ir) = ir_opt {
+                let escalated = lower_dynamic_tail_for_rewind(
+                    ir,
+                    ctx.rewind_index,
+                    ctx.deny_guard_triggered,
+                    ctx.repetition_detected,
+                );
+                match base_existing_tail.as_deref() {
+                    Some(prefix) if !prefix.is_empty() => format!("{prefix}\n{escalated}"),
+                    _ => escalated,
+                }
+            } else {
+                let recovery = if ctx.rewind_index >= 2 {
+                    "Constraint: Answer directly in one concise grounded paragraph."
+                } else {
+                    "Recovery: Answer concisely without repetition."
+                };
+                match ctx.previous_dynamic_tail {
+                    Some(prev) if !prev.text.is_empty() => {
+                        format!("{}\n\n{recovery}", prev.text.as_str())
+                    }
+                    _ => recovery.to_string(),
+                }
+            };
+            let used_bytes = new_tail_str.len();
+            let used_chars = new_tail_str.chars().count();
+            let used_tokens = estimate_prompt_tokens(&new_tail_str) as usize;
+            Some(PublicPackedContext {
+                text: PublicText::new(new_tail_str),
+                adopted: Vec::new(),
+                used_bytes,
+                used_chars,
+                used_tokens,
+                dropped_over_budget: 0,
+                effective_max_bytes: used_bytes.max(ctx.budget_hint.max_bytes),
+            })
+        },
+        llm_sink,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            board.invalidate_prefix_digest();
+            return Err(KitError::Llama(err));
+        }
+    };
+
+    Ok(ShadowLlamaTurnOutcome {
+        shadow,
+        inference,
+        prefix_hint,
+    })
+}
+
+/// Resets public session state symmetrically across [`ShadowRetainedSession`] and
+/// [`LlamaSidecarClient`] while monotonically preserving irreversible broadcast lockouts and
+/// confined KV taint latches (`INV-09`).
+pub fn reset_shadow_llama_public_retained_session<T: StreamTransport>(
+    session: &mut ShadowRetainedSession,
+    client: &mut LlamaSidecarClient<T>,
+    fresh_runtime: Option<(Runtime, SpaceId)>,
+) {
+    session.reset_public_session();
+    if let Some(rt_binding) = fresh_runtime {
+        session.replace_runtime(Some(rt_binding));
+    }
+    client.reset_public_session();
+}
+
+/// Erases a strictly public server KV slot through [`ShadowRetainedSession`] without exposing
+/// `&mut ShadowCompositeBoard` publicly.
+///
+/// # Errors
+/// Returns [`KitError`] on denied clearance, invalid endpoint, non-`2xx` HTTP status, or
+/// transport failure.
+pub fn erase_shadow_llama_public_retained_kv_slot<T, S>(
+    session: &mut ShadowRetainedSession,
+    client: &mut LlamaSidecarClient<T>,
+    target: LoopbackTarget,
+    slot_id: u32,
+    clearance: Clearance<Action, JunctionMatchInfo>,
+    topology_crc32: u32,
+    llm_sink: &mut S,
+) -> Result<u16, KitError>
+where
+    T: StreamTransport,
+    S: EventSink,
+{
+    erase_shadow_llama_public_kv_slot(
+        session.board_mut_for_public_bridge(),
+        client,
+        target,
+        slot_id,
+        clearance,
+        topology_crc32,
+        llm_sink,
+    )
+}
+
+/// Executes one strictly public Shadow x Llama turn through [`ShadowRetainedSession`] with
+/// optional closed-loop [`PublicStreamArbiter`] arbitration.
+///
+/// # Errors
+/// Returns [`KitError`] fail-closed on denied clearance, invalid request parameters, `Shadow`
+/// rejection, arbiter abort, or loopback transport failure.
+pub fn execute_shadow_llama_public_retained_turn<T, S>(
+    session: &mut ShadowRetainedSession,
+    client: &mut LlamaSidecarClient<T>,
+    arbiter: Option<&mut PublicStreamArbiter>,
+    input: &ShadowLlamaTurnInput,
+    call: ShadowLlamaCallContext<'_>,
+    llm_sink: &mut S,
+) -> Result<ShadowLlamaTurnOutcome, KitError>
+where
+    T: StreamTransport,
+    S: EventSink,
+{
+    let board = session.board_mut_for_public_bridge();
+    match arbiter {
+        Some(arb) => {
+            execute_shadow_llama_public_arbitrated_turn(board, client, arb, input, call, llm_sink)
+        }
+        None => execute_shadow_llama_public_turn(
+            board,
+            client,
+            input,
+            call.provider,
+            call.clearance,
+            call.topology_crc32,
+            llm_sink,
+        ),
+    }
 }
 
 /// Executes one isolated `Confined` Shadow x Llama turn:

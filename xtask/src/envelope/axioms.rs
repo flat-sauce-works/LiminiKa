@@ -239,7 +239,7 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     drop("OverlayTransientState", "substrate/interpretation/runtime/src/overlay.rs");
     drop("OverlayPool", "substrate/interpretation/runtime/src/overlay.rs");
     drop("ConfinedShadowArena", "substrate/interpretation/runtime/src/shadow_tx/arena.rs");
-    wrap("ConfinedShadowTurnOutcome", "substrate/interpretation/runtime/src/shadow_tx/mod.rs");
+    drop("ConfinedShadowTurnOutcome", "substrate/interpretation/runtime/src/shadow_tx/mod.rs");
     drop("ConfinedRecallIndex", "substrate/interpretation/runtime/src/recall.rs");
     drop("ConfinedRecallBatch", "substrate/interpretation/runtime/src/recall.rs");
     drop("ConfinedTraceStore", "substrate/interpretation/runtime/src/trace.rs");
@@ -262,8 +262,14 @@ pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = secret_specs! 
     wrap("LoopbackConfinedRequest", "adapters/llm/src/wire.rs");
     wrap("ConfinedTurnResult", "apps/liminika/llama/src/client.rs");
     drop("ConfinedSessionState", "apps/liminika/llama/src/session.rs");
-    drop("UpwardInterpreter", "adapters/llm/src/stream_arbiter.rs");
-    wrap("StreamArbiter", "adapters/llm/src/stream_arbiter.rs");
+    drop(
+        "ConfinedUpwardInterpreter",
+        "adapters/llm/src/stream_arbiter_confined.rs",
+    );
+    wrap(
+        "ConfinedStreamArbiter",
+        "adapters/llm/src/stream_arbiter_confined.rs",
+    );
     drop("ConfinedShadowTree", "adapters/shadow/src/tree.rs");
     drop("ConfinedFrontier", "adapters/shadow/src/tree.rs");
     drop("ConfinedContinuationPlan", "adapters/shadow/src/decision.rs");
@@ -307,28 +313,17 @@ pub const EA04_AUDITED_NON_CONFINED_ACCESSORS: &[(&str, &str, &str)] = &[
         "BoundaryTextItem",
         "as_public_str",
     ),
-    // Scoped Zeroizing seed export callback enforcing owner-only file persistence.
+    // Scoped Zeroizing seed export callback and public verifying-key/signature trait outputs.
     ("platform/crypto/src/lib.rs", "SigningKeyPair", "save_via"),
-    // Public/local stream output accessors on `UpwardInterpreter` (confined source scrubs on Drop).
     (
-        "adapters/llm/src/stream_arbiter.rs",
-        "UpwardInterpreter",
-        "generated_text",
+        "platform/crypto/src/lib.rs",
+        "SigningKeyPair",
+        "verifying_key_bytes",
     ),
     (
-        "adapters/llm/src/stream_arbiter.rs",
-        "UpwardInterpreter",
-        "accepted_text",
-    ),
-    (
-        "adapters/llm/src/stream_arbiter.rs",
-        "UpwardInterpreter",
-        "recent_token_at",
-    ),
-    (
-        "adapters/llm/src/stream_arbiter.rs",
-        "StreamArbiter",
-        "repack_for_guard_recovery",
+        "platform/crypto/src/lib.rs",
+        "SigningKeyPair",
+        "sign_message",
     ),
 ];
 
@@ -402,4 +397,5 @@ pub const EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = words! {
     "ConfinedOutboundBearerToken", "ConfinedInboundBearerToken", "ConfinedSessionState",
     "ConfinedRetainedNode", "ConfinedExpansionBatch", "ConfinedRetainedStore",
     "confined_retained_store", "ConfinedRetainedZone", "confined_retained_zone",
+    "ConfinedUpwardInterpreter", "ConfinedStreamArbiter",
 };

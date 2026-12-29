@@ -12,16 +12,16 @@ pub mod common;
 
 use common::{mint_test_confined_permit, mint_test_public_permit};
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, CompletionResumeMode, ConfinedOutboundBearerToken, FinishReason,
-    HttpError, JsonError, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest,
-    LoopbackEndpoint, LoopbackTarget, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES,
-    PublicCompletionRequest, SidecarClientConfig, SsePostParams, StreamArbiter, StreamControl,
-    StreamTransport, TokenEvent, TransportTurnTiming, WireDialect, WireProtocolError,
-    default_stream_arbiter_policy, default_stream_arbiter_topology, parse_sse_json_event,
-    read_http_control_status, stream_http_sse, write_http_post_empty_with_auth,
-    write_http_post_request_with_auth,
+    ArbiterConfig, CompletionResumeMode, ConfinedOutboundBearerToken, FinishReason, HttpError,
+    JsonError, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint,
+    LoopbackTarget, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES, PublicArbiterSession,
+    PublicCompletionRequest, PublicStreamArbiter, SidecarClientConfig, SsePostParams,
+    StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
+    WireProtocolError, default_stream_arbiter_policy, default_stream_arbiter_topology,
+    parse_sse_json_event, read_http_control_status, stream_http_sse,
+    write_http_post_empty_with_auth, write_http_post_request_with_auth,
 };
-use liminika_llm::confinement::{ConfinedText, PackScope, PublicText, REDACTED_LABEL};
+use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
 use liminika_llm::diagnostics::{CoalescingEventRing, DiagnosticEventCode};
 use liminika_llm::packer::{BudgetHint, PackCandidate, PackPriority};
 use liminika_runtime::AxisId;
@@ -1057,7 +1057,7 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
     use liminika_llama::http::{stream_http_sse, write_http_post_request_with_auth};
     use liminika_llama::json_stream::{TokenEvent, parse_sse_json_event};
     use liminika_llama::stream_arbiter::{
-        ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin,
+        ArbiterConfig, PublicUpwardInterpreter, compute_entropy_and_margin_milli,
     };
 
     let ep = LoopbackTarget::parse_numeric_loopback("127.0.0.1:8080").unwrap();
@@ -1159,13 +1159,14 @@ fn wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
 
     // 7. ArbiterConfig::validate() & non-finite top_logprobs fail closed.
     let mut bad_cfg = ArbiterConfig::conservative();
-    bad_cfg.entropy_alert_nats = f64::NAN;
+    bad_cfg.entropy_alert_milli_nats = 0;
     assert_eq!(bad_cfg.validate(), Err(WireProtocolError::InvalidTopology));
-    let (h_nan, m_nan) = compute_entropy_and_margin(&[f64::NAN, f64::INFINITY]);
-    assert_eq!(h_nan, f64::MAX);
-    assert_eq!(m_nan, 0.0);
+    let (h_nan, m_nan) = compute_entropy_and_margin_milli(&[f64::NAN, f64::INFINITY]);
+    assert_eq!(h_nan, u32::MAX);
+    assert_eq!(m_nan, 0);
 
-    let mut up = UpwardInterpreter::new(ArbiterConfig::conservative(), 0, false, true);
+    let mut up =
+        PublicUpwardInterpreter::new(ArbiterConfig::conservative(), 0, true).expect("valid cfg");
     let mut nan_ev = TokenEvent::default();
     nan_ev.text = "tok".to_string();
     nan_ev.top_logprobs = vec![f64::NAN];
@@ -1309,18 +1310,17 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
     let mut client = LlamaSidecarClient::new(transport, cfg);
     let mut sink = CoalescingEventRing::<32>::new();
 
-    let mut arbiter = StreamArbiter::new(
+    let mut arbiter = PublicStreamArbiter::new(
         default_stream_arbiter_topology().expect("topo"),
         default_stream_arbiter_policy(),
-        ArbiterSession {
+        PublicArbiterSession {
             config: ArbiterConfig::conservative(),
             base_budget: BudgetHint::nominal(256, 256, 64),
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: 0,
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("public arbiter");
 
     let base_req = PublicCompletionRequest::new(
         ep,
@@ -1331,7 +1331,7 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
     let cands = vec![PackCandidate::public(
         1,
         "Guard: preserve accepted prefix only.",
-        0.9,
+        900,
         PackPriority::GuardRequired,
     )];
 
@@ -1394,8 +1394,9 @@ fn public_session_reset_erase_and_rewind_prefix_invalidation_preserve_confined_t
     let axis = AxisId::new(0).expect("axis 0");
     let mut sink = CoalescingEventRing::<16>::new();
 
-    // 1. Rewind in `run_public_arbitrated_turn_with_prefix` must invalidate stale StablePrefix
-    //    KV cache (never sending `cache_prompt:true` / stale `n_keep` or committing old digest).
+    // 1. Rewind in `run_public_arbitrated_turn_with_prefix` repacks only `DynamicTail`, keeping
+    //    `StablePrefix` (`system_prompt`, `slot_id`, `cache_prompt`, `n_keep`, and `commit_plan`)
+    //    invariant so KV prefix reuse succeeds on the recovered attempt.
     let mut transport = MockScriptTransport::new();
     let prime_sse = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
@@ -1446,25 +1447,24 @@ fn public_session_reset_erase_and_rewind_prefix_invalidation_preserve_confined_t
     assert_eq!(client.active_public_prefix_digest(), Some(0x1234_5678));
     assert_eq!(p1.transport.observed_id_slot, Some(0));
 
-    let mut arbiter = StreamArbiter::new(
+    let mut arbiter = PublicStreamArbiter::new(
         default_stream_arbiter_topology().expect("topo"),
         default_stream_arbiter_policy(),
-        ArbiterSession {
+        PublicArbiterSession {
             config: ArbiterConfig {
                 trigger_hold_tokens: 2,
                 ..ArbiterConfig::conservative()
             },
             base_budget: BudgetHint::nominal(256, 256, 64),
-            scope: PackScope::PublicOnly,
             anchor_locality_sig: 0,
-            confined_source_active: false,
             requests_egress: true,
         },
-    );
+    )
+    .expect("public arbiter");
     let cands = [PackCandidate::public(
         1,
         "GUARD",
-        1.0,
+        1_000,
         PackPriority::GuardRequired,
     )];
     let arb_res = client

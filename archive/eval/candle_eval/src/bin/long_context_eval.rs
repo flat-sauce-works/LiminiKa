@@ -602,7 +602,12 @@ where
                 SketchAnchorRole::Guard => PackPriority::GuardRequired,
                 SketchAnchorRole::Fact => PackPriority::GroundedFact,
             };
-            cands.push(PackCandidate::public(m.id, txt.as_str(), m.score, prio));
+            cands.push(PackCandidate::public(
+                m.id,
+                txt.as_str(),
+                m.score_milli(),
+                prio,
+            ));
         }
     }
     let hint = BudgetHint::from_contour(

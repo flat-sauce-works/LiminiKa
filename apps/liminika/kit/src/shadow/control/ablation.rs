@@ -203,10 +203,10 @@ pub struct PublicHostAxisSnapshot {
     pub ceiling_or_fault: bool,
     /// Optional folded `Lv.2` [`BoundSummary`] from a strictly public `BoundBank`.
     pub bound_summary: Option<BoundSummary>,
-    /// Optional anonymous accelerator memory used in MiB (`0` device names).
-    pub vram_used_mib: Option<u32>,
-    /// Optional anonymous accelerator memory total in MiB (`0` device names).
-    pub vram_total_mib: Option<u32>,
+    /// Optional anonymous device memory used in MiB (`0` device names).
+    pub device_mem_used_mib: Option<u32>,
+    /// Optional anonymous device memory total in MiB (`0` device names).
+    pub device_mem_total_mib: Option<u32>,
     /// Optional anonymous thermal reading in degrees Celsius.
     pub host_temp_c: Option<u16>,
     /// Optional anonymous system memory used in MiB.
@@ -215,49 +215,53 @@ pub struct PublicHostAxisSnapshot {
     pub ram_total_mib: Option<u32>,
 }
 
-/// Physical safety-margin free-memory floor (`2,048 MiB`) at or above which accelerator memory
+/// Physical safety-margin free-memory floor (`2,048 MiB`) at or above which device memory
 /// headroom reports nominal `Q7_UNIT` (`128`), avoiding false contraction on healthy loaded
 /// workloads while staying independent of hardware model names.
-pub const VRAM_NOMINAL_FREE_MIB: u32 = 2_048;
+pub const DEVICE_MEM_NOMINAL_FREE_MIB: u32 = 2_048;
 
-/// Physical safety-margin critical free-memory floor (`512 MiB`) at or below which accelerator
-/// memory headroom drops to `0` to prevent driver/WDDM spill thrashing.
-pub const VRAM_CRITICAL_FREE_MIB: u32 = 512;
+/// Physical safety-margin critical free-memory floor (`512 MiB`) at or below which device memory
+/// headroom drops to `0` to prevent host-memory paging thrashing.
+pub const DEVICE_MEM_CRITICAL_FREE_MIB: u32 = 512;
 
-/// Pure-integer physical safety-margin projection mapping anonymous free/total accelerator memory
-/// in MiB onto Q0.7 headroom (`0..=128`) without hardware-specific model tiers.
+/// Pure-integer physical safety-margin projection mapping anonymous free/total device memory in
+/// MiB onto Q0.7 headroom (`0..=128`) without hardware-specific model tiers.
 ///
-/// Uses `nominal_free = min(VRAM_NOMINAL_FREE_MIB, total_mib / 2)` and
-/// `critical_free = min(VRAM_CRITICAL_FREE_MIB, nominal_free / 2)` so large and small devices
-/// alike stay nominal while sufficient spill margin remains (`>= 2,048 MiB`) and contract cleanly
-/// when free memory enters the spill danger band (`< ~1.1 GiB` for `tight_headroom_q7 = 48`).
+/// Uses `nominal_free = min(DEVICE_MEM_NOMINAL_FREE_MIB, total_mib / 2)` and
+/// `critical_free = min(DEVICE_MEM_CRITICAL_FREE_MIB, nominal_free / 2)` so large and small
+/// devices alike stay nominal while sufficient spill margin remains (`>= 2,048 MiB`) and contract
+/// cleanly when free memory enters the spill danger band (`< ~1.1 GiB` for
+/// `tight_headroom_q7 = 48`).
 #[inline]
 #[must_use]
-pub const fn derive_vram_headroom_q7(vram_free_mib: u32, vram_total_mib: u32) -> u8 {
-    if vram_total_mib == 0 {
+pub const fn derive_device_mem_headroom_q7(
+    device_mem_free_mib: u32,
+    device_mem_total_mib: u32,
+) -> u8 {
+    if device_mem_total_mib == 0 {
         return 0;
     }
-    let half_total = vram_total_mib / 2;
-    let nominal_raw = if half_total < VRAM_NOMINAL_FREE_MIB {
+    let half_total = device_mem_total_mib / 2;
+    let nominal_raw = if half_total < DEVICE_MEM_NOMINAL_FREE_MIB {
         half_total
     } else {
-        VRAM_NOMINAL_FREE_MIB
+        DEVICE_MEM_NOMINAL_FREE_MIB
     };
     let nominal_free = if nominal_raw == 0 { 1 } else { nominal_raw };
     let half_nominal = nominal_free / 2;
-    let critical_free = if half_nominal < VRAM_CRITICAL_FREE_MIB {
+    let critical_free = if half_nominal < DEVICE_MEM_CRITICAL_FREE_MIB {
         half_nominal
     } else {
-        VRAM_CRITICAL_FREE_MIB
+        DEVICE_MEM_CRITICAL_FREE_MIB
     };
-    if vram_free_mib >= nominal_free {
+    if device_mem_free_mib >= nominal_free {
         return 128;
     }
-    if vram_free_mib <= critical_free {
+    if device_mem_free_mib <= critical_free {
         return 0;
     }
     let span = nominal_free - critical_free;
-    let above = vram_free_mib - critical_free;
+    let above = device_mem_free_mib - critical_free;
     let scaled = ((above as u64) * 128) / (span as u64);
     if scaled > 128 { 128 } else { scaled as u8 }
 }
@@ -285,8 +289,8 @@ impl PublicHostAxisSnapshot {
     /// Resolves the authoritative Q0.7 headroom reading from this snapshot:
     /// - `ceiling_or_fault == true` -> `Some(0)`
     /// - Explicit `observed_headroom_q7` -> `Some(hr)`
-    /// - Otherwise, if `(vram_used_mib, vram_total_mib)` are populated with `total > 0` ->
-    ///   [`derive_vram_headroom_q7`] over `total.saturating_sub(used)`.
+    /// - Otherwise, if `(device_mem_used_mib, device_mem_total_mib)` are populated with
+    ///   `total > 0` -> [`derive_device_mem_headroom_q7`] over `total.saturating_sub(used)`.
     #[inline]
     #[must_use]
     pub const fn effective_headroom_q7(&self) -> Option<u8> {
@@ -296,15 +300,18 @@ impl PublicHostAxisSnapshot {
         if let Some(hr) = self.observed_headroom_q7 {
             return Some(hr);
         }
-        if let (Some(used), Some(total)) = (self.vram_used_mib, self.vram_total_mib)
+        if let (Some(used), Some(total)) = (self.device_mem_used_mib, self.device_mem_total_mib)
             && total > 0
         {
-            return Some(derive_vram_headroom_q7(total.saturating_sub(used), total));
+            return Some(derive_device_mem_headroom_q7(
+                total.saturating_sub(used),
+                total,
+            ));
         }
         None
     }
 
-    /// Returns `true` when at least one headroom, pressure, ceiling, VRAM margin, or
+    /// Returns `true` when at least one headroom, pressure, ceiling, device-memory margin, or
     /// `BoundSummary` control input is populated.
     #[inline]
     #[must_use]
@@ -313,8 +320,8 @@ impl PublicHostAxisSnapshot {
             || self.any_observed_pressure
             || self.ceiling_or_fault
             || self.bound_summary.is_some()
-            || (self.vram_used_mib.is_some()
-                && match self.vram_total_mib {
+            || (self.device_mem_used_mib.is_some()
+                && match self.device_mem_total_mib {
                     Some(total) => total > 0,
                     None => false,
                 })
@@ -673,26 +680,30 @@ mod tests {
     use liminika_shadow::NullContextProvider;
 
     #[test]
-    fn vram_headroom_curve_keeps_healthy_margin_nominal_and_contracts_on_real_crunch() {
-        assert_eq!(derive_vram_headroom_q7(3_600, 12_282), 128);
-        assert_eq!(derive_vram_headroom_q7(2_048, 12_282), 128);
+    fn device_mem_headroom_curve_keeps_healthy_margin_nominal_and_contracts_on_real_crunch() {
+        assert_eq!(derive_device_mem_headroom_q7(3_600, 12_282), 128);
+        assert_eq!(derive_device_mem_headroom_q7(2_048, 12_282), 128);
         assert!(
-            derive_vram_headroom_q7(1_536, 12_282) > ExpansionPolicy::DEFAULT.tight_headroom_q7
+            derive_device_mem_headroom_q7(1_536, 12_282)
+                > ExpansionPolicy::DEFAULT.tight_headroom_q7
         );
         assert!(
-            derive_vram_headroom_q7(1_024, 12_282) <= ExpansionPolicy::DEFAULT.tight_headroom_q7
+            derive_device_mem_headroom_q7(1_024, 12_282)
+                <= ExpansionPolicy::DEFAULT.tight_headroom_q7
         );
         assert!(
-            derive_vram_headroom_q7(768, 12_282) <= ExpansionPolicy::DEFAULT.tight_headroom_q7 / 2
+            derive_device_mem_headroom_q7(768, 12_282)
+                <= ExpansionPolicy::DEFAULT.tight_headroom_q7 / 2
         );
-        assert_eq!(derive_vram_headroom_q7(512, 12_282), 0);
-        assert_eq!(derive_vram_headroom_q7(0, 12_282), 0);
-        assert_eq!(derive_vram_headroom_q7(1_024, 2_048), 128);
-        assert_eq!(derive_vram_headroom_q7(512, 2_048), 0);
+        assert_eq!(derive_device_mem_headroom_q7(512, 12_282), 0);
+        assert_eq!(derive_device_mem_headroom_q7(0, 12_282), 0);
+        assert_eq!(derive_device_mem_headroom_q7(1_024, 2_048), 128);
+        assert_eq!(derive_device_mem_headroom_q7(512, 2_048), 0);
 
-        // Board budget derivation via VRAM MiB alone (without explicit observed_headroom_q7):
-        // healthy 8.4/12.3 GiB workload stays nominal (0% contraction), while 11.3/12.3 GiB
-        // (~1.0 GiB free) contracts cleanly and 11.8/12.3 GiB (<=512 MiB free) hits severe 1x1.
+        // Board budget derivation via device-memory MiB alone (without explicit
+        // observed_headroom_q7): healthy 8.4/12.3 GiB workload stays nominal (0% contraction),
+        // while 11.3/12.3 GiB (~1.0 GiB free) contracts cleanly and 11.8/12.3 GiB (<=512 MiB
+        // free) hits severe 1x1.
         let mut board = ShadowCompositeBoard::new(
             ExpansionPolicy::DEFAULT,
             ShadowAblationStage::FullTreeSearch,
@@ -702,8 +713,8 @@ mod tests {
         let nominal_req = CompositeTurnRequest {
             ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
             host_axis: Some(PublicHostAxisSnapshot {
-                vram_used_mib: Some(8_400),
-                vram_total_mib: Some(12_282),
+                device_mem_used_mib: Some(8_400),
+                device_mem_total_mib: Some(12_282),
                 ..PublicHostAxisSnapshot::default()
             }),
             ..CompositeTurnRequest::default()
@@ -718,8 +729,8 @@ mod tests {
         let crunch_req = CompositeTurnRequest {
             ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
             host_axis: Some(PublicHostAxisSnapshot {
-                vram_used_mib: Some(11_258),
-                vram_total_mib: Some(12_282),
+                device_mem_used_mib: Some(11_258),
+                device_mem_total_mib: Some(12_282),
                 ..PublicHostAxisSnapshot::default()
             }),
             ..CompositeTurnRequest::default()
@@ -734,8 +745,8 @@ mod tests {
         let spill_req = CompositeTurnRequest {
             ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
             host_axis: Some(PublicHostAxisSnapshot {
-                vram_used_mib: Some(11_800),
-                vram_total_mib: Some(12_282),
+                device_mem_used_mib: Some(11_800),
+                device_mem_total_mib: Some(12_282),
                 ..PublicHostAxisSnapshot::default()
             }),
             ..CompositeTurnRequest::default()

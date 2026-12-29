@@ -38,6 +38,11 @@ impl TcpLoopbackTransport {
 }
 
 impl StreamTransport for TcpLoopbackTransport {
+    #[inline]
+    fn turn_deadline_ms(&self) -> Option<u64> {
+        Some(self.connector.config().turn_deadline_ms)
+    }
+
     fn execute_sse_post(
         &mut self,
         params: SsePostParams<'_>,
@@ -45,7 +50,12 @@ impl StreamTransport for TcpLoopbackTransport {
     ) -> Result<TransportTurnTiming, LlamaClientError> {
         let cfg = self.connector.config();
         let target = loopback_endpoint_to_target(params.endpoint)?;
-        let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(cfg.turn_deadline_ms)?;
+        let effective_deadline_ms = match params.remaining_deadline_ms {
+            Some(0) => return Err(LlamaClientError::TurnDeadlineExceeded),
+            Some(rem) => rem.min(cfg.turn_deadline_ms),
+            None => cfg.turn_deadline_ms,
+        };
+        let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(effective_deadline_ms)?;
         let mut stream = match params.permit {
             LoopbackAttemptPermit::Public(p) => {
                 self.connector.connect_with_permit(params.endpoint, p)?
@@ -83,8 +93,9 @@ impl StreamTransport for TcpLoopbackTransport {
         let mut itl_sum_ms: u64 = 0;
         let mut itl_count: u64 = 0;
 
+        let effective_read_timeout = cfg.read_timeout_ms.min(effective_deadline_ms).max(1);
         let mut deadline_reader =
-            LoopbackDeadlineReader::new(&mut stream, stopwatch, cfg.read_timeout_ms);
+            LoopbackDeadlineReader::new(&mut stream, stopwatch, effective_read_timeout);
 
         let result = stream_http_sse(
             &mut deadline_reader,

@@ -979,7 +979,7 @@ pub fn encode_level1_shadow_trace_container_signed(
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] on ceiling overflow, invalid chain metadata, invalid records or
-/// memory refs, broken `0x0402`<->`0x0403` bijection, or sealing/signing error.
+/// retained refs, broken `0x0402`<->`0x0403` bijection, or sealing/signing error.
 pub fn encode_level1_chained_segment_container_signed_with_digest(
     bundle: &Level1ChainedSegmentBundle,
     digest_port: &dyn DigestPort,

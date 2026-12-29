@@ -212,7 +212,7 @@ pub struct DormantSpaceState {
     pub meta: SpaceStateMeta,
     /// `Lv.1` persistent cross-turn kernel state.
     pub kernel_state: KernelState,
-    /// `Lv.2` long-term consumptive decay memory bank.
+    /// `Lv.2` long-term consumptive decay trace bank.
     pub trace_bank: TraceBank<RUNTIME_TRACE_CAP>,
     /// `Lv.2` multi-axis physical resource bound bank.
     pub bound_bank: BoundBank<RUNTIME_BOUND_AXES>,

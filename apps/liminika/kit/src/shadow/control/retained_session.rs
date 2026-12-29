@@ -36,7 +36,9 @@ use liminika_shadow::{
 };
 
 use crate::error::KitError;
-use crate::shadow::control::ablation::CompositeTurnOutcome;
+use crate::shadow::control::ablation::{
+    CompositeTurnOutcome, CompositeTurnRequest, ShadowAblationStage,
+};
 use crate::shadow::control::board::ShadowCompositeBoard;
 use crate::shadow::control::mediation_ir::{
     MAX_IR_RETAINED_BYTES, MAX_IR_RETAINED_SLOTS, PublicIrText, PublicMediationInput,
@@ -209,13 +211,46 @@ impl ShadowRetainedSession {
         &self.board
     }
 
-    /// Mutably borrows the underlying [`ShadowCompositeBoard`].
+    /// Executes one public-zone composite turn on the underlying [`ShadowCompositeBoard`].
     ///
-    /// Note: if the caller latches broadcast lockout directly on the borrowed board's runtime,
-    /// [`Self::is_broadcast_locked`] and every confined entrypoint observe the latch immediately
-    /// and scrub/drop [`ConfinedRetainedZone`] fail-closed.
+    /// # Errors
+    /// Returns [`KitError`] on validation, mediation, runtime, or cold telemetry sink failure.
+    pub fn step_public(
+        &mut self,
+        req: &CompositeTurnRequest,
+        provider: &dyn ContextProvider,
+    ) -> Result<CompositeTurnOutcome, KitError> {
+        self.board.step_public(req, provider)
+    }
+
+    /// Updates the default ablation stage on the underlying [`ShadowCompositeBoard`].
+    pub fn set_ablation_stage(&mut self, stage: ShadowAblationStage) {
+        self.board.set_ablation_stage(stage);
+    }
+
+    /// Resets per-session public search history on the underlying [`ShadowCompositeBoard`].
+    pub fn reset_public_session(&mut self) {
+        self.board.reset_session();
+    }
+
+    /// Replaces the attached `Runtime` on the underlying [`ShadowCompositeBoard`] while
+    /// monotonically preserving any active irreversible `BroadcastProfile` lockout latch.
+    pub fn replace_runtime(&mut self, runtime: Option<(liminika_runtime::Runtime, SpaceId)>) {
+        let _ = self.board.replace_runtime(runtime);
+        if self.board.is_runtime_broadcast_locked() {
+            self.broadcast_locked = true;
+            if let Some(mut zone) = self.confined_zone.take() {
+                zone.store.lock_broadcast_irreversible();
+                zone.zero_scrub();
+            }
+        }
+    }
+
+    /// Crate-internal mutable access strictly for `llama_bridge` public-zone execution helpers
+    /// (never exposed publicly so external callers cannot bypass `ShadowRetainedSession` lockout).
+    #[cfg(feature = "llama")]
     #[inline]
-    pub const fn board_mut(&mut self) -> &mut ShadowCompositeBoard {
+    pub(crate) fn board_mut_for_public_bridge(&mut self) -> &mut ShadowCompositeBoard {
         &mut self.board
     }
 
@@ -505,31 +540,37 @@ impl ShadowRetainedSession {
         depth: RetainedReleaseDepth,
         store: Option<&dyn LocalBlobStore>,
     ) -> Result<usize, KitError> {
-        let zone = self.enforce_confined_mutable()?;
-        match depth {
-            RetainedReleaseDepth::ScopeMask => {
-                zone.store
-                    .release_depth1_mask_scope(scope_key, generation)?;
-                Ok(0)
+        if depth == RetainedReleaseDepth::ColdBlobDeleteAndScrub {
+            let Some(blob_store) = store else {
+                return Err(KitError::Retained(RetainedStoreError::MissingNode));
+            };
+            let was_locked = self.is_broadcast_locked();
+            let Some(zone) = self.confined_zone.as_mut() else {
+                return Err(KitError::Retained(
+                    RetainedStoreError::BroadcastLockoutActive,
+                ));
+            };
+            let purge_res = zone.store.release_depth3_purge_persistent(blob_store);
+            zone.sectors.zero_scrub();
+            zone.folds.zero_scrub();
+            if was_locked {
+                if let Some(mut dropped_zone) = self.confined_zone.take() {
+                    dropped_zone.store.lock_broadcast_irreversible();
+                    dropped_zone.zero_scrub();
+                }
+                self.broadcast_locked = true;
             }
-            RetainedReleaseDepth::RamScrub => {
-                zone.store
-                    .release_depth1_mask_scope(scope_key, generation)?;
-                zone.store.release_depth2_scrub_ram();
-                zone.sectors.zero_scrub();
-                zone.folds.zero_scrub();
-                Ok(0)
-            }
-            RetainedReleaseDepth::ColdBlobDeleteAndScrub => {
-                let Some(blob_store) = store else {
-                    return Err(KitError::Retained(RetainedStoreError::MissingNode));
-                };
-                let purge_res = zone.store.release_depth3_purge_persistent(blob_store);
-                zone.sectors.zero_scrub();
-                zone.folds.zero_scrub();
-                Ok(purge_res?)
-            }
+            return Ok(purge_res?);
         }
+        let zone = self.enforce_confined_mutable()?;
+        zone.store
+            .release_depth1_mask_scope(scope_key, generation)?;
+        if depth == RetainedReleaseDepth::RamScrub {
+            zone.store.release_depth2_scrub_ram();
+            zone.sectors.zero_scrub();
+            zone.folds.zero_scrub();
+        }
+        Ok(0)
     }
 
     /// Executes an isolated confined shadow turn on the board while updating the session's
@@ -688,7 +729,6 @@ mod tests {
         assert_eq!(expanded.skipped_records, 1);
 
         let outcome = session
-            .board_mut()
             .step_public(&CompositeTurnRequest::default(), &NullContextProvider)
             .expect("step public");
         let ir_in = PublicMediationInput {
@@ -783,17 +823,65 @@ mod tests {
                 Some(&store),
             )
             .expect("depth 3");
-        assert_eq!(deleted, 1);
+        // 1 confined leaf + 1 persisted LMSN watermark checkpoint = 2 cold blobs purged.
+        assert_eq!(deleted, 2);
 
-        // Regression: locking BroadcastProfile via board_mut() MUST immediately lock out all
-        // confined operations and scrub/drop ConfinedRetainedZone (zero bypass).
+        // Regression: locking BroadcastProfile on the board MUST remain irreversible even across
+        // replace_runtime(None) / replace_runtime(Some(fresh_rt)), immediately lock out all
+        // confined operations, and scrub/drop ConfinedRetainedZone (zero bypass).
         let _board_lock = session
-            .board_mut()
+            .board
             .lock_runtime_broadcast_profile()
             .expect("board lock");
+        let _detached = session.board.replace_runtime(None);
+        assert!(session.board.is_runtime_broadcast_locked());
         assert!(session.is_broadcast_locked());
         assert!(!session.has_confined_zone());
         assert!(session.confined_zone().is_none());
+
+        let fresh_rt = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            8,
+            DecayUnitSec::DISABLED,
+            WallClockSec::new(2_000),
+        )
+        .expect("fresh rt");
+        assert!(!fresh_rt.is_public_only_locked());
+        let _ = session.board.replace_runtime(Some((fresh_rt, SpaceId(0))));
+        assert!(
+            session
+                .board
+                .runtime()
+                .expect("fresh rt attached")
+                .is_public_only_locked()
+        );
+        assert!(session.is_broadcast_locked());
+        assert_eq!(
+            session
+                .board
+                .step_confined_isolated(
+                    &LocalFrameSpec {
+                        scope_masks: liminika_runtime::ScopeMasks {
+                            focal: 1,
+                            read: 1,
+                            write: 0,
+                        },
+                        signal: ObservationSignal::unobserved(99),
+                        base_cost: 5,
+                        is_required_guard: false,
+                        is_vetoed: false,
+                        is_masked: false,
+                        weak_evidence: false,
+                    },
+                    &[],
+                    &NullContextProvider,
+                    None,
+                    2_000,
+                )
+                .unwrap_err(),
+            KitError::Retained(RetainedStoreError::BroadcastLockoutActive)
+        );
         assert_eq!(
             session.append_confined_retained_record(
                 RetainedRecordInput {
@@ -813,6 +901,65 @@ mod tests {
             Err(KitError::Retained(
                 RetainedStoreError::BroadcastLockoutActive
             ))
+        );
+        assert!(session.confined_zone.is_none());
+
+        // Regression: INV-11 error atomicity on step_confined_isolated_with_scratch — failed
+        // commit_confined_frontier (unknown commit_target) must leave caller sectors & folds
+        // completely unchanged.
+        let rt_atomic = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            8,
+            DecayUnitSec::DISABLED,
+            WallClockSec::new(3_000),
+        )
+        .expect("rt atomic");
+        let mut atomic_board = ShadowCompositeBoard::new(
+            ExpansionPolicy::DEFAULT,
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("atomic board")
+        .with_runtime(rt_atomic, SpaceId(0));
+        let mut scratch_sectors = ConfinedSectorTree::new();
+        let mut scratch_folds = ConfinedFoldLog::new();
+        let initial_leaves = scratch_sectors.in_execution_view().active_leaves();
+        let initial_entries = scratch_sectors
+            .in_execution_view()
+            .lookup_leaf_coord_and_count(liminika_shadow::SectorCoord::ROOT)
+            .1;
+        let commit_err = atomic_board.step_confined_isolated_with_scratch(
+            &LocalFrameSpec {
+                scope_masks: liminika_runtime::ScopeMasks {
+                    focal: 1,
+                    read: 1,
+                    write: 0,
+                },
+                signal: ObservationSignal::unobserved(123),
+                base_cost: 4,
+                is_required_guard: false,
+                is_vetoed: false,
+                is_masked: false,
+                weak_evidence: false,
+            },
+            &[],
+            &NullContextProvider,
+            Some(SpaceId(999)),
+            3_000,
+            (&mut scratch_sectors, &mut scratch_folds),
+        );
+        assert!(commit_err.is_err(), "unknown SpaceId(999) must fail closed");
+        assert_eq!(scratch_folds.len(), 0);
+        assert_eq!(
+            scratch_sectors.in_execution_view().active_leaves(),
+            initial_leaves
+        );
+        assert_eq!(
+            scratch_sectors
+                .in_execution_view()
+                .lookup_leaf_coord_and_count(liminika_shadow::SectorCoord::ROOT)
+                .1,
+            initial_entries
         );
     }
 }

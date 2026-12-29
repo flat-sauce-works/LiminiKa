@@ -4,6 +4,7 @@
 //! libFuzzer target exercising `.lmnkl` state decoding and `LMSL` Per-File Slot Seal framing.
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use std::sync::LazyLock;
 

@@ -165,7 +165,9 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
     ttft_vals: list[float] = []
     prompt_ms_vals: list[float] = []
     elapsed_vals: list[float] = []
+    aborted_elapsed_vals: list[float] = []
     pred_tok_vals: list[int] = []
+    rewind_turns = 0
 
     for rec in records:
         err = rec.get("error")
@@ -179,12 +181,19 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
             length_truncations += 1
         if tel.get("budget_contracted") or tel.get("pressure_contracted"):
             contracted_turns += 1
+        if tel.get("rewinds_performed"):
+            rewind_turns += 1
         if tel.get("ttft_ms") is not None:
             ttft_vals.append(float(tel["ttft_ms"]))
         if tel.get("server_prompt_us") is not None:
             prompt_ms_vals.append(float(tel["server_prompt_us"]) / 1000.0)
-        if tel.get("elapsed_ms") is not None:
-            elapsed_vals.append(float(tel["elapsed_ms"]))
+        eff_elapsed = tel.get("total_elapsed_ms")
+        if eff_elapsed is None:
+            eff_elapsed = tel.get("elapsed_ms")
+        if eff_elapsed is not None:
+            elapsed_vals.append(float(eff_elapsed))
+        if tel.get("aborted_elapsed_ms") is not None:
+            aborted_elapsed_vals.append(float(tel["aborted_elapsed_ms"]))
         if tel.get("server_tokens_predicted") is not None:
             pred_tok_vals.append(int(tel["server_tokens_predicted"]))
 
@@ -202,9 +211,11 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
         "repetition_collapse_count": repetition_collapses,
         "contraction_count": contracted_turns,
         "contraction_rate": round(contracted_turns / ok_turns, 6) if ok_turns > 0 else 0.0,
+        "rewind_turn_count": rewind_turns,
         "ttft_ms": summarize_distribution(ttft_vals),
         "server_prompt_ms": summarize_distribution(prompt_ms_vals),
         "elapsed_ms": summarize_distribution(elapsed_vals),
+        "aborted_elapsed_ms": summarize_distribution(aborted_elapsed_vals),
         "tokens_predicted": summarize_distribution(pred_tok_vals),
     }
 

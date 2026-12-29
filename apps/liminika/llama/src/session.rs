@@ -10,7 +10,7 @@ use liminika_llm::diagnostics::{
 };
 use liminika_llm::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
 use liminika_llm::json_stream::{FinishReason, ServerTimings, TokenEvent};
-use liminika_llm::packer::PackCandidate;
+use liminika_llm::packer::{BudgetHint, PackCandidate, PublicPackedContext};
 use liminika_llm::wire::{ConfinedOutboundBearerToken, PublicCompletionRequest};
 use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::LoopbackEndpoint;
@@ -135,11 +135,21 @@ pub struct SsePostParams<'a> {
     pub dialect: WireDialect,
     /// Hard cumulative response byte ceiling.
     pub max_response_bytes: usize,
+    /// Optional remaining logical-turn deadline budget (milliseconds) shared across retries and
+    /// bounded rewinds so a single logical turn cannot multiply wall-clock stall budgets.
+    pub remaining_deadline_ms: Option<u64>,
 }
 
 /// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
 /// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
 pub trait StreamTransport: Send {
+    /// Returns the per-logical-turn wall-clock deadline in milliseconds enforced across retries
+    /// and bounded rewinds (`None` for transports that do not impose a shared turn ceiling).
+    #[inline]
+    fn turn_deadline_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Sends a `POST` request described by `params` (consuming a Clearance-minted
     /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedOutboundBearerToken`]) and streams decoded
     /// [`TokenEvent`] chunks to `on_event`.
@@ -182,6 +192,24 @@ pub struct PublicArbitratedTurnInput<'a> {
     pub candidates: &'a [PackCandidate],
 }
 
+/// Read-only context supplied to a `DynamicTail`-only rewind callback in
+/// [`crate::client::LlamaSidecarClient::run_public_arbitrated_turn_with_rewind`].
+#[derive(Debug)]
+pub struct PublicRewindContext<'a> {
+    /// 1-based rewind attempt index (`1..=MAX_ARBITER_REWINDS`).
+    pub rewind_index: u8,
+    /// Guard-prioritized budget hint emitted by Stage 3 downward interpretation.
+    pub budget_hint: BudgetHint,
+    /// `true` when the trailing exclusion window triggered this early abort (`hold = 1`).
+    pub deny_guard_triggered: bool,
+    /// `true` when single-token, whitespace-flood, or `2..=16`-gram repetition tripped.
+    pub repetition_detected: bool,
+    /// Active `DynamicTail` (`packed_context`) before this rewind, if any.
+    pub previous_dynamic_tail: Option<&'a PublicPackedContext>,
+    /// Verified committed prefix retained for `AppendPartialPrefix` (empty on `RestartFromScratch`).
+    pub accepted_prefix: &'a str,
+}
+
 /// Outcome returned by [`crate::client::LlamaSidecarClient`] after completing a strictly public
 /// turn (`run_public_turn` or `run_public_arbitrated_turn`).
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +221,16 @@ pub struct PublicTurnResult {
     pub attempts: u8,
     /// Number of stream-arbiter rewinds performed (`<= 2`).
     pub rewinds_performed: u8,
+    /// Count of early-aborted streaming attempts executed prior to the completing attempt.
+    pub aborted_attempts: u8,
+    /// Sum of wall-clock milliseconds spent across early-aborted attempts.
+    pub aborted_elapsed_ms: u32,
+    /// Sum of SSE events emitted across early-aborted attempts.
+    pub aborted_events_emitted: u32,
+    /// Sum of HTTP response payload bytes read across early-aborted attempts.
+    pub aborted_body_bytes: u64,
+    /// Combined logical-turn wall-clock milliseconds (`aborted_elapsed_ms + transport.elapsed_ms`).
+    pub total_elapsed_ms: u32,
     /// Latest normalized latency pressure sample derived from transport timings.
     pub latency_sample: LatencyPressureSample,
     /// Current state of the KV cache taint latch after this turn.

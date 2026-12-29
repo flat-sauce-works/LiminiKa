@@ -7,10 +7,16 @@
 //!
 //! Supported stdin JSON-Lines commands:
 //! - `{"cmd":"self_check"}` — runs the offline WASM-clean [`ShadowBoardSandboxTarget`] contract.
-//! - `{"cmd":"configure", ...}` — initializes [`ShadowCompositeBoard`] and loopback
-//!   [`LlamaSidecarClient`] against a numeric loopback endpoint.
+//! - `{"cmd":"configure", ...}` — initializes [`ShadowRetainedSession`], optional
+//!   [`PublicStreamArbiter`], and loopback [`LlamaSidecarClient`] against a numeric loopback
+//!   endpoint.
 //! - `{"cmd":"turn", ...}` — runs one public `Shadow` x `Llama` turn via
-//!   [`execute_shadow_llama_public_turn`] and emits response text + unified NDJSON telemetry.
+//!   [`execute_shadow_llama_public_retained_turn`] (supporting `retained_slots`,
+//!   `expand_retained_digests`, and optional `PublicStreamArbiter`) and emits response text +
+//!   unified NDJSON telemetry.
+//! - `{"cmd":"retained_append", ...}` — appends one public record into `PublicRetainedStore`.
+//! - `{"cmd":"retained_flush"}` — flushes the active public retained leaf to `MemoryBlobStore`.
+//! - `{"cmd":"reset_retained"}` — resets the in-memory `PublicRetainedStore` and blob store.
 //! - `{"cmd":"reset","reattach_runtime":true}` — resets public session state symmetrically.
 //! - `{"cmd":"erase_slot","slot_id":0}` — erases a public server KV slot via `EgressPermit`.
 //! - `{"cmd":"verify_replay"}` — runs off-timer `0x0403` [`verify_board_level1_replay`].
@@ -22,25 +28,30 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 use liminika_kit::{
-    CompositeBranchInput, PublicHostAxisSnapshot, SandboxContractConfig, ShadowAblationStage,
-    ShadowBoardSandboxTarget, ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaTurnInput,
-    UnifiedLlamaTurnTelemetry, erase_shadow_llama_public_kv_slot, execute_shadow_llama_public_turn,
+    CompositeBranchInput, PublicHostAxisSnapshot, PublicIrText, RetainedContextSlot,
+    SandboxContractConfig, ShadowAblationStage, ShadowBoardSandboxTarget, ShadowCompositeBoard,
+    ShadowLaneFragment, ShadowLlamaCallContext, ShadowLlamaTurnInput, ShadowRetainedSession,
+    UnifiedLlamaTurnTelemetry, WasmDeterministicCryptoBackend,
+    erase_shadow_llama_public_retained_kv_slot, execute_shadow_llama_public_retained_turn,
     format_sandbox_contract_report_json, format_unified_llama_turn_ndjson,
-    open_loopback_llama_client, reset_shadow_llama_public_session, run_app_sandbox_contract,
-    verify_board_level1_replay,
+    open_loopback_llama_client, reset_shadow_llama_public_retained_session,
+    run_app_sandbox_contract, verify_board_level1_replay,
 };
 use liminika_llama::{
-    LlamaSidecarClient, LoopbackTarget, SidecarClientConfig, StopSequences, TcpLoopbackTransport,
-    WireDialect,
+    ArbiterConfig, LlamaSidecarClient, LoopbackTarget, PublicArbiterSession, PublicStreamArbiter,
+    SidecarClientConfig, StopSequences, TcpLoopbackTransport, WireDialect,
+    default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 use liminika_llm::confinement::PublicText;
 use liminika_llm::diagnostics::{CoalescingEventRing, LatencyPressureConfig};
+use liminika_llm::packer::BudgetHint;
 use liminika_platform_net::LoopbackTransportConfig;
 use liminika_runtime::{
-    AgeEpochs, AxisId, DecayUnitSec, GraphBlueprint, KernelInput, LACUNA_CODE_EXTERIOR,
-    NoopStateStore, PortObservation, Q7_MAX, Runtime, ScopeFrame, ScopeMasks, SpaceId,
-    StaticTelemetrySource, StepBudget, StepRequest, WallClockSec, compile_spec_to_blueprint,
-    default_runtime_bounds, default_runtime_residual, escape_json,
+    AgeEpochs, AxisId, BaseArtifactPolicy, DecayUnitSec, GraphBlueprint, KernelInput,
+    LACUNA_CODE_EXTERIOR, MemoryBlobStore, NoopStateStore, PortObservation, PublicRetainedStore,
+    Q7_MAX, RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig, Runtime, ScopeFrame,
+    ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget, StepRequest, WallClockSec,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, escape_json,
 };
 use liminika_shadow::{ExpansionPolicy, ExternalScoreSlot, NullContextProvider};
 use liminika_spec::parse_and_validate_lmnk;
@@ -125,6 +136,7 @@ space public_branch {
 "#;
 
 const PUBLIC_SPACE: SpaceId = SpaceId(1);
+const DRIVER_RETAINED_DOMAIN_TAG: u64 = 0x5348_4144_4F57_0001;
 const MAX_JSON_NESTING: usize = 8;
 const MAX_INPUT_LINE_BYTES: usize = 1_048_576;
 const MAX_TURN_DEADLINE_MS: u64 = u32::MAX as u64;
@@ -414,9 +426,12 @@ struct DriverSession {
     mint_rt: Runtime,
     topology_crc32: u32,
     mint_tick: u64,
+    retained_seq: u64,
     default_attach_runtime: bool,
     target: LoopbackTarget,
-    board: ShadowCompositeBoard,
+    session: ShadowRetainedSession,
+    blob_store: MemoryBlobStore,
+    arbiter: Option<PublicStreamArbiter>,
     client: LlamaSidecarClient<TcpLoopbackTransport>,
     llm_sink: CoalescingEventRing<64>,
 }
@@ -496,15 +511,63 @@ impl DriverSession {
         }
         client_cfg.latency_config = lat;
         let client = open_loopback_llama_client(transport_cfg, client_cfg, None);
+        let retained_store = PublicRetainedStore::new(
+            DRIVER_RETAINED_DOMAIN_TAG,
+            topology_crc32,
+            "MIT OR Apache-2.0",
+            "shadow-llama-bench",
+            RetainedStoreConfig::default(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let session = ShadowRetainedSession::new(board, retained_store, None);
+        let arbiter = if opt_bool(obj, "enable_arbiter")?.unwrap_or(false) {
+            let mut arb_cfg = ArbiterConfig::conservative();
+            if let Some(v) = opt_u32(obj, "arbiter_entropy_alert_milli_nats")? {
+                arb_cfg.entropy_alert_milli_nats = v;
+            }
+            if let Some(v) = opt_u32(obj, "arbiter_min_margin_milli_nats")? {
+                arb_cfg.min_margin_milli_nats = v;
+            }
+            if let Some(v) = opt_u8(obj, "arbiter_repeat_token_limit")? {
+                arb_cfg.repeat_token_limit = v;
+            }
+            if let Some(v) = opt_u8(obj, "arbiter_whitespace_token_limit")? {
+                arb_cfg.whitespace_token_limit = v;
+            }
+            if let Some(v) = opt_u8(obj, "arbiter_trigger_hold_tokens")? {
+                arb_cfg.trigger_hold_tokens = v;
+            }
+            if let Some(v) = opt_u8(obj, "arbiter_max_rewinds")? {
+                arb_cfg.max_rewinds = v;
+            }
+            let topo = default_stream_arbiter_topology().map_err(|e| format!("{e:?}"))?;
+            let arb = PublicStreamArbiter::new(
+                topo,
+                default_stream_arbiter_policy(),
+                PublicArbiterSession {
+                    config: arb_cfg,
+                    base_budget: BudgetHint::nominal(2_048, 2_048, 512),
+                    anchor_locality_sig: 0,
+                    requests_egress: true,
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            Some(arb)
+        } else {
+            None
+        };
 
         Ok(Self {
             blueprint,
             mint_rt,
             topology_crc32,
             mint_tick: 1_000,
+            retained_seq: 0,
             default_attach_runtime: attach_rt,
             target,
-            board,
+            session,
+            blob_store: MemoryBlobStore::new(),
+            arbiter,
             client,
             llm_sink: CoalescingEventRing::new(),
         })
@@ -638,8 +701,27 @@ impl DriverSession {
         let host_axis = parse_host_axis(obj)?;
         input.host_axis = host_axis;
 
+        let expand_digests = parse_hex_digests(obj, "expand_retained_digests")?;
+        let include_active_leaf = opt_bool(obj, "include_active_retained_leaf")?.unwrap_or(false);
+        if !expand_digests.is_empty() || include_active_leaf {
+            let backend = WasmDeterministicCryptoBackend;
+            let expansion = self
+                .session
+                .expand_public_retained_for_ir(
+                    &expand_digests,
+                    include_active_leaf,
+                    &self.blob_store,
+                    &BaseArtifactPolicy::RequireContentHash,
+                    &backend,
+                    &backend,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            input.retained_slots.extend(expansion.slots);
+        }
+        parse_retained_slots(obj, "retained_slots", &mut input.retained_slots)?;
+
         let verify_now = opt_bool(obj, "verify_replay")?.unwrap_or(false);
-        if verify_now && (self.board.runtime().is_none() || !input.commit_runtime) {
+        if verify_now && (self.session.board().runtime().is_none() || !input.commit_runtime) {
             return Err("verify_replay_requires_attached_commit_runtime".to_string());
         }
 
@@ -650,20 +732,32 @@ impl DriverSession {
             .primary_action_clearance
             .take()
             .ok_or_else(|| "clearance_denied".to_string())?;
-        let outcome = execute_shadow_llama_public_turn(
-            &mut self.board,
+        let use_arbiter = opt_bool(obj, "use_arbiter")?.unwrap_or(self.arbiter.is_some());
+        if use_arbiter && self.arbiter.is_none() {
+            return Err("arbiter_not_configured".to_string());
+        }
+        let arb_opt = if use_arbiter {
+            self.arbiter.as_mut()
+        } else {
+            None
+        };
+        let outcome = execute_shadow_llama_public_retained_turn(
+            &mut self.session,
             &mut self.client,
+            arb_opt,
             &input,
-            &NullContextProvider,
-            clearance,
-            self.topology_crc32,
+            ShadowLlamaCallContext {
+                provider: &NullContextProvider,
+                clearance,
+                topology_crc32: self.topology_crc32,
+            },
             &mut self.llm_sink,
         )
         .map_err(|e| format!("{e:?}"))?;
 
         let replay_rep = if verify_now {
             Some(
-                verify_board_level1_replay(&self.blueprint, &self.board)
+                verify_board_level1_replay(&self.blueprint, self.session.board())
                     .map_err(|e| format!("{e:?}"))?,
             )
         } else {
@@ -684,14 +778,72 @@ impl DriverSession {
         ))
     }
 
+    fn handle_retained_append(&mut self, obj: &BTreeMap<String, JVal>) -> Result<String, String> {
+        let text = opt_str(obj, "text")?.ok_or_else(|| "missing_text".to_string())?;
+        let scope_key = opt_u64(obj, "scope_key")?.unwrap_or(1);
+        let generation = opt_u64(obj, "generation")?.unwrap_or(1);
+        self.retained_seq = self.retained_seq.saturating_add(1);
+        let span_id = opt_u64(obj, "span_id")?.unwrap_or(self.retained_seq);
+        let epoch = opt_u64(obj, "epoch")?.unwrap_or(self.retained_seq);
+        let kind = parse_retained_kind(opt_str(obj, "kind")?.unwrap_or("fact"))?;
+        let backend = WasmDeterministicCryptoBackend;
+        let refs = self
+            .session
+            .append_public_retained_record(
+                RetainedRecordInput {
+                    span_id,
+                    epoch,
+                    kind,
+                    scope_key,
+                    generation,
+                    payload: text.as_bytes(),
+                },
+                &self.blob_store,
+                &backend,
+                None,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(format!(
+            "{{\"ok\":true,\"cmd\":\"retained_append\",\"persisted_digests\":{}}}",
+            format_digest_array(&refs)
+        ))
+    }
+
+    fn handle_retained_flush(&mut self) -> Result<String, String> {
+        let backend = WasmDeterministicCryptoBackend;
+        let refs = self
+            .session
+            .flush_public_retained_leaf(&self.blob_store, &backend, None)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(format!(
+            "{{\"ok\":true,\"cmd\":\"retained_flush\",\"persisted_digests\":{}}}",
+            format_digest_array(&refs)
+        ))
+    }
+
+    fn handle_reset_retained(&mut self) -> Result<String, String> {
+        let fresh = PublicRetainedStore::new(
+            DRIVER_RETAINED_DOMAIN_TAG,
+            self.topology_crc32,
+            "MIT OR Apache-2.0",
+            "shadow-llama-bench",
+            RetainedStoreConfig::default(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        *self.session.public_retained_mut() = fresh;
+        self.blob_store = MemoryBlobStore::new();
+        self.retained_seq = 0;
+        Ok("{\"ok\":true,\"cmd\":\"reset_retained\"}".to_string())
+    }
+
     fn handle_reset(&mut self, obj: &BTreeMap<String, JVal>) -> Result<String, String> {
         let reattach = opt_bool(obj, "reattach_runtime")?.unwrap_or(self.default_attach_runtime);
         if reattach {
             let fresh = Some((new_driver_runtime(&self.blueprint)?, PUBLIC_SPACE));
-            reset_shadow_llama_public_session(&mut self.board, &mut self.client, fresh);
+            reset_shadow_llama_public_retained_session(&mut self.session, &mut self.client, fresh);
         } else {
-            reset_shadow_llama_public_session(&mut self.board, &mut self.client, None);
-            let _ = self.board.replace_runtime(None);
+            reset_shadow_llama_public_retained_session(&mut self.session, &mut self.client, None);
+            self.session.replace_runtime(None);
         }
         Ok("{\"ok\":true,\"cmd\":\"reset\"}".to_string())
     }
@@ -705,8 +857,8 @@ impl DriverSession {
             .primary_action_clearance
             .take()
             .ok_or_else(|| "clearance_denied".to_string())?;
-        let status = erase_shadow_llama_public_kv_slot(
-            &mut self.board,
+        let status = erase_shadow_llama_public_retained_kv_slot(
+            &mut self.session,
             &mut self.client,
             self.target,
             slot_id,
@@ -721,7 +873,7 @@ impl DriverSession {
     }
 
     fn handle_verify_replay(&self) -> Result<String, String> {
-        let rep = verify_board_level1_replay(&self.blueprint, &self.board)
+        let rep = verify_board_level1_replay(&self.blueprint, self.session.board())
             .map_err(|e| format!("{e:?}"))?;
         let div = match rep.first_divergence {
             Some(c) => c.step_index.to_string(),
@@ -922,20 +1074,108 @@ fn parse_stop_sequences(
         .map_err(|e| format!("{e:?}"))
 }
 
+fn parse_retained_kind(raw: &str) -> Result<RetainedRecordKind, String> {
+    match raw {
+        "fact" => Ok(RetainedRecordKind::Fact),
+        "constraint" => Ok(RetainedRecordKind::Constraint),
+        "revocation_tombstone" => Ok(RetainedRecordKind::RevocationTombstone),
+        _ => Err("invalid_retained_kind".to_string()),
+    }
+}
+
+fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 64 {
+        return Err("invalid_digest_hex_len".to_string());
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hi = decode_hex_nibble(chunk[0]).ok_or_else(|| "invalid_digest_hex".to_string())?;
+        let lo = decode_hex_nibble(chunk[1]).ok_or_else(|| "invalid_digest_hex".to_string())?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn format_digest_array(refs: &[liminika_runtime::RetainedNodeRef]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in refs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for byte in item.node_blake3 {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+fn parse_hex_digests(obj: &BTreeMap<String, JVal>, key: &str) -> Result<Vec<[u8; 32]>, String> {
+    let arr = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(Vec::new()),
+        Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| format!("invalid_{key}"))?;
+        out.push(parse_hex_32(s)?);
+    }
+    Ok(out)
+}
+
+fn parse_retained_slots(
+    obj: &BTreeMap<String, JVal>,
+    key: &str,
+    dst: &mut Vec<RetainedContextSlot>,
+) -> Result<(), String> {
+    let arr = match obj.get(key) {
+        None | Some(JVal::Null) => return Ok(()),
+        Some(v) => v.as_arr().ok_or_else(|| format!("invalid_{key}"))?,
+    };
+    for item in arr {
+        let map = item.as_obj().ok_or_else(|| format!("invalid_{key}"))?;
+        let text = opt_str(map, "text")?.ok_or_else(|| format!("missing_{key}_text"))?;
+        let scope_key = opt_u64(map, "scope_key")?.unwrap_or(1);
+        let generation = opt_u64(map, "generation")?.unwrap_or(1);
+        let depth = opt_u8(map, "depth")?.unwrap_or(0);
+        let record_kind = parse_retained_kind(opt_str(map, "kind")?.unwrap_or("fact"))?;
+        dst.push(RetainedContextSlot {
+            scope_key,
+            generation,
+            depth,
+            record_kind,
+            content: PublicIrText::new(text),
+        });
+    }
+    Ok(())
+}
+
 fn parse_host_axis(obj: &BTreeMap<String, JVal>) -> Result<Option<PublicHostAxisSnapshot>, String> {
     let hr = opt_u8(obj, "host_headroom_q7")?;
     let pressured = opt_bool(obj, "host_pressured")?;
     let ceiling = opt_bool(obj, "host_ceiling_or_fault")?;
-    let vram_used = opt_u32(obj, "host_vram_used_mib")?;
-    let vram_total = opt_u32(obj, "host_vram_total_mib")?;
+    let device_mem_used = opt_u32(obj, "host_device_mem_used_mib")?;
+    let device_mem_total = opt_u32(obj, "host_device_mem_total_mib")?;
     let temp = opt_u16(obj, "host_temp_c")?;
     let ram_used = opt_u32(obj, "host_ram_used_mib")?;
     let ram_total = opt_u32(obj, "host_ram_total_mib")?;
     let any = hr.is_some()
         || pressured.is_some()
         || ceiling.is_some()
-        || vram_used.is_some()
-        || vram_total.is_some()
+        || device_mem_used.is_some()
+        || device_mem_total.is_some()
         || temp.is_some()
         || ram_used.is_some()
         || ram_total.is_some();
@@ -947,8 +1187,8 @@ fn parse_host_axis(obj: &BTreeMap<String, JVal>) -> Result<Option<PublicHostAxis
         any_observed_pressure: pressured.unwrap_or(false),
         ceiling_or_fault: ceiling.unwrap_or(false),
         bound_summary: None,
-        vram_used_mib: vram_used,
-        vram_total_mib: vram_total,
+        device_mem_used_mib: device_mem_used,
+        device_mem_total_mib: device_mem_total,
         host_temp_c: temp,
         ram_used_mib: ram_used,
         ram_total_mib: ram_total,
@@ -1002,6 +1242,18 @@ fn dispatch_line(line: &str, session: &mut Option<DriverSession>) -> (String, bo
         }),
         "turn" => match session.as_mut() {
             Some(s) => s.handle_turn(&parsed),
+            None => Err("not_configured".to_string()),
+        },
+        "retained_append" => match session.as_mut() {
+            Some(s) => s.handle_retained_append(&parsed),
+            None => Err("not_configured".to_string()),
+        },
+        "retained_flush" => match session.as_mut() {
+            Some(s) => s.handle_retained_flush(),
+            None => Err("not_configured".to_string()),
+        },
+        "reset_retained" => match session.as_mut() {
+            Some(s) => s.handle_reset_retained(),
             None => Err("not_configured".to_string()),
         },
         "reset" => match session.as_mut() {

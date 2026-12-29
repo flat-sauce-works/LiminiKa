@@ -137,7 +137,6 @@ fn ten_thousand_turn_retained_store_scaling_revocation_release_and_ni_stress() {
                 )
                 .expect("periodic expand");
             let outcome = session
-                .board_mut()
                 .step_public(
                     &CompositeTurnRequest {
                         ablation_stage: Some(ShadowAblationStage::FramePartition),
@@ -413,7 +412,8 @@ fn ten_thousand_turn_retained_store_scaling_revocation_release_and_ni_stress() {
     );
     assert_eq!(session.confined_zone().expect("zone").fold_log_len(), 0);
 
-    // Depth 3: deletes all cold `LMSN` blobs BEFORE RAM scrub; verify `get_blob == Ok(None)`.
+    // Depth 3: deletes all cold `LMSN` blobs (2 leaves + 1 watermark checkpoint) BEFORE RAM
+    // scrub; verify `get_blob == Ok(None)`.
     let purged = session
         .release_confined_retained(
             99,
@@ -422,7 +422,16 @@ fn ten_thousand_turn_retained_store_scaling_revocation_release_and_ni_stress() {
             Some(&store),
         )
         .expect("depth 3");
-    assert_eq!(purged, 2);
+    assert_eq!(purged, 3);
+    assert_eq!(
+        store
+            .get_blob(
+                &liminika_runtime::confined_retained_watermark_key(0x8000_2026, &[0xCCu8; 32]),
+                LMSN_MAX_SEAL_BYTES
+            )
+            .expect("probe watermark checkpoint deleted"),
+        None
+    );
     assert_eq!(
         session.confined_zone().expect("zone").total_nodes_stored(),
         0

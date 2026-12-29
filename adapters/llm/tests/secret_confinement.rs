@@ -210,7 +210,12 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
                     } else {
                         PackPriority::GroundedFact
                     };
-                    out.push(PackCandidate::public(m.id, txt.as_str(), m.score, prio));
+                    out.push(PackCandidate::public(
+                        m.id,
+                        txt.as_str(),
+                        m.score_milli(),
+                        prio,
+                    ));
                 }
             }
             out
@@ -220,7 +225,7 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
         cands_b.push(PackCandidate {
             id: 9999,
             item: BoundaryTextItem::confined(format!("TOP SECRET {CANARY_PIPELINE}")),
-            score: 100.0,
+            score_milli: 100_000,
             priority: PackPriority::GuardRequired,
             policy_tag: PolicyTag::new(POLICY_TAG_SECRET),
             restrict_mask: RESTRICT_NO_EGRESS,
@@ -267,7 +272,7 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
         &[PackCandidate::public(
             1,
             pub_canary.as_str(),
-            1.0,
+            1_000,
             PackPriority::PinnedFact,
         )],
         &BudgetHint::nominal(64, 64, 16),
@@ -405,7 +410,7 @@ fn public_sketch_index_and_packer_zero_touch_0_vs_256_confined_items() {
     let build_base_cands = || -> Vec<PackCandidate> {
         pub_anchors
             .iter()
-            .map(|&(id, _, text)| PackCandidate::public(id, text, 0.9, PackPriority::GroundedFact))
+            .map(|&(id, _, text)| PackCandidate::public(id, text, 900, PackPriority::GroundedFact))
             .collect()
     };
     let cands_0 = build_base_cands();
@@ -414,7 +419,7 @@ fn public_sketch_index_and_packer_zero_touch_0_vs_256_confined_items() {
         cands_256.push(PackCandidate {
             id: 1000 + i,
             item: BoundaryTextItem::confined(format!("SECRET_CANARY_PAYLOAD_{i}")),
-            score: 0.99,
+            score_milli: 990,
             priority: PackPriority::GuardRequired,
             policy_tag: PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
             restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,

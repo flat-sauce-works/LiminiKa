@@ -12,7 +12,7 @@ Human["Human Maintainer<br/>(Amendment Sovereignty)"]
 subgraph StaticEnvelope["Static Verification Envelope (xtask/src/envelope/)"]
 EnvData["envelope/{allowlist,axioms,boundary_cells,excisions,invariants,policy,wire,workspace}.rs<br/>(23 invariants, 168 typed anchors)"]
 Scanner["scanner/{c_header,const_extract,crypto,json,manifest,repo_tree,rust_ir,rust_lex}.rs<br/>scanner/{text_match,workflow_yaml}.rs<br/>(Generic Zero-Dep Conformance Primitives)"]
-Gates["gates/{allowlist,axioms,axioms_ea04,axioms_ea04_scrub,boundary_coverage,c_header_parity}.rs<br/>gates/{constitution,dag,dead_audit,excisions,integrity_audit,passport}.rs<br/>gates/{purity,tree_audit,verification,wire_audit,workflow_audit}.rs<br/>(Read-Only Checks + Positive Controls)"]
+Gates["gates/{allowlist,axioms,axioms_ea04,axioms_ea04_scrub,boundary_coverage,c_header_parity}.rs<br/>gates/{constitution,dag,dead_audit,excisions,integrity_audit,passport}.rs<br/>gates/{purity,purity_metadata,tree_audit,verification,wire_audit,workflow_audit}.rs<br/>(Read-Only Checks + Positive Controls)"]
 Render["render/{abi_manifest,allowlist_map,architecture_map,benchmarks,boundary_cell_map,excision_map,verification_map}.rs<br/>(Write-Only Sinks)"]
 end
 subgraph DynamicEnvelope["Dynamic Verification Envelope (whole_view_dst + diff + fault injection)"]
@@ -72,7 +72,7 @@ invariants and paired positive+veto boundary cells in [BOUNDARY_CELL_MAP.md](./B
 | :---: | :--- | :--- | :--- | :---: |
 | `1` | `Human <-> Envelope` | Human specs, licensing, frozen archives, excisions, and map fidelity | `INV-02, INV-03, INV-14` | `4` |
 | `2` | `Envelope <-> System` | Workspace DAG, Law R2/R3 = 0, EA-01..05, unsafe/declassify guards | `INV-01, INV-04, INV-05, INV-20` | `2` |
-| `3` | `R0 <-> R1` | Lacuna/kernel/container laws, 4 root domains, non-interference, C-ABI, adapters | `INV-06, INV-07, INV-08, INV-09, INV-12, INV-13, INV-18, INV-23` | `19` |
+| `3` | `R0 <-> R1` | Lacuna/kernel/container laws, 4 root domains, non-interference, C-ABI, adapters | `INV-06, INV-07, INV-08, INV-09, INV-12, INV-13, INV-18, INV-23` | `20` |
 | `4` | `R1 <-> R2` | Abstract capability ports (RawSlotStore/Cipher/ACL/Blob), release, paged parity | `INV-10, INV-11, INV-16` | `6` |
 | `5` | `R2 <-> Physical` | Atomic FS, OS crypto, numeric loopback, System32 ACL, CTest, hardware budgets | `INV-15, INV-17, INV-19, INV-21, INV-22` | `8` |
 
@@ -81,7 +81,7 @@ invariants and paired positive+veto boundary cells in [BOUNDARY_CELL_MAP.md](./B
 | Branch | Role | Invariants | Boundary Cells |
 | :--- | :--- | :--- | :---: |
 | `StaticEnvelope` | Static repository constitution, DAG, axioms, and generated maps | `INV-01, INV-02, INV-03, INV-04, INV-18, INV-20` | `4` |
-| `LawEnvelope` | Algebraic semilattice, taint differential, DST, and fuzzing laws | `INV-07, INV-08, INV-09, INV-10, INV-12` | `13` |
+| `LawEnvelope` | Algebraic semilattice, taint differential, DST, and fuzzing laws | `INV-07, INV-08, INV-09, INV-10, INV-12` | `14` |
 | `PhysicalEnvelope` | Miri provenance, zero-alloc, C-ABI/CTest, OS I/O, and memory budgets | `INV-05, INV-06, INV-15, INV-17, INV-19` | `7` |
 | `GateEnvelope` | Fail-closed spec, topology, package, overlay, and transport gates | `INV-11, INV-13, INV-14, INV-16, INV-21, INV-22, INV-23` | `15` |
 

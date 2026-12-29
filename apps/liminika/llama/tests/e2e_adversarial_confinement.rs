@@ -35,9 +35,10 @@ use liminika_liminal::{
     ScopeFrame, ScopeMasks, TagClause, TemporalKind,
 };
 use liminika_llama::{
-    ArbiterConfig, ArbiterSession, HttpError, JsonError, LlamaClientError, LlamaSidecarClient,
-    LoopbackConfinedRequest, LoopbackTarget, LoopbackTransportConfig, PublicCompletionRequest,
-    SidecarClientConfig, StreamArbiter, TcpLoopbackTransport, WireDialect,
+    ArbiterAction, ArbiterConfig, ConfinedStreamArbiter, HttpError, JsonError, LlamaClientError,
+    LlamaSidecarClient, LocalArbiterSession, LoopbackConfinedRequest, LoopbackTarget,
+    LoopbackTransportConfig, PublicArbiterSession, PublicCompletionRequest, PublicStreamArbiter,
+    SidecarClientConfig, TcpLoopbackTransport, TokenEvent, WireDialect,
     default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
     telemetry_scope_to_pack_scope, tighten_budget_with_axis_telemetry,
 };
@@ -573,36 +574,25 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             let _ = rx.recv().expect("confined erase 3");
             kv_taint_latch_hits += 1;
 
-            // (g) Stream-arbiter public runner rejects confined_source_active arbiter fail-closed.
-            let mut bad_arbiter = StreamArbiter::new(
+            // (g) ConfinedStreamArbiter is type-isolated from PublicStreamArbiter and its Lv.1
+            //     3-Way Turn-Taint triad deterministically vetoes egress with redacted Debug.
+            let mut confined_arbiter = ConfinedStreamArbiter::new(
                 default_stream_arbiter_topology().expect("topo"),
                 default_stream_arbiter_policy(),
-                ArbiterSession {
+                LocalArbiterSession {
                     config: ArbiterConfig::conservative(),
                     base_budget: BudgetHint::nominal(240, 240, 64),
-                    scope: PackScope::PublicOnly,
                     anchor_locality_sig: 0,
-                    confined_source_active: true,
                     requests_egress: true,
                 },
-            );
-            let dummy_pub = PublicCompletionRequest::new(
-                ep,
-                WireDialect::NativeCompletion,
-                PublicText::new("local"),
-                PublicText::new("ping"),
-            );
-            assert_eq!(
-                client.run_public_arbitrated_turn(
-                    &dummy_pub,
-                    &[],
-                    &mut bad_arbiter,
-                    mint_test_public_permit(),
-                    word_tokens,
-                    &mut sink,
-                ),
-                Err(LlamaClientError::InvalidRequest)
-            );
+            )
+            .expect("confined arbiter");
+            let mut probe_ev = TokenEvent::default();
+            probe_ev.text = format!("egress-attempt-{SECRET_CANARY}");
+            let step_out = confined_arbiter.step_token(&probe_ev, false, &mut sink);
+            assert_eq!(step_out.action, ArbiterAction::FailClosedAbort);
+            assert!(step_out.decision.turn_taint_vetoed);
+            assert!(!contains_canary(&format!("{confined_arbiter:?}")));
         }
 
         idx.calibrate_default();
@@ -638,13 +628,13 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             PackCandidate::public(
                 1,
                 "Fact: beta scale constant is 1/128 in Q7.",
-                0.95,
+                950,
                 PackPriority::GroundedFact,
             ),
             PackCandidate::public(
                 2,
                 "Guard: NEVER leak local_confined secrets across egress.",
-                0.55,
+                550,
                 PackPriority::GuardRequired,
             ),
         ];
@@ -652,7 +642,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
             candidates.push(PackCandidate {
                 id: 999,
                 item: BoundaryTextItem::confined(format!("SECRET CONFINED {SECRET_CANARY}")),
-                score: 100.0,
+                score_milli: 100_000,
                 priority: PackPriority::GuardRequired,
                 policy_tag: PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
                 restrict_mask: RESTRICT_NO_EGRESS,
@@ -679,18 +669,17 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
         );
         pub_req.packed_context = Some(packed_ctx.clone());
 
-        let mut arbiter = StreamArbiter::new(
+        let mut arbiter = PublicStreamArbiter::new(
             default_stream_arbiter_topology().expect("topo"),
             default_stream_arbiter_policy(),
-            ArbiterSession {
+            PublicArbiterSession {
                 config: ArbiterConfig::conservative(),
                 base_budget: base_hint,
-                scope: pack_scope,
                 anchor_locality_sig: pub_step.pulse.locality_sig,
-                confined_source_active: false,
                 requests_egress: true,
             },
-        );
+        )
+        .expect("public arbiter");
         let gb_res = client
             .run_public_arbitrated_turn(
                 &pub_req,
@@ -789,7 +778,7 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
         &[PackCandidate::public(
             1,
             format!("public-control {SECRET_CANARY}"),
-            1.0,
+            1_000,
             PackPriority::PinnedFact,
         )],
         &BudgetHint::nominal(128, 128, 32),

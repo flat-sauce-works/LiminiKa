@@ -118,6 +118,11 @@ impl PublicKvPrefixState {
         hint: Option<PublicStablePrefixHint>,
         kv_tainted: bool,
     ) -> Result<PreparedPublicPrefixRequest, LlamaClientError> {
+        if base.dialect == WireDialect::OpenAiChatCompletions
+            && (base.n_keep.is_some() || base.guided_prefill.is_some())
+        {
+            return Err(LlamaClientError::InvalidRequest);
+        }
         let Some(h) = hint else {
             // Unhinted public turns (e.g. Stage 1 Passthrough or raw turns) may overwrite server
             // KV cache outside prefix tracking; invalidate fail-closed.
@@ -132,11 +137,6 @@ impl PublicKvPrefixState {
             });
         };
         if h.stable_prefix_digest == 0 {
-            return Err(LlamaClientError::InvalidRequest);
-        }
-        if base.dialect == WireDialect::OpenAiChatCompletions
-            && (base.n_keep.is_some() || base.guided_prefill.is_some())
-        {
             return Err(LlamaClientError::InvalidRequest);
         }
 

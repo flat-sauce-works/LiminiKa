@@ -8,8 +8,9 @@
 //! cold-path NDJSON emission, and single-commit `Runtime` execution.
 
 use liminika_runtime::{
-    BroadcastProfile, LACUNA_CODE_EXTERIOR, Runtime, ScopeMasks, SpaceId, StaticTelemetrySource,
-    StepBudget, TelemetryScope, TxLifecycleState, WallClockSec,
+    BroadcastProfile, LACUNA_CODE_EXTERIOR, RetainedStoreError, Runtime, ScopeMasks, SpaceId,
+    StaticTelemetrySource, StepBudget, TelemetryScope, TxLifecycleState, WallClockSec,
+    scrub_slot_in_place,
 };
 use liminika_shadow::pareto::evaluate_public_box_pareto_with_peers;
 use liminika_shadow::{
@@ -48,6 +49,7 @@ pub struct ShadowCompositeBoard {
     telemetry_ring: PublicShadowTelemetryRing,
     cold_sink: Option<Box<dyn ColdTelemetrySink>>,
     runtime: Option<(Runtime, SpaceId)>,
+    broadcast_locked: bool,
     next_step_seq: u64,
     prev_effective_cost: Option<u32>,
     prev_prefix_digest: Option<u64>,
@@ -80,6 +82,7 @@ impl ShadowCompositeBoard {
             telemetry_ring: PublicShadowTelemetryRing::new(),
             cold_sink: None,
             runtime: None,
+            broadcast_locked: false,
             next_step_seq: 0,
             prev_effective_cost: None,
             prev_prefix_digest: None,
@@ -87,8 +90,15 @@ impl ShadowCompositeBoard {
     }
 
     /// Attaches an optional [`Runtime`] and focus [`SpaceId`] for single-commit frontier execution.
+    ///
+    /// Monotonically propagates irreversible `BroadcastProfile` lockout between board and runtime.
     #[must_use]
-    pub fn with_runtime(mut self, runtime: Runtime, focus_space: SpaceId) -> Self {
+    pub fn with_runtime(mut self, mut runtime: Runtime, focus_space: SpaceId) -> Self {
+        if runtime.is_public_only_locked() {
+            self.broadcast_locked = true;
+        } else if self.broadcast_locked {
+            let _ = runtime.lock_broadcast_profile();
+        }
         self.runtime = Some((runtime, focus_space));
         self
     }
@@ -167,10 +177,23 @@ impl ShadowCompositeBoard {
 
     /// Replaces or detaches the attached [`Runtime`] and focus [`SpaceId`], returning the prior
     /// binding if one was present.
+    ///
+    /// Irreversible `BroadcastProfile` lockout is monotonically latched on the board and cannot be
+    /// cleared by detaching or swapping the runtime; any newly attached runtime inherits lockout.
     pub fn replace_runtime(
         &mut self,
-        runtime: Option<(Runtime, SpaceId)>,
+        mut runtime: Option<(Runtime, SpaceId)>,
     ) -> Option<(Runtime, SpaceId)> {
+        if self.is_runtime_broadcast_locked() {
+            self.broadcast_locked = true;
+        }
+        if let Some((ref mut rt, _)) = runtime {
+            if rt.is_public_only_locked() {
+                self.broadcast_locked = true;
+            } else if self.broadcast_locked {
+                let _ = rt.lock_broadcast_profile();
+            }
+        }
         core::mem::replace(&mut self.runtime, runtime)
     }
 
@@ -213,24 +236,27 @@ impl ShadowCompositeBoard {
             .is_some_and(|(rt, _)| rt.record_public_retained_ref(domain_tag, node_blake3))
     }
 
-    /// Irreversibly locks the attached [`Runtime`] into `PublicOnly` broadcast lockout,
-    /// scrubbing all confined transient runtime state and returning the affine
+    /// Irreversibly locks this board and any attached [`Runtime`] into `PublicOnly` broadcast
+    /// lockout, scrubbing all confined transient runtime state and returning the affine
     /// [`BroadcastProfile`] witness (or `None` when no runtime is attached).
     #[must_use]
     pub fn lock_runtime_broadcast_profile(&mut self) -> Option<BroadcastProfile> {
+        self.broadcast_locked = true;
         self.runtime
             .as_mut()
             .map(|(rt, _)| rt.lock_broadcast_profile())
     }
 
-    /// Returns `true` when an attached [`Runtime`] has latched irreversible `PublicOnly`
-    /// broadcast lockout.
+    /// Returns `true` when this board or an attached [`Runtime`] has latched irreversible
+    /// `PublicOnly` broadcast lockout.
     #[inline]
     #[must_use]
     pub fn is_runtime_broadcast_locked(&self) -> bool {
-        self.runtime
-            .as_ref()
-            .is_some_and(|(rt, _)| rt.is_public_only_locked())
+        self.broadcast_locked
+            || self
+                .runtime
+                .as_ref()
+                .is_some_and(|(rt, _)| rt.is_public_only_locked())
     }
 
     /// Removes and returns the attached cold-path telemetry sink, if any.
@@ -662,6 +688,15 @@ impl ShadowCompositeBoard {
         now_unix_sec: u64,
         (confined_sectors, confined_folds): (&mut ConfinedSectorTree, &mut ConfinedFoldLog),
     ) -> Result<ConfinedContinuationPlan, KitError> {
+        if self.is_runtime_broadcast_locked() {
+            self.broadcast_locked = true;
+            confined_sectors.zero_scrub();
+            confined_folds.zero_scrub();
+            return Err(KitError::Retained(
+                RetainedStoreError::BroadcastLockoutActive,
+            ));
+        }
+
         let budget =
             derive_expansion_budget(&self.policy, TelemetryHeadroomInput::UNOBSERVED, true)?;
         let mut tree = ConfinedShadowTree::try_new(budget, root_spec, None)?;
@@ -675,20 +710,35 @@ impl ShadowCompositeBoard {
         let frontier = tree.extract_frontier();
         let plan = decide_confined_continuation(&frontier, &tree.budget())?;
 
+        struct PendingConfinedScratch {
+            entry: SectorEntry,
+            fold: FoldRecord,
+            present: bool,
+        }
+        impl Drop for PendingConfinedScratch {
+            fn drop(&mut self) {
+                scrub_slot_in_place(&mut self.entry, SectorEntry::ZEROED);
+                scrub_slot_in_place(&mut self.fold, FoldRecord::ZEROED);
+                scrub_slot_in_place(&mut self.present, false);
+            }
+        }
+        let mut pending = PendingConfinedScratch {
+            entry: SectorEntry::ZEROED,
+            fold: FoldRecord::ZEROED,
+            present: false,
+        };
         if let Some(slot) = plan.verdict().selected_slot()
             && let Some(cand) = frontier.slots()[usize::from(slot)]
         {
             let coord = SectorCoord::from_lineage(cand.lineage);
-            let entry = SectorEntry::new(
+            pending.entry = SectorEntry::new(
                 cand.branch_tag,
                 coord.routing_bits(),
                 cand.effective_cost,
                 cand.lacuna,
                 0,
             );
-            let _ = confined_sectors.insert_or_evict_oldest(&entry);
-            let _ = confined_sectors.rebalance_out_of_execution();
-            let fold = FoldRecord::new(
+            pending.fold = FoldRecord::new(
                 0,
                 coord,
                 cand.branch_tag,
@@ -696,7 +746,7 @@ impl ShadowCompositeBoard {
                 cand.effective_cost,
                 [cand.signal.conflict_q7, cand.signal.confidence_q7, 0],
             );
-            confined_folds.push(&fold);
+            pending.present = true;
         }
 
         let halt_fail_closed = matches!(plan.action(), ContinuationAction::HaltFailClosed { .. });
@@ -716,6 +766,12 @@ impl ShadowCompositeBoard {
                 WallClockSec::new(now_unix_sec),
                 None,
             )?;
+        }
+
+        if pending.present {
+            let _ = confined_sectors.insert_or_evict_oldest(&pending.entry);
+            let _ = confined_sectors.rebalance_out_of_execution();
+            confined_folds.push(&pending.fold);
         }
 
         Ok(plan)

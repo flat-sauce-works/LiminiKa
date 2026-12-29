@@ -21,31 +21,52 @@ use std::fmt;
 
 use crate::framing::{AeadCipherPort, DigestPort};
 use crate::ports::{LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32};
+use crate::retained_checkpoint::{
+    confined_retained_watermark_key, is_blob_absent, merge_watermarks_monotonic,
+    scrub_watermark_map, seal_confined_watermark_checkpoint, unseal_confined_watermark_checkpoint,
+};
 use crate::retained_seal::{
-    ConfinedRecordSlot, ConfinedRetainedNode, ConfinedRetainedSealInput, LMSN_MAX_SEAL_BYTES,
-    LMSN_SEAL_SCHEME_XCHACHA20_POLY1305, MAX_RETAINED_STORE_DEPTH, RetainedNodeDigest,
-    RetainedRecordKind, RetainedRecordMeta, RetainedStoreError, compute_opaque_payload_digest,
+    ConfinedRecordSlot, ConfinedRetainedNode, ConfinedRetainedSealInput, LMSN_INNER_HEADER_BYTES,
+    LMSN_MAX_BUCKET_BYTES, LMSN_MAX_SEAL_BYTES, LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+    MAX_RETAINED_STORE_DEPTH, RecordFilterAction, RetainedNodeDigest, RetainedRecordKind,
+    RetainedRecordMeta, RetainedStoreError, compute_opaque_payload_digest,
     seal_confined_retained_node, unseal_confined_retained_node, validate_distinct_nonzero_digests,
 };
 use crate::retained_store::{
     ConfinedExpansionSummary, MAX_EXPAND_INTERNAL_NODES_PER_TURN, RETAINED_STORE_WIDTH,
     RetainedNodeRef, RetainedRecordInput, RetainedStoreConfig, ScopeWatermark,
-    confined_retained_blob_key, update_watermarks_from_meta,
+    confined_retained_blob_key, encoded_record_frame_bytes, update_watermarks_from_meta,
 };
 use crate::state_store::{
     ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_string_capacity, scrub_vec_capacity,
     scrub_vec_full_capacity,
 };
 
-struct ConfinedExpandState<'a> {
+struct ExpandWalkState<'a> {
     store: &'a dyn LocalBlobStore,
     kek: &'a SlotKek,
     aead: &'a dyn AeadCipherPort,
     digest_port: &'a dyn DigestPort,
     epoch_filter: Option<(u64, u64)>,
+    visited: BTreeMap<[u8; 32], (u8, u64, u64)>,
     internal_nodes_visited: usize,
     cumulative_bytes: usize,
     opened_leaves: Vec<ConfinedRetainedNode>,
+}
+
+impl Drop for ExpandWalkState<'_> {
+    fn drop(&mut self) {
+        for bounds in self.visited.values_mut() {
+            scrub_slot_in_place(bounds, (0, 0, 0));
+        }
+        self.visited.clear();
+        for leaf in &mut self.opened_leaves {
+            leaf.zero_scrub();
+        }
+        self.opened_leaves.clear();
+        scrub_slot_in_place(&mut self.internal_nodes_visited, 0);
+        scrub_slot_in_place(&mut self.cumulative_bytes, 0);
+    }
 }
 
 /// One-hop verified inspection of an internal confined `LMSN` rollup node (`depth >= 1`) enabling
@@ -169,6 +190,7 @@ pub struct ConfinedRetainedStore {
     leaf_index: Vec<RetainedNodeRef>,
     persisted_blob_keys: Vec<String>,
     scope_watermarks: BTreeMap<u64, ScopeWatermark>,
+    watermarks_dirty: bool,
     total_nodes_stored: usize,
     total_records_appended: u64,
     broadcast_locked: bool,
@@ -195,6 +217,7 @@ impl ConfinedRetainedStore {
             leaf_index: Vec::new(),
             persisted_blob_keys: Vec::new(),
             scope_watermarks: BTreeMap::new(),
+            watermarks_dirty: false,
             total_nodes_stored: 0,
             total_records_appended: 0,
             broadcast_locked: false,
@@ -307,7 +330,12 @@ impl ConfinedRetainedStore {
         if self.broadcast_locked {
             return Err(RetainedStoreError::BroadcastLockoutActive);
         }
-        if input.payload.len() > self.config.max_expand_bytes_per_turn {
+        let max_stream_bytes = LMSN_MAX_BUCKET_BYTES.saturating_sub(4 + LMSN_INNER_HEADER_BYTES);
+        let next_frame_bytes = encoded_record_frame_bytes(input.payload.len())
+            .ok_or(RetainedStoreError::LimitExceeded)?;
+        if input.payload.len() > self.config.max_expand_bytes_per_turn
+            || next_frame_bytes > max_stream_bytes
+        {
             return Err(RetainedStoreError::LimitExceeded);
         }
         let payload_digest = compute_opaque_payload_digest(digest_port, input.payload)?;
@@ -324,11 +352,36 @@ impl ConfinedRetainedStore {
             payload: input.payload.to_vec(),
         };
 
+        let mut created_pre = 0usize;
+        if !self.active_leaf.is_empty() {
+            let active_payload_bytes: usize =
+                self.active_leaf.iter().map(|r| r.payload.len()).sum();
+            let active_stream_bytes: usize = self
+                .active_leaf
+                .iter()
+                .try_fold(0usize, |acc, r| {
+                    acc.checked_add(encoded_record_frame_bytes(r.payload.len())?)
+                })
+                .ok_or(RetainedStoreError::LimitExceeded)?;
+            let overflows_turn_cap = active_payload_bytes
+                .checked_add(next_slot.payload.len())
+                .is_none_or(|sum| sum > self.config.max_expand_bytes_per_turn);
+            let overflows_leaf_cap = active_stream_bytes
+                .checked_add(next_frame_bytes)
+                .is_none_or(|sum| sum > max_stream_bytes);
+            if overflows_turn_cap || overflows_leaf_cap {
+                created_pre =
+                    self.stage_and_commit_flush(None, store, kek, aead, digest_port, nonce_source)?;
+            }
+        }
+
         if self.active_leaf.len() + 1 < self.config.leaf_record_capacity {
-            update_watermarks_from_meta(&mut self.scope_watermarks, &next_slot.meta);
+            if update_watermarks_from_meta(&mut self.scope_watermarks, &next_slot.meta) {
+                self.watermarks_dirty = true;
+            }
             self.active_leaf.push(next_slot);
             self.total_records_appended = self.total_records_appended.saturating_add(1);
-            return Ok(0);
+            return Ok(created_pre);
         }
 
         let created = self.stage_and_commit_flush(
@@ -339,9 +392,8 @@ impl ConfinedRetainedStore {
             digest_port,
             nonce_source,
         )?;
-        update_watermarks_from_meta(&mut self.scope_watermarks, &next_slot.meta);
         self.total_records_appended = self.total_records_appended.saturating_add(1);
-        Ok(created)
+        Ok(created_pre.saturating_add(created))
     }
 
     /// Atomically flushes any buffered confined records into a sealed `LMSN` cold blob and
@@ -375,22 +427,35 @@ impl ConfinedRetainedStore {
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<usize, RetainedStoreError> {
-        let mut borrowed: Vec<(RetainedRecordMeta, &[u8])> =
-            Vec::with_capacity(self.active_leaf.len() + usize::from(extra_slot.is_some()));
+        struct BorrowedMetaGuard<'a>(Vec<(RetainedRecordMeta, &'a [u8])>);
+        impl Drop for BorrowedMetaGuard<'_> {
+            fn drop(&mut self) {
+                for (meta, slice) in &mut self.0 {
+                    scrub_slot_in_place(meta, RetainedRecordMeta::ZEROED);
+                    *slice = &[];
+                }
+                self.0.clear();
+            }
+        }
+        let mut borrowed = BorrowedMetaGuard(Vec::with_capacity(
+            self.active_leaf.len() + usize::from(extra_slot.is_some()),
+        ));
         let mut min_epoch = u64::MAX;
         let mut max_epoch = 0u64;
         for rec in self.active_leaf.iter().chain(extra_slot) {
             min_epoch = min_epoch.min(rec.meta.epoch);
             max_epoch = max_epoch.max(rec.meta.epoch);
-            borrowed.push((rec.meta, rec.payload.as_slice()));
+            borrowed.0.push((rec.meta, rec.payload.as_slice()));
         }
-        if borrowed.is_empty() {
+        if borrowed.0.is_empty() {
             return Ok(0);
         }
 
         struct FlushStagingGuard {
             frontier: Vec<Vec<RetainedNodeRef>>,
             blobs: Vec<(String, Vec<u8>, RetainedNodeRef)>,
+            watermarks: BTreeMap<u64, ScopeWatermark>,
+            wm_blob: Option<(String, Vec<u8>)>,
         }
         impl Drop for FlushStagingGuard {
             fn drop(&mut self) {
@@ -403,30 +468,36 @@ impl ConfinedRetainedStore {
                     scrub_slot_in_place(node_ref, RetainedNodeRef::ZEROED);
                 }
                 self.blobs.clear();
+                scrub_watermark_map(&mut self.watermarks);
+                if let Some((mut k, mut b)) = self.wm_blob.take() {
+                    scrub_string_capacity(&mut k);
+                    scrub_vec_capacity(&mut b);
+                }
             }
         }
 
         let mut staging = FlushStagingGuard {
             frontier: self.frontier.clone(),
             blobs: Vec::new(),
+            watermarks: self.scope_watermarks.clone(),
+            wm_blob: None,
         };
         let mut next_total_nodes = self.total_nodes_stored;
 
         if next_total_nodes >= self.config.max_stored_nodes {
             return Err(RetainedStoreError::LimitExceeded);
         }
-        let leaf_seal_in = ConfinedRetainedSealInput {
-            domain_tag: self.domain_tag,
-            space_binding_blake3: self.space_binding_blake3,
-            depth: 0,
-            min_epoch,
-            max_epoch,
-            child_digests: &[],
-            records: &borrowed,
-        };
+        let leaf_seal_in = ConfinedRetainedSealInput::new(
+            self.domain_tag,
+            self.space_binding_blake3,
+            0,
+            (min_epoch, max_epoch),
+            &[],
+            &borrowed.0,
+        );
         let leaf_sealed = seal_confined_retained_node(&leaf_seal_in, kek, aead, nonce_source)?;
         drop(leaf_seal_in);
-        let leaf_record_count = borrowed.len() as u32;
+        let leaf_record_count = borrowed.0.len() as u32;
         drop(borrowed);
         let leaf_digest = compute_opaque_payload_digest(digest_port, &leaf_sealed)?;
         let leaf_ref = RetainedNodeRef {
@@ -470,15 +541,14 @@ impl ConfinedRetainedStore {
                 .iter()
                 .fold(0u32, |acc, c| acc.saturating_add(c.record_count));
             let next_depth = (depth + 1) as u8;
-            let seal_in = ConfinedRetainedSealInput {
-                domain_tag: self.domain_tag,
-                space_binding_blake3: self.space_binding_blake3,
-                depth: next_depth,
-                min_epoch: p_min_epoch,
-                max_epoch: p_max_epoch,
-                child_digests: &child_digests,
-                records: &[],
-            };
+            let seal_in = ConfinedRetainedSealInput::new(
+                self.domain_tag,
+                self.space_binding_blake3,
+                next_depth,
+                (p_min_epoch, p_max_epoch),
+                &child_digests,
+                &[],
+            );
             let sealed = seal_confined_retained_node(&seal_in, kek, aead, nonce_source)?;
             let node_blake3 = compute_opaque_payload_digest(digest_port, &sealed)?;
             let parent_ref = RetainedNodeRef {
@@ -498,31 +568,84 @@ impl ConfinedRetainedStore {
             depth += 1;
         }
 
-        let mut written_keys: Vec<&str> = Vec::with_capacity(staging.blobs.len());
+        let extra_changed_wm = extra_slot
+            .is_some_and(|slot| update_watermarks_from_meta(&mut staging.watermarks, &slot.meta));
+        if (self.watermarks_dirty || extra_changed_wm) && !staging.watermarks.is_empty() {
+            let wm_key =
+                confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
+            if let Some(existing_raw) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? {
+                let raw_guard = ScrubVecGuard::new(existing_raw);
+                let mut existing_wm = unseal_confined_watermark_checkpoint(
+                    &raw_guard,
+                    LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+                    self.domain_tag,
+                    &self.space_binding_blake3,
+                    kek,
+                    aead,
+                )?;
+                merge_watermarks_monotonic(&mut staging.watermarks, &existing_wm);
+                scrub_watermark_map(&mut existing_wm);
+            }
+            let wm_bytes = seal_confined_watermark_checkpoint(
+                self.domain_tag,
+                &self.space_binding_blake3,
+                &staging.watermarks,
+                kek,
+                aead,
+                nonce_source,
+            )?;
+            staging.wm_blob = Some((wm_key, wm_bytes));
+        }
+
+        let mut newly_created_keys: Vec<&str> = Vec::with_capacity(staging.blobs.len());
         for (key, bytes, _) in &staging.blobs {
+            let absent_before = is_blob_absent(store, key);
             if let Err(err) = store.put_blob(key, bytes) {
-                for written in written_keys.iter().rev() {
-                    let _ = store.delete_blob(written);
+                for created in newly_created_keys.iter().rev() {
+                    let _ = store.delete_blob(created);
                 }
                 return Err(RetainedStoreError::from(err));
             }
-            written_keys.push(key.as_str());
+            if absent_before {
+                newly_created_keys.push(key.as_str());
+            }
+        }
+        if let Some((ref wm_key, ref wm_bytes)) = staging.wm_blob
+            && let Err(err) = store.put_blob(wm_key, wm_bytes)
+        {
+            for created in newly_created_keys.iter().rev() {
+                let _ = store.delete_blob(created);
+            }
+            return Err(RetainedStoreError::from(err));
         }
 
         let created = staging.blobs.len();
         self.scrub_active_leaf_only();
         let next_frontier = core::mem::take(&mut staging.frontier);
         let committed_blobs = core::mem::take(&mut staging.blobs);
+        let next_watermarks = core::mem::take(&mut staging.watermarks);
+        let committed_wm = staging.wm_blob.take();
         for (key, mut bytes, mut node_ref) in committed_blobs {
             scrub_vec_capacity(&mut bytes);
             scrub_slot_in_place(&mut node_ref, RetainedNodeRef::ZEROED);
-            self.persisted_blob_keys.push(key);
+            if !self.persisted_blob_keys.iter().any(|k| k == &key) {
+                self.persisted_blob_keys.push(key);
+            }
+        }
+        if let Some((wm_key, mut wm_bytes)) = committed_wm {
+            scrub_vec_capacity(&mut wm_bytes);
+            if !self.persisted_blob_keys.iter().any(|k| k == &wm_key) {
+                self.persisted_blob_keys.push(wm_key);
+            }
         }
         for level in &mut self.frontier {
             scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
         }
+        scrub_watermark_map(&mut self.scope_watermarks);
         self.frontier = next_frontier;
         self.leaf_index.push(leaf_ref);
+        self.scope_watermarks = next_watermarks;
+        self.watermarks_dirty = false;
         self.total_nodes_stored = next_total_nodes;
         Ok(created)
     }
@@ -652,12 +775,13 @@ impl ConfinedRetainedStore {
         }
         validate_distinct_nonzero_digests(target_digests)?;
 
-        let mut state = ConfinedExpandState {
+        let mut state = ExpandWalkState {
             store,
             kek,
             aead,
             digest_port,
             epoch_filter,
+            visited: BTreeMap::new(),
             internal_nodes_visited: 0,
             cumulative_bytes: 0,
             opened_leaves: Vec::with_capacity(self.config.max_expand_nodes_per_turn),
@@ -666,67 +790,89 @@ impl ConfinedRetainedStore {
             self.expand_confined_recursive(digest, None, &mut state)?;
         }
 
-        // Merge in-RAM scope watermarks with any Constraint/RevocationTombstone decoded from the
-        // opened cold leaves so cold-restart expansion never resurrects revoked constraints.
+        // Merge in-RAM watermarks, persisted authenticated LMSN watermark checkpoint (if any), and
+        // any Constraint/RevocationTombstone decoded from opened cold leaves so restart or
+        // epoch-pruned expansion can never resurrect revoked constraints.
         let mut merged_watermarks = self.scope_watermarks.clone();
+        let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
+        if let Some(raw_wm) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? {
+            let wm_guard = ScrubVecGuard::new(raw_wm);
+            let mut persisted_wm = unseal_confined_watermark_checkpoint(
+                &wm_guard,
+                LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+                self.domain_tag,
+                &self.space_binding_blake3,
+                kek,
+                aead,
+            )?;
+            merge_watermarks_monotonic(&mut merged_watermarks, &persisted_wm);
+            scrub_watermark_map(&mut persisted_wm);
+        }
         for node in &state.opened_leaves {
             for idx in 0..node.record_count() {
                 if let Some(meta) = node.record_meta_at(idx) {
-                    update_watermarks_from_meta(&mut merged_watermarks, &meta);
+                    let _ = update_watermarks_from_meta(&mut merged_watermarks, &meta);
                 }
             }
         }
 
         let mut active_records = 0usize;
         let mut filtered_out_count = 0usize;
-        for node in &state.opened_leaves {
-            for idx in 0..node.record_count() {
-                if let Some(meta) = node.record_meta_at(idx) {
-                    if let Some((min_e, max_e)) = epoch_filter
-                        && (meta.epoch < min_e || meta.epoch > max_e)
-                    {
-                        continue;
+        let mut surviving_payload_bytes = 0usize;
+        for node in &mut state.opened_leaves {
+            let (node_active, node_filtered, node_bytes) = node.filter_and_scrub_records(|meta| {
+                if let Some((min_e, max_e)) = epoch_filter
+                    && (meta.epoch < min_e || meta.epoch > max_e)
+                {
+                    return RecordFilterAction::OutOfEpoch;
+                }
+                match meta.kind {
+                    RetainedRecordKind::RevocationTombstone => RecordFilterAction::FilteredOut,
+                    RetainedRecordKind::Constraint if meta.scope_key != 0 => {
+                        let keep = merged_watermarks
+                            .get(&meta.scope_key)
+                            .is_none_or(|wm| wm.allows_constraint(meta.generation));
+                        if keep {
+                            RecordFilterAction::Keep
+                        } else {
+                            RecordFilterAction::FilteredOut
+                        }
                     }
-                    match meta.kind {
-                        RetainedRecordKind::RevocationTombstone => {
-                            filtered_out_count = filtered_out_count.saturating_add(1);
-                        }
-                        RetainedRecordKind::Constraint if meta.scope_key != 0 => {
-                            let keep = merged_watermarks
-                                .get(&meta.scope_key)
-                                .is_none_or(|wm| wm.allows_constraint(meta.generation));
-                            if keep {
-                                active_records = active_records.saturating_add(1);
-                            } else {
-                                filtered_out_count = filtered_out_count.saturating_add(1);
-                            }
-                        }
-                        RetainedRecordKind::Fact | RetainedRecordKind::Constraint => {
-                            active_records = active_records.saturating_add(1);
-                        }
+                    RetainedRecordKind::Fact | RetainedRecordKind::Constraint => {
+                        RecordFilterAction::Keep
                     }
                 }
-            }
+            });
+            active_records = active_records.saturating_add(node_active);
+            filtered_out_count = filtered_out_count.saturating_add(node_filtered);
+            surviving_payload_bytes = surviving_payload_bytes.saturating_add(node_bytes);
         }
+        scrub_watermark_map(&mut merged_watermarks);
 
+        let nodes = core::mem::take(&mut state.opened_leaves);
         let summary = ConfinedExpansionSummary {
-            leaf_nodes_opened: state.opened_leaves.len(),
+            leaf_nodes_opened: nodes.len(),
             active_records,
             filtered_out_count,
-            total_payload_bytes: state.cumulative_bytes,
+            total_payload_bytes: surviving_payload_bytes,
         };
-        Ok(ConfinedExpansionBatch {
-            nodes: state.opened_leaves,
-            summary,
-        })
+        Ok(ConfinedExpansionBatch { nodes, summary })
     }
 
     fn expand_confined_recursive(
         &self,
         expected_digest: [u8; 32],
         parent_bounds: Option<(u8, u64, u64)>,
-        state: &mut ConfinedExpandState<'_>,
+        state: &mut ExpandWalkState<'_>,
     ) -> Result<(), RetainedStoreError> {
+        if let Some(&(v_depth, v_min, v_max)) = state.visited.get(&expected_digest) {
+            if let Some((p_depth, p_min, p_max)) = parent_bounds
+                && (v_depth >= p_depth || v_min < p_min || v_max > p_max)
+            {
+                return Err(RetainedStoreError::CycleOrDepthViolation);
+            }
+            return Ok(());
+        }
         let key = confined_retained_blob_key(&expected_digest);
         let Some(raw_bytes) = state.store.get_blob(&key, LMSN_MAX_SEAL_BYTES)? else {
             return Err(RetainedStoreError::MissingNode);
@@ -753,6 +899,9 @@ impl ConfinedRetainedStore {
         {
             return Err(RetainedStoreError::CycleOrDepthViolation);
         }
+        state
+            .visited
+            .insert(expected_digest, (node.depth(), n_min, n_max));
         if let Some((req_min, req_max)) = state.epoch_filter
             && (n_max < req_min || n_min > req_max)
         {
@@ -794,7 +943,8 @@ impl ConfinedRetainedStore {
     }
 
     /// **Depth 1 Release (Scope Mask)**: marks `scope_key` revoked up to `generation` without
-    /// erasing persisted encrypted cold blobs.
+    /// erasing persisted encrypted cold blobs. Call [`Self::persist_watermarks_checkpoint`] to
+    /// seal standalone revocations into `store` across restarts.
     ///
     /// # Errors
     /// Returns [`RetainedStoreError::BroadcastLockoutActive`] if broadcast-locked.
@@ -807,6 +957,7 @@ impl ConfinedRetainedStore {
             return Err(RetainedStoreError::BroadcastLockoutActive);
         }
         if scope_key != 0 {
+            let before = self.scope_watermarks.get(&scope_key).copied();
             self.scope_watermarks
                 .entry(scope_key)
                 .and_modify(|wm| wm.observe(generation, RetainedRecordKind::RevocationTombstone))
@@ -814,8 +965,101 @@ impl ConfinedRetainedStore {
                     latest_generation: generation,
                     revoked: true,
                 });
+            if self.scope_watermarks.get(&scope_key).copied() != before {
+                self.watermarks_dirty = true;
+            }
         }
         Ok(())
+    }
+
+    /// Monotonically merges any existing `LMSN` (`inner_kind = 1`) watermark checkpoint in `store`
+    /// with in-RAM watermarks and seals the updated checkpoint into `store` (tracked in
+    /// `persisted_blob_keys` so Depth 3 purge removes it with zero orphans).
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] on broadcast lockout, tamper, sealing, or storage failure.
+    pub fn persist_watermarks_checkpoint(
+        &mut self,
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+        nonce_source: &dyn TempNonceSource,
+    ) -> Result<(), RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
+        let mut merged = self.scope_watermarks.clone();
+        if let Some(existing_raw) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? {
+            let raw_guard = ScrubVecGuard::new(existing_raw);
+            let mut existing_wm = unseal_confined_watermark_checkpoint(
+                &raw_guard,
+                LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+                self.domain_tag,
+                &self.space_binding_blake3,
+                kek,
+                aead,
+            )?;
+            merge_watermarks_monotonic(&mut merged, &existing_wm);
+            scrub_watermark_map(&mut existing_wm);
+        }
+        if merged.is_empty() {
+            self.watermarks_dirty = false;
+            return Ok(());
+        }
+        let mut sealed = seal_confined_watermark_checkpoint(
+            self.domain_tag,
+            &self.space_binding_blake3,
+            &merged,
+            kek,
+            aead,
+            nonce_source,
+        )?;
+        let put_res = store.put_blob(&wm_key, &sealed);
+        scrub_vec_capacity(&mut sealed);
+        put_res?;
+        if !self.persisted_blob_keys.iter().any(|k| k == &wm_key) {
+            self.persisted_blob_keys.push(wm_key);
+        }
+        scrub_watermark_map(&mut self.scope_watermarks);
+        self.scope_watermarks = merged;
+        self.watermarks_dirty = false;
+        Ok(())
+    }
+
+    /// Verifies and loads any persisted `LMSN` watermark checkpoint from `store`, monotonically
+    /// merging it into in-RAM watermarks (returns `Ok(0)` when absent).
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] on broadcast lockout, tamper, downgrade, or binding mismatch.
+    pub fn load_watermarks_checkpoint(
+        &mut self,
+        store: &dyn LocalBlobStore,
+        kek: &SlotKek,
+        aead: &dyn AeadCipherPort,
+    ) -> Result<usize, RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
+        let Some(raw) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? else {
+            return Ok(0);
+        };
+        let raw_guard = ScrubVecGuard::new(raw);
+        let mut loaded = unseal_confined_watermark_checkpoint(
+            &raw_guard,
+            LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+            self.domain_tag,
+            &self.space_binding_blake3,
+            kek,
+            aead,
+        )?;
+        merge_watermarks_monotonic(&mut self.scope_watermarks, &loaded);
+        scrub_watermark_map(&mut loaded);
+        if !self.persisted_blob_keys.iter().any(|k| k == &wm_key) {
+            self.persisted_blob_keys.push(wm_key);
+        }
+        Ok(self.scope_watermarks.len())
     }
 
     /// **Depth 2 Release (RAM Scrub)**: deterministically scrubs all active RAM confined record
@@ -824,8 +1068,12 @@ impl ConfinedRetainedStore {
         self.scrub_active_leaf_only();
     }
 
-    /// **Depth 3 Release (Persistent Purge)**: deletes every tracked cold `LMSN` blob from `store`
-    /// **before** irreversibly scrubbing all RAM state, frontiers, and watermarks.
+    /// **Depth 3 Release (Persistent Purge)**: deletes every tracked cold `LMSN` blob (including
+    /// any persisted watermark checkpoint) from `store` **before** scrubbing all RAM state.
+    ///
+    /// Remains callable even after [`Self::lock_broadcast_irreversible`] so cold `LMSN` blobs are
+    /// never orphaned, and preserves only un-deleted keys on partial storage failure so callers can
+    /// retry deletion deterministically.
     ///
     /// # Errors
     /// Returns the first [`RetainedStoreError`] encountered while deleting cold blobs (RAM is
@@ -836,14 +1084,24 @@ impl ConfinedRetainedStore {
     ) -> Result<usize, RetainedStoreError> {
         let mut deleted = 0usize;
         let mut first_err: Option<RetainedStoreError> = None;
-        for key in &self.persisted_blob_keys {
-            match store.delete_blob(key) {
-                Ok(()) => deleted = deleted.saturating_add(1),
-                Err(err) if first_err.is_none() => first_err = Some(RetainedStoreError::from(err)),
-                Err(_) => {}
+        let keys = core::mem::take(&mut self.persisted_blob_keys);
+        let mut remaining_keys = Vec::new();
+        for mut key in keys {
+            match store.delete_blob(&key) {
+                Ok(()) => {
+                    deleted = deleted.saturating_add(1);
+                    scrub_string_capacity(&mut key);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(RetainedStoreError::from(err));
+                    }
+                    remaining_keys.push(key);
+                }
             }
         }
-        self.zero_scrub();
+        self.persisted_blob_keys = remaining_keys;
+        self.zero_scrub_ram_only();
         match first_err {
             Some(err) => Err(err),
             None => Ok(deleted),
@@ -851,10 +1109,12 @@ impl ConfinedRetainedStore {
     }
 
     /// Latches irreversible `BroadcastProfile` lockout and immediately scrubs all confined RAM
-    /// buffers, frontiers, and scope watermarks (`0` unlock path).
+    /// buffers, frontiers, and scope watermarks (`0` unlock path) while retaining cold purge key
+    /// paths so a subsequent [`Self::release_depth3_purge_persistent`] deletes every cold `LMSN`
+    /// blob cleanly (keys themselves are scrubbed on `Drop` or purge completion).
     pub fn lock_broadcast_irreversible(&mut self) {
         self.broadcast_locked = true;
-        self.zero_scrub();
+        self.zero_scrub_ram_only();
     }
 
     fn scrub_active_leaf_only(&mut self) {
@@ -864,9 +1124,7 @@ impl ConfinedRetainedStore {
         self.active_leaf.clear();
     }
 
-    /// Deterministically zeroes all confined RAM buffers, node references, keys, watermarks,
-    /// binding metadata, and scalar state across full capacity (`black_box(&mut ...)` + `SeqCst`).
-    pub fn zero_scrub(&mut self) {
+    fn zero_scrub_ram_only(&mut self) {
         self.scrub_active_leaf_only();
         scrub_slot_in_place(&mut self.domain_tag, 0);
         scrub_bytes(&mut self.space_binding_blake3);
@@ -874,22 +1132,20 @@ impl ConfinedRetainedStore {
             scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
         }
         scrub_vec_full_capacity(&mut self.leaf_index, RetainedNodeRef::ZEROED);
+        scrub_watermark_map(&mut self.scope_watermarks);
+        scrub_slot_in_place(&mut self.watermarks_dirty, false);
+        scrub_slot_in_place(&mut self.total_nodes_stored, 0);
+        scrub_slot_in_place(&mut self.total_records_appended, 0);
+    }
+
+    /// Deterministically zeroes all confined RAM buffers, node references, keys, watermarks,
+    /// binding metadata, and scalar state across full capacity (`black_box(&mut ...)` + `SeqCst`).
+    pub fn zero_scrub(&mut self) {
+        self.zero_scrub_ram_only();
         for key in &mut self.persisted_blob_keys {
             scrub_string_capacity(key);
         }
         self.persisted_blob_keys.clear();
-        for wm in self.scope_watermarks.values_mut() {
-            scrub_slot_in_place(
-                wm,
-                ScopeWatermark {
-                    latest_generation: 0,
-                    revoked: false,
-                },
-            );
-        }
-        self.scope_watermarks.clear();
-        scrub_slot_in_place(&mut self.total_nodes_stored, 0);
-        scrub_slot_in_place(&mut self.total_records_appended, 0);
     }
 }
 
@@ -1188,11 +1444,21 @@ mod tests {
         let deleted = conf
             .release_depth3_purge_persistent(&store)
             .expect("depth 3");
-        assert_eq!(deleted, 21);
+        // 16 leaves + 4 depth-1 rollups + 1 depth-2 rollup + 1 LMSN watermark checkpoint = 22.
+        assert_eq!(deleted, 22);
         assert_eq!(
             store
                 .get_blob(&confined_retained_blob_key(&leaf0), LMSN_MAX_SEAL_BYTES)
                 .expect("probe deleted"),
+            None
+        );
+        assert_eq!(
+            store
+                .get_blob(
+                    &confined_retained_watermark_key(0x7001, &space_bind),
+                    LMSN_MAX_SEAL_BYTES
+                )
+                .expect("probe deleted wm"),
             None
         );
 
@@ -1260,5 +1526,155 @@ mod tests {
         ] {
             assert!(!e.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn confined_diamond_dedup_batch_filtering_restart_watermark_and_post_lockout_depth3_purge() {
+        let crypto = TestConfinedCrypto;
+        let nonces = CounterNonceSource::new(777);
+        let store = MemoryBlobStore::new();
+        let mut raw_kek = [0x8Cu8; 32];
+        let kek = SlotKek::from_bytes_zeroizing(&mut raw_kek).expect("kek");
+        let space_bind = [0x44u8; 32];
+        let cfg = RetainedStoreConfig {
+            leaf_record_capacity: 4,
+            max_expand_nodes_per_turn: 4,
+            max_expand_bytes_per_turn: 160,
+            max_stored_nodes: 256,
+        };
+        let mut conf = ConfinedRetainedStore::new(0x7099, space_bind, cfg).expect("conf");
+
+        // Turn 5 constraint, Turn 60 revocation tombstone across 16 leaves.
+        for turn in 1u64..=64 {
+            let (scope_key, generation, kind) = match turn {
+                5 => (88, 1, RetainedRecordKind::Constraint),
+                60 => (88, 2, RetainedRecordKind::RevocationTombstone),
+                _ => (0, 1, RetainedRecordKind::Fact),
+            };
+            let _ = conf
+                .append_record(
+                    RetainedRecordInput {
+                        span_id: turn,
+                        epoch: turn,
+                        scope_key,
+                        generation,
+                        kind,
+                        payload: b"secret_val",
+                    },
+                    &store,
+                    &kek,
+                    &crypto,
+                    &crypto,
+                    &nonces,
+                )
+                .expect("append");
+        }
+        let leaf0 = conf.leaf_digest_at(0).expect("l0").0;
+        let leaf1 = conf.leaf_digest_at(1).expect("l1").0;
+        let depth2_root = conf.frontier_digest_at(2, 0).expect("d2").0;
+        let depth1_first = conf
+            .inspect_node_children(&depth2_root, &store, &kek, &crypto, &crypto)
+            .expect("d2 insp")
+            .child_digest_at(0)
+            .expect("d1")
+            .0;
+
+        // 1. Diamond [rollup_d1, leaf0]: leaf0 decrypted strictly once (4 leaves total, not 5).
+        let diamond = conf
+            .expand_nodes(&[depth1_first, leaf0], &store, &kek, &crypto, &crypto)
+            .expect("diamond expand");
+        assert_eq!(diamond.len(), 4);
+
+        // 2. Restart with fresh ConfinedRetainedStore over same LocalBlobStore: expanding ONLY
+        //    leaf1 (turn 5..8) MUST physically exclude & scrub the revoked turn-5 constraint!
+        let restarted = ConfinedRetainedStore::new(0x7099, space_bind, cfg).expect("restarted");
+        let batch = restarted
+            .expand_nodes(&[leaf1], &store, &kek, &crypto, &crypto)
+            .expect("restart expand");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.summary().active_records, 3);
+        assert_eq!(batch.summary().filtered_out_count, 1);
+        let opened = batch.node_at(0).expect("leaf1");
+        assert_eq!(opened.record_count(), 3);
+        for idx in 0..opened.record_count() {
+            let meta = opened.record_meta_at(idx).expect("meta");
+            assert_ne!(
+                meta.span_id, 5,
+                "revoked turn-5 record must be physically excluded from ConfinedExpansionBatch"
+            );
+        }
+
+        // Epoch range filtering must also physically exclude out-of-epoch records from nodes.
+        let ranged = restarted
+            .expand_subtree_in_epoch_range(&[depth1_first], (6, 7), &store, &kek, &crypto, &crypto)
+            .expect("ranged expand");
+        assert_eq!(ranged.summary().active_records, 2);
+        let total_node_recs: usize = (0..ranged.len())
+            .map(|i| ranged.node_at(i).expect("n").record_count())
+            .sum();
+        assert_eq!(total_node_recs, 2);
+
+        // 3. Post-lockout Depth 3 purge: lock_broadcast_irreversible MUST keep purge key ledger so
+        //    release_depth3_purge_persistent deletes every cold LMSN blob (including checkpoint).
+        conf.lock_broadcast_irreversible();
+        assert!(conf.is_broadcast_locked());
+        let purged = conf
+            .release_depth3_purge_persistent(&store)
+            .expect("post-lockout depth 3 purge");
+        assert_eq!(purged, 22);
+        assert_eq!(
+            store
+                .get_blob(&confined_retained_blob_key(&leaf0), LMSN_MAX_SEAL_BYTES)
+                .expect("probe leaf0"),
+            None
+        );
+        assert_eq!(
+            store
+                .get_blob(
+                    &confined_retained_watermark_key(0x7099, &space_bind),
+                    LMSN_MAX_SEAL_BYTES
+                )
+                .expect("probe wm"),
+            None
+        );
+
+        // 4. Partial delete failure retains failed keys for clean retry.
+        let mut retry_conf = ConfinedRetainedStore::new(0x709A, space_bind, cfg).expect("retry");
+        let _ = retry_conf
+            .append_record(
+                RetainedRecordInput {
+                    span_id: 1,
+                    epoch: 1,
+                    scope_key: 0,
+                    generation: 1,
+                    kind: RetainedRecordKind::Fact,
+                    payload: b"persist",
+                },
+                &store,
+                &kek,
+                &crypto,
+                &crypto,
+                &nonces,
+            )
+            .expect("append");
+        let _ = retry_conf
+            .flush_active_leaf(&store, &kek, &crypto, &crypto, &nonces)
+            .expect("flush");
+        let l_key = confined_retained_blob_key(&retry_conf.leaf_digest_at(0).expect("l").0);
+        assert!(
+            retry_conf
+                .release_depth3_purge_persistent(&FailingDeleteStore)
+                .is_err()
+        );
+        assert_eq!(
+            retry_conf
+                .release_depth3_purge_persistent(&store)
+                .expect("retry purge succeeds"),
+            1
+        );
+        assert_eq!(
+            store.get_blob(&l_key, LMSN_MAX_SEAL_BYTES).expect("probe"),
+            None
+        );
     }
 }

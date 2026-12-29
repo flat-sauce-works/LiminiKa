@@ -400,7 +400,10 @@ pub fn seal_level2_replay_snapshot(
     bucket[cursor + 8..cursor + 12].copy_from_slice(&(opaque_payload.len() as u32).to_le_bytes());
     cursor += LMSR_INNER_HEADER_BYTES;
     for rec in confined_records {
-        let encoded = ScrubBytesGuard::new(rec.to_le_bytes()?);
+        let mut raw_rec = rec.to_le_bytes()?;
+        let mut encoded = ScrubBytesGuard::zeroed();
+        encoded.copy_from_slice(&raw_rec);
+        scrub_bytes(&mut raw_rec);
         bucket[cursor..cursor + SHADOW_TRACE_RECORD_BYTES].copy_from_slice(encoded.as_slice());
         cursor += SHADOW_TRACE_RECORD_BYTES;
     }

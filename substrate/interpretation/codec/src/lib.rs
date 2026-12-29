@@ -67,6 +67,8 @@ pub mod ports;
 pub mod provenance;
 /// Pure `R1` independent-magic `LMSR` two-tier DEK-wrap AEAD Level-2 replay snapshot codec.
 pub mod replay_codec;
+/// Pure `R1` restart-safe `.lmnkb` (`0x0502`) / `LMSN` watermark checkpoint codec.
+pub mod retained_checkpoint;
 /// Pure `R1` orthogonal `LMSN` two-tier DEK-wrap AEAD confined retained node codec.
 pub mod retained_seal;
 /// Pure `R1` domain-agnostic `4^d` opaque folded retained store over `.lmnkb` / `LMSN`.

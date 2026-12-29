@@ -273,7 +273,8 @@ fn wrap_dek(
         ctx.save_seq,
         ctx.space_binding_blake3,
     );
-    let mut wrapped = ScrubBytesGuard::new(*dek.as_bytes());
+    let mut wrapped = ScrubBytesGuard::zeroed();
+    wrapped.copy_from_slice(dek.as_bytes());
     let mut tag = [0u8; LMSL_TAG_BYTES];
     let tag_len = aead
         .seal_in_place(

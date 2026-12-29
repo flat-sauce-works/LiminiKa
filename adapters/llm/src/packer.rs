@@ -140,8 +140,8 @@ pub struct PackCandidate {
     pub id: u32,
     /// Tagged text payload (`Public` or `Confined`).
     pub item: BoundaryTextItem,
-    /// Relevance score (non-finite values treated fail-closed as `0.0`).
-    pub score: f32,
+    /// Relevance score in integer milli-units (`1_000` = `1.0`).
+    pub score_milli: u32,
     /// Structural packing priority tier.
     pub priority: PackPriority,
     /// `Lv.0` policy tags attached to this candidate's source boundary.
@@ -156,11 +156,16 @@ impl PackCandidate {
     /// Constructs a public candidate with zero restriction flags.
     #[inline]
     #[must_use]
-    pub fn public(id: u32, text: impl Into<String>, score: f32, priority: PackPriority) -> Self {
+    pub fn public(
+        id: u32,
+        text: impl Into<String>,
+        score_milli: u32,
+        priority: PackPriority,
+    ) -> Self {
         Self {
             id,
             item: BoundaryTextItem::public(text),
-            score,
+            score_milli,
             priority,
             policy_tag: PolicyTag::NONE,
             restrict_mask: 0,
@@ -180,14 +185,14 @@ impl PackCandidate {
 }
 
 /// Metadata summary for one candidate adopted into a packed context payload.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedItemRef {
     /// Adopted candidate identifier.
     pub id: u32,
     /// Priority tier of the adopted candidate.
     pub priority: PackPriority,
-    /// Normalized finite score of the adopted candidate.
-    pub score: f32,
+    /// Relevance score of the adopted candidate in integer milli-units (`1_000` = `1.0`).
+    pub score_milli: u32,
     /// UTF-8 bytes contributed by this candidate snippet.
     pub byte_len: usize,
     /// Unicode scalar chars contributed by this candidate snippet.
@@ -200,7 +205,7 @@ pub struct PackedItemRef {
 ///
 /// Contains zero secret counters or confined telemetry: adding or removing any number of confined
 /// candidates leaves every single member and byte of [`PublicPackedContext`] bit-identical.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicPackedContext {
     /// Packed public text guaranteed to fit within byte, char, and token ceilings.
     pub text: PublicText,
@@ -310,8 +315,6 @@ where
     eligible.sort_by(|&ia, &ib| {
         let a = &candidates[ia];
         let b = &candidates[ib];
-        let sa = sanitize_score(a.score);
-        let sb = sanitize_score(b.score);
         if hint.guard_priority {
             let ga = a.priority == PackPriority::GuardRequired;
             let gb = b.priority == PackPriority::GuardRequired;
@@ -319,7 +322,8 @@ where
                 return gb.cmp(&ga);
             }
         }
-        sb.total_cmp(&sa)
+        b.score_milli
+            .cmp(&a.score_milli)
             .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -434,7 +438,7 @@ where
             adopted.push(PackedItemRef {
                 id: cand.id,
                 priority: cand.priority,
-                score: sanitize_score(cand.score),
+                score_milli: cand.score_milli,
                 byte_len: piece_bytes,
                 char_len: piece_chars,
                 token_len: piece_tokens,
@@ -670,11 +674,6 @@ fn clip_utf8_bytes_and_chars(text: &str, max_bytes: usize, max_chars: usize) -> 
     &text[..byte_end]
 }
 
-#[inline]
-fn sanitize_score(score: f32) -> f32 {
-    if score.is_finite() { score } else { 0.0 }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,14 +692,14 @@ mod tests {
                 PackCandidate::public(
                     2,
                     "Grounded fact alpha = 1/128.",
-                    0.85,
+                    850,
                     PackPriority::GroundedFact,
                 ),
-                PackCandidate::public(1, "Pinned guard beta_Q7.", 0.90, PackPriority::PinnedFact),
+                PackCandidate::public(1, "Pinned guard beta_Q7.", 900, PackPriority::PinnedFact),
                 PackCandidate::public(
                     3,
                     "Elastic background detail.",
-                    0.50,
+                    500,
                     PackPriority::ElasticContext,
                 ),
             ]
@@ -716,7 +715,7 @@ mod tests {
                 } else {
                     BoundaryTextItem::public(format!("{CANARY}_{k}"))
                 },
-                score: 999.0,
+                score_milli: 999_000,
                 priority: PackPriority::GuardRequired,
                 policy_tag: if k % 3 == 0 {
                     PolicyTag::new(POLICY_TAG_SECRET)
@@ -756,7 +755,7 @@ mod tests {
         let pos_cands = vec![PackCandidate::public(
             99,
             format!("positive control {CANARY}"),
-            0.99,
+            990,
             PackPriority::GroundedFact,
         )];
         let out_pos = pack_public_context(&pos_cands, &hint, " | ", ws_tokens);
@@ -787,9 +786,9 @@ mod tests {
     fn packer_is_order_independent_and_respects_zero_and_utf8_budgets() {
         let make_triple = || {
             (
-                PackCandidate::public(10, "First fact 123.", 0.80, PackPriority::GroundedFact),
-                PackCandidate::public(20, "Second fact 456.", 0.80, PackPriority::GroundedFact),
-                PackCandidate::public(30, "Top guard.", 0.95, PackPriority::GuardRequired),
+                PackCandidate::public(10, "First fact 123.", 800, PackPriority::GroundedFact),
+                PackCandidate::public(20, "Second fact 456.", 800, PackPriority::GroundedFact),
+                PackCandidate::public(30, "Top guard.", 950, PackPriority::GuardRequired),
             )
         };
         let (a1, a2, a3) = make_triple();
@@ -809,7 +808,7 @@ mod tests {
             &[PackCandidate::public(
                 1,
                 "hello",
-                1.0,
+                1_000,
                 PackPriority::PinnedFact,
             )],
             &zero_hint,
@@ -844,13 +843,8 @@ mod tests {
         assert_eq!(hint.effective_elastic_bytes(), 0);
 
         let cands = vec![
-            PackCandidate::public(1, "Elastic long fluff.", 0.99, PackPriority::ElasticContext),
-            PackCandidate::public(
-                2,
-                "Mandatory guard rule.",
-                0.20,
-                PackPriority::GuardRequired,
-            ),
+            PackCandidate::public(1, "Elastic long fluff.", 990, PackPriority::ElasticContext),
+            PackCandidate::public(2, "Mandatory guard rule.", 200, PackPriority::GuardRequired),
         ];
         let out = pack_public_context(&cands, &hint, " | ", ws_tokens);
         assert_eq!(out.adopted.len(), 1);
@@ -889,11 +883,11 @@ mod tests {
             PackCandidate::public(
                 1,
                 "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
-                0.9,
+                900,
                 PackPriority::GuardRequired,
             ),
-            PackCandidate::public(2, "Pinned fact", 0.95, PackPriority::PinnedFact),
-            PackCandidate::public(3, "Elastic fluff", 0.99, PackPriority::ElasticContext),
+            PackCandidate::public(2, "Pinned fact", 950, PackPriority::PinnedFact),
+            PackCandidate::public(3, "Elastic fluff", 990, PackPriority::ElasticContext),
         ];
         // Use a custom token counter where the guard item takes 100 tokens (dropped by max_tokens=16)
         // so `guard_bytes_used` stays 0 when PinnedFact / ElasticContext are evaluated.

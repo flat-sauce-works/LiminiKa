@@ -18,18 +18,24 @@
 
 use std::collections::BTreeMap;
 
-use liminika_core::{BLAKE3_DIGEST_BYTES, HashScheme, SectionInput};
-use liminika_liminal::Unclassified;
-
-use crate::base_artifact::{BaseArtifactPolicy, encode_lmnkb_with_port, verify_lmnkb_with_port};
+use crate::base_artifact::BaseArtifactPolicy;
 use crate::framing::{DigestPort, SignatureVerifierPort};
-use crate::ports::{CryptoError, LocalBlobStore, SigningKeyPort, ct_eq_32};
+use crate::ports::{LocalBlobStore, SigningKeyPort};
 use crate::provenance::{ArtifactOriginKind, ArtifactProvenance};
+pub use crate::retained_checkpoint::{
+    DecodedPublicRetainedNode, PublicRetainedNodeEncodeInput, PublicRollupInspection,
+    RetainedNodeHeader, decode_public_retained_node_lmnkb, encode_public_retained_node_lmnkb,
+};
+use crate::retained_checkpoint::{
+    decode_public_watermark_checkpoint_lmnkb, encode_public_watermark_checkpoint_lmnkb,
+    is_blob_absent, merge_watermarks_monotonic, public_retained_watermark_key,
+};
 use crate::retained_seal::{
     MAX_RECORDS_PER_RETAINED_NODE, MAX_RETAINED_STORE_DEPTH, OpaqueRetainedRecord,
-    RetainedRecordKind, RetainedRecordMeta, RetainedStoreError, compute_opaque_payload_digest,
-    decode_opaque_records_stream, encode_opaque_records_stream, validate_distinct_nonzero_digests,
+    RETAINED_RECORD_HEADER_BYTES, RetainedRecordKind, RetainedRecordMeta, RetainedStoreError,
+    compute_opaque_payload_digest, validate_distinct_nonzero_digests,
 };
+use crate::trace_codec::RejectAllSignatureVerifier;
 
 /// Open extension section ID `0x0500`: `40 B` `align(8)` folded retained node header in `.lmnkb`.
 pub const SECTION_RETAINED_NODE_HEADER: u16 = 0x0500;
@@ -123,102 +129,6 @@ impl RetainedStoreConfig {
     }
 }
 
-/// Fixed `40 B` `align(8)` metadata header carried in `.lmnkb` section `0x0500`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetainedNodeHeader {
-    /// Schema revision (`RETAINED_NODE_SCHEMA_V1 = 1`).
-    pub schema_version: u16,
-    /// Node depth (`0 = leaf`, `1..=8 = 4-way rollup`).
-    pub depth: u8,
-    /// Number of child digests recorded in `SECTION_KIND_PROVENANCE` (`0` on leaf, `1..=4` on
-    /// rollup).
-    pub child_count: u8,
-    /// Number of opaque records stored in section `0x0501` (strictly `0` on internal rollups).
-    pub record_count: u32,
-    /// Minimum logical epoch covered by this node or subtree (`min_epoch <= max_epoch`).
-    pub min_epoch: u64,
-    /// Maximum logical epoch covered by this node or subtree.
-    pub max_epoch: u64,
-    /// Cumulative payload byte count across records in this node (`0` on internal rollups).
-    pub total_payload_bytes: u64,
-    /// Reserved node flags (`0`).
-    pub node_flags: u32,
-}
-
-impl RetainedNodeHeader {
-    /// Encodes `self` into its exact `40 B` little-endian wire layout.
-    ///
-    /// # Errors
-    /// Returns [`RetainedStoreError::CycleOrDepthViolation`] or
-    /// [`RetainedStoreError::MalformedPayload`] on invariant violation.
-    pub fn to_le_bytes(&self) -> Result<[u8; RETAINED_NODE_HEADER_BYTES], RetainedStoreError> {
-        self.validate()?;
-        let mut out = [0u8; RETAINED_NODE_HEADER_BYTES];
-        out[0..2].copy_from_slice(&self.schema_version.to_le_bytes());
-        out[2] = self.depth;
-        out[3] = self.child_count;
-        out[4..8].copy_from_slice(&self.record_count.to_le_bytes());
-        out[8..16].copy_from_slice(&self.min_epoch.to_le_bytes());
-        out[16..24].copy_from_slice(&self.max_epoch.to_le_bytes());
-        out[24..32].copy_from_slice(&self.total_payload_bytes.to_le_bytes());
-        out[32..36].copy_from_slice(&self.node_flags.to_le_bytes());
-        Ok(out)
-    }
-
-    /// Parses and validates a `40 B` little-endian [`RetainedNodeHeader`].
-    ///
-    /// # Errors
-    /// Returns [`RetainedStoreError`] on bad length, schema mismatch, non-zero reserved tail,
-    /// depth overflow, inline records on internal rollups, or inverted epoch range.
-    pub fn from_le_bytes(raw: &[u8]) -> Result<Self, RetainedStoreError> {
-        if raw.len() != RETAINED_NODE_HEADER_BYTES {
-            return Err(RetainedStoreError::MalformedPayload);
-        }
-        let reserved = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
-        if reserved != 0 {
-            return Err(RetainedStoreError::MalformedPayload);
-        }
-        let hdr = Self {
-            schema_version: u16::from_le_bytes([raw[0], raw[1]]),
-            depth: raw[2],
-            child_count: raw[3],
-            record_count: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-            min_epoch: u64::from_le_bytes([
-                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-            ]),
-            max_epoch: u64::from_le_bytes([
-                raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-            ]),
-            total_payload_bytes: u64::from_le_bytes([
-                raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
-            ]),
-            node_flags: u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]),
-        };
-        hdr.validate()?;
-        Ok(hdr)
-    }
-
-    fn validate(&self) -> Result<(), RetainedStoreError> {
-        if self.schema_version != RETAINED_NODE_SCHEMA_V1 || self.node_flags != 0 {
-            return Err(RetainedStoreError::MalformedPayload);
-        }
-        if self.depth > MAX_RETAINED_STORE_DEPTH
-            || self.min_epoch > self.max_epoch
-            || usize::from(self.child_count) > RETAINED_STORE_WIDTH
-        {
-            return Err(RetainedStoreError::CycleOrDepthViolation);
-        }
-        if (self.depth == 0 && self.child_count != 0)
-            || (self.depth > 0 && self.child_count == 0)
-            || (self.depth > 0 && (self.record_count != 0 || self.total_payload_bytes != 0))
-            || (self.record_count as usize) > MAX_RECORDS_PER_RETAINED_NODE
-        {
-            return Err(RetainedStoreError::MalformedPayload);
-        }
-        Ok(())
-    }
-}
-
 /// Compact frontier coordinate referencing one persisted cold node in [`LocalBlobStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RetainedNodeRef {
@@ -263,31 +173,6 @@ pub struct RetainedRecordInput<'a> {
     pub kind: RetainedRecordKind,
     /// Arbitrary caller-owned opaque bytes.
     pub payload: &'a [u8],
-}
-
-/// Verified decoded public `.lmnkb` folded retained node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedPublicRetainedNode {
-    /// Verified `0x0500` node header.
-    pub header: RetainedNodeHeader,
-    /// Authenticated caller `domain_tag`.
-    pub domain_tag: u64,
-    /// Canonical `0xFF01` BLAKE3 digest of the `.lmnkb` container.
-    pub node_blake3: [u8; 32],
-    /// Authenticated distinct child BLAKE3 digests carried in `SECTION_KIND_PROVENANCE`.
-    pub child_digests: Vec<[u8; 32]>,
-    /// Verified opaque retained records from section `0x0501`.
-    pub records: Vec<OpaqueRetainedRecord>,
-}
-
-/// One-hop verified inspection of an internal public rollup node (`depth >= 1`) enabling bounded
-/// `O(d)` drill-down through arbitrary `depth >= 2` hierarchies without unbounded leaf fan-out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicRollupInspection {
-    /// Verified rollup node coordinate.
-    pub node_ref: RetainedNodeRef,
-    /// Verified `1..=4` distinct child BLAKE3 digests in chronological order.
-    pub child_digests: Vec<[u8; 32]>,
 }
 
 /// Result of an atomic on-demand public retained expansion (`INV-11`).
@@ -376,10 +261,11 @@ impl ScopeWatermark {
 pub(crate) fn update_watermarks_from_meta(
     watermarks: &mut BTreeMap<u64, ScopeWatermark>,
     meta: &RetainedRecordMeta,
-) {
+) -> bool {
     if meta.scope_key == 0 || meta.kind == RetainedRecordKind::Fact {
-        return;
+        return false;
     }
+    let before = watermarks.get(&meta.scope_key).copied();
     watermarks
         .entry(meta.scope_key)
         .and_modify(|wm| wm.observe(meta.generation, meta.kind))
@@ -391,6 +277,14 @@ pub(crate) fn update_watermarks_from_meta(
             wm.observe(meta.generation, meta.kind);
             wm
         });
+    watermarks.get(&meta.scope_key).copied() != before
+}
+
+pub(crate) const fn encoded_record_frame_bytes(payload_len: usize) -> Option<usize> {
+    let Some(padded) = payload_len.checked_add(7) else {
+        return None;
+    };
+    RETAINED_RECORD_HEADER_BYTES.checked_add(padded & !7usize)
 }
 
 fn filter_active_public_records(
@@ -425,170 +319,6 @@ fn filter_active_public_records(
     (out, filtered_out)
 }
 
-/// Borrowed input bundle passed to [`encode_public_retained_node_lmnkb`].
-#[derive(Debug, Clone, Copy)]
-pub struct PublicRetainedNodeEncodeInput<'a> {
-    /// Caller domain discriminator (`0` core neutral or open fork band).
-    pub domain_tag: u64,
-    /// Bound topology `public_base_crc32`.
-    pub topology_crc32: u32,
-    /// Validated `0x0500` node header.
-    pub header: RetainedNodeHeader,
-    /// Distinct child node BLAKE3 digests recorded in `SECTION_KIND_PROVENANCE`.
-    pub child_digests: &'a [[u8; 32]],
-    /// Opaque records recorded in section `0x0501` (strictly empty on internal rollup nodes).
-    pub records: &'a [(RetainedRecordMeta, &'a [u8])],
-    /// Self-declared printable-ASCII SPDX license expression.
-    pub declared_license_spdx: &'a str,
-    /// Self-declared printable-ASCII producer tag.
-    pub producer_tag: &'a str,
-}
-
-/// Encodes one public folded retained node as a portable `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`,
-/// `CONTAINER_FLAG_LOCAL == 0`, `SECTION_KIND_PROVENANCE = 4` carrying `parent_digests`, plus
-/// `0x0500` and optional `0x0501`) and returns `(lmnkb_bytes, node_blake3)`.
-///
-/// # Errors
-/// Returns [`RetainedStoreError`] on invalid header/records, duplicate child digests, host-path
-/// leak in provenance ASCII tags, or sealing/signing failure.
-pub fn encode_public_retained_node_lmnkb(
-    input: &PublicRetainedNodeEncodeInput<'_>,
-    digest_port: &dyn DigestPort,
-    signing_key: Option<&dyn SigningKeyPort>,
-) -> Result<(Vec<u8>, [u8; 32]), RetainedStoreError> {
-    if input.child_digests.len() != usize::from(input.header.child_count)
-        || input.records.len() != (input.header.record_count as usize)
-    {
-        return Err(RetainedStoreError::MalformedPayload);
-    }
-    validate_distinct_nonzero_digests(input.child_digests)?;
-    let hdr_bytes = input.header.to_le_bytes()?;
-    let max_rec_bytes = PUBLIC_RETAINED_LEAF_MAX_BYTES.saturating_sub(4_096);
-    let rec_bytes = if input.records.is_empty() {
-        Vec::new()
-    } else {
-        encode_opaque_records_stream(input.records, max_rec_bytes)?
-    };
-    let origin = if input.header.depth == 0 {
-        ArtifactOriginKind::Observed
-    } else {
-        ArtifactOriginKind::Derived
-    };
-    let prov = ArtifactProvenance::new_with_parents(
-        origin,
-        input.domain_tag,
-        input.declared_license_spdx,
-        input.producer_tag,
-        input.child_digests,
-    )?;
-
-    let mut sections = Vec::with_capacity(2);
-    sections.push(SectionInput {
-        kind: SECTION_RETAINED_NODE_HEADER,
-        flags: 0,
-        payload: &hdr_bytes,
-    });
-    if !rec_bytes.is_empty() {
-        sections.push(SectionInput {
-            kind: SECTION_RETAINED_RECORDS,
-            flags: 0,
-            payload: &rec_bytes,
-        });
-    }
-    let bytes = encode_lmnkb_with_port(
-        input.domain_tag,
-        input.topology_crc32,
-        &prov,
-        &sections,
-        digest_port,
-        signing_key,
-    )?;
-    if bytes.len() > PUBLIC_RETAINED_LEAF_MAX_BYTES {
-        return Err(RetainedStoreError::LimitExceeded);
-    }
-    let digest = compute_lmnkb_content_digest(&bytes, digest_port)?;
-    Ok((bytes, digest))
-}
-
-fn compute_lmnkb_content_digest(
-    lmnkb_bytes: &[u8],
-    digest_port: &dyn DigestPort,
-) -> Result<[u8; 32], RetainedStoreError> {
-    let view = liminika_core::ContainerView::parse(lmnkb_bytes)
-        .map_err(|e| RetainedStoreError::BaseArtifact(e.into()))?;
-    let mut out = [0u8; BLAKE3_DIGEST_BYTES];
-    liminika_core::digest_canonical_container(&view, HashScheme::Blake3, digest_port, &mut out)
-        .map_err(|e| RetainedStoreError::Crypto(CryptoError::from(e)))?;
-    Ok(out)
-}
-
-/// Verifies and decodes a public `.lmnkb` retained node fail-closed, enforcing `LOCAL == 0`,
-/// `domain_tag` match, `expected_node_blake3` match, `0x0500` header validation, distinct
-/// `parent_digests` bijection, and per-record `BLAKE3` payload digest parity.
-///
-/// # Errors
-/// Returns [`RetainedStoreError`] on integrity/signature failure, `LOCAL` contamination,
-/// `domain_tag` mismatch, digest mismatch, cycle/depth violation, or malformed payload.
-pub fn decode_public_retained_node_lmnkb(
-    raw: &[u8],
-    expected_domain_tag: u64,
-    expected_node_blake3: Option<&[u8; 32]>,
-    policy: &BaseArtifactPolicy,
-    digest_port: &dyn DigestPort,
-    sig_port: &dyn SignatureVerifierPort,
-) -> Result<DecodedPublicRetainedNode, RetainedStoreError> {
-    if raw.len() > PUBLIC_RETAINED_LEAF_MAX_BYTES {
-        return Err(RetainedStoreError::LimitExceeded);
-    }
-    let verified =
-        verify_lmnkb_with_port(Unclassified::new(raw), policy, None, digest_port, sig_port)?;
-    if verified.header.domain_tag != expected_domain_tag {
-        return Err(RetainedStoreError::DomainTagMismatch);
-    }
-    let computed = verified
-        .integrity_report
-        .computed_blake3()
-        .ok_or(RetainedStoreError::DigestMismatch)?;
-    if let Some(expected) = expected_node_blake3
-        && !ct_eq_32(&computed, expected)
-    {
-        return Err(RetainedStoreError::DigestMismatch);
-    }
-
-    let hdr_slice = verified
-        .payload_section(SECTION_RETAINED_NODE_HEADER)
-        .ok_or(RetainedStoreError::MalformedPayload)?;
-    let header = RetainedNodeHeader::from_le_bytes(hdr_slice)?;
-    let parents = verified.provenance.active_parent_digests();
-    if parents.len() != usize::from(header.child_count) {
-        return Err(RetainedStoreError::MalformedPayload);
-    }
-    validate_distinct_nonzero_digests(parents)?;
-
-    let records = match (
-        header.record_count as usize,
-        verified.payload_section(SECTION_RETAINED_RECORDS),
-    ) {
-        (0, None) => Vec::new(),
-        (n, Some(rec_slice)) if n > 0 => {
-            decode_opaque_records_stream(rec_slice, n, PUBLIC_RETAINED_LEAF_MAX_BYTES, digest_port)?
-        }
-        _ => return Err(RetainedStoreError::MalformedPayload),
-    };
-    let payload_bytes_sum: u64 = records.iter().map(|r| r.payload.len() as u64).sum();
-    if header.depth == 0 && payload_bytes_sum != header.total_payload_bytes {
-        return Err(RetainedStoreError::MalformedPayload);
-    }
-
-    Ok(DecodedPublicRetainedNode {
-        header,
-        domain_tag: verified.header.domain_tag,
-        node_blake3: computed,
-        child_digests: parents.to_vec(),
-        records,
-    })
-}
-
 /// Borrowed range-expansion query passed to
 /// [`PublicRetainedStore::expand_subtree_in_epoch_range`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,6 +344,7 @@ pub struct PublicRetainedStore {
     frontier: Vec<Vec<RetainedNodeRef>>,
     leaf_index: Vec<RetainedNodeRef>,
     scope_watermarks: BTreeMap<u64, ScopeWatermark>,
+    watermarks_dirty: bool,
     total_nodes_stored: usize,
     total_records_appended: u64,
 }
@@ -650,6 +381,7 @@ impl PublicRetainedStore {
             frontier: vec![Vec::new(); usize::from(MAX_RETAINED_STORE_DEPTH) + 1],
             leaf_index: Vec::new(),
             scope_watermarks: BTreeMap::new(),
+            watermarks_dirty: false,
             total_nodes_stored: 0,
             total_records_appended: 0,
         })
@@ -728,7 +460,12 @@ impl PublicRetainedStore {
         digest_port: &dyn DigestPort,
         signing_key: Option<&dyn SigningKeyPort>,
     ) -> Result<Vec<RetainedNodeRef>, RetainedStoreError> {
-        if input.payload.len() > self.config.max_expand_bytes_per_turn {
+        let max_stream_bytes = PUBLIC_RETAINED_LEAF_MAX_BYTES.saturating_sub(4_096);
+        let next_frame_bytes = encoded_record_frame_bytes(input.payload.len())
+            .ok_or(RetainedStoreError::LimitExceeded)?;
+        if input.payload.len() > self.config.max_expand_bytes_per_turn
+            || next_frame_bytes > max_stream_bytes
+        {
             return Err(RetainedStoreError::LimitExceeded);
         }
         let payload_digest = compute_opaque_payload_digest(digest_port, input.payload)?;
@@ -745,18 +482,43 @@ impl PublicRetainedStore {
             payload: input.payload.to_vec(),
         };
 
-        if self.active_leaf.len() + 1 < self.config.leaf_record_capacity {
-            update_watermarks_from_meta(&mut self.scope_watermarks, &next_record.meta);
-            self.active_leaf.push(next_record);
-            self.total_records_appended = self.total_records_appended.saturating_add(1);
-            return Ok(Vec::new());
+        let mut persisted_pre = Vec::new();
+        if !self.active_leaf.is_empty() {
+            let active_payload_bytes: usize =
+                self.active_leaf.iter().map(|r| r.payload.len()).sum();
+            let active_stream_bytes: usize = self
+                .active_leaf
+                .iter()
+                .try_fold(0usize, |acc, r| {
+                    acc.checked_add(encoded_record_frame_bytes(r.payload.len())?)
+                })
+                .ok_or(RetainedStoreError::LimitExceeded)?;
+            let overflows_turn_cap = active_payload_bytes
+                .checked_add(next_record.payload.len())
+                .is_none_or(|sum| sum > self.config.max_expand_bytes_per_turn);
+            let overflows_leaf_cap = active_stream_bytes
+                .checked_add(next_frame_bytes)
+                .is_none_or(|sum| sum > max_stream_bytes);
+            if overflows_turn_cap || overflows_leaf_cap {
+                persisted_pre =
+                    self.stage_and_commit_flush(None, store, digest_port, signing_key)?;
+            }
         }
 
-        let persisted =
+        if self.active_leaf.len() + 1 < self.config.leaf_record_capacity {
+            if update_watermarks_from_meta(&mut self.scope_watermarks, &next_record.meta) {
+                self.watermarks_dirty = true;
+            }
+            self.active_leaf.push(next_record);
+            self.total_records_appended = self.total_records_appended.saturating_add(1);
+            return Ok(persisted_pre);
+        }
+
+        let persisted_now =
             self.stage_and_commit_flush(Some(&next_record), store, digest_port, signing_key)?;
-        update_watermarks_from_meta(&mut self.scope_watermarks, &next_record.meta);
         self.total_records_appended = self.total_records_appended.saturating_add(1);
-        Ok(persisted)
+        persisted_pre.extend(persisted_now);
+        Ok(persisted_pre)
     }
 
     /// Atomically flushes any buffered active-leaf records into a persisted `.lmnkb` leaf node
@@ -899,31 +661,78 @@ impl PublicRetainedStore {
             depth += 1;
         }
 
-        let mut written_keys: Vec<&str> = Vec::with_capacity(staged_blobs.len());
+        let mut staged_watermarks = self.scope_watermarks.clone();
+        let extra_changed_wm = extra_record
+            .is_some_and(|rec| update_watermarks_from_meta(&mut staged_watermarks, &rec.meta));
+        let staged_wm_blob =
+            if (self.watermarks_dirty || extra_changed_wm) && !staged_watermarks.is_empty() {
+                let wm_key = public_retained_watermark_key(self.domain_tag);
+                if let Some(existing_raw) =
+                    store.get_blob(&wm_key, PUBLIC_RETAINED_LEAF_MAX_BYTES as u64)?
+                {
+                    let existing_wm = decode_public_watermark_checkpoint_lmnkb(
+                        &existing_raw,
+                        self.domain_tag,
+                        &BaseArtifactPolicy::RequireContentHash,
+                        digest_port,
+                        &RejectAllSignatureVerifier,
+                    )?;
+                    merge_watermarks_monotonic(&mut staged_watermarks, &existing_wm);
+                }
+                let wm_bytes = encode_public_watermark_checkpoint_lmnkb(
+                    self.domain_tag,
+                    self.topology_crc32,
+                    &self.declared_license_spdx,
+                    &self.producer_tag,
+                    &staged_watermarks,
+                    digest_port,
+                    signing_key,
+                )?;
+                Some((wm_key, wm_bytes))
+            } else {
+                None
+            };
+
+        let mut newly_created_keys: Vec<&str> = Vec::with_capacity(staged_blobs.len());
         for (key, bytes, _) in &staged_blobs {
+            let absent_before = is_blob_absent(store, key);
             if let Err(err) = store.put_blob(key, bytes) {
-                for written in written_keys.iter().rev() {
-                    let _ = store.delete_blob(written);
+                for created in newly_created_keys.iter().rev() {
+                    let _ = store.delete_blob(created);
                 }
                 return Err(RetainedStoreError::from(err));
             }
-            written_keys.push(key.as_str());
+            if absent_before {
+                newly_created_keys.push(key.as_str());
+            }
+        }
+        if let Some((ref wm_key, ref wm_bytes)) = staged_wm_blob
+            && let Err(err) = store.put_blob(wm_key, wm_bytes)
+        {
+            for created in newly_created_keys.iter().rev() {
+                let _ = store.delete_blob(created);
+            }
+            return Err(RetainedStoreError::from(err));
         }
 
         let persisted: Vec<RetainedNodeRef> = staged_blobs.iter().map(|(_, _, r)| *r).collect();
         self.active_leaf.clear();
         self.frontier = next_frontier;
         self.leaf_index.push(leaf_ref);
+        self.scope_watermarks = staged_watermarks;
+        self.watermarks_dirty = false;
         self.total_nodes_stored = next_total_nodes;
         Ok(persisted)
     }
 
     /// Structurally revokes `scope_key` up to `generation` at Depth 1 (Scope Mask; leaves cold
     /// `.lmnkb` nodes intact while hiding matching old constraints on every future expansion).
+    /// Call [`Self::persist_watermarks_checkpoint`] to flush standalone revocations to `store`.
     pub fn mask_scope_depth1(&mut self, scope_key: u64, generation: u64) {
         if scope_key == 0 {
             return;
         }
+        let before = self.scope_watermarks.get(&scope_key).copied();
         self.scope_watermarks
             .entry(scope_key)
             .and_modify(|wm| wm.observe(generation, RetainedRecordKind::RevocationTombstone))
@@ -931,6 +740,84 @@ impl PublicRetainedStore {
                 latest_generation: generation,
                 revoked: true,
             });
+        if self.scope_watermarks.get(&scope_key).copied() != before {
+            self.watermarks_dirty = true;
+        }
+    }
+
+    /// Monotonically merges any existing `.lmnkb` (`0x0502`) watermark checkpoint in `store` with
+    /// in-RAM watermarks and persists the updated authenticated checkpoint (`INV-11`, zero new
+    /// magic tags).
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] on tamper in existing checkpoint, encoding, signing, or
+    /// storage failure.
+    pub fn persist_watermarks_checkpoint(
+        &mut self,
+        store: &dyn LocalBlobStore,
+        digest_port: &dyn DigestPort,
+        signing_key: Option<&dyn SigningKeyPort>,
+    ) -> Result<(), RetainedStoreError> {
+        let wm_key = public_retained_watermark_key(self.domain_tag);
+        let mut merged = self.scope_watermarks.clone();
+        if let Some(existing_raw) =
+            store.get_blob(&wm_key, PUBLIC_RETAINED_LEAF_MAX_BYTES as u64)?
+        {
+            let existing_wm = decode_public_watermark_checkpoint_lmnkb(
+                &existing_raw,
+                self.domain_tag,
+                &BaseArtifactPolicy::RequireContentHash,
+                digest_port,
+                &RejectAllSignatureVerifier,
+            )?;
+            merge_watermarks_monotonic(&mut merged, &existing_wm);
+        }
+        if merged.is_empty() {
+            self.watermarks_dirty = false;
+            return Ok(());
+        }
+        let bytes = encode_public_watermark_checkpoint_lmnkb(
+            self.domain_tag,
+            self.topology_crc32,
+            &self.declared_license_spdx,
+            &self.producer_tag,
+            &merged,
+            digest_port,
+            signing_key,
+        )?;
+        store.put_blob(&wm_key, &bytes)?;
+        self.scope_watermarks = merged;
+        self.watermarks_dirty = false;
+        Ok(())
+    }
+
+    /// Verifies and loads any persisted `.lmnkb` (`0x0502`) watermark checkpoint from `store`
+    /// under `policy`, monotonically merging it into in-RAM watermarks (returns `Ok(0)` when no
+    /// checkpoint exists yet).
+    ///
+    /// # Errors
+    /// Returns [`RetainedStoreError`] fail-closed on tamper, wrong signature, `domain_tag`
+    /// mismatch, or node-section substitution.
+    pub fn load_watermarks_checkpoint(
+        &mut self,
+        store: &dyn LocalBlobStore,
+        policy: &BaseArtifactPolicy,
+        digest_port: &dyn DigestPort,
+        sig_port: &dyn SignatureVerifierPort,
+    ) -> Result<usize, RetainedStoreError> {
+        let wm_key = public_retained_watermark_key(self.domain_tag);
+        let Some(raw) = store.get_blob(&wm_key, PUBLIC_RETAINED_LEAF_MAX_BYTES as u64)? else {
+            return Ok(0);
+        };
+        let loaded = decode_public_watermark_checkpoint_lmnkb(
+            &raw,
+            self.domain_tag,
+            policy,
+            digest_port,
+            sig_port,
+        )?;
+        merge_watermarks_monotonic(&mut self.scope_watermarks, &loaded);
+        Ok(self.scope_watermarks.len())
     }
 
     /// Verifies one internal public rollup node (`depth >= 1`) and returns its `1..=4` child
@@ -1003,6 +890,7 @@ impl PublicRetainedStore {
             digest_port,
             sig_port,
             epoch_filter: None,
+            visited: BTreeMap::new(),
             internal_nodes_visited: 0,
             leaf_nodes_expanded: 0,
             cumulative_bytes: 0,
@@ -1036,6 +924,7 @@ impl PublicRetainedStore {
             digest_port,
             sig_port,
             epoch_filter: Some(query.epoch_range),
+            visited: BTreeMap::new(),
             internal_nodes_visited: 0,
             leaf_nodes_expanded: 0,
             cumulative_bytes: 0,
@@ -1086,9 +975,25 @@ impl PublicRetainedStore {
             }
         }
 
+        let mut merged_base_watermarks = self.scope_watermarks.clone();
+        let wm_key = public_retained_watermark_key(self.domain_tag);
+        if let Some(raw_wm) = state
+            .store
+            .get_blob(&wm_key, PUBLIC_RETAINED_LEAF_MAX_BYTES as u64)?
+        {
+            let persisted_wm = decode_public_watermark_checkpoint_lmnkb(
+                &raw_wm,
+                self.domain_tag,
+                state.policy,
+                state.digest_port,
+                state.sig_port,
+            )?;
+            merge_watermarks_monotonic(&mut merged_base_watermarks, &persisted_wm);
+        }
+
         let (records, filtered_out_count) = filter_active_public_records(
             core::mem::take(&mut state.staged_records),
-            &self.scope_watermarks,
+            &merged_base_watermarks,
         );
         let total_payload_bytes = records.iter().map(|r| r.payload.len()).sum();
 
@@ -1106,6 +1011,14 @@ impl PublicRetainedStore {
         parent_bounds: Option<(u8, u64, u64)>,
         state: &mut PublicExpandState<'_>,
     ) -> Result<(), RetainedStoreError> {
+        if let Some(&(v_depth, v_min, v_max)) = state.visited.get(&expected_digest) {
+            if let Some((p_depth, p_min, p_max)) = parent_bounds
+                && (v_depth >= p_depth || v_min < p_min || v_max > p_max)
+            {
+                return Err(RetainedStoreError::CycleOrDepthViolation);
+            }
+            return Ok(());
+        }
         let key = public_retained_blob_key(&expected_digest);
         let Some(raw) = state
             .store
@@ -1128,6 +1041,14 @@ impl PublicRetainedStore {
         {
             return Err(RetainedStoreError::CycleOrDepthViolation);
         }
+        state.visited.insert(
+            expected_digest,
+            (
+                decoded.header.depth,
+                decoded.header.min_epoch,
+                decoded.header.max_epoch,
+            ),
+        );
 
         if let Some((req_min, req_max)) = state.epoch_filter
             && (decoded.header.max_epoch < req_min || decoded.header.min_epoch > req_max)
@@ -1196,6 +1117,9 @@ impl PublicRetainedStore {
         max_epoch: u64,
         max_leaves: usize,
     ) -> Vec<[u8; 32]> {
+        if min_epoch > max_epoch {
+            return Vec::new();
+        }
         let cap = max_leaves.min(self.config.max_expand_nodes_per_turn);
         let mut out = Vec::with_capacity(cap);
         for leaf in self.leaf_index.iter().rev() {
@@ -1217,6 +1141,7 @@ struct PublicExpandState<'a> {
     digest_port: &'a dyn DigestPort,
     sig_port: &'a dyn SignatureVerifierPort,
     epoch_filter: Option<(u64, u64)>,
+    visited: BTreeMap<[u8; 32], (u8, u64, u64)>,
     internal_nodes_visited: usize,
     leaf_nodes_expanded: usize,
     cumulative_bytes: usize,
@@ -1234,7 +1159,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::framing::CoreCryptoError;
+    use crate::framing::{CoreCryptoError, HashScheme};
     use crate::ports::{MemoryBlobStore, StorageError};
     use crate::trace_codec::RejectAllSignatureVerifier;
     use liminika_liminal::Lacuna;

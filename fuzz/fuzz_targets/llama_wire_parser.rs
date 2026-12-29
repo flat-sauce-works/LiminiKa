@@ -12,7 +12,9 @@ use libfuzzer_sys::fuzz_target;
 use liminika_llama::{LoopbackEndpoint, loopback_endpoint_to_target};
 use liminika_llm::http::{StreamControl, stream_http_sse, write_http_post_request_with_auth};
 use liminika_llm::json_stream::{TokenEvent, parse_sse_json_event};
-use liminika_llm::stream_arbiter::{ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin};
+use liminika_llm::stream_arbiter::{
+    ArbiterConfig, PublicUpwardInterpreter, compute_entropy_and_margin_milli,
+};
 use liminika_llm::wire_error::{LoopbackTarget, WireDialect, WireProtocolError};
 
 fuzz_target!(|data: &[u8]| {
@@ -63,11 +65,12 @@ fuzz_target!(|data: &[u8]| {
             .take(8)
             .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
             .collect();
-        let _ = compute_entropy_and_margin(&logprobs);
-        let mut up = UpwardInterpreter::new(ArbiterConfig::conservative(), 0, false, true);
-        let mut ev = TokenEvent::default();
-        ev.text = text.chars().take(64).collect();
-        ev.top_logprobs = logprobs;
-        let _ = up.interpret_token(&ev, false);
+        let _ = compute_entropy_and_margin_milli(&logprobs);
+        if let Ok(mut up) = PublicUpwardInterpreter::new(ArbiterConfig::conservative(), 0, true) {
+            let mut ev = TokenEvent::default();
+            ev.text = text.chars().take(64).collect();
+            ev.top_logprobs = logprobs;
+            let _ = up.interpret_token(&ev, false);
+        }
     }
 });

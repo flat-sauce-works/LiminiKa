@@ -26,7 +26,9 @@ pub(crate) mod shadow_turn;
 use std::fmt;
 
 use liminika_kernel::{KernelInput, StepBudget};
-use liminika_liminal::{ConfinedShadowVerdict, PublicShadowVerdict, SHADOW_MAX_BRANCHES};
+use liminika_liminal::{
+    ConfinedShadowVerdict, PublicShadowVerdict, SHADOW_MAX_BRANCHES, scrub_slot_in_place,
+};
 
 use crate::clock::WallClockSec;
 use crate::runtime::StepOutcome;
@@ -120,11 +122,12 @@ impl ConfinedShadowTurnOutcome {
         self.committed_outcome.as_ref()
     }
 
-    /// Consumes this confined outcome and extracts the committed [`StepOutcome`], if any.
+    /// Consumes this confined outcome and extracts the committed [`StepOutcome`], if any
+    /// (scrubbing the verdict and lifecycle members deterministically on drop).
     #[inline(always)]
     #[must_use]
-    pub fn into_committed_outcome(self) -> Option<StepOutcome> {
-        self.committed_outcome
+    pub fn into_committed_outcome(mut self) -> Option<StepOutcome> {
+        self.committed_outcome.take()
     }
 
     /// Returns the final monotonic Tree-Borrows lifecycle state (`Active` or `Disabled`).
@@ -133,10 +136,26 @@ impl ConfinedShadowTurnOutcome {
     pub const fn lifecycle(&self) -> TxLifecycleState {
         self.lifecycle
     }
+
+    /// Deterministically zeroes the confined verdict, any unconsumed committed outcome, and
+    /// lifecycle state in place (`EA-04`, `black_box(&mut ...)` + `SeqCst`).
+    pub fn zero_scrub(&mut self) {
+        self.verdict.zero_scrub();
+        if let Some(mut outcome) = self.committed_outcome.take() {
+            outcome.zero_scrub();
+        }
+        scrub_slot_in_place(&mut self.lifecycle, TxLifecycleState::Disabled);
+    }
 }
 
 impl fmt::Debug for ConfinedShadowTurnOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ConfinedShadowTurnOutcome([REDACTED])")
+    }
+}
+
+impl Drop for ConfinedShadowTurnOutcome {
+    fn drop(&mut self) {
+        self.zero_scrub();
     }
 }

@@ -65,6 +65,29 @@ struct StagedShadowBranches {
     branches: [ShadowBranch; SHADOW_MAX_BRANCHES],
     focus_ids: [SpaceId; SHADOW_MAX_BRANCHES],
     faulted: [bool; SHADOW_MAX_BRANCHES],
+    confined: bool,
+}
+
+impl StagedShadowBranches {
+    #[inline]
+    const fn new(confined: bool) -> Self {
+        Self {
+            branches: [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES],
+            focus_ids: [SpaceId(0); SHADOW_MAX_BRANCHES],
+            faulted: [false; SHADOW_MAX_BRANCHES],
+            confined,
+        }
+    }
+}
+
+impl Drop for StagedShadowBranches {
+    fn drop(&mut self) {
+        if self.confined {
+            scrub_slice_in_place(&mut self.branches, ShadowBranch::inactive());
+            scrub_slice_in_place(&mut self.focus_ids, SpaceId(0));
+            scrub_slice_in_place(&mut self.faulted, false);
+        }
+    }
 }
 
 fn error_trace_focus_id(
@@ -180,11 +203,9 @@ impl Runtime {
     fn stage_shadow_branches(
         gate: &mut ShadowTxGate<'_>,
         req: &ShadowStepRequest<'_>,
-        confined: bool,
-    ) -> Result<StagedShadowBranches, RuntimeError> {
-        let mut shadow_branches = [ShadowBranch::inactive(); SHADOW_MAX_BRANCHES];
-        let mut branch_focus_ids = [SpaceId(0); SHADOW_MAX_BRANCHES];
-        let mut branch_faulted = [false; SHADOW_MAX_BRANCHES];
+        staged: &mut StagedShadowBranches,
+    ) -> Result<(), RuntimeError> {
+        let confined = staged.confined;
         let mut staged_clock = gate.rt().obs.physical_clock;
         let (physical_sec_epoch, _) = staged_clock.observe(req.now_unix_sec);
         let turn_macro_epoch = gate.rt().obs.macro_epoch.next();
@@ -195,7 +216,7 @@ impl Runtime {
             let Some(branch) = req.branches[i].as_ref() else {
                 continue;
             };
-            branch_focus_ids[i] = branch.focus_id;
+            staged.focus_ids[i] = branch.focus_id;
             let (turn_conf_in, base_conf_flag) = if confined {
                 let node = *gate.rt().obs.pager.graph().node(branch.focus_id).ok_or(
                     RuntimeError::Pager(PagerError::UnknownSpace(branch.focus_id)),
@@ -216,7 +237,7 @@ impl Runtime {
                 (false, 0)
             };
             if branch.masked {
-                shadow_branches[i] = ShadowBranch {
+                staged.branches[i] = ShadowBranch {
                     lacuna: Lacuna::Unobserved,
                     flags: SHADOW_BRANCH_FLAG_MASKED | base_conf_flag,
                     cost: branch.cost,
@@ -278,19 +299,15 @@ impl Runtime {
             if summary.vetoed {
                 flags |= SHADOW_BRANCH_FLAG_VETOED;
             }
-            branch_faulted[i] = summary.faulted;
-            shadow_branches[i] = ShadowBranch {
+            staged.faulted[i] = summary.faulted;
+            staged.branches[i] = ShadowBranch {
                 lacuna: summary.lacuna,
                 flags,
                 cost: branch.cost,
                 branch_tag: branch.branch_tag,
             };
         }
-        Ok(StagedShadowBranches {
-            branches: shadow_branches,
-            focus_ids: branch_focus_ids,
-            faulted: branch_faulted,
-        })
+        Ok(())
     }
 
     /// Evaluates up to `4` independent public-zone candidate branches against the current live
@@ -370,8 +387,9 @@ impl Runtime {
 
         let eval_res = {
             let mut gate = ShadowTxGate::new(self, false);
-            match Self::stage_shadow_branches(&mut gate, &canonical_req, false) {
-                Ok(staged) => {
+            let mut staged = StagedShadowBranches::new(false);
+            match Self::stage_shadow_branches(&mut gate, &canonical_req, &mut staged) {
+                Ok(()) => {
                     let (shadow_branches, branch_focus_ids, branch_faulted) =
                         (staged.branches, staged.focus_ids, staged.faulted);
                     match PublicShadowFrame::try_new(
@@ -536,10 +554,11 @@ impl Runtime {
 
         let eval_res = {
             let mut gate = ShadowTxGate::new(self, true);
-            match Self::stage_shadow_branches(&mut gate, &req, true) {
-                Ok(mut staged) => {
+            let mut staged = StagedShadowBranches::new(true);
+            match Self::stage_shadow_branches(&mut gate, &req, &mut staged) {
+                Ok(()) => {
                     let (branch_focus_ids, branch_faulted) = (staged.focus_ids, staged.faulted);
-                    let res = match ConfinedShadowFrame::eval_ref(
+                    match ConfinedShadowFrame::eval_ref(
                         &staged.branches,
                         active_mask,
                         req.required_mask,
@@ -571,9 +590,7 @@ impl Runtime {
                             }
                         }
                         Err(err) => Err((first_focus, err)),
-                    };
-                    scrub_slice_in_place(&mut staged.branches, ShadowBranch::inactive());
-                    res
+                    }
                 }
                 Err(err) => Err((first_focus, err)),
             }

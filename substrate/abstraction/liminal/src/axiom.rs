@@ -617,6 +617,10 @@ pub fn scrub_bytes_in_place(buf: &mut [u8]) {
 
 /// Overwrites a single `Copy` value in place with `zero_val` using a `black_box(&mut ...)`
 /// barrier and trailing `SeqCst` compiler fence (`#![no_std]`, `0 unsafe`, `0 alloc`).
+///
+/// Safe Rust note: callers scrubbing security-sensitive `#[repr(C)]` structs rely on explicit
+/// zero-initialized padding members (no implicit uninitialized struct padding bytes) so writing
+/// `zero_val` covers the entire object representation deterministically.
 #[inline]
 pub fn scrub_slot_in_place<T: Copy>(slot: &mut T, zero_val: T) {
     *slot = core::hint::black_box(zero_val);
@@ -654,18 +658,20 @@ pub fn scrub_option_in_place<T: Copy>(slot: &mut Option<T>, zero_val: T) {
 pub struct ScrubBytesGuard<const N: usize>([u8; N]);
 
 impl<const N: usize> ScrubBytesGuard<N> {
-    /// Wraps an existing byte array in a drop-scrubbing guard.
-    #[inline]
-    #[must_use]
-    pub const fn new(bytes: [u8; N]) -> Self {
-        Self(bytes)
-    }
-
-    /// Constructs a zero-initialized drop-scrubbing byte array guard.
+    /// Constructs a zero-initialized drop-scrubbing byte array guard (avoids by-value stack
+    /// copies of secret material; populate in place via [`Self::copy_from_slice`] or
+    /// [`Self::as_mut_array`]).
     #[inline]
     #[must_use]
     pub const fn zeroed() -> Self {
         Self([0u8; N])
+    }
+
+    /// Copies `src` by reference directly into the guarded buffer without passing a by-value
+    /// `[u8; N]` stack temporary.
+    #[inline]
+    pub fn copy_from_slice(&mut self, src: &[u8; N]) {
+        self.0.copy_from_slice(src);
     }
 
     /// Borrows the guarded byte array immutably.

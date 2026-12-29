@@ -8,7 +8,7 @@
 //! Strictly depends one-way on modality-agnostic [`crate::shadow::control::mediation_ir`] so
 //! `PublicMediationIr` compiles and runs in non-LLM WASM profiles (`--no-default-features`),
 //! while LLM lowering adds bracket-free headings (`Anchor:`,
-//! `Exclude (do not use, blend, or mention; omit silently):`, `Context:`, `Focus:`, `Rule:`,
+//! `Exclude (do not use, blend, or mention; omit silently):`, `Retained:`, `Focus:`, `Rule:`,
 //! `Branch d.s:`) and places bounded [`crate::shadow::control::mediation_ir::RetainedContextSlot`]
 //! entries strictly in `DynamicTail` so `StablePrefix` KV cache reuse stays invariant.
 //!
@@ -39,8 +39,18 @@ use crate::shadow::control::mediation_ir::{
 
 pub(crate) const LABEL_ANCHOR: &str = "Anchor:";
 pub(crate) const LABEL_EXCLUSION: &str = "Exclude (do not use, blend, or mention; omit silently):";
-pub(crate) const LABEL_RETAINED_CONTEXT: &str = "Context:";
+pub(crate) const LABEL_RETAINED_CONTEXT: &str = "Retained:";
 pub(crate) const LABEL_PULL: &str = "Focus:";
+pub(crate) const LABEL_RECOVERY_DENY: &str = concat!(
+    "Recovery: Keep strictly within Anchor and Focus; omit every excluded concept silently ",
+    "without mentioning it."
+);
+pub(crate) const LABEL_RECOVERY_REPETITION: &str =
+    "Recovery: Avoid repeating prior phrases; state one concise non-repetitive answer.";
+pub(crate) const LABEL_RECOVERY_GENERAL: &str =
+    "Recovery: Ground strictly in Anchor and Focus with concise direct phrasing.";
+pub(crate) const LABEL_RECOVERY_ESCALATED: &str =
+    "Constraint: Respond directly in one concise grounded paragraph without echoing exclusions.";
 pub(crate) const LABEL_SYNTHESIS_CONSTRAINED: &str = concat!(
     "Rule: Combine Anchor and Focus only. Interpret ambiguous terms solely via Focus; ",
     "do not use, blend, or mention any Exclude concept. Reply in the user's language."
@@ -65,7 +75,7 @@ pub struct LlmLoweringOutput {
     /// Deterministic KV-cache-stable system prefix (`base_system` + `Anchor:` + compressed
     /// `Exclude (do not use, blend, or mention; omit silently):`).
     pub stable_prefix: String,
-    /// Per-turn dynamic tail (`Context:` + `Focus:` + concise `Rule:` directive + `Branch d.s:`
+    /// Per-turn dynamic tail (`Retained:` + `Focus:` + concise `Rule:` directive + `Branch d.s:`
     /// slots).
     pub dynamic_tail: String,
 }
@@ -150,7 +160,7 @@ pub fn lower_stable_prefix(ir: &PublicMediationIr) -> String {
     out
 }
 
-/// Lowers the per-turn `DynamicTail` (`Context:` + `Focus:` + compact `Rule:` directive + ranked
+/// Lowers the per-turn `DynamicTail` (`Retained:` + `Focus:` + compact `Rule:` directive + ranked
 /// `Stage 3..=5` `Branch d.s:` slots) with zero bracket meta-tags and zero opaque numeric tags.
 #[must_use]
 pub fn lower_dynamic_tail(ir: &PublicMediationIr) -> String {
@@ -173,6 +183,76 @@ pub fn lower_dynamic_tail(ir: &PublicMediationIr) -> String {
     for br in ir.selected_branches() {
         let block = format!("Branch {}.{}:\n{}", br.depth, br.slot, br.context.as_str());
         append_block(&mut out, &block);
+    }
+    out
+}
+
+/// Lowers an escalated, constraint-first `DynamicTail` for bounded `PublicStreamArbiter` rewinds
+/// without altering `StablePrefix` (`system_prompt`) or echoing any forbidden exclusion terms.
+///
+/// Produces strictly distinct tail text for `rewind_index = 1` vs `rewind_index >= 2` so greedy
+/// deterministic decoding (`temperature = 0`) escapes cleanly on bounded rewinds while preserving
+/// server `StablePrefix` KV cache reuse.
+#[must_use]
+pub fn lower_dynamic_tail_for_rewind(
+    ir: &PublicMediationIr,
+    rewind_index: u8,
+    deny_guard_triggered: bool,
+    repetition_detected: bool,
+) -> String {
+    let mut out = String::new();
+    let escalated_rule = match ir.mediate_slot() {
+        Some(slot) if slot.has_anchor && slot.has_pull => LABEL_SYNTHESIS_TENSION,
+        Some(slot) => select_synthesis_directive(slot),
+        None => LABEL_SYNTHESIS_CONSTRAINED,
+    };
+    append_block(&mut out, escalated_rule);
+    if !ir.retained_slots().is_empty() {
+        let mut ctx_block = String::from(LABEL_RETAINED_CONTEXT);
+        for slot in ir.retained_slots() {
+            ctx_block.push('\n');
+            ctx_block.push_str(slot.content.as_str());
+        }
+        append_block(&mut out, &ctx_block);
+    }
+    if let Some(pull) = ir.pull_pressure() {
+        let block = format!("{LABEL_PULL}\n{pull}");
+        append_block(&mut out, &block);
+    }
+    for br in ir.selected_branches() {
+        let block = format!("Branch {}.{}:\n{}", br.depth, br.slot, br.context.as_str());
+        append_block(&mut out, &block);
+    }
+    let recovery = if deny_guard_triggered {
+        LABEL_RECOVERY_DENY
+    } else if repetition_detected {
+        LABEL_RECOVERY_REPETITION
+    } else {
+        LABEL_RECOVERY_GENERAL
+    };
+    append_block(&mut out, recovery);
+    if rewind_index >= 2 {
+        append_block(&mut out, LABEL_RECOVERY_ESCALATED);
+    }
+    out
+}
+
+/// Extracts compact public exclusion terms from [`PublicMediationIr::exclusion_profile`] for
+/// zero-allocation registration into `PublicStreamArbiter::upward_mut().register_deny_term`.
+#[must_use]
+pub(crate) fn collect_public_deny_terms(ir: &PublicMediationIr) -> Vec<&str> {
+    let Some(profile) = ir.exclusion_profile() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in profile
+        .as_str()
+        .split([';', ',', '\n', '\u{3001}', '\u{3002}'])
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
     }
     out
 }

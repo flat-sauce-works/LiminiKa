@@ -431,8 +431,8 @@ impl LoopbackShutdownHandle {
     }
 
     /// Stops accepting new connections and wakes idle keep-alive connections while permitting
-    /// already-authorized in-flight responses and finite SSE snapshots to finish within their
-    /// configured write and connection deadlines.
+    /// already-authorized in-flight responses and finite streaming responses to finish within
+    /// their configured write and connection deadlines.
     pub fn request_drain_shutdown(&self) {
         self.accept_stop.store(true, Ordering::Release);
     }
