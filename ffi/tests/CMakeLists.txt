@@ -30,10 +30,10 @@ if(LMNK_TEST_SHARED AND TARGET liminika_ffi_shared)
         liminika_build_options
     )
     target_compile_features(liminika_c_abi_shared_smoke_test PRIVATE cxx_std_20)
-    if(WIN32 AND LIMINIKA_FFI_SHARED_DLL)
+    if(WIN32 AND LMNK_FFI_SHARED_DLL)
         add_custom_command(TARGET liminika_c_abi_shared_smoke_test POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${LIMINIKA_FFI_SHARED_DLL}"
+                "${LMNK_FFI_SHARED_DLL}"
                 "$<TARGET_FILE_DIR:liminika_c_abi_shared_smoke_test>"
         )
     endif()
@@ -48,10 +48,10 @@ if(LMNK_TEST_SHARED AND TARGET liminika_ffi_shared)
         Threads::Threads
     )
     target_compile_features(liminika_c_abi_shared_adversarial_test PRIVATE cxx_std_20)
-    if(WIN32 AND LIMINIKA_FFI_SHARED_DLL)
+    if(WIN32 AND LMNK_FFI_SHARED_DLL)
         add_custom_command(TARGET liminika_c_abi_shared_adversarial_test POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${LIMINIKA_FFI_SHARED_DLL}"
+                "${LMNK_FFI_SHARED_DLL}"
                 "$<TARGET_FILE_DIR:liminika_c_abi_shared_adversarial_test>"
         )
     endif()
@@ -62,17 +62,22 @@ if(LMNK_TEST_SHARED AND TARGET liminika_ffi_shared)
 
     find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
     if(WIN32)
-        set(_LMNK_PY_SHARED_LIB "${LIMINIKA_FFI_SHARED_DLL}")
+        set(_LMNK_PY_SHARED_LIB "${LMNK_FFI_SHARED_DLL}")
     else()
-        set(_LMNK_PY_SHARED_LIB "${LIMINIKA_FFI_SHARED_LIB}")
+        set(_LMNK_PY_SHARED_LIB "${LMNK_FFI_SHARED_LIB}")
     endif()
     add_test(
         NAME liminika_python_ffi_adversarial_test
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
-            -s "${CMAKE_SOURCE_DIR}/bindings/python/tests" -v
+            -s "${PROJECT_SOURCE_DIR}/bindings/python/tests" -v
+    )
+    set(_LMNK_PY_TEST_ENV
+        "LMNK_FFI_LIB=${_LMNK_PY_SHARED_LIB}"
+        "LMNK_ABI_MANIFEST=${PROJECT_SOURCE_DIR}/abi_manifest.json"
+        "PYTHONPATH=${PROJECT_SOURCE_DIR}/bindings/python"
+        "PYTHONDONTWRITEBYTECODE=1"
     )
     set_tests_properties(liminika_python_ffi_adversarial_test PROPERTIES
-        ENVIRONMENT
-            "LMNK_FFI_LIB=${_LMNK_PY_SHARED_LIB};LMNK_ABI_MANIFEST=${CMAKE_SOURCE_DIR}/abi_manifest.json;PYTHONPATH=${CMAKE_SOURCE_DIR}/bindings/python;PYTHONDONTWRITEBYTECODE=1"
+        ENVIRONMENT "${_LMNK_PY_TEST_ENV}"
     )
 endif()

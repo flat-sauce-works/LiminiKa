@@ -106,44 +106,48 @@ endif()
 # Optional cdylib shared-library target for LMNK_SHARED_IMPORTS / dynamic linking CTest verification
 if(LMNK_TEST_SHARED)
     if(WIN32)
-        find_library(LIMINIKA_FFI_SHARED_IMPLIB
+        find_library(LMNK_FFI_SHARED_IMPLIB
             NAMES liminika_ffi.dll.lib
             PATHS ${_LMNK_LIB_SEARCH_PATHS}
             NO_DEFAULT_PATH
         )
-        find_file(LIMINIKA_FFI_SHARED_DLL
+        find_file(LMNK_FFI_SHARED_DLL
             NAMES liminika_ffi.dll
             PATHS ${_LMNK_LIB_SEARCH_PATHS}
             NO_DEFAULT_PATH
         )
-        if(NOT LIMINIKA_FFI_SHARED_IMPLIB OR NOT LIMINIKA_FFI_SHARED_DLL)
+        if(NOT LMNK_FFI_SHARED_IMPLIB OR NOT LMNK_FFI_SHARED_DLL)
             message(FATAL_ERROR
                 "Rust shared library `liminika_ffi.dll` / `liminika_ffi.dll.lib` was not found in "
-                "`${_LMNK_LIB_SEARCH_PATHS}`."
+                "`${_LMNK_LIB_SEARCH_PATHS}`. "
+                "Run `cargo build --locked --release -p liminika-ffi` before configuring CMake, "
+                "or pass `-DLMNK_RUST_LIB_DIR=/path/to/target/release`."
             )
         endif()
         add_library(liminika_ffi_shared INTERFACE)
         target_compile_definitions(liminika_ffi_shared INTERFACE LMNK_SHARED_IMPORTS)
         target_link_libraries(liminika_ffi_shared INTERFACE
             liminika_headers
-            "${LIMINIKA_FFI_SHARED_IMPLIB}"
+            "${LMNK_FFI_SHARED_IMPLIB}"
         )
     else()
-        find_library(LIMINIKA_FFI_SHARED_LIB
+        find_library(LMNK_FFI_SHARED_LIB
             NAMES libliminika_ffi.so libliminika_ffi.dylib
             PATHS ${_LMNK_LIB_SEARCH_PATHS}
             NO_DEFAULT_PATH
         )
-        if(NOT LIMINIKA_FFI_SHARED_LIB)
+        if(NOT LMNK_FFI_SHARED_LIB)
             message(FATAL_ERROR
                 "Rust shared library `libliminika_ffi.{so,dylib}` was not found in "
-                "`${_LMNK_LIB_SEARCH_PATHS}`."
+                "`${_LMNK_LIB_SEARCH_PATHS}`. "
+                "Run `cargo build --locked --release -p liminika-ffi` before configuring CMake, "
+                "or pass `-DLMNK_RUST_LIB_DIR=/path/to/target/release`."
             )
         endif()
         add_library(liminika_ffi_shared INTERFACE)
         target_link_libraries(liminika_ffi_shared INTERFACE
             liminika_headers
-            "${LIMINIKA_FFI_SHARED_LIB}"
+            "${LMNK_FFI_SHARED_LIB}"
         )
     endif()
 endif()
