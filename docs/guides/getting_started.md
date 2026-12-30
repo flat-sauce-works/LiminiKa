@@ -128,9 +128,11 @@ See the [C-ABI Specification](../specs/c_abi_spec.md), [`ffi/examples/minimal_ke
 
 ---
 
-## 5. Local LLM Evaluation (`archive/eval/candle_eval`)
+## 5. Local Evaluation & Active Bench Harness (`tools/bench/` & `archive/eval/candle_eval/`)
 
-`archive/eval/candle_eval/` is an isolated Cargo workspace (`candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
+Active sidecar benchmark runs and zero-`pip` offline regression tests live under [`tools/bench/`](../../tools/bench/README.md) (`python3 -B -m unittest discover -s tools/bench -p "test_*.py" -v`).
+
+`archive/eval/candle_eval/` is an isolated historical Cargo workspace (`candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
 
 ```bash
 # Check CPU compilation & lints without requiring model weights or CUDA

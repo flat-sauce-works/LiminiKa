@@ -28,7 +28,7 @@ Keeping the repository permanently open and legally clear is the one non-negotia
   - **Non-commercial or restrictive terms** (e.g., CC-BY-NC, proprietary code, reverse-engineered binaries)
   - **Ambiguous origins** (code with unclear or missing license terms)
 - **Original or permissive only**: All submitted code must be original or sourced strictly from permissively licensed projects (MIT, Apache-2.0, BSD, ISC, Zlib).
-- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` across root `deny.toml` and `archive/eval/candle_eval/deny.toml`, plus `cargo xtask --check-copyleft`) in CI.
+- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically in CI by `license-ip-gate` (`cargo-deny` across root `deny.toml` plus `cargo xtask --check-copyleft`) and decoupled `eval-supply-chain-gate` (`archive/eval/candle_eval/deny.toml`).
 
 ---
 
@@ -73,6 +73,7 @@ cargo xtask --perf-radar
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
 cargo xtask --check-cpp
+python3 -B -m unittest discover -s tools/bench -p "test_*.py" -v
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings

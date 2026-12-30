@@ -152,6 +152,8 @@ pub const HASH_HEADER_EXTS: &[&str] = &["py", "sh", "cmake", "yml", "yaml"];
 /// Exact file names requiring `# name: <rel>` + `# SPDX-License-Identifier:` headers.
 pub const HASH_HEADER_NAMES: &[&str] = &[
     "Cargo.toml",
+    "config.toml",
+    "deny.toml",
     "CMakeLists.txt",
     ".clang-format",
     ".editorconfig",
@@ -360,10 +362,16 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         role: "Native C11/C++20 static and shared ABI compilation, sanitizers, and smoke tests.",
     },
     ExternalToolContract {
-        name: "macOS unified Rust + C/C++ check",
+        name: "Python bench harness (Linux & Windows)",
+        ci_job: "bench-harness-unit-matrix",
+        required_tokens: &["tools/bench", "unittest discover"],
+        role: "Zero-pip offline unit suite for tools/bench across Linux and Windows (macOS in macos-unified-check).",
+    },
+    ExternalToolContract {
+        name: "macOS unified Rust, C/C++ & bench check",
         ci_job: "macos-unified-check",
-        required_tokens: &["cmake", "ctest", "wasm32-unknown-unknown"],
-        role: "Single serialized macOS job preventing dual-runner contention and timeout hangs.",
+        required_tokens: &["cmake", "ctest", "tools/bench", "cargo nextest run"],
+        role: "Single serialized macOS job with 3-way step isolation (bench, native Rust, C/C++ FFI).",
     },
     ExternalToolContract {
         name: "Miri Strict Provenance",
@@ -581,15 +589,15 @@ pub const PUBLIC_DOC_HYPE_WORDS: &[&str] = words! {
 /// Exact proper nouns allowed to carry `!` in public Markdown prose.
 pub const PUBLIC_DOC_EXCLAMATION_ALLOWLIST: &[&str] = &["Doki Doki Literature Club!"];
 
-/// Canonical toolchain and license metadata enforced across root, `eval/candle_eval`, and `fuzz`.
+/// Canonical toolchain and license metadata enforced across root, `archive/eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_EDITION: &str = "2024";
-/// Canonical MSRV enforced across root, `eval/candle_eval`, and `fuzz`.
+/// Canonical MSRV enforced across root, `archive/eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_MSRV: &str = "1.100.0";
 /// Pinned nightly Rust toolchain used for Strict Provenance Miri verification (`ci.yml` + `--ci-local --full`).
 pub const MIRI_NIGHTLY_TOOLCHAIN: &str = "nightly-2026-11-20";
-/// Canonical SPDX license expression enforced across root, `eval/candle_eval`, and `fuzz`.
+/// Canonical SPDX license expression enforced across root, `archive/eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_LICENSE: &str = "MIT OR Apache-2.0";
-/// Canonical Cargo resolver version enforced across root, `eval/candle_eval`, and `fuzz`.
+/// Canonical Cargo resolver version enforced across root, `archive/eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_RESOLVER: &str = "3";
 /// Isolated standalone manifests checked for toolchain and version parity with root `Cargo.toml`.
 pub const ISOLATED_MANIFEST_PATHS: &[&str] =
@@ -643,7 +651,7 @@ pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = words! {
     "AGENTS.md", "CITATION.cff", "CONTRIBUTING.md", "Cargo.lock", "Cargo.toml", "LICENSE-APACHE",
     "LICENSE-CC-BY-4.0", "LICENSE-MIT", "LICENSE.md", "README.md", "README_ja.md", "adapters",
     "apps", "archive", "deny.toml", "docs", "examples", "ffi", "fuzz", "platform", "substrate",
-    "xtask",
+    "tools", "xtask",
 };
 
 /// Exact set of `Cargo.lock` files permitted in the non-ignored repository tree (prevents

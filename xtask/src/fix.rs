@@ -4,10 +4,11 @@
 //! Deterministic, idempotent repository hygiene fixer (`cargo xtask --fix`) and its matching
 //! read-only SSOT verification mode (`cargo xtask --fix --check`).
 //!
-//! Enforces pure LF (`\n`) line endings and mandatory two-line file + SPDX headers across
-//! tracked and newly created repository files while protecting mtimes (zero writes when
-//! unchanged), preserving shebangs, never overwriting non-standard SPDX identifiers, and
-//! invoking `cargo fmt`, `rustfmt`, and `clang-format` in apply mode.
+//! Enforces pure LF (`\n`) line endings, UTF-8 without BOM, and mandatory two-line file + SPDX
+//! headers across tracked and newly created repository files while protecting mtimes (zero writes
+//! when unchanged), preserving shebangs, never overwriting non-standard SPDX identifiers or
+//! write-protected supply-chain policy files (`deny.toml`), and invoking `cargo fmt`, `rustfmt`,
+//! and `clang-format` in apply mode.
 
 use std::fs;
 use std::path::Path;
@@ -39,6 +40,9 @@ pub struct FixSummary {
     pub modified: usize,
     /// Number of files skipped due to a non-standard existing `SPDX-License-Identifier:`.
     pub skipped_spdx: usize,
+    /// Number of write-protected policy files needing manual hygiene fixes (left untouched on
+    /// disk in apply mode; reported as violations in check mode).
+    pub skipped_protected: usize,
     /// Check-mode violations (empty in apply mode unless a non-recoverable conflict occurs).
     pub violations: Vec<String>,
     /// Non-fatal warnings (e.g., foreign SPDX skipped, `clang-format` unavailable).
@@ -62,21 +66,19 @@ fn is_fix_excluded_dir(name: &str) -> bool {
     is_excluded_dir_name(name, FIX_EXCLUDED_DIRS, EXCLUDED_DIR_PREFIXES)
 }
 
-/// Returns `true` when `rel_posix` must never be modified by hygiene normalization.
+/// Returns `true` when `rel_posix` is excluded from both hygiene verification and normalization.
 pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     let trimmed = rel_posix.trim_start_matches("./");
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed == "deny.toml"
-        || FROZEN_ARCHIVE_PATHS.iter().any(|&p| {
-            if p.ends_with('/') {
-                trimmed.starts_with(p)
-            } else {
-                trimmed == p
-            }
-        })
-    {
+    if FROZEN_ARCHIVE_PATHS.iter().any(|&p| {
+        if p.ends_with('/') {
+            trimmed.starts_with(p)
+        } else {
+            trimmed == p
+        }
+    }) {
         return true;
     }
     let parts: Vec<&str> = trimmed.split('/').collect();
@@ -101,6 +103,14 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Returns `true` when `rel_posix` is a supply-chain policy file that `--fix --check` validates
+/// read-only (pure LF, no UTF-8 BOM, two-line file + SPDX header), while `--fix` must never
+/// automatically rewrite on disk.
+pub fn is_write_protected_policy_path(rel_posix: &str) -> bool {
+    let trimmed = rel_posix.trim_start_matches("./");
+    trimmed.rsplit('/').next() == Some("deny.toml")
 }
 
 /// Returns the mandatory two-line header comment prefix (`"//"` or `"#"`) for `rel_posix`,
@@ -150,7 +160,8 @@ fn normalize_to_lf(text: &str) -> String {
     out
 }
 
-/// Pure in-memory normalization of LF line endings and mandatory two-line file + SPDX headers.
+/// Pure in-memory normalization of UTF-8 BOM, LF line endings, and mandatory two-line file +
+/// SPDX headers.
 pub fn normalize_file_hygiene(rel_posix: &str, raw: &[u8]) -> FileHygieneOutcome {
     if raw.is_empty() || raw.contains(&0) {
         return FileHygieneOutcome::SkippedBinaryOrNonUtf8;
@@ -159,17 +170,28 @@ pub fn normalize_file_hygiene(rel_posix: &str, raw: &[u8]) -> FileHygieneOutcome
         return FileHygieneOutcome::SkippedBinaryOrNonUtf8;
     };
 
-    let lf_text = normalize_to_lf(text);
-    let lf_changed = lf_text.as_bytes() != raw;
+    let (body_text, bom_stripped) = match text.strip_prefix('\u{feff}') {
+        Some(stripped) => (stripped, true),
+        None => (text, false),
+    };
+
+    let lf_text = normalize_to_lf(body_text);
+    let lf_changed = lf_text != body_text;
 
     let Some(prefix) = header_prefix_for_rel_path(rel_posix) else {
-        return if lf_changed {
-            FileHygieneOutcome::Updated(
+        return match (bom_stripped, lf_changed) {
+            (true, true) => FileHygieneOutcome::Updated(
+                lf_text.into_bytes(),
+                "stripped UTF-8 BOM and normalized line endings to LF".into(),
+            ),
+            (true, false) => {
+                FileHygieneOutcome::Updated(lf_text.into_bytes(), "stripped UTF-8 BOM".into())
+            }
+            (false, true) => FileHygieneOutcome::Updated(
                 lf_text.into_bytes(),
                 "normalized line endings to LF".into(),
-            )
-        } else {
-            FileHygieneOutcome::Unchanged
+            ),
+            (false, false) => FileHygieneOutcome::Unchanged,
         };
     };
 
@@ -244,11 +266,17 @@ pub fn normalize_file_hygiene(rel_posix: &str, raw: &[u8]) -> FileHygieneOutcome
     if out_bytes == raw {
         FileHygieneOutcome::Unchanged
     } else {
-        let reason = match (lf_changed, header_reason) {
-            (true, Some(h)) => format!("normalized LF and {h}"),
-            (true, None) => "normalized line endings to LF".to_string(),
-            (false, Some(h)) => h.to_string(),
-            (false, None) => "normalized trailing newline".to_string(),
+        let reason = match (bom_stripped, lf_changed, header_reason) {
+            (true, true, Some(h)) => format!("stripped UTF-8 BOM, normalized LF, and {h}"),
+            (true, true, None) => {
+                "stripped UTF-8 BOM and normalized line endings to LF".to_string()
+            }
+            (true, false, Some(h)) => format!("stripped UTF-8 BOM and {h}"),
+            (true, false, None) => "stripped UTF-8 BOM".to_string(),
+            (false, true, Some(h)) => format!("normalized LF and {h}"),
+            (false, true, None) => "normalized line endings to LF".to_string(),
+            (false, false, Some(h)) => h.to_string(),
+            (false, false, None) => "normalized trailing newline".to_string(),
         };
         FileHygieneOutcome::Updated(out_bytes, reason)
     }
@@ -317,17 +345,35 @@ pub fn run_hygiene_pass(root: &Path, mode: FixMode) -> Result<FixSummary, String
                 }
             }
             FileHygieneOutcome::Updated(new_bytes, reason) => {
-                summary.modified += 1;
-                match mode {
-                    FixMode::Apply => {
-                        fs::write(&full, &new_bytes)
-                            .map_err(|e| format!("failed to write {rel}: {e}"))?;
-                        println!("[xtask --fix] Updated {rel} ({reason})");
+                if is_write_protected_policy_path(&rel) {
+                    summary.skipped_protected += 1;
+                    match mode {
+                        FixMode::Apply => {
+                            summary.warnings.push(format!(
+                                "[xtask --fix] Warning: {rel}: write-protected policy file \
+                                 needs manual fix ({reason}); left untouched"
+                            ));
+                        }
+                        FixMode::Check => {
+                            summary.modified += 1;
+                            summary.violations.push(format!(
+                                "{rel}: write-protected policy file needs manual fix ({reason})"
+                            ));
+                        }
                     }
-                    FixMode::Check => {
-                        summary
-                            .violations
-                            .push(format!("{rel}: needs fix ({reason})"));
+                } else {
+                    summary.modified += 1;
+                    match mode {
+                        FixMode::Apply => {
+                            fs::write(&full, &new_bytes)
+                                .map_err(|e| format!("failed to write {rel}: {e}"))?;
+                            println!("[xtask --fix] Updated {rel} ({reason})");
+                        }
+                        FixMode::Check => {
+                            summary
+                                .violations
+                                .push(format!("{rel}: needs fix ({reason})"));
+                        }
                     }
                 }
             }
@@ -475,6 +521,7 @@ fn run_clang_format_mtime_safe(root: &Path, warnings: &mut Vec<String>) -> Resul
 /// Entry point for `cargo xtask --fix` (apply) and `cargo xtask --fix --check` (read-only SSOT check).
 pub fn run_fix(root: &Path, mode: FixMode) -> Result<FixSummary, String> {
     let mut summary = run_hygiene_pass(root, mode)?;
+    let pre_fmt_warnings = summary.warnings.len();
 
     for w in &summary.warnings {
         eprintln!("{w}");
@@ -484,30 +531,45 @@ pub fn run_fix(root: &Path, mode: FixMode) -> Result<FixSummary, String> {
         FixMode::Check => {
             if summary.violations.is_empty() {
                 println!(
-                    "Repository LF and two-line SPDX header checks passed ({} file(s) scanned, 0 violations).",
+                    "Repository LF, no-BOM, and two-line SPDX header checks passed \
+                     ({} file(s) scanned, 0 violations).",
                     summary.scanned
                 );
             } else {
                 eprintln!(
-                    "Error: repository LF or two-line SPDX header violations detected ({} issue(s)):",
+                    "Error: repository LF, BOM, or two-line SPDX header violations detected \
+                     ({} issue(s)):",
                     summary.violations.len()
                 );
                 for v in &summary.violations {
                     eprintln!("  {v}");
                 }
-                eprintln!("Hint: run `cargo xtask --fix` locally to apply safe hygiene fixes.");
+                if summary.skipped_protected > 0 {
+                    eprintln!(
+                        "Note: write-protected supply-chain policy files (`deny.toml`) are never \
+                         rewritten by `cargo xtask --fix` and must be fixed manually."
+                    );
+                }
+                if summary.violations.len() > summary.skipped_protected {
+                    eprintln!("Hint: run `cargo xtask --fix` locally to apply safe hygiene fixes.");
+                }
             }
         }
         FixMode::Apply => {
             let rust_runs = run_rust_formatters(root)?;
             let cpp_updates = run_clang_format_mtime_safe(root, &mut summary.warnings)?;
-            for w in summary.warnings.iter().skip(summary.skipped_spdx) {
+            for w in summary.warnings.iter().skip(pre_fmt_warnings) {
                 eprintln!("{w}");
             }
             println!(
                 "xtask --fix completed: scanned={} hygiene_updated={} spdx_skipped={} \
-                 rustfmt_passes={} clang_format_updated={}.",
-                summary.scanned, summary.modified, summary.skipped_spdx, rust_runs, cpp_updates
+                 protected_skipped={} rustfmt_passes={} clang_format_updated={}.",
+                summary.scanned,
+                summary.modified,
+                summary.skipped_spdx,
+                summary.skipped_protected,
+                rust_runs,
+                cpp_updates
             );
         }
     }
@@ -596,7 +658,18 @@ mod tests {
 
     #[test]
     fn skips_protected_paths_and_binaries() {
-        assert!(should_skip_rel_path("deny.toml"));
+        assert!(!should_skip_rel_path("deny.toml"));
+        assert!(!should_skip_rel_path("archive/eval/candle_eval/deny.toml"));
+        assert!(is_write_protected_policy_path("deny.toml"));
+        assert!(is_write_protected_policy_path(
+            "archive/eval/candle_eval/deny.toml"
+        ));
+        assert!(!is_write_protected_policy_path("Cargo.toml"));
+        assert_eq!(header_prefix_for_rel_path("deny.toml"), Some("#"));
+        assert_eq!(
+            header_prefix_for_rel_path("archive/eval/candle_eval/deny.toml"),
+            Some("#")
+        );
         assert!(should_skip_rel_path("docs/paper/en/paper.tex"));
         assert!(should_skip_rel_path(
             "archive/fixtures/gcso_eval_samples.txt"
@@ -677,6 +750,171 @@ mod tests {
         );
         let check = run_hygiene_pass(&tmp, FixMode::Check).unwrap();
         assert!(check.violations.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strips_utf8_bom_for_header_and_markdown_files() {
+        let md_bom = b"\xEF\xBB\xBF# Title\n";
+        let FileHygieneOutcome::Updated(md_out, md_reason) =
+            normalize_file_hygiene("README.md", md_bom)
+        else {
+            panic!("expected UTF-8 BOM strip on markdown");
+        };
+        assert_eq!(md_out, b"# Title\n");
+        assert_eq!(md_reason, "stripped UTF-8 BOM");
+
+        let md_bom_crlf = b"\xEF\xBB\xBF# Title\r\n";
+        let FileHygieneOutcome::Updated(md_out2, md_reason2) =
+            normalize_file_hygiene("README.md", md_bom_crlf)
+        else {
+            panic!("expected BOM + CRLF normalization on markdown");
+        };
+        assert_eq!(md_out2, b"# Title\n");
+        assert!(md_reason2.contains("UTF-8 BOM") && md_reason2.contains("LF"));
+
+        let deny_bom =
+            b"\xEF\xBB\xBF# name: deny.toml\n# SPDX-License-Identifier: MIT OR Apache-2.0\n\n[licenses]\n";
+        let FileHygieneOutcome::Updated(deny_out, deny_reason) =
+            normalize_file_hygiene("deny.toml", deny_bom)
+        else {
+            panic!("expected UTF-8 BOM detection on deny.toml");
+        };
+        assert_eq!(
+            deny_out,
+            b"# name: deny.toml\n# SPDX-License-Identifier: MIT OR Apache-2.0\n\n[licenses]\n"
+        );
+        assert_eq!(deny_reason, "stripped UTF-8 BOM");
+    }
+
+    #[test]
+    fn deny_toml_files_checked_read_only_and_never_rewritten_by_apply() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("lmnk_xtask_fix_deny_test_{uniq}"));
+        fs::create_dir_all(tmp.join("archive/eval/candle_eval")).unwrap();
+        fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let root_deny = tmp.join("deny.toml");
+        let eval_deny = tmp.join("archive/eval/candle_eval/deny.toml");
+        let src_file = tmp.join("src/ok.rs");
+
+        // 1. Clean deny.toml files pass `--fix --check` and stay untouched in `--fix`.
+        let valid_root = concat!(
+            "# name: deny.toml\n",
+            "# SPDX-License-Identifier: MIT OR Apache-2.0\n\n",
+            "[licenses]\n",
+        )
+        .as_bytes();
+        let valid_eval = concat!(
+            "# name: archive/eval/candle_eval/deny.toml\n",
+            "# SPDX-License-Identifier: MIT OR Apache-2.0\n\n",
+            "[licenses]\n",
+        )
+        .as_bytes();
+        let valid_src = concat!(
+            "// name: src/ok.rs\n",
+            "// SPDX-License-Identifier: MIT OR Apache-2.0\n\n",
+            "pub fn ok() {}\n",
+        )
+        .as_bytes();
+        fs::write(&root_deny, valid_root).unwrap();
+        fs::write(&eval_deny, valid_eval).unwrap();
+        fs::write(&src_file, valid_src).unwrap();
+
+        let clean_check = run_hygiene_pass(&tmp, FixMode::Check).unwrap();
+        assert_eq!(clean_check.scanned, 3);
+        assert_eq!(clean_check.modified, 0);
+        assert_eq!(clean_check.skipped_protected, 0);
+        assert!(clean_check.violations.is_empty());
+
+        // 2. CRLF on root deny.toml + stale header path on candle_eval deny.toml + CRLF on
+        //    src/ok.rs: Check must fail closed on all three; Apply must fix ONLY src/ok.rs and
+        //    leave both deny.toml files byte-for-byte identical.
+        let crlf_root = concat!(
+            "# name: deny.toml\r\n",
+            "# SPDX-License-Identifier: MIT OR Apache-2.0\r\n\r\n",
+            "[licenses]\r\n",
+        )
+        .as_bytes();
+        let stale_eval = concat!(
+            "# name: eval/candle_eval/deny.toml\n",
+            "# SPDX-License-Identifier: MIT OR Apache-2.0\n\n",
+            "[licenses]\n",
+        )
+        .as_bytes();
+        let crlf_src = concat!(
+            "// name: src/ok.rs\r\n",
+            "// SPDX-License-Identifier: MIT OR Apache-2.0\r\n\r\n",
+            "pub fn ok() {}\r\n",
+        )
+        .as_bytes();
+        fs::write(&root_deny, crlf_root).unwrap();
+        fs::write(&eval_deny, stale_eval).unwrap();
+        fs::write(&src_file, crlf_src).unwrap();
+
+        let bad_check = run_hygiene_pass(&tmp, FixMode::Check).unwrap();
+        assert_eq!(bad_check.scanned, 3);
+        assert_eq!(bad_check.modified, 3);
+        assert_eq!(bad_check.skipped_protected, 2);
+        assert_eq!(bad_check.violations.len(), 3);
+        assert!(
+            bad_check
+                .violations
+                .iter()
+                .any(|v| v.starts_with("deny.toml:"))
+        );
+        assert!(
+            bad_check
+                .violations
+                .iter()
+                .any(|v| v.starts_with("archive/eval/candle_eval/deny.toml:"))
+        );
+        assert_eq!(fs::read(&root_deny).unwrap(), crlf_root);
+        assert_eq!(fs::read(&eval_deny).unwrap(), stale_eval);
+
+        let apply = run_hygiene_pass(&tmp, FixMode::Apply).unwrap();
+        assert_eq!(apply.scanned, 3);
+        assert_eq!(apply.modified, 1);
+        assert_eq!(apply.skipped_protected, 2);
+        assert_eq!(apply.warnings.len(), 2);
+        assert_eq!(fs::read(&src_file).unwrap(), valid_src);
+        assert_eq!(fs::read(&root_deny).unwrap(), crlf_root);
+        assert_eq!(fs::read(&eval_deny).unwrap(), stale_eval);
+
+        let post_apply_check = run_hygiene_pass(&tmp, FixMode::Check).unwrap();
+        assert_eq!(post_apply_check.violations.len(), 2);
+        assert_eq!(post_apply_check.skipped_protected, 2);
+
+        // 3. UTF-8 BOM on both deny.toml files must be caught by Check and left untouched by Apply.
+        let bom_root = concat!(
+            "\u{feff}# name: deny.toml\n",
+            "# SPDX-License-Identifier: MIT OR Apache-2.0\n\n",
+            "[licenses]\n",
+        )
+        .as_bytes();
+        let bom_eval = concat!(
+            "\u{feff}# name: archive/eval/candle_eval/deny.toml\n",
+            "# SPDX-License-Identifier: MIT OR Apache-2.0\n\n",
+            "[licenses]\n",
+        )
+        .as_bytes();
+        fs::write(&root_deny, bom_root).unwrap();
+        fs::write(&eval_deny, bom_eval).unwrap();
+
+        let bom_check = run_hygiene_pass(&tmp, FixMode::Check).unwrap();
+        assert_eq!(bom_check.violations.len(), 2);
+        assert_eq!(bom_check.skipped_protected, 2);
+        assert!(bom_check.violations.iter().all(|v| v.contains("UTF-8 BOM")));
+
+        let bom_apply = run_hygiene_pass(&tmp, FixMode::Apply).unwrap();
+        assert_eq!(bom_apply.modified, 0);
+        assert_eq!(bom_apply.skipped_protected, 2);
+        assert_eq!(fs::read(&root_deny).unwrap(), bom_root);
+        assert_eq!(fs::read(&eval_deny).unwrap(), bom_eval);
 
         let _ = fs::remove_dir_all(&tmp);
     }

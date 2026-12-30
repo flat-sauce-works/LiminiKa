@@ -30,8 +30,11 @@ pub struct CiLocalOptions {
     pub full: bool,
     /// Skip `cargo deny` checks (useful in offline environments without advisory-db access).
     pub skip_deny: bool,
-    /// Include decoupled `archive/eval/candle_eval` deny, clippy, and test checks.
+    /// Include decoupled `archive/eval/candle_eval` deny, clippy, and test checks (also runs
+    /// `tools/bench` unit tests).
     pub eval: bool,
+    /// Include zero-pip `tools/bench/` Python unit tests without running `candle_eval`.
+    pub bench: bool,
     /// Also run CUDA Clippy on `archive/eval/candle_eval` (implies `--eval`).
     pub cuda: bool,
 }
@@ -45,8 +48,10 @@ pub struct DiffImpact {
     pub runtime_platform_apps: bool,
     /// Touched `adapters/{projection,llm,shadow}`.
     pub adapters: bool,
-    /// Touched `archive/eval/candle_eval` or `archive/eval/llm_bench`.
+    /// Touched `archive/eval/candle_eval`.
     pub eval: bool,
+    /// Touched `tools/bench/`.
+    pub bench: bool,
     /// Touched `fuzz/`.
     pub fuzz: bool,
     /// Touched `xtask/`, `.github/`, root `Cargo.toml`, `Cargo.lock`, or `deny.toml`.
@@ -74,10 +79,10 @@ impl DiffImpact {
                 impact.runtime_platform_apps = true;
             } else if p.starts_with("adapters/") {
                 impact.adapters = true;
-            } else if p.starts_with("archive/eval/candle_eval/")
-                || p.starts_with("archive/eval/llm_bench/")
-            {
+            } else if p.starts_with("archive/eval/candle_eval/") {
                 impact.eval = true;
+            } else if p.starts_with("tools/bench/") {
+                impact.bench = true;
             } else if p.starts_with("fuzz/") {
                 impact.fuzz = true;
             } else if p.starts_with("xtask/")
@@ -103,7 +108,8 @@ impl DiffImpact {
             (self.core_low, "core-low (liminal/kernel/core/ffi)"),
             (self.runtime_platform_apps, "runtime-platform-apps"),
             (self.adapters, "adapters (projection/llm/shadow)"),
-            (self.eval, "eval (archive/eval/{candle_eval,llm_bench})"),
+            (self.eval, "eval (archive/eval/candle_eval)"),
+            (self.bench, "bench (tools/bench)"),
             (self.fuzz, "fuzz"),
             (
                 self.envelope_or_meta,
@@ -123,6 +129,7 @@ impl DiffImpact {
             && !self.runtime_platform_apps
             && !self.adapters
             && !self.eval
+            && !self.bench
             && !self.fuzz
             && !self.envelope_or_meta
     }
@@ -216,14 +223,14 @@ fn run_cmd_checked(
     run_cmd_capture_stdout(bin, args, cwd, envs, remove_rustflags).map(|_| ())
 }
 
-fn run_llm_bench_unittest(root: &Path) -> Result<(), String> {
+fn run_bench_harness_unittest(root: &Path) -> Result<(), String> {
     let args = [
         "-B",
         "-m",
         "unittest",
         "discover",
         "-s",
-        "archive/eval/llm_bench",
+        "tools/bench",
         "-p",
         "test_*.py",
         "-v",
@@ -708,12 +715,10 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         },
     );
 
-    if include_eval {
-        run_step(
-            &mut results,
-            "python -B unittest (archive/eval/llm_bench)",
-            || run_llm_bench_unittest(root),
-        );
+    if opts.bench || include_eval {
+        run_step(&mut results, "python -B unittest (tools/bench)", || {
+            run_bench_harness_unittest(root)
+        });
     }
 
     verify_shadow::run_verify_shadow_steps(root, &mut results);
@@ -768,18 +773,19 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
         plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
         plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
-    } else {
-        if impact.runtime_platform_apps || impact.adapters {
-            plan.push("no_std (3) + wasm32 (10)");
-            plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
-            plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
-        }
-        if impact.eval {
-            plan.push("archive/eval/candle_eval clippy + offline tests & llm_bench unittest");
-        }
-        if impact.fuzz {
-            plan.push("fuzz rustfmt --edition 2024 --check");
-        }
+    } else if impact.runtime_platform_apps || impact.adapters {
+        plan.push("no_std (3) + wasm32 (10)");
+        plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
+        plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
+    }
+    if impact.eval {
+        plan.push("archive/eval/candle_eval clippy + offline tests");
+    }
+    if impact.bench {
+        plan.push("tools/bench python -B unittest");
+    }
+    if impact.fuzz {
+        plan.push("fuzz rustfmt --edition 2024 --check");
     }
     plan
 }
@@ -849,7 +855,7 @@ pub fn run_verify_diff(
     if impact.eval {
         run_step(
             &mut results,
-            "archive/eval/candle_eval clippy + offline tests & llm_bench unittest",
+            "archive/eval/candle_eval clippy + offline tests",
             || {
                 run_cargo_line(
                     root,
@@ -860,10 +866,15 @@ pub fn run_verify_diff(
                     root,
                     "test --locked --manifest-path archive/eval/candle_eval/Cargo.toml --lib --bins",
                     &[],
-                )?;
-                run_llm_bench_unittest(root)
+                )
             },
         );
+    }
+
+    if impact.bench {
+        run_step(&mut results, "tools/bench python -B unittest", || {
+            run_bench_harness_unittest(root)
+        });
     }
 
     if impact.core_low && opts.full {
@@ -887,19 +898,26 @@ mod tests {
         );
 
         let eval_only = DiffImpact::from_paths(&["archive/eval/candle_eval/src/report.rs"]);
-        assert!(eval_only.eval && !eval_only.core_low && !eval_only.is_docs_only());
+        assert!(
+            eval_only.eval && !eval_only.bench && !eval_only.core_low && !eval_only.is_docs_only()
+        );
         assert!(
             plan_steps_for_impact(eval_only)
                 .iter()
                 .any(|s| s.contains("archive/eval/candle_eval"))
         );
 
-        let llm_bench_only = DiffImpact::from_paths(&["archive/eval/llm_bench/run_bench.py"]);
-        assert!(llm_bench_only.eval && !llm_bench_only.core_low && !llm_bench_only.is_docs_only());
+        let bench_only = DiffImpact::from_paths(&["tools/bench/run_bench.py"]);
         assert!(
-            plan_steps_for_impact(llm_bench_only)
+            bench_only.bench
+                && !bench_only.eval
+                && !bench_only.core_low
+                && !bench_only.is_docs_only()
+        );
+        assert!(
+            plan_steps_for_impact(bench_only)
                 .iter()
-                .any(|s| s.contains("llm_bench"))
+                .any(|s| s.contains("tools/bench"))
         );
 
         let core_change =
@@ -916,6 +934,22 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("llm/kit minimal"))
         );
+
+        let combined = DiffImpact::from_paths(&[
+            "substrate/abstraction/liminal/src/invariants.rs",
+            "tools/bench/run_bench.py",
+            "archive/eval/candle_eval/src/report.rs",
+            "fuzz/fuzz_targets/lmnk_spec.rs",
+        ]);
+        let combined_plan = plan_steps_for_impact(combined);
+        assert!(combined_plan.iter().any(|s| s.contains("Miri")));
+        assert!(combined_plan.iter().any(|s| s.contains("tools/bench")));
+        assert!(
+            combined_plan
+                .iter()
+                .any(|s| s.contains("archive/eval/candle_eval"))
+        );
+        assert!(combined_plan.iter().any(|s| s.contains("fuzz rustfmt")));
 
         let meta_change = DiffImpact::from_paths(&["xtask/src/main.rs"]);
         assert!(meta_change.envelope_or_meta);

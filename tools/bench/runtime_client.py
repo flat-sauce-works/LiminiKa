@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/runtime_client.py
+# name: tools/bench/runtime_client.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Safe cross-OS lifecycle manager for llama-server and shadow_llama_bench."""

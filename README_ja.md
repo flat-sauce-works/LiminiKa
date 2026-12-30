@@ -12,7 +12,7 @@
 **LiminiKa** は、ドメイン非依存の境界制御基盤（`substrate/`）、純粋な公式アダプタ（`adapters/`）、環境依存の OS・暗号処理を閉じ込める 4 能力層（`platform/{fs,crypto,net,process}`）、および公式アプリ（`apps/liminika/`）を明確に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、2 ゾーン秘密隔離、および無関係な入力には介入しないステアリングを制御します。唯一ハードコードされた最優先不変量は **精度・忠実度**（一致保証・秘密隔離・フェイルクローズ整合性）であり、デバイスメモリ・CPU キャッシュ・RAM・NVMe などの物理優先度は実行時テレメトリ（`BoundBank` / `ResourceBroker`）から動的に導出することで、空間あたりのデバイスメモリ増分を `0 B` に保ちます。
 
 > [!WARNING]
-> **Pre-1.0 の実験的プロトタイプです。** API・C-ABI（`0x0000_0B00`）・コンテナワイヤ形式（`0x0000_0200`）は `v1.0.0` までは予告なく変更される場合があります。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。以下の評価ハイライトは検証済み `v0.9.0` ベースラインの実測結果です。
+> **Pre-1.0 の実験的プロトタイプです。** API・C-ABI（`0x0000_0B00`）・コンテナワイヤ形式（`0x0000_0200`）は `v1.0.0` までは予告なく変更される場合があります。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。以下の評価ハイライトはアーカイブ済み `v0.8.0` GPU ベースラインと `v0.9.0` 純粋 CPU カーネルの実測結果です。
 
 ---
 
@@ -198,9 +198,9 @@ LiminiKa は「実体非定義則（Non-Definition of Realization）」に基づ
 
 ### ドキュメント一覧
 
-- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/guides/architecture.md) | [設計根拠・原則 (EN)](./docs/guides/design_rationale.md) | [自動生成ワークスペースマップ](./docs/maps/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/maps/VERIFICATION_MAP.md) | [境界セルマップ](./docs/maps/BOUNDARY_CELL_MAP.md) | [切除履歴マップ](./docs/maps/EXCISION_MAP.md) | [許可リスト・例外マップ](./docs/maps/ALLOWLIST_MAP.md) | [CPU ＆ RTX 4070 実測結果](./archive/eval/benchmarks.md)
+- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/guides/architecture.md) | [設計根拠・原則](./docs/guides/design_rationale.md) | [自動生成ワークスペースマップ](./docs/maps/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/maps/VERIFICATION_MAP.md) | [境界セルマップ](./docs/maps/BOUNDARY_CELL_MAP.md) | [切除履歴マップ](./docs/maps/EXCISION_MAP.md) | [許可リスト・例外マップ](./docs/maps/ALLOWLIST_MAP.md) | [CPU ＆ RTX 4070 実測結果](./archive/eval/benchmarks.md)
 - **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0B00`)](./docs/specs/c_abi_spec.md) | [ABI 契約 IR (`ffi/abi_manifest.json`)](./ffi/abi_manifest.json)
-- **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [Shadow ガイド (EN)](./docs/guides/shadow.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
+- **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [Shadow ガイド](./docs/guides/shadow.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [ベンチマークハーネス](./tools/bench/README.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)
 
 ---

@@ -88,15 +88,15 @@ If a future app or adapter requires heavy third-party runtimes (e.g., ML inferen
 
 Application shells and external harnesses share one fail-closed, single-pass environment resolver in `apps/liminika/kit/src/environment.rs` (`0 std::env`, `0 std::fs`, WASM-compatible under `--no-default-features`; read-only filesystem probing delegates to `platform/fs` under `feature = "native"`). Environment variable collection stays strictly at thin binary entrypoints (`liminika env` in `apps/liminika/cli/src/main.rs` and `shadow_llama_bench --resolve-env`).
 
-| Layer | `LMNK_*` Env Var | `lmnk.conf` Key | CLI Flag | Struct Field | Symlink Policy |
+| Layer | `LMNK_*` Env Var | `lmnk.conf` Key | CLI Flag (`--resolve-env` / `liminika env`) | Struct Field | Symlink Policy |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Layer 1 (Domain-Neutral) | `LMNK_CONFIG` | *(forbidden)* | `--config` | `config_path` | Strict no-symlink |
-| Layer 1 (Domain-Neutral) | `LMNK_HOME` | `home_dir` | `--home-dir` | `home_dir` (`Option`) | Strict no-symlink |
-| Layer 1 (Domain-Neutral) | `LMNK_DATA_DIR` | `data_dir` | `--data-dir` | `data_dir` | Syntax-strict, valid symlink ok |
-| Layer 1 (Domain-Neutral) | `LMNK_STATE_DIR` | `state_dir` | `--state-dir` | `state_dir` | Strict no-symlink |
-| Layer 2 (`feature = "llama"`) | `LMNK_MODELS_DIR` | `models_dir` | `--models-dir` | `models_dir` | Syntax-strict, valid symlink ok |
-| Layer 2 (`feature = "llama"`) | `LMNK_MODEL_PATH` | `model_path` | `--model-path` | `model_path` (`Option`) | Syntax-strict, valid symlink ok |
-| Layer 2 (`feature = "llama"`) | `LMNK_INFERENCE_BIN` | `inference_bin` | `--inference-bin` | `inference_bin` (`Option`) | Strict no-symlink |
+| Layer 1 (Domain-Neutral) | `LMNK_CONFIG` | *(forbidden)* | `--config` (both) | `config_path` | Strict no-symlink |
+| Layer 1 (Domain-Neutral) | `LMNK_HOME` | `home_dir` | `--home-dir` (both) | `home_dir` (`Option`) | Strict no-symlink |
+| Layer 1 (Domain-Neutral) | `LMNK_DATA_DIR` | `data_dir` | `--data-dir` (`--resolve-env` only) | `data_dir` | Syntax-strict, valid symlink ok |
+| Layer 1 (Domain-Neutral) | `LMNK_STATE_DIR` | `state_dir` | `--state-dir` (`--resolve-env` only) | `state_dir` | Strict no-symlink |
+| Layer 2 (`feature = "llama"`) | `LMNK_MODELS_DIR` | `models_dir` | `--models-dir` (`--resolve-env` only) | `models_dir` | Syntax-strict, valid symlink ok |
+| Layer 2 (`feature = "llama"`) | `LMNK_MODEL_PATH` | `model_path` | `--model-path` (`--resolve-env` only) | `model_path` (`Option`) | Syntax-strict, valid symlink ok |
+| Layer 2 (`feature = "llama"`) | `LMNK_INFERENCE_BIN` | `inference_bin` | `--inference-bin` (`--resolve-env` only) | `inference_bin` (`Option`) | Strict no-symlink |
 
 **Core contract**:
 - **Single-pass precedence & `LMNK_HOME` isolation**: `config_path` resolves first (`Cli > Env > DerivedFromHome(Cli|Env home_dir)/lmnk.conf > OsDefault`), preventing `LMNK_HOME` workspaces from reading ambient OS-default configs. `lmnk.conf` (`<= 64 KiB`, UTF-8 no BOM, LF/CRLF, line-start `#` comments, raw literal `key = value`, mandatory `format_version = 1`) is parsed once across all feature profiles so one config file works identically for `liminika env` and inference-enabled tools while rejecting typos, duplicates, `config_path`, and empty or relative values fail-closed.

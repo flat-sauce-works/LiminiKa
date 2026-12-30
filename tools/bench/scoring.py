@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/scoring.py
+# name: tools/bench/scoring.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Deterministic three-axis grader with white-bear separation and repetition collapse detection."""

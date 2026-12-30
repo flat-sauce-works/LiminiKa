@@ -1,7 +1,7 @@
-# name: archive/eval/llm_bench/run_bench.py
+# name: tools/bench/run_bench.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Zero-dependency real-LLM Shadow evaluation runner (Track A/B/C + --mode diag + LMNK_* SSOT)."""
+"""Zero-dependency Shadow evaluation and benchmark runner (Track A/B/C + --mode diag + LMNK_* SSOT)."""
 
 from __future__ import annotations
 
@@ -277,6 +277,14 @@ def validate_cli_combinations(args: argparse.Namespace) -> None:
             raise ValueError("--run-id must be a single safe filename segment without separators")
     if args.ctx_size is not None and args.ctx_size <= 0:
         raise ValueError("--ctx-size must be > 0")
+    if args.max_tokens <= 0:
+        raise ValueError("--max-tokens must be > 0")
+    if args.temperature_milli < 0:
+        raise ValueError("--temperature-milli must be >= 0")
+    if args.seed < 0:
+        raise ValueError("--seed must be >= 0")
+    if args.turn_timeout_sec <= 0:
+        raise ValueError("--turn-timeout-sec must be > 0")
     _parse_csv_filter(args.models, "--models")
     _parse_csv_filter(args.topics, "--topics")
     _parse_csv_filter(args.langs, "--langs")
@@ -989,7 +997,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
     )
 
     run_id = args.run_id or utc_run_id(args.mode)
-    out_dir = repo_root / ".scratch" / "llm_bench" / args.mode / run_id
+    out_dir = repo_root / ".scratch" / "bench" / args.mode / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
     host_env = probe_host_environment()
@@ -1098,7 +1106,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     "ablation_stage": 2,
                     "attach_runtime": True,
                     "evaluation_tier": args.evaluation_tier,
-                    "enable_arbiter": bool(args.enable_arbiter_stage),
+                    "enable_arbiter": bool(
+                        args.enable_arbiter_stage and args.mode != "diag" and phase["run_ab"]
+                    ),
                     "connect_timeout_ms": 5_000,
                     "read_timeout_ms": read_timeout_ms,
                     "turn_deadline_ms": turn_deadline_ms,
@@ -1139,6 +1149,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                             port=server.port,
                             model_alias=model_id,
                             seed=args.seed,
+                            timeout_sec=python_timeout_sec,
                         )
                         diag_payload = {
                             "lacuna_unobserved": lacuna_diag,
@@ -1296,8 +1307,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
     columns, rows = _build_render_compatible_table(summary_models, track_a_stages)
     summary_payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "id": f"llm_bench_{run_id}",
-        "title": "Real-LLM Shadow Evaluation Benchmark",
+        "id": f"bench_{run_id}",
+        "title": "Shadow Evaluation Benchmark",
         "run_id": run_id,
         "mode": args.mode,
         "track": args.track,
@@ -1350,7 +1361,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 "ok": True,
                 "run_id": run_id,
                 "mode": args.mode,
-                "out_dir_rel": f".scratch/llm_bench/{args.mode}/{run_id}",
+                "out_dir_rel": f".scratch/bench/{args.mode}/{run_id}",
                 "models_completed": list(summary_models.keys()),
                 "total_wall_time_sec": summary_payload["total_wall_time_sec"],
                 "pii_violations": 0,
@@ -1364,7 +1375,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the zero-pip evaluation runner (aligned 1:1 with LMNK_* slots)."""
     parser = argparse.ArgumentParser(
-        description="Run real-LLM Shadow evaluation or diagnostics via production shadow_llama_bench."
+        description="Run Shadow evaluation or diagnostics via production shadow_llama_bench."
     )
     parser.add_argument("--mode", choices=("dev", "eval", "diag"), default="dev")
     parser.add_argument("--track", choices=("ab", "c1", "c2", "all"), default="ab")
@@ -1397,11 +1408,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--pack-manifest",
-        default="archive/eval/llm_bench/packs/manifest.json",
+        default="tools/bench/packs/manifest.json",
     )
     parser.add_argument(
         "--track-c-manifest",
-        default="archive/eval/llm_bench/packs/track_c_base.json",
+        default="tools/bench/packs/track_c_base.json",
     )
     # 1:1 LMNK_* Environment Resolver pass-through flags (verbatim to shadow_llama_bench --resolve-env).
     parser.add_argument("--config", default=None)

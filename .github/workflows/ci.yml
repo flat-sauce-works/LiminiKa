@@ -42,7 +42,9 @@ jobs:
     outputs:
       cpp: ${{ steps.filter.outputs.cpp }}
       rust: ${{ steps.filter.outputs.rust }}
+      miri: ${{ steps.filter.outputs.miri }}
       eval: ${{ steps.filter.outputs.eval }}
+      bench: ${{ steps.filter.outputs.bench }}
       spec: ${{ steps.filter.outputs.spec }}
       hygiene: ${{ steps.filter.outputs.hygiene }}
       docs: ${{ steps.filter.outputs.docs }}
@@ -63,7 +65,6 @@ jobs:
               - 'substrate/interpretation/ffi/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
-              - 'cmake/**'
               - '**/CMakeLists.txt'
               - '**/*.cmake'
               - '**/*.h'
@@ -80,26 +81,40 @@ jobs:
               - 'adapters/**'
               - 'platform/**'
               - 'apps/**'
-              - 'ffi/**'
               - 'xtask/**'
               - '.cargo/**'
               - 'examples/**'
+              - '**/*.lmnk'
               - 'fuzz/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
               - '.github/workflows/ci.yml'
+            miri:
+              - 'substrate/abstraction/**'
+              - 'substrate/interpretation/ffi/**'
+              - '.cargo/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
             eval:
               - 'archive/eval/candle_eval/**'
-              - 'archive/eval/llm_bench/**'
+              - '.github/workflows/ci.yml'
+            bench:
+              - 'tools/bench/**'
               - '.github/workflows/ci.yml'
             spec:
+              - 'substrate/abstraction/**'
               - 'substrate/interpretation/spec/**'
               - 'substrate/interpretation/codec/**'
               - 'substrate/interpretation/runtime/**'
+              - 'adapters/shadow/**'
               - 'platform/**'
               - 'apps/liminika/cli/**'
               - 'apps/liminika/kit/**'
+              - '.cargo/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
               - 'examples/spec/**'
               - '**/*.lmnk'
               - '.github/workflows/ci.yml'
@@ -116,13 +131,12 @@ jobs:
               - 'platform/**'
               - 'apps/**'
               - 'archive/**'
+              - 'tools/**'
               - 'ffi/**'
               - 'xtask/**'
               - '.cargo/**'
-              - 'scripts/**'
               - 'examples/**'
               - 'fuzz/**'
-              - 'cmake/**'
               - '**/CMakeLists.txt'
               - '.clang-format'
               - '.editorconfig'
@@ -136,7 +150,6 @@ jobs:
               - '.github/workflows/**'
             docs:
               - 'docs/**'
-              - 'archive/eval/benchmarks.md'
               - '*.md'
               - '**/*.md'
               - '.github/SECURITY.md'
@@ -297,12 +310,12 @@ jobs:
           cargo test --locked --manifest-path archive/eval/candle_eval/Cargo.toml --lib --bins
 
   # =========================================================================
-  # 2A-3. CROSS-OS ZERO-PIP PYTHON LLM_BENCH UNIT MATRIX (LINUX & WINDOWS)
+  # 2A-3. CROSS-OS ZERO-PIP PYTHON BENCH HARNESS UNIT MATRIX (LINUX & WINDOWS)
   # =========================================================================
-  llm-bench-unit-matrix:
-    name: Python llm_bench Unit Matrix (${{ matrix.os }})
+  bench-harness-unit-matrix:
+    name: Python Bench Harness Unit Matrix (${{ matrix.os }})
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (needs.changes.outputs.eval == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
+    if: ${{ !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (needs.changes.outputs.bench == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
     strategy:
       fail-fast: false
       matrix:
@@ -318,18 +331,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run zero-pip Python llm_bench offline unit tests (Linux)
+      - name: Run zero-pip Python bench harness unit tests (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 -B -m unittest discover -s archive/eval/llm_bench -p "test_*.py" -v
+          python3 -B -m unittest discover -s tools/bench -p "test_*.py" -v
 
-      - name: Run zero-pip Python llm_bench offline unit tests (Windows)
+      - name: Run zero-pip Python bench harness unit tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -B -m unittest discover -s archive/eval/llm_bench -p "test_*.py" -v
+          python -B -m unittest discover -s tools/bench -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # =========================================================================
@@ -809,12 +822,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # =========================================================================
-  # 4A. UNIFIED MACOS CHECK (RUST, C/C++ FFI & LLM_BENCH — SINGLE SERIALIZED RUNNER)
+  # 4A. UNIFIED MACOS CHECK (RUST, C/C++ FFI & BENCH — SINGLE SERIALIZED RUNNER)
   # =========================================================================
   macos-unified-check:
     name: macOS Unified Rust & C/C++ FFI Check
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.eval == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
+    if: ${{ !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.bench == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
     runs-on: macos-latest
     timeout-minutes: 45
     permissions:
@@ -826,67 +839,41 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run zero-pip Python llm_bench offline unit tests (macOS)
-        if: ${{ needs.changes.outputs.eval == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+      - name: Run zero-pip Python bench harness unit tests (macOS)
+        if: ${{ needs.changes.outputs.bench == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
         run: |
-          python3 -B -m unittest discover -s archive/eval/llm_bench -p "test_*.py" -v
+          python3 -B -m unittest discover -s tools/bench -p "test_*.py" -v
 
       - name: Install Rust toolchain
         if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Setup cargo-nextest
-        if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
-        with:
-          tool: cargo-nextest
+          components: clippy
 
       - name: Enable Rust caching (macOS unified)
         if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
-          key: macos-unified
+          key: macos-native-v2
 
-      - name: Verify no_std (3), wasm32 (10), Clippy & Rust Tests (macOS)
-        if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+      - name: Setup cargo-nextest
+        if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Run macOS Clippy, Doc & Workspace Tests
+        if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
         run: |
-          rustup target add wasm32-unknown-unknown
-          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-codec --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-runtime --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kit --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings
-          cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
-          cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
-          cargo clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings
-          cargo clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings
-          cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           ulimit -s 16384 || true
           cargo test --locked --workspace --doc --all-features
-          cargo test --locked -p liminika-shadow --no-default-features
-          cargo test --locked -p liminika-llm --no-default-features
-          cargo test --locked -p liminika-kit --no-default-features
-          cargo test --locked -p liminika-kit --no-default-features --features serve
-          cargo test --locked -p liminika-kit --no-default-features --features native
           cargo nextest run --locked --workspace --all-targets --all-features
 
       - name: Run focused --release soak, env-resilience & verify --conformance checks (macOS)
-        if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+        if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
         run: |
           ulimit -s 16384 || true
           cargo test --locked --release -p liminika-shadow --tests
@@ -899,7 +886,7 @@ jobs:
           cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 
       - name: Verify C11/C++20 Headers & CMake Static + Shared FFI CTest (macOS)
-        if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+        if: ${{ needs.changes.outputs.cpp == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
         run: |
           cargo build --locked --release -p liminika-ffi
           HEADERS=$(find ffi/include -type f \( -name "*.h" -o -name "*.hpp" \) -size +0c | sort)
@@ -925,7 +912,7 @@ jobs:
   miri:
     name: Miri UB Verification (liminal, kernel, core, ffi)
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+    if: ${{ needs.changes.outputs.miri == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1100,9 +1087,9 @@ jobs:
   spec-validation:
     name: Validate Spec & Examples
     needs: changes
-    if: ${{ needs.changes.outputs.spec == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+    if: ${{ needs.changes.outputs.spec == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     permissions:
       contents: read
 
@@ -1120,12 +1107,11 @@ jobs:
       - name: Enable Rust caching
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: spec-validation-linux
+          key: spec-cli-linux-v2
 
-      - name: Test Spec, Codec, Runtime, Platform, Kit & CLI crates, Validate Example .lmnk Files & Run .lmnkp E2E
+      - name: Build liminika CLI, Validate Example .lmnk Files & Run .lmnkp E2E
         run: |
           set -euo pipefail
-          cargo test --locked -p liminika-spec -p liminika-codec -p liminika-runtime -p liminika-platform-fs -p liminika-platform-crypto -p liminika-platform-process -p liminika-kit -p liminika-cli
           cargo build --locked -p liminika-cli --bin liminika
           LIMINIKA_BIN="${CARGO_TARGET_DIR:-target}/debug/liminika"
           if [ ! -x "$LIMINIKA_BIN" ]; then

@@ -212,7 +212,7 @@ pub fn audit_repo_tree_safety_and_roots(tree: &RepoTree) -> Vec<String> {
     if tree.total_bytes > MAX_REPO_TREE_TOTAL_BYTES {
         violations.push(format!(
             "Tree audit gate (total size): {} B exceeds MAX_REPO_TREE_TOTAL_BYTES ({} B); \
-             check for .gitignore leaks (target/, models/, datasets/)",
+             check for .gitignore leaks (target/, apps/liminika/models/, /.scratch/)",
             tree.total_bytes, MAX_REPO_TREE_TOTAL_BYTES
         ));
     }
@@ -404,7 +404,7 @@ pub fn audit_deny_toml_subset_strictness(
 
 /// Fails closed if any tracked repository file does not map deterministically to a circular
 /// 4-layer membership path (`envelope/...`, `r0/...`, `r1/...`, `r2/...`, `app/...`, `docs/...`,
-/// `archive/...`, `ffi`, `examples`, `fuzz`).
+/// `archive/...`, `tools/...`, `ffi`, `examples`, `fuzz`).
 pub fn audit_circular_path_membership(tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for file in &tree.files {
@@ -426,7 +426,7 @@ pub fn audit_circular_path_membership(tree: &RepoTree) -> Vec<String> {
 /// - Root `Cargo.toml` `[workspace].members` & `[workspace].exclude` (0 reverse bridge edges)
 /// - All `Cargo.lock` files (`ALLOWED_REPO_LOCKFILES`)
 /// - All `WORKSPACE_CRATES` `has_lib` / `has_bin` / `no_std` flags
-/// - All isolated `[[bin]]` targets (`eval/candle_eval` and `fuzz`)
+/// - All isolated `[[bin]]` targets (`archive/eval/candle_eval` and `fuzz`)
 /// - Zero ghost paths in policy allowlists
 pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = audit_repo_tree_safety_and_roots(tree);
@@ -1114,24 +1114,32 @@ mod tests {
             "platform/fs/src/lib.rs",
             "apps/liminika/cli/src/main.rs",
             "docs/maps/ARCHITECTURE_MAP.md",
+            "tools/bench/run_bench.py",
             "xtask/src/main.rs",
         ]
         .into_iter()
         .map(|p| rf(p, 100))
         .collect();
         assert!(
-            audit_circular_path_membership(&RepoTree::from_parts(valid_files, 600, true))
+            audit_circular_path_membership(&RepoTree::from_parts(valid_files, 700, true))
                 .is_empty()
         );
 
         let floating = RepoTree::from_parts(
-            vec![rf("docs/floating.md", 50), rf("mystery/stray.rs", 50)],
-            100,
+            vec![
+                rf("docs/floating.md", 50),
+                rf("tools/floating.py", 50),
+                rf("mystery/stray.rs", 50),
+            ],
+            150,
             true,
         );
         let hits = audit_circular_path_membership(&floating);
-        assert_eq!(hits.len(), 2, "expected 2 floating path hits: {hits:?}");
-        assert_hits_contain(&hits, &["docs/floating.md", "mystery/stray.rs"]);
+        assert_eq!(hits.len(), 3, "expected 3 floating path hits: {hits:?}");
+        assert_hits_contain(
+            &hits,
+            &["docs/floating.md", "tools/floating.py", "mystery/stray.rs"],
+        );
     }
 
     #[test]

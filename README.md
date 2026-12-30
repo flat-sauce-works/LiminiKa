@@ -12,7 +12,7 @@
 **LiminiKa** cleanly separates a domain-agnostic boundary control substrate (`substrate/`) from pure official adapters (`adapters/`), four capability layers confining environment-dependent OS and crypto logic (`platform/{fs,crypto,net,process}`), and official applications (`apps/liminika/`). Rather than modifying base model weights, it governs multi-space routing, temporal decay, two-zone secret confinement, and non-interfering steering through zero-allocation integer kernels and declarative `.lmnk` blueprints. Its sole hardcoded invariant is **Accuracy & Fidelity** (parity, confinement, fail-closed integrity), while physical headroom tiers (device memory, CPU cache, RAM, NVMe) are derived dynamically from live telemetry (`BoundBank` / `ResourceBroker`) to keep per-space device memory growth at `0 B`.
 
 > [!WARNING]
-> **Pre-1.0 experimental prototype.** APIs, C-ABI (`0x0000_0B00`), and container wire formats (`0x0000_0200`) may change before `v1.0.0`, with no commitment to ongoing maintenance. Evaluation highlights below record the verified `v0.9.0` baseline.
+> **Pre-1.0 experimental prototype.** APIs, C-ABI (`0x0000_0B00`), and container wire formats (`0x0000_0200`) may change before `v1.0.0`, with no commitment to ongoing maintenance. Evaluation highlights below record the archived `v0.8.0` GPU baseline alongside `v0.9.0` pure CPU kernel measurements.
 
 ---
 
@@ -23,7 +23,7 @@ Verified baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDI
 | Metric | `Phi-4-mini` (`Q4_K_M`) | `Ministral-3-3B` (`Q4_K`) | Suite |
 | :--- | :--- | :--- | :--- |
 | **8-Turn Dialogue Recall** | `31.6% -> 78.9%` (`0%` contradiction, `rep4 = 0.007`) | `42.1% -> 84.2%` (`5.9%` contradiction, `0` loops) | Standalone (`phi4_bench` / `ministral_bench`) |
-| **Unrelated-Input Non-Interference** | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` exact match) | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` exact match) | Standalone & Full-Stack E2E |
+| **Unrelated-Input Non-Interference** | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` first-token exact match) | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` first-token exact match) | Standalone & Full-Stack E2E |
 | **Guard & Secret-Egress Isolation** | `100%` guard trigger, confined trace retained, `8/8` (`100%`) tainted egress blocked, `0` leaks | `100%` guard trigger, confined trace retained, `8/8` (`100%`) tainted egress blocked, `0` leaks | Full-Stack E2E (`full_stack_e2e`) |
 | **Paged vs. Unpaged Parity (`148` evictions + restart)** | `0.000000` numeric drift; bit-exact cold restart | `0.000000` numeric drift; bit-exact cold restart | Full-Stack E2E (`full_stack_e2e`) |
 | **Space Scaling (`1 -> 16 -> 256` spaces)** | `4,948 -> 4,948 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`532.2 KiB`); `1.005 ms` median cold load | `4,530 -> 4,530 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`945.2 KiB`); `1.354 ms` median cold load | Full-Stack E2E (`full_stack_e2e`) |
@@ -200,7 +200,7 @@ LiminiKa uses a **5-tier, 18-crate unified workspace** under **Non-Definition of
 
 - **Architecture & Benchmarks**: [Overview](./docs/guides/architecture.md) | [Design Rationale](./docs/guides/design_rationale.md) | [Live Workspace Map](./docs/maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](./docs/maps/VERIFICATION_MAP.md) | [Boundary Cell Map](./docs/maps/BOUNDARY_CELL_MAP.md) | [Topological Excision Map](./docs/maps/EXCISION_MAP.md) | [Allowlist & Exception Map](./docs/maps/ALLOWLIST_MAP.md) | [CPU & RTX 4070 Benchmarks](./archive/eval/benchmarks.md)
 - **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0B00`)](./docs/specs/c_abi_spec.md) | [ABI Contract IR (`ffi/abi_manifest.json`)](./ffi/abi_manifest.json)
-- **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Shadow Guide](./docs/guides/shadow.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
+- **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Shadow Guide](./docs/guides/shadow.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Bench Harness](./tools/bench/README.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)
 
 ---

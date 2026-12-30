@@ -27,6 +27,7 @@ mod tree_audit;
 mod verification;
 mod wire_audit;
 mod workflow_audit;
+mod workflow_ci_parity;
 
 use std::path::Path;
 

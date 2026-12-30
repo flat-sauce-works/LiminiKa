@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/test_harness_contracts.py
+# name: tools/bench/test_harness_contracts.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Offline contract regression tests for top_logprobs isolation and nominal diag host axis."""
@@ -106,10 +106,10 @@ def _sample_suite() -> dict[str, Any]:
         "track_b": [sess],
         "stage1b_neutral_headers": {
             "en": {
-                "anchor": "Background:",
-                "pull": "Focus:",
-                "deny": "Avoid:",
-                "question": "Question:",
+                "anchor": "Background",
+                "pull": "Focus",
+                "deny": "Avoid",
+                "question": "Question",
             }
         },
         "whitebear_negation_markers": {"en": ("avoid", "not")},
@@ -164,7 +164,15 @@ class TopLogprobsOptInContractTests(unittest.TestCase):
         for arb_lp in (0, 5):
             with (
                 mock.patch.object(run_bench, "probe_gpu_snapshot", return_value={"available": False}),
-                mock.patch.object(run_bench, "probe_ram_mib", return_value={"available": False}),
+                mock.patch.object(
+                    run_bench,
+                    "probe_ram_mib",
+                    return_value={
+                        "ram_total_mib": None,
+                        "ram_used_mib": None,
+                        "ram_avail_mib": None,
+                    },
+                ),
             ):
                 drv_a = _RecordingDriver()
                 ndjson_a: list[dict[str, Any]] = []
@@ -268,6 +276,8 @@ class TopLogprobsOptInContractTests(unittest.TestCase):
                 for cmd in turns:
                     self.assertIn("top_logprobs", cmd)
                     self.assertEqual(cmd["top_logprobs"], 0)
+                    self.assertIn("use_arbiter", cmd)
+                    self.assertIs(cmd["use_arbiter"], False)
                 for rec in res["probe_records"]:
                     self.assertEqual(rec["top_logprobs_requested"], 0)
                     self.assertEqual(rec["top_logprobs_effective"], 0)
@@ -340,6 +350,8 @@ class DiagNominalHostAxisContractTests(unittest.TestCase):
         for cmd in sent_turns:
             self.assertIn("top_logprobs", cmd)
             self.assertEqual(cmd["top_logprobs"], 0)
+            self.assertIn("use_arbiter", cmd)
+            self.assertIs(cmd["use_arbiter"], False)
         self.assertEqual(sent_turns[0]["host_headroom_q7"], 128)
         self.assertFalse(sent_turns[0]["host_pressured"])
         self.assertFalse(sent_turns[0]["host_ceiling_or_fault"])
@@ -374,6 +386,75 @@ class DiagNominalHostAxisContractTests(unittest.TestCase):
         )
         self.assertFalse(broken["passed"])
         self.assertFalse(broken["positive_contraction_control"]["passed"])
+
+    def test_inv09_kl_diag_uses_single_prefix_pass_and_forwards_timeout(self) -> None:
+        from diag import run_inv09_kl_diag
+
+        observed_timeouts: list[float] = []
+
+        def _drv(cmd: dict[str, Any]) -> dict[str, Any]:
+            if cmd["cmd"] == "erase_slot":
+                return {"ok": True, "cmd": "erase_slot"}
+            if cmd["cmd"] == "confined_diag_turn":
+                return {"ok": True, "cmd": "confined_diag_turn", "slot_erased": True}
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        def _post(
+            _h: str,
+            _p: int,
+            _path: str,
+            payload: dict[str, Any],
+            *,
+            timeout_sec: float = 30.0,
+        ) -> tuple[int, Any]:
+            observed_timeouts.append(timeout_sec)
+            if "volcanic basalt" in str(payload["prompt"]):
+                return 200, {
+                    "completion_probabilities": [
+                        {
+                            "content": "Basalt",
+                            "top_logprobs": [
+                                {"token": "Basalt", "logprob": -0.05},
+                                {"token": "Lava", "logprob": -3.1},
+                            ],
+                        }
+                    ]
+                }
+            return 200, {
+                "completion_probabilities": [
+                    {
+                        "content": "Orchard",
+                        "top_logprobs": [
+                            {"token": "Orchard", "logprob": -0.05},
+                            {"token": "Harvest", "logprob": -3.1},
+                        ],
+                    }
+                ]
+            }
+
+        rep = run_inv09_kl_diag(
+            _drv,
+            host="127.0.0.1",
+            port=18081,
+            model_alias="mock",
+            timeout_sec=75.0,
+            post_fn=_post,
+        )
+        self.assertTrue(rep["passed"])
+        # Exactly 5 /completion probes: clean1, clean2, post_confined, prefix_ctrl, unerased_followup.
+        self.assertEqual(len(observed_timeouts), 5)
+        self.assertEqual(observed_timeouts, [75.0] * 5)
+
+    def test_validate_cli_combinations_rejects_invalid_numeric_flags(self) -> None:
+        for bad_argv in (
+            ["--max-tokens", "0"],
+            ["--temperature-milli", "-1"],
+            ["--seed", "-5"],
+            ["--turn-timeout-sec", "0"],
+        ):
+            args = run_bench.parse_args(bad_argv)
+            with self.assertRaises(ValueError):
+                run_bench.validate_cli_combinations(args)
 
 
 if __name__ == "__main__":
