@@ -509,6 +509,26 @@ class OutputDirAndProvenanceContractTests(unittest.TestCase):
                 out_rel, (fake_repo / ".scratch" / "custom_runs" / "diag" / "r4").resolve()
             )
 
+            # Empty existing run directory is allowed cleanly without --resume.
+            empty_run = ext_cli / "diag" / "r_empty"
+            empty_run.mkdir(parents=True)
+            out_empty, orig_empty = run_bench.resolve_output_dir(
+                str(ext_cli), env_explicit, fake_repo, "diag", "r_empty", resume=False
+            )
+            self.assertEqual(orig_empty, "cli")
+            self.assertEqual(out_empty, empty_run.resolve())
+
+            # Existing regular file at run_dir fails closed for BOTH resume=False and resume=True
+            # without leaking host paths in the error message.
+            file_run = ext_cli / "diag" / "r_file"
+            file_run.write_text("existing", encoding="utf-8")
+            for res_flag in (False, True):
+                with self.assertRaises(FileExistsError) as cm:
+                    run_bench.resolve_output_dir(
+                        str(ext_cli), env_explicit, fake_repo, "diag", "r_file", resume=res_flag
+                    )
+                self.assertNotIn(str(tmp_root), str(cm.exception))
+
             # Non-overwrite guard: existing non-empty run_dir fails closed without --resume.
             out1.mkdir(parents=True)
             (out1 / "summary.json").write_text("{}", encoding="utf-8")
@@ -522,7 +542,19 @@ class OutputDirAndProvenanceContractTests(unittest.TestCase):
             )
             self.assertEqual(out1_res, out1)
 
-            # Tracked directories, repo root, bare .scratch, and control/BiDi paths fail closed.
+            # Direct resolve_output_dir guards: bad mode and traversal run_id fail closed.
+            with self.assertRaises(ValueError):
+                run_bench.resolve_output_dir(
+                    str(ext_cli), env_explicit, fake_repo, "invalid_mode", "r1"
+                )
+            for bad_id in ("../escape", "nested/run", r"nested\run", "CON"):
+                with self.assertRaises(ValueError, msg=f"must reject run_id={bad_id!r}"):
+                    run_bench.resolve_output_dir(
+                        str(ext_cli), env_explicit, fake_repo, "diag", bad_id
+                    )
+
+            # Tracked directories, sibling .scratch_other prefix, repo root, bare .scratch,
+            # and control/BiDi paths fail closed.
             for bad_out in (
                 "",
                 "   ",
@@ -530,6 +562,7 @@ class OutputDirAndProvenanceContractTests(unittest.TestCase):
                 "bad\u202epath",
                 str(fake_repo),
                 str(fake_repo / ".scratch"),
+                str(fake_repo / ".scratch_other" / "runs"),
                 str(fake_repo / "tools" / "bench"),
                 str(fake_repo / "docs"),
                 str(fake_repo / "substrate"),
@@ -539,6 +572,19 @@ class OutputDirAndProvenanceContractTests(unittest.TestCase):
                     run_bench.resolve_output_dir(
                         bad_out, env_os_default, fake_repo, "dev", "r_bad", cwd=fake_repo
                     )
+
+            # Cross-drive Windows path (relative_to raises ValueError across drives) is allowed.
+            if sys.platform == "win32":
+                other_drive = "Z:\\" if fake_repo.resolve().drive.upper() != "Z:" else "Y:\\"
+                cross_out, cross_orig = run_bench.resolve_output_dir(
+                    f"{other_drive}lmnk_cross_drive_bench",
+                    env_os_default,
+                    fake_repo,
+                    "diag",
+                    "r_cross",
+                )
+                self.assertEqual(cross_orig, "cli")
+                self.assertTrue(str(cross_out).upper().startswith(other_drive))
 
 
 class HonestFailureTelemetryAndPowerPlanTests(unittest.TestCase):
@@ -667,31 +713,107 @@ class HonestFailureTelemetryAndPowerPlanTests(unittest.TestCase):
         self.assertEqual(tc_summary["aborted_elapsed_ms"]["sum"], 180.0)
         self.assertEqual(tc_summary["elapsed_ms"]["sum"], 180.0)
 
-    def test_probe_power_plan_decodes_utf8_and_cp932_cleanly(self) -> None:
+    def test_decode_console_bytes_and_probe_power_plan_locale_independent(self) -> None:
         import env_probe
 
-        utf8_stdout = (
+        # 1. Strict UTF-8 output (Japanese & English) succeeds even with zero fallback codecs.
+        utf8_ja = (
             "\u96fb\u6e90\u8a2d\u5b9a\u306e GUID: "
             "381b4222-f694-41f0-9685-ff5bb260df2e  (\u30d0\u30e9\u30f3\u30b9)\r\n"
         ).encode("utf-8")
-        cp932_stdout = (
-            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  "
-            "(\u30d0\u30e9\u30f3\u30b9)\r\n"
-        ).encode("cp932")
+        utf8_en = (
+            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n"
+        ).encode("utf-8")
+        for raw_bytes, expected in ((utf8_ja, "\u30d0\u30e9\u30f3\u30b9"), (utf8_en, "Balanced")):
+            fake_proc = mock.Mock(returncode=0, stdout=raw_bytes)
+            with (
+                mock.patch.object(env_probe.platform, "system", return_value="Windows"),
+                mock.patch.object(
+                    env_probe, "_default_console_fallback_encodings", return_value=()
+                ),
+                mock.patch.object(env_probe.subprocess, "run", return_value=fake_proc),
+            ):
+                self.assertEqual(env_probe.probe_power_plan(), expected)
 
-        fake_utf8 = mock.Mock(returncode=0, stdout=utf8_stdout)
-        with (
-            mock.patch.object(env_probe.platform, "system", return_value="Windows"),
-            mock.patch.object(env_probe.subprocess, "run", return_value=fake_utf8),
-        ):
-            self.assertEqual(env_probe.probe_power_plan(), "\u30d0\u30e9\u30f3\u30b9")
+        # 2. Injected legacy host codepage environments (ja-JP cp932, en-US/Western cp1252,
+        #    and Western OEM cp850) decode non-ASCII power plan names deterministically on all OSes.
+        legacy_cases = (
+            ("cp932", "\u30d0\u30e9\u30f3\u30b9"),
+            ("cp1252", "\u00c9quilibr\u00e9"),
+            ("cp850", "H\u00f6chstleistung"),
+        )
+        for codec_name, plan_name in legacy_cases:
+            raw_legacy = (
+                f"Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  ({plan_name})\r\n"
+            ).encode(codec_name)
+            self.assertIn(
+                plan_name,
+                env_probe.decode_console_bytes(raw_legacy, fallback_encodings=(codec_name,)),
+            )
+            fake_legacy = mock.Mock(returncode=0, stdout=raw_legacy)
+            with (
+                mock.patch.object(env_probe.platform, "system", return_value="Windows"),
+                mock.patch.object(
+                    env_probe, "_default_console_fallback_encodings", return_value=(codec_name,)
+                ),
+                mock.patch.object(env_probe.subprocess, "run", return_value=fake_legacy),
+            ):
+                self.assertEqual(env_probe.probe_power_plan(), plan_name)
 
-        fake_cp932 = mock.Mock(returncode=0, stdout=cp932_stdout)
-        with (
-            mock.patch.object(env_probe.platform, "system", return_value="Windows"),
-            mock.patch.object(env_probe.subprocess, "run", return_value=fake_cp932),
-        ):
-            self.assertEqual(env_probe.probe_power_plan(), "\u30d0\u30e9\u30f3\u30b9")
+        # 3. Simulated en-US (utf-8 or cp1252) receiving undecodable/corrupted bytes (0x81, 0x8d
+        #    are undefined in cp1252) falls back safely without crashing, and probe_power_plan
+        #    fails closed to "unknown" instead of emitting replacement characters.
+        corrupt_stdout = (
+            b"Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (\xff\xfe\x81\x8d)\r\n"
+        )
+        for fallbacks in ((), ("utf-8",), ("cp1252",)):
+            decoded = env_probe.decode_console_bytes(corrupt_stdout, fallback_encodings=fallbacks)
+            self.assertIn("\ufffd", decoded)
+            fake_bad = mock.Mock(returncode=0, stdout=corrupt_stdout)
+            with (
+                mock.patch.object(env_probe.platform, "system", return_value="Windows"),
+                mock.patch.object(
+                    env_probe, "_default_console_fallback_encodings", return_value=fallbacks
+                ),
+                mock.patch.object(env_probe.subprocess, "run", return_value=fake_bad),
+            ):
+                self.assertEqual(env_probe.probe_power_plan(), "unknown")
+
+        # 4. POSIX LookupError resilience: unavailable Windows codec names (`mbcs`/`oem`) or
+        #    unknown codec names are skipped cleanly without raising LookupError.
+        raw_cp1252 = b"Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (\xc9quilibr\xe9)\r\n"
+        decoded_skip = env_probe.decode_console_bytes(
+            raw_cp1252,
+            fallback_encodings=("nonexistent-codec-xyz", "cp1252"),
+        )
+        self.assertIn("\u00c9quilibr\u00e9", decoded_skip)
+        decoded_all_missing = env_probe.decode_console_bytes(
+            corrupt_stdout,
+            fallback_encodings=("nonexistent-mbcs-sim", "nonexistent-oem-sim"),
+        )
+        self.assertIn("\ufffd", decoded_all_missing)
+
+        # Explicitly simulate POSIX where `mbcs` and `oem` raise LookupError on every host OS.
+        import codecs
+
+        orig_lookup = codecs.lookup
+
+        def _posix_lookup(name: str) -> codecs.CodecInfo:
+            if name.lower() in ("mbcs", "oem"):
+                raise LookupError(f"unknown encoding: {name}")
+            return orig_lookup(name)
+
+        with mock.patch.object(codecs, "lookup", side_effect=_posix_lookup):
+            decoded_posix = env_probe.decode_console_bytes(
+                raw_cp1252,
+                fallback_encodings=("mbcs", "oem", "cp1252"),
+            )
+            self.assertIn("\u00c9quilibr\u00e9", decoded_posix)
+            decoded_posix_bad = env_probe.decode_console_bytes(
+                corrupt_stdout,
+                fallback_encodings=("mbcs", "oem"),
+            )
+            self.assertIn("\ufffd", decoded_posix_bad)
 
 
 if __name__ == "__main__":

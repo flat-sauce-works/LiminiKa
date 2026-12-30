@@ -85,6 +85,7 @@ struct MockScriptTransport {
     captured_bodies: Vec<String>,
     captured_paths: Vec<String>,
     erase_calls: Vec<u32>,
+    last_failed_ms: u32,
 }
 
 impl MockScriptTransport {
@@ -95,11 +96,16 @@ impl MockScriptTransport {
             captured_bodies: Vec::new(),
             captured_paths: Vec::new(),
             erase_calls: Vec::new(),
+            last_failed_ms: 0,
         }
     }
 }
 
 impl StreamTransport for MockScriptTransport {
+    fn last_attempt_elapsed_ms(&self) -> u32 {
+        self.last_failed_ms
+    }
+
     fn execute_sse_post(
         &mut self,
         params: SsePostParams<'_>,
@@ -1643,4 +1649,107 @@ fn context_overflow_does_not_latch_latency_contraction_on_public_or_arbitrated_t
         LlamaClientError::Http(HttpError::HttpStatus { status: 500 })
     );
     assert!(client.latest_latency_sample().ceiling_or_fault);
+}
+
+#[test]
+fn arbitrated_failure_telemetry_tracks_mid_send_deadline_and_never_leaks_prior_abort_reason() {
+    use liminika_llama::ArbiterAbortReason;
+
+    let ep = LoopbackTarget::parse_numeric_loopback("127.0.0.1:8080").unwrap();
+    let axis = AxisId::new(0).expect("axis");
+
+    // 1. Mid-send TurnDeadlineExceeded preserves last_attempt_elapsed_ms in total_elapsed_ms and
+    //    emits ArbiterAbortReason::None.
+    let mut transport = MockScriptTransport::new();
+    transport.last_failed_ms = 420;
+    transport.responses.push_back(ScriptedResponse::DirectError(
+        LlamaClientError::TurnDeadlineExceeded,
+    ));
+    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
+    let mut sink = CoalescingEventRing::<16>::new();
+    let req = PublicCompletionRequest::new(
+        ep,
+        WireDialect::OpenAiChatCompletions,
+        PublicText::new("local"),
+        PublicText::new("prompt"),
+    );
+    let mut arbiter = PublicStreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        PublicArbiterSession {
+            config: ArbiterConfig::conservative(),
+            base_budget: BudgetHint::nominal(512, 512, 128),
+            anchor_locality_sig: 0,
+            requests_egress: true,
+        },
+    )
+    .expect("arbiter");
+    let err_dl = client
+        .run_public_arbitrated_turn(
+            &req,
+            &[],
+            &mut arbiter,
+            mint_test_public_permit(),
+            |s| s.len().div_ceil(4),
+            &mut sink,
+        )
+        .expect_err("deadline expected");
+    assert_eq!(err_dl, LlamaClientError::TurnDeadlineExceeded);
+    let tel_dl = client
+        .last_public_failure_telemetry()
+        .expect("failure telemetry recorded");
+    assert_eq!(tel_dl.attempts, 1);
+    assert_eq!(tel_dl.total_elapsed_ms, 420);
+    assert_eq!(tel_dl.abort_reason, ArbiterAbortReason::None);
+
+    // clear_public_failure_telemetry wipes stale telemetry before a subsequent pre-client failure.
+    client.clear_public_failure_telemetry();
+    assert!(client.last_public_failure_telemetry().is_none());
+
+    // 2. Post-rewind non-arbiter failure (Attempt 1 rewinds on DenyGuard, Attempt 2 fails HTTP 500)
+    //    must report ArbiterAbortReason::None rather than leaking Attempt 1's DenyGuard.
+    let deny_sse = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"forbidden_token\"},\"finish_reason\":null}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}";
+    let mut transport2 = MockScriptTransport::new();
+    transport2.last_failed_ms = 75;
+    transport2
+        .responses
+        .push_back(ScriptedResponse::RawHttp(deny_sse.as_bytes().to_vec()));
+    transport2
+        .responses
+        .push_back(ScriptedResponse::RawHttp(server_500.as_bytes().to_vec()));
+    let mut client2 = LlamaSidecarClient::new(transport2, SidecarClientConfig::new(axis));
+    assert!(arbiter.upward_mut().register_deny_term("forbidden_token"));
+    let cands = [PackCandidate::public(
+        1,
+        "keep focus on orchard harvest",
+        1_000,
+        PackPriority::GuardRequired,
+    )];
+    let err_500 = client2
+        .run_public_arbitrated_turn(
+            &req,
+            &cands,
+            &mut arbiter,
+            mint_test_public_permit(),
+            |s| s.len().div_ceil(4),
+            &mut sink,
+        )
+        .expect_err("500 expected after rewind");
+    assert_eq!(
+        err_500,
+        LlamaClientError::Http(HttpError::HttpStatus { status: 500 })
+    );
+    let tel_500 = client2
+        .last_public_failure_telemetry()
+        .expect("post-rewind failure telemetry");
+    assert_eq!(tel_500.attempts, 2);
+    assert_eq!(tel_500.rewinds_performed, 1);
+    assert_eq!(tel_500.aborted_elapsed_ms, 150);
+    assert_eq!(tel_500.total_elapsed_ms, 225);
+    assert_eq!(tel_500.abort_reason, ArbiterAbortReason::None);
 }

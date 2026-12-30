@@ -169,6 +169,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             transient_retry_elapsed_ms: 0,
             permit_slot: Some(LoopbackAttemptPermit::Public(permit)),
             total_attempts: 0,
+            permit_denied: false,
+            last_failed_attempt_ms: 0,
         };
         let mut rewinds_performed = 0u8;
         let mut aborted_attempts = 0u8;
@@ -195,7 +197,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     transient_retry_elapsed_ms: attempt_state.transient_retry_elapsed_ms,
                     total_elapsed_ms: aborted_elapsed_ms
                         .saturating_add(attempt_state.transient_retry_elapsed_ms),
-                    abort_reason: arbiter.downward().last_abort_reason(),
+                    abort_reason: ArbiterAbortReason::None,
                     cache_prompt_forced_off,
                 });
                 return Err(LlamaClientError::TurnDeadlineExceeded);
@@ -254,14 +256,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let mut out = match attempt {
                 Ok(v) => v,
                 Err(err) => {
-                    let failed_ms = if matches!(
-                        err,
-                        LlamaClientError::RetryBudgetExhausted { .. }
-                            | LlamaClientError::TurnDeadlineExceeded
-                    ) {
-                        0
+                    let failed_ms = attempt_state.last_failed_attempt_ms;
+                    let abort_reason = if attempt_state.permit_denied {
+                        ArbiterAbortReason::PermitDenied
                     } else {
-                        self.transport.last_attempt_elapsed_ms()
+                        ArbiterAbortReason::None
                     };
                     self.public_session
                         .kv_prefix
@@ -279,7 +278,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                         total_elapsed_ms: aborted_elapsed_ms
                             .saturating_add(attempt_state.transient_retry_elapsed_ms)
                             .saturating_add(failed_ms),
-                        abort_reason: arbiter.downward().last_abort_reason(),
+                        abort_reason,
                         cache_prompt_forced_off,
                     });
                     return Err(err);
@@ -481,7 +480,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                                     .transient_retry_elapsed_ms,
                                 total_elapsed_ms: aborted_elapsed_ms
                                     .saturating_add(attempt_state.transient_retry_elapsed_ms),
-                                abort_reason: arbiter.downward().last_abort_reason(),
+                                abort_reason: ArbiterAbortReason::None,
                                 cache_prompt_forced_off,
                             });
                         return Err(LlamaClientError::InvalidRequest);
@@ -564,6 +563,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     ) -> Result<ArbitratedAttemptCapture, LlamaClientError> {
         let mut retry_idx = 0u8;
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
+        state.permit_denied = false;
+        state.last_failed_attempt_ms = 0;
         loop {
             let remaining_deadline_ms = match req.turn_budget_ms {
                 Some(total) => {
@@ -575,6 +576,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 }
                 None => None,
             };
+            let attempt_permit = match take_next_attempt_permit(&mut state.permit_slot) {
+                Ok(p) => p,
+                Err(err) => {
+                    state.permit_denied = true;
+                    return Err(err);
+                }
+            };
             state.total_attempts = state.total_attempts.saturating_add(1);
             let mut pending_repack = None;
             let mut fail_closed = false;
@@ -584,7 +592,6 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let mut latest_timings: Option<ServerTimings> = None;
             let mut last_logprob_milli: Option<i32> = None;
             let mut last_finish_reason: Option<FinishReason> = None;
-            let attempt_permit = take_next_attempt_permit(&mut state.permit_slot)?;
 
             let res = self.send_sse_attempt(
                 req.endpoint,
@@ -659,7 +666,10 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     }
                     retry_idx = retry_idx.saturating_add(1);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    state.last_failed_attempt_ms = self.transport.last_attempt_elapsed_ms();
+                    return Err(err);
+                }
             }
         }
     }
@@ -671,6 +681,8 @@ struct ArbitratedAttemptState {
     transient_retry_elapsed_ms: u32,
     permit_slot: Option<LoopbackAttemptPermit>,
     total_attempts: u8,
+    permit_denied: bool,
+    last_failed_attempt_ms: u32,
 }
 
 struct ArbitratedAttemptRequest<'a> {

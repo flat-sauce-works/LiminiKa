@@ -10,7 +10,8 @@
 //! - Matching `(dialect, stable_prefix_digest, shared_slot_id)` (plus `n_keep` on native
 //!   `/completion`) reuses the slot (`kv_prefix_reused = true`).
 //! - Mismatched digest, dialect, or slot safely resets slot reuse (`cache_prompt: false`,
-//!   `n_keep: None`) and clears tracked state.
+//!   `n_keep: None`), latches dirty fail-closed if the turn fails, and tracks the new digest only
+//!   after clean completion.
 //! - Any confined turn calls [`crate::LlamaSidecarClient::invalidate_public_prefix_cache`]
 //!   internally before I/O so `Confined -> Public` prefix reuse is structurally impossible even
 //!   after `/slots/{id}?action=erase`.
@@ -167,16 +168,21 @@ impl PublicKvPrefixState {
         self.dirty = DirtySlotLatch::DirtyAny { erased_slot: None };
     }
 
-    /// Clears tracked public prefix state and latches `slot` (or previously active slot) dirty
-    /// fail-closed so the next public turn targeting that slot forces `cache_prompt: false`.
+    /// Clears tracked public prefix state and latches `slot` (and any distinct previously active
+    /// slot) dirty fail-closed so the next public turn targeting either slot forces
+    /// `cache_prompt: false`.
     #[inline]
     pub(crate) fn invalidate_for_slot(&mut self, slot: Option<u32>) {
-        let target = self.active_slot_id.or(slot);
+        let prev = self.active_slot_id;
         self.active_dialect = None;
         self.active_slot_id = None;
         self.active_digest = None;
         self.active_n_keep = 0;
-        self.dirty.latch_slot(target);
+        match (prev, slot) {
+            (Some(p), Some(s)) if p == s => self.dirty.latch_slot(Some(s)),
+            (None, Some(s)) => self.dirty.latch_slot(Some(s)),
+            _ => self.dirty.latch_slot(None),
+        }
     }
 
     /// Clears client-side tracked digest across a RAM-only session reset while preserving any
@@ -377,7 +383,7 @@ impl PublicKvPrefixState {
         self.active_slot_id = Some(h.shared_slot_id);
         self.active_digest = Some(h.stable_prefix_digest);
         self.active_n_keep = h.n_keep;
-        self.dirty = DirtySlotLatch::Clean;
+        self.dirty.mark_erased(h.shared_slot_id);
         if !plan.planned_reuse {
             return false;
         }
@@ -808,5 +814,37 @@ mod tests {
         st.mark_slot_erased(0);
         assert!(!st.is_slot_dirty(0));
         assert!(st.is_slot_dirty(2));
+
+        // Clean commit on slot 0 MUST NOT clear an un-erased dirty latch on slot 2.
+        let p_slot0 = st
+            .prepare_public_request(&oai, Some(hint_a), false)
+            .expect("slot 0 prime");
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p_slot0.commit_plan,
+            None,
+            true,
+            Some(0),
+            false,
+        ));
+        assert!(!st.is_slot_dirty(0));
+        assert!(st.is_slot_dirty(2));
+
+        // Invalidating a distinct slot (Some(1)) while slot 0 is active latches both dirty.
+        st.mark_slot_erased(2);
+        let p_clean = st
+            .prepare_public_request(&oai, Some(hint_a), false)
+            .expect("re-prime slot 0");
+        let _ = st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            p_clean.commit_plan,
+            None,
+            true,
+            Some(0),
+            false,
+        );
+        st.invalidate_for_slot(Some(1));
+        assert!(st.is_slot_dirty(0));
+        assert!(st.is_slot_dirty(1));
     }
 }

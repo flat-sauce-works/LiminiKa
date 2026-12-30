@@ -233,6 +233,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         self.public_session.last_public_failure
     }
 
+    /// Clears any recorded partial failure telemetry from a prior public turn before a new turn
+    /// begins (preventing pre-client failures from inheriting stale failure telemetry).
+    #[inline]
+    pub fn clear_public_failure_telemetry(&mut self) {
+        self.public_session.last_public_failure = None;
+    }
+
     /// Explicitly invalidates tracked public 1-slot `StablePrefix` KV reuse state and latches
     /// server slots dirty fail-closed until physically erased or overwritten cleanly.
     #[inline]
