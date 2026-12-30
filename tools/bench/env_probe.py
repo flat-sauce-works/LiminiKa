@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/env_probe.py
+# name: tools/bench/env_probe.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Non-WMI host environment probe, Positive-Only license check, and PII-zero provenance."""

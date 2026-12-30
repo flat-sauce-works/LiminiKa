@@ -1,7 +1,7 @@
-# name: archive/eval/llm_bench/test_harness.py
+# name: tools/bench/test_harness.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Offline unit tests for the zero-pip LLM benchmark harness (no GPU or binaries needed)."""
+"""Offline unit tests for the zero-pip benchmark harness (no GPU or binaries needed)."""
 
 from __future__ import annotations
 
@@ -601,7 +601,13 @@ class PackAndProvenanceTests(unittest.TestCase):
         self.assertEqual(agg["rewind_turn_count"], 1)
 
     def test_run_bench_cross_os_default_bin_paths_and_flags(self) -> None:
-        from run_bench import compute_timeout_contract, default_bin_paths, parse_args, resolve_driver_bin
+        from run_bench import (
+            _find_repo_root,
+            compute_timeout_contract,
+            default_bin_paths,
+            parse_args,
+            resolve_driver_bin,
+        )
 
         win_srv, win_drv = default_bin_paths("win32")
         self.assertTrue(win_srv.endswith("llama-server.exe"))
@@ -654,7 +660,13 @@ class PackAndProvenanceTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     parse_args([retired_flag, "old"])
 
-        repo_root = HARNESS_DIR.parents[2]
+        repo_root = HARNESS_DIR.parents[1]
+        self.assertEqual(_find_repo_root(HARNESS_DIR), repo_root)
+        defaults = parse_args([])
+        self.assertEqual(defaults.pack_manifest, "tools/bench/packs/manifest.json")
+        self.assertEqual(defaults.track_c_manifest, "tools/bench/packs/track_c_base.json")
+        self.assertTrue((repo_root / defaults.pack_manifest).is_file())
+        self.assertTrue((repo_root / defaults.track_c_manifest).is_file())
         cwd_dir = HARNESS_DIR
         self.assertEqual(
             resolve_driver_bin(None, repo_root, env={"LMNK_DRIVER_BIN": "rel/drv"}, cwd=cwd_dir),
@@ -677,7 +689,7 @@ class PackAndProvenanceTests(unittest.TestCase):
     def test_resolve_env_fallback_strictly_limited_to_os_default_missing(self) -> None:
         from run_bench import select_effective_env_paths
 
-        repo_root = HARNESS_DIR.parents[2]
+        repo_root = HARNESS_DIR.parents[1]
         os_default_missing = {
             "ok": True,
             "resolved_paths": {
@@ -1445,7 +1457,7 @@ class TrackCAndDiagTests(unittest.TestCase):
         self.assertEqual(agg["error_breakdown"], {"driver_os_error": 1})
 
         # 4. Isolated --home-dir with explicit --model-path succeeds when derived models_dir is absent.
-        repo_root = HARNESS_DIR.parents[2]
+        repo_root = HARNESS_DIR.parents[1]
         iso_with_model = {
             "ok": True,
             "resolved_paths": {

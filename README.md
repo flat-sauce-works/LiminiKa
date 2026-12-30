@@ -200,7 +200,7 @@ LiminiKa uses a **5-tier, 18-crate unified workspace** under **Non-Definition of
 
 - **Architecture & Benchmarks**: [Overview](./docs/guides/architecture.md) | [Design Rationale](./docs/guides/design_rationale.md) | [Live Workspace Map](./docs/maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](./docs/maps/VERIFICATION_MAP.md) | [Boundary Cell Map](./docs/maps/BOUNDARY_CELL_MAP.md) | [Topological Excision Map](./docs/maps/EXCISION_MAP.md) | [Allowlist & Exception Map](./docs/maps/ALLOWLIST_MAP.md) | [CPU & RTX 4070 Benchmarks](./archive/eval/benchmarks.md)
 - **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0B00`)](./docs/specs/c_abi_spec.md) | [ABI Contract IR (`ffi/abi_manifest.json`)](./ffi/abi_manifest.json)
-- **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Shadow Guide](./docs/guides/shadow.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
+- **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Shadow Guide](./docs/guides/shadow.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Bench Harness](./tools/bench/README.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)
 
 ---

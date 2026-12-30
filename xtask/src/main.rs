@@ -53,6 +53,7 @@ struct CliArgs {
     full: bool,
     skip_deny: bool,
     eval: bool,
+    bench: bool,
     cuda: bool,
     dry_run: bool,
     fix: bool,
@@ -99,7 +100,7 @@ fn print_help() {
            --update-stable      Only with `--check-toolchains`: run `rustup update stable` first\n\
                                 (never bare `rustup update`, preserving pinned MSRV/Miri).\n\
            --ci-local           Run strict native local CI suite including `--release` Shadow verification\n\
-                                (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
+                                (combine with `--full`, `--skip-deny`, `--bench`, `--eval`, `--cuda`).\n\
            --verify-shadow      Run standing 6-step `--locked --release` Shadow real-machine & 32-seed\n\
                                 dynamic conformance suite (also run unconditionally by `--ci-local`).\n\
            --perf-radar         Run 1-warmup + 5-sample Release latency radar (`--avx2`, `--allow-approved-delta`).\n\
@@ -112,7 +113,8 @@ fn print_help() {
            --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
            --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
            --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
-           --eval               Include decoupled `archive/eval/candle_eval` checks in `--ci-local`.\n\
+           --bench              Include zero-pip `tools/bench/` Python unit tests in `--ci-local`.\n\
+           --eval               Include decoupled `archive/eval/candle_eval` & `tools/bench` checks in `--ci-local`.\n\
            --cuda               Include CUDA Clippy on `archive/eval/candle_eval` inside `--ci-local`.\n\
            --dry-run            Print `--verify-diff` plan without executing commands.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
@@ -179,6 +181,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             }
             "--full" => args.full = true,
             "--skip-deny" => args.skip_deny = true,
+            "--bench" => args.bench = true,
             "--eval" => args.eval = true,
             "--cuda" => args.cuda = true,
             "--dry-run" => args.dry_run = true,
@@ -628,6 +631,7 @@ fn main() -> ExitCode {
         full: args.full,
         skip_deny: args.skip_deny,
         eval: args.eval,
+        bench: args.bench,
         cuda: args.cuda,
     };
 
@@ -1012,10 +1016,17 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
             "--ci-local".to_string(),
             "--full".to_string(),
             "--skip-deny".to_string(),
+            "--bench".to_string(),
             "--cuda".to_string(),
         ])
         .unwrap();
-        assert!(ci_local.ci_local && ci_local.full && ci_local.skip_deny && ci_local.cuda);
+        assert!(
+            ci_local.ci_local
+                && ci_local.full
+                && ci_local.skip_deny
+                && ci_local.bench
+                && ci_local.cuda
+        );
         assert!(!ci_local.check);
 
         let vdiff = parse_args(vec![

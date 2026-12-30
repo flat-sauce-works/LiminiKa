@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/track_c.py
+# name: tools/bench/track_c.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Three-tier Track C-Base long-horizon evaluator (Tier 1 100T closed-loop + Tier 2 log replay)."""

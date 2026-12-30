@@ -840,6 +840,13 @@ pub fn classify_circular_path(rel: &str) -> Option<(CircularLayer, String)> {
         }
         return None;
     }
+    if let Some(rest) = rel.strip_prefix("tools/") {
+        let sub = rest.split('/').next()?;
+        if matches!(sub, "bench") && rest.contains('/') {
+            return Some((CircularLayer::Envelope, format!("tools/{sub}")));
+        }
+        return None;
+    }
     if rel.starts_with("examples/") {
         return Some((CircularLayer::Envelope, "examples".to_string()));
     }

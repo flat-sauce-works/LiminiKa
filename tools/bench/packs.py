@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/packs.py
+# name: tools/bench/packs.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Loader and validator for directionless UTF-8 .txt packs and lane-inversion recipes."""

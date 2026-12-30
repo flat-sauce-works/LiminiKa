@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/diag.py
+# name: tools/bench/diag.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Off-path diagnostics (--mode diag): Lacuna::Unobserved E2E and INV-09 KL=0.000000 proof."""

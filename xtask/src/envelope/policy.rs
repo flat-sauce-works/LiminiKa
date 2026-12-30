@@ -360,10 +360,16 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         role: "Native C11/C++20 static and shared ABI compilation, sanitizers, and smoke tests.",
     },
     ExternalToolContract {
-        name: "macOS unified Rust + C/C++ check",
+        name: "Python bench harness (Linux & Windows)",
+        ci_job: "bench-harness-unit-matrix",
+        required_tokens: &["tools/bench", "unittest discover"],
+        role: "Zero-pip offline unit suite for tools/bench across Linux and Windows (macOS in macos-unified-check).",
+    },
+    ExternalToolContract {
+        name: "macOS unified Rust, C/C++ & bench check",
         ci_job: "macos-unified-check",
-        required_tokens: &["cmake", "ctest", "wasm32-unknown-unknown"],
-        role: "Single serialized macOS job preventing dual-runner contention and timeout hangs.",
+        required_tokens: &["cmake", "ctest", "tools/bench", "cargo nextest run"],
+        role: "Single serialized macOS job with 3-way step isolation (bench, native Rust, C/C++ FFI).",
     },
     ExternalToolContract {
         name: "Miri Strict Provenance",
@@ -643,7 +649,7 @@ pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = words! {
     "AGENTS.md", "CITATION.cff", "CONTRIBUTING.md", "Cargo.lock", "Cargo.toml", "LICENSE-APACHE",
     "LICENSE-CC-BY-4.0", "LICENSE-MIT", "LICENSE.md", "README.md", "README_ja.md", "adapters",
     "apps", "archive", "deny.toml", "docs", "examples", "ffi", "fuzz", "platform", "substrate",
-    "xtask",
+    "tools", "xtask",
 };
 
 /// Exact set of `Cargo.lock` files permitted in the non-ignored repository tree (prevents

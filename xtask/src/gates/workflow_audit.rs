@@ -12,10 +12,14 @@ use std::path::Path;
 use crate::envelope::{
     CI_WORKFLOW_REL_PATH, SUB_MANIFESTS, SubManifestKind, SubManifestSpec, WORKSPACE_CRATES,
 };
-use crate::scanner::workflow_yaml::{ParsedWorkflow, ParsedWorkflowJob, gh_expr_eval};
+use crate::scanner::workflow_yaml::ParsedWorkflowJob;
 use crate::scanner::{
     RepoTree, gh_expr_guarantees, is_yaml_block_scalar_header, parse_ci_job_blocks,
     parse_workflow_yaml, split_yaml_mapping_entry, strip_hash_comments, strip_yaml_inline_comment,
+};
+
+use super::workflow_ci_parity::{
+    audit_changes_miri_spec_ci_parity, audit_macos_and_bench_ci_parity,
 };
 
 fn push_fmt_diff(
@@ -333,7 +337,7 @@ pub fn audit_yaml_syntax_traps(rel_path: &str, yaml: &str) -> Vec<String> {
     violations
 }
 
-fn expr_excludes_windows(if_expr: &str) -> bool {
+pub(super) fn expr_excludes_windows(if_expr: &str) -> bool {
     gh_expr_guarantees(if_expr, |norm| {
         matches!(
             norm,
@@ -353,7 +357,7 @@ fn expr_requires_linux_only(if_expr: &str) -> bool {
     })
 }
 
-fn expr_requires_windows_only(if_expr: &str) -> bool {
+pub(super) fn expr_requires_windows_only(if_expr: &str) -> bool {
     gh_expr_guarantees(if_expr, |norm| {
         matches!(norm, "runner.os=='windows'" | "matrix.os=='windows-latest'")
     })
@@ -363,278 +367,8 @@ fn expr_requires_schedule_only(if_expr: &str) -> bool {
     gh_expr_guarantees(if_expr, |norm| norm == "github.event_name=='schedule'")
 }
 
-fn job_declares_macos_runner(job: &ParsedWorkflowJob) -> bool {
+pub(super) fn job_declares_macos_runner(job: &ParsedWorkflowJob) -> bool {
     job.runs_on_has_macos || job.matrix_has_macos
-}
-
-fn is_macos_rust_cpp_step_trigger(norm: &str) -> bool {
-    matches!(
-        norm,
-        "needs.changes.outputs.cpp=='true'"
-            | "needs.changes.outputs.rust=='true'"
-            | "github.ref=='refs/heads/main'"
-            | "github.event_name=='workflow_dispatch'"
-    )
-}
-
-fn is_eval_or_schedule_trigger(norm: &str) -> bool {
-    matches!(
-        norm,
-        "needs.changes.outputs.eval=='true'"
-            | "github.ref=='refs/heads/main'"
-            | "github.event_name=='workflow_dispatch'"
-            | "github.event_name=='schedule'"
-    )
-}
-
-fn audit_macos_and_llm_bench_ci_parity(
-    wf: &ParsedWorkflow,
-    jobs: &BTreeMap<String, String>,
-    violations: &mut Vec<String>,
-) {
-    const PY_UNIX_NEEDLE: &str =
-        "python3 -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\" -v";
-    const PY_WIN_NEEDLE: &str =
-        "python -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\" -v";
-
-    // Single macOS job invariant: `macos-unified-check` must be the exact and sole macOS job.
-    let macos_jobs: Vec<&str> = wf
-        .jobs
-        .iter()
-        .filter(|j| job_declares_macos_runner(j))
-        .map(|j| j.id.as_str())
-        .collect();
-    if !macos_jobs.contains(&"macos-unified-check") {
-        violations.push(
-            "CI parity gate: `macos-unified-check` must remain the sole macOS runner job in \
-             ci.yml (missing macOS runner declaration on `macos-unified-check`)"
-                .to_string(),
-        );
-    }
-    for &job_id in &macos_jobs {
-        if job_id != "macos-unified-check" {
-            violations.push(format!(
-                "CI parity gate: single-macOS-job invariant violated — job `{job_id}` must not \
-                 declare a macOS runner (consolidate macOS steps into `macos-unified-check`)"
-            ));
-        }
-    }
-
-    // 2-OS `llm-bench-unit-matrix` (Linux & Windows; macOS runs inside `macos-unified-check`).
-    if let Some(py_job) = wf.jobs.iter().find(|j| j.id == "llm-bench-unit-matrix") {
-        let block = jobs.get("llm-bench-unit-matrix").map_or("", String::as_str);
-        let active = strip_hash_comments(block);
-        for req_os in ["ubuntu-latest", "windows-latest"] {
-            if !active.contains(req_os) {
-                violations.push(format!(
-                    "CI parity gate: `llm-bench-unit-matrix` missing required OS `{req_os}`"
-                ));
-            }
-        }
-        let job_if = py_job.if_expr.as_deref().unwrap_or("");
-        let eval_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "needs.changes.result=='success'" | "needs.changes.outputs.eval=='true'"
-            )
-        }) == Some(true);
-        let sched_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "needs.changes.result=='skipped'" | "github.event_name=='schedule'"
-            )
-        }) == Some(true);
-        let cancel_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "cancelled()"
-                    | "needs.changes.result=='success'"
-                    | "needs.changes.outputs.eval=='true'"
-            )
-        }) == Some(false);
-        if !(eval_ok && sched_ok && cancel_ok) {
-            violations.push(
-                "CI parity gate: `llm-bench-unit-matrix` job `if:` must run on eval + schedule \
-                 and respect `!cancelled()`"
-                    .to_string(),
-            );
-        }
-        let has_unix = py_job.steps.iter().any(|s| {
-            s.has_run
-                && s.if_expr.as_deref().is_some_and(expr_excludes_windows)
-                && s.run_body.contains(PY_UNIX_NEEDLE)
-        });
-        let has_win = py_job.steps.iter().any(|s| {
-            s.has_run
-                && s.if_expr.as_deref().is_some_and(expr_requires_windows_only)
-                && s.shell.as_deref() == Some("pwsh")
-                && s.run_body.contains(PY_WIN_NEEDLE)
-                && s.run_body.contains("$ErrorActionPreference = 'Stop'")
-                && s.run_body.contains("$LASTEXITCODE")
-        });
-        if !has_unix {
-            violations.push(format!(
-                "CI parity gate: `llm-bench-unit-matrix` missing Linux Python llm_bench unittest \
-                 `{PY_UNIX_NEEDLE}`"
-            ));
-        }
-        if !has_win {
-            violations.push(format!(
-                "CI parity gate: `llm-bench-unit-matrix` missing Windows `shell: pwsh` Python \
-                 llm_bench unittest `{PY_WIN_NEEDLE}` with `$ErrorActionPreference = 'Stop'` and \
-                 `$LASTEXITCODE` guard"
-            ));
-        }
-    } else {
-        violations
-            .push("CI parity gate: missing 2-OS `llm-bench-unit-matrix` job in ci.yml".to_string());
-    }
-
-    // `macos-unified-check`: early Python `llm_bench` step + isolated Rust/C++ step conditions.
-    if let Some(macos_job) = wf.jobs.iter().find(|j| j.id == "macos-unified-check") {
-        let job_if = macos_job.if_expr.as_deref().unwrap_or("");
-        let eval_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "needs.changes.result=='success'" | "needs.changes.outputs.eval=='true'"
-            )
-        }) == Some(true);
-        let rust_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "needs.changes.result=='success'" | "needs.changes.outputs.rust=='true'"
-            )
-        }) == Some(true);
-        let cpp_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "needs.changes.result=='success'" | "needs.changes.outputs.cpp=='true'"
-            )
-        }) == Some(true);
-        let sched_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "needs.changes.result=='skipped'" | "github.event_name=='schedule'"
-            )
-        }) == Some(true);
-        let cancel_ok = gh_expr_eval(job_if, &|a| {
-            matches!(
-                a,
-                "cancelled()"
-                    | "needs.changes.result=='success'"
-                    | "needs.changes.outputs.eval=='true'"
-            )
-        }) == Some(false);
-        let failed_changes_ok =
-            gh_expr_eval(job_if, &|a| a == "needs.changes.outputs.eval=='true'") == Some(false);
-        if !(eval_ok && rust_ok && cpp_ok && sched_ok && cancel_ok && failed_changes_ok) {
-            violations.push(
-                "CI parity gate: `macos-unified-check` job `if:` must gate on `!cancelled()`, \
-                 `needs.changes.result` (`success`/`skipped`), and `cpp || rust || eval || main \
-                 || workflow_dispatch || schedule`"
-                    .to_string(),
-            );
-        }
-
-        let checkout_idx = macos_job.steps.iter().position(|s| {
-            s.uses
-                .as_deref()
-                .is_some_and(|u| u.starts_with("actions/checkout@"))
-        });
-        let py_idx = macos_job
-            .steps
-            .iter()
-            .position(|s| s.has_run && s.run_body.contains(PY_UNIX_NEEDLE));
-        let rust_setup_idx = macos_job.steps.iter().position(|s| {
-            s.uses
-                .as_deref()
-                .is_some_and(|u| u.starts_with("dtolnay/rust-toolchain@"))
-        });
-
-        if let Some(pi) = py_idx {
-            if checkout_idx.is_some_and(|ci| pi <= ci) {
-                violations.push(
-                    "CI parity gate: `macos-unified-check` Python llm_bench step must run after \
-                     `Checkout repository`"
-                        .to_string(),
-                );
-            }
-            if rust_setup_idx.is_some_and(|ri| pi >= ri) {
-                violations.push(
-                    "CI parity gate: `macos-unified-check` Python llm_bench step must run before \
-                     `Install Rust toolchain`"
-                        .to_string(),
-                );
-            }
-            let py_if = macos_job.steps[pi].if_expr.as_deref().unwrap_or("");
-            let py_eval =
-                gh_expr_eval(py_if, &|a| a == "needs.changes.outputs.eval=='true'") == Some(true);
-            let py_sched =
-                gh_expr_eval(py_if, &|a| a == "github.event_name=='schedule'") == Some(true);
-            let py_no_rust =
-                gh_expr_eval(py_if, &|a| a == "needs.changes.outputs.rust=='true'") == Some(false);
-            let py_no_cpp =
-                gh_expr_eval(py_if, &|a| a == "needs.changes.outputs.cpp=='true'") == Some(false);
-            let py_strict = gh_expr_guarantees(py_if, is_eval_or_schedule_trigger);
-            if !(py_eval && py_sched && py_no_rust && py_no_cpp && py_strict) {
-                violations.push(
-                    "CI parity gate: `macos-unified-check` Python llm_bench step `if:` must run \
-                     on eval + schedule and skip unrelated cpp/rust-only changes"
-                        .to_string(),
-                );
-            }
-        } else {
-            violations.push(format!(
-                "CI parity gate: `macos-unified-check` missing macOS Python llm_bench unittest \
-                 `{PY_UNIX_NEEDLE}`"
-            ));
-        }
-
-        if rust_setup_idx.is_none() {
-            violations.push(
-                "CI parity gate: `macos-unified-check` missing `dtolnay/rust-toolchain` setup step"
-                    .to_string(),
-            );
-        }
-
-        for (idx, step) in macos_job.steps.iter().enumerate() {
-            if step
-                .uses
-                .as_deref()
-                .is_some_and(|u| u.starts_with("actions/checkout@"))
-                || Some(idx) == py_idx
-            {
-                continue;
-            }
-            let step_label = step
-                .name
-                .as_deref()
-                .map(|n| format!("`{n}`"))
-                .unwrap_or_else(|| format!("#{}", idx + 1));
-            let Some(step_if) = step.if_expr.as_deref() else {
-                violations.push(format!(
-                    "CI parity gate: `macos-unified-check` Rust/C++ step {step_label} is missing \
-                     a step-level `if:` guard excluding eval-only and schedule runs"
-                ));
-                continue;
-            };
-            let guarded = gh_expr_guarantees(step_if, is_macos_rust_cpp_step_trigger);
-            let skips_eval = gh_expr_eval(step_if, &|a| a == "needs.changes.outputs.eval=='true'")
-                == Some(false);
-            let skips_sched =
-                gh_expr_eval(step_if, &|a| a == "github.event_name=='schedule'") == Some(false);
-            let runs_rust_or_cpp =
-                gh_expr_eval(step_if, &|a| a == "needs.changes.outputs.rust=='true'") == Some(true)
-                    || gh_expr_eval(step_if, &|a| a == "needs.changes.outputs.cpp=='true'")
-                        == Some(true);
-            if !(guarded && skips_eval && skips_sched && runs_rust_or_cpp) {
-                violations.push(format!(
-                    "CI parity gate: `macos-unified-check` Rust/C++ step {step_label} `if:` must \
-                     exclude eval-only and schedule runs while enabling cpp/rust changes"
-                ));
-            }
-        }
-    }
 }
 
 fn is_unix_shell_spec(shell: &str) -> bool {
@@ -898,7 +632,7 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
         .collect();
 
     let jobs = parse_ci_job_blocks(ci_yaml);
-    for job_name in ["rust-check-matrix", "macos-unified-check"] {
+    for job_name in ["rust-check-matrix"] {
         if let Some(rust_block) = jobs.get(job_name) {
             let active = strip_hash_comments(rust_block);
             for pkg in &expected_no_std {
@@ -1042,16 +776,8 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
         }
     }
 
-    audit_macos_and_llm_bench_ci_parity(&wf, &jobs, &mut violations);
-    if let Some(changes_block) = jobs.get("changes") {
-        let active = strip_hash_comments(changes_block);
-        if !active.contains("'archive/eval/llm_bench/**'") {
-            violations.push(
-                "CI parity gate: `changes` eval path filter missing `'archive/eval/llm_bench/**'`"
-                    .to_string(),
-            );
-        }
-    }
+    audit_macos_and_bench_ci_parity(&wf, &jobs, &mut violations);
+    audit_changes_miri_spec_ci_parity(&wf, &jobs, &mut violations);
 
     violations.extend(audit_ci_yaml_isolated_workspaces(ci_yaml, SUB_MANIFESTS));
     violations
@@ -1407,7 +1133,7 @@ mod tests {
         );
 
         let missing_py_unix = live_ci.replacen(
-            "python3 -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\" -v",
+            "python3 -B -m unittest discover -s tools/bench -p \"test_*.py\" -v",
             "true",
             1,
         );
@@ -1415,11 +1141,11 @@ mod tests {
         assert!(
             audit_ci_yaml_pins_and_matrix(&missing_py_unix)
                 .iter()
-                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("Linux Python"))
+                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("Linux Python"))
         );
 
         let missing_py_win = live_ci.replacen(
-            "python -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\" -v",
+            "python -B -m unittest discover -s tools/bench -p \"test_*.py\" -v",
             "Write-Output ok",
             1,
         );
@@ -1427,7 +1153,8 @@ mod tests {
         assert!(
             audit_ci_yaml_pins_and_matrix(&missing_py_win)
                 .iter()
-                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("Windows `shell: pwsh`"))
+                .any(|v| v.contains("bench-harness-unit-matrix")
+                    && v.contains("Windows `shell: pwsh`"))
         );
 
         let missing_win_os = live_ci.replacen(
@@ -1439,7 +1166,7 @@ mod tests {
         assert!(
             audit_ci_yaml_pins_and_matrix(&missing_win_os)
                 .iter()
-                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("windows-latest"))
+                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("windows-latest"))
         );
 
         let missing_linux_os = live_ci.replacen(
@@ -1451,7 +1178,7 @@ mod tests {
         assert!(
             audit_ci_yaml_pins_and_matrix(&missing_linux_os)
                 .iter()
-                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("ubuntu-latest"))
+                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("ubuntu-latest"))
         );
     }
 
@@ -1474,7 +1201,7 @@ mod tests {
             "comment-only macos mention must not trigger single-macOS-job gate"
         );
 
-        // Negative 1: re-adding `macos-latest` to `llm-bench-unit-matrix` matrix.os.
+        // Negative 1: re-adding `macos-latest` to `bench-harness-unit-matrix` matrix.os.
         let matrix_macos = live_ci.replacen(
             "        os: [ubuntu-latest, windows-latest]",
             "        os: [ubuntu-latest, windows-latest, macos-latest]",
@@ -1484,7 +1211,7 @@ mod tests {
             audit_ci_yaml_pins_and_matrix(&matrix_macos)
                 .iter()
                 .any(|v| v.contains("single-macOS-job invariant")
-                    && v.contains("llm-bench-unit-matrix"))
+                    && v.contains("bench-harness-unit-matrix"))
         );
 
         // Negative 2: adding a separate job with scalar `runs-on: macOS-15`.
@@ -1533,12 +1260,12 @@ mod tests {
                 .any(|v| v.contains("must remain the sole macOS runner job"))
         );
 
-        // Negative 6: removing `macos-unified-check` Python llm_bench step.
+        // Negative 6: removing `macos-unified-check` Python tools/bench step.
         let (prefix, macos_rest) = live_ci
             .split_once("  macos-unified-check:")
             .expect("macos-unified-check must exist");
         let missing_macos_py_rest = macos_rest.replacen(
-            "python3 -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\" -v",
+            "python3 -B -m unittest discover -s tools/bench -p \"test_*.py\" -v",
             "true",
             1,
         );
@@ -1550,7 +1277,7 @@ mod tests {
                 .any(|v| v.contains("macos-unified-check") && v.contains("missing macOS Python"))
         );
 
-        // Negative 7: dropping `if:` from a Rust/C++ setup step inside `macos-unified-check`.
+        // Negative 7: dropping `if:` from a shared setup step inside `macos-unified-check`.
         let rust_step_guard = "      - name: Install Rust toolchain\n        \
             if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' \
             || (github.event_name == 'push' && github.ref == 'refs/heads/main') \
@@ -1565,7 +1292,7 @@ mod tests {
                 .any(|v| v.contains("Install Rust toolchain") && v.contains("missing a step-level"))
         );
 
-        // Negative 8: leaking `schedule` into a Rust/C++ step `if:` inside `macos-unified-check`.
+        // Negative 8: leaking `schedule` into a shared setup step `if:` inside `macos-unified-check`.
         let leaked_sched_guard = "      - name: Enable Rust caching (macOS unified)\n        \
             if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' \
             || (github.event_name == 'push' && github.ref == 'refs/heads/main') \
@@ -1582,17 +1309,17 @@ mod tests {
             audit_ci_yaml_pins_and_matrix(&leaked_sched)
                 .iter()
                 .any(|v| v.contains("Enable Rust caching (macOS unified)")
-                    && v.contains("exclude eval-only and schedule"))
+                    && v.contains("exclude bench-only and schedule"))
         );
 
-        // Negative 9: placing macOS Python `llm_bench` step after `Install Rust toolchain`.
+        // Negative 9: placing macOS Python `tools/bench` step after `Install Rust toolchain`.
         let py_step_block = concat!(
-            "      - name: Run zero-pip Python llm_bench offline unit tests (macOS)\n",
-            "        if: ${{ needs.changes.outputs.eval == 'true' || ",
+            "      - name: Run zero-pip Python bench harness unit tests (macOS)\n",
+            "        if: ${{ needs.changes.outputs.bench == 'true' || ",
             "(github.event_name == 'push' && github.ref == 'refs/heads/main') || ",
             "github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}\n",
             "        run: |\n",
-            "          python3 -B -m unittest discover -s archive/eval/llm_bench ",
+            "          python3 -B -m unittest discover -s tools/bench ",
             "-p \"test_*.py\" -v\n\n",
         );
         let rust_install_block = concat!(
@@ -1605,7 +1332,7 @@ mod tests {
             "# master\n",
             "        with:\n",
             "          toolchain: stable\n",
-            "          components: rustfmt, clippy\n\n",
+            "          components: clippy\n\n",
         );
         let swapped_pair = format!("{rust_install_block}{py_step_block}");
         let orig_pair = format!("{py_step_block}{rust_install_block}");
@@ -1629,21 +1356,115 @@ mod tests {
                 .any(|v| v.contains("macos-unified-check") && v.contains("job `if:`"))
         );
 
-        // Negative 11: dropping `$LASTEXITCODE` guard on Windows `llm-bench-unit-matrix` step.
+        // Negative 11: dropping `$LASTEXITCODE` guard on Windows `bench-harness-unit-matrix` step.
         let (py_prefix, py_rest) = live_ci
-            .split_once("  llm-bench-unit-matrix:")
-            .expect("llm-bench-unit-matrix must exist");
+            .split_once("  bench-harness-unit-matrix:")
+            .expect("bench-harness-unit-matrix must exist");
         let missing_win_ec_rest = py_rest.replacen(
             "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n",
             "",
             1,
         );
         assert_ne!(missing_win_ec_rest, py_rest);
-        let missing_win_ec = format!("{py_prefix}  llm-bench-unit-matrix:{missing_win_ec_rest}");
+        let missing_win_ec =
+            format!("{py_prefix}  bench-harness-unit-matrix:{missing_win_ec_rest}");
         assert!(
             audit_ci_yaml_pins_and_matrix(&missing_win_ec)
                 .iter()
-                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("$LASTEXITCODE"))
+                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("$LASTEXITCODE"))
+        );
+
+        // Negative 12: leaking `cpp` into macOS Rust-only test step breaks 3-way isolation.
+        let leak_cpp_rest = macos_rest.replacen(
+            "      - name: Run macOS Clippy, Doc & Workspace Tests\n        \
+             if: ${{ needs.changes.outputs.rust == 'true'",
+            "      - name: Run macOS Clippy, Doc & Workspace Tests\n        \
+             if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true'",
+            1,
+        );
+        assert_ne!(leak_cpp_rest, macos_rest);
+        let leak_cpp_ci = format!("{prefix}  macos-unified-check:{leak_cpp_rest}");
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&leak_cpp_ci)
+                .iter()
+                .any(|v| v.contains("Rust-only step") && v.contains("excluding cpp-only"))
+        );
+
+        // Negative 13: leaking `rust` into macOS C++-only FFI step breaks 3-way isolation.
+        let leak_rust_rest = macos_rest.replacen(
+            "      - name: Verify C11/C++20 Headers & CMake Static + Shared FFI CTest (macOS)\n        \
+             if: ${{ needs.changes.outputs.cpp == 'true'",
+            "      - name: Verify C11/C++20 Headers & CMake Static + Shared FFI CTest (macOS)\n        \
+             if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true'",
+            1,
+        );
+        assert_ne!(leak_rust_rest, macos_rest);
+        let leak_rust_ci = format!("{prefix}  macos-unified-check:{leak_rust_rest}");
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&leak_rust_ci)
+                .iter()
+                .any(|v| v.contains("C/C++ step") && v.contains("excluding rust-only"))
+        );
+
+        // Negative 14: re-introducing `wasm32-unknown-unknown` in `macos-unified-check`.
+        let wasm_macos_rest = macos_rest.replacen(
+            "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings\n",
+            "rustup target add wasm32-unknown-unknown\n          \
+             cargo clippy --locked --workspace --all-targets --all-features -- -D warnings\n",
+            1,
+        );
+        assert_ne!(wasm_macos_rest, macos_rest);
+        let wasm_macos_ci = format!("{prefix}  macos-unified-check:{wasm_macos_rest}");
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&wasm_macos_ci)
+                .iter()
+                .any(|v| v.contains("macos-unified-check") && v.contains("wasm32-unknown-unknown"))
+        );
+
+        // Negative 15: ghost/unauthorized filters in `changes`, `miri` leaking `rust`,
+        // and redundant `spec` test.
+        let ghost_filter_ci = live_ci.replacen(
+            "            bench:\n              - 'tools/bench/**'\n",
+            concat!(
+                "            bench:\n",
+                "              - 'tools/bench/**'\n",
+                "              - 'scripts/**'\n",
+                "              - 'archive/eval/stray_bench/**'\n",
+            ),
+            1,
+        );
+        let ghost_hits = audit_ci_yaml_pins_and_matrix(&ghost_filter_ci);
+        assert!(
+            ghost_hits
+                .iter()
+                .any(|v| v.contains("retired/ghost filter") && v.contains("'scripts/**'"))
+        );
+        assert!(
+            ghost_hits
+                .iter()
+                .any(|v| v.contains("unauthorized `archive/eval/` filter")
+                    && v.contains("'archive/eval/stray_bench/**'"))
+        );
+        let miri_rust_ci = live_ci.replacen(
+            "needs.changes.outputs.miri == 'true'",
+            "needs.changes.outputs.rust == 'true'",
+            1,
+        );
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&miri_rust_ci)
+                .iter()
+                .any(|v| v.contains("`miri` job `if:`"))
+        );
+        let dup_spec_ci = live_ci.replacen(
+            "cargo build --locked -p liminika-cli --bin liminika\n",
+            "cargo test --locked -p liminika-spec\n          \
+             cargo build --locked -p liminika-cli --bin liminika\n",
+            1,
+        );
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&dup_spec_ci)
+                .iter()
+                .any(|v| v.contains("`spec-validation` must not duplicate"))
         );
     }
 }

@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/stats.py
+# name: tools/bench/stats.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Zero-dependency statistical primitives: Wilson 95% CI, exact McNemar p-value, quantiles."""

@@ -1,4 +1,4 @@
-# name: archive/eval/llm_bench/test_harness_contracts.py
+# name: tools/bench/test_harness_contracts.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 """Offline contract regression tests for top_logprobs isolation and nominal diag host axis."""
