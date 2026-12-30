@@ -273,6 +273,7 @@ def run_lacuna_unobserved_diag(
         "user_prompt": DIAG_PUBLIC_PROMPT,
         "max_tokens": max_tokens,
         "temperature_milli": 0,
+        "use_arbiter": False,
         "top_logprobs": 0,
         "seed": seed,
         "shared_kv_slot_id": 0,
@@ -447,7 +448,6 @@ def run_inv09_kl_diag(
 
     # 5. KL measurement-chain sensitivity control (distinct prefix interference must yield KL > 0)
     #    plus an explicit un-erased slot-cache comparison record.
-    _ = _probe_public(DIAG_INTERFERENCE_PREFIX + DIAG_PUBLIC_PROMPT, cache_prompt=True)
     dist_prefix_ctrl = _probe_public(
         DIAG_INTERFERENCE_PREFIX + DIAG_PUBLIC_PROMPT,
         cache_prompt=True,

@@ -1,7 +1,7 @@
-# name: eval/candle_eval/deny.toml
+# name: archive/eval/candle_eval/deny.toml
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-# Isolated supply-chain policy for the standalone `eval/candle_eval` benchmark workspace.
+# Isolated supply-chain policy for the standalone `archive/eval/candle_eval` benchmark workspace.
 # Root `deny.toml` strictly governs the main root workspace.
 
 [licenses]

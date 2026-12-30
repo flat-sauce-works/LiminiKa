@@ -248,7 +248,7 @@ fn attr_allows_unsafe_code(compact_attr: &str) -> bool {
 
 /// Rejects any `#[allow(clippy::...)]`, `#[expect(clippy::...)]`, `#![allow(clippy::...)]`, or
 /// `cfg_attr(..., allow/expect(clippy::...))` in non-test source across all workspace crates
-/// (including `substrate/interpretation/ffi`) and `eval/candle_eval/`.
+/// (including `substrate/interpretation/ffi`) and `archive/eval/candle_eval/`.
 #[cfg(test)]
 pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let parsed = ParsedRustFile::from_source(raw_source.to_string());

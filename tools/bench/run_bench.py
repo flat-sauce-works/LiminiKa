@@ -277,6 +277,14 @@ def validate_cli_combinations(args: argparse.Namespace) -> None:
             raise ValueError("--run-id must be a single safe filename segment without separators")
     if args.ctx_size is not None and args.ctx_size <= 0:
         raise ValueError("--ctx-size must be > 0")
+    if args.max_tokens <= 0:
+        raise ValueError("--max-tokens must be > 0")
+    if args.temperature_milli < 0:
+        raise ValueError("--temperature-milli must be >= 0")
+    if args.seed < 0:
+        raise ValueError("--seed must be >= 0")
+    if args.turn_timeout_sec <= 0:
+        raise ValueError("--turn-timeout-sec must be > 0")
     _parse_csv_filter(args.models, "--models")
     _parse_csv_filter(args.topics, "--topics")
     _parse_csv_filter(args.langs, "--langs")
@@ -1098,7 +1106,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     "ablation_stage": 2,
                     "attach_runtime": True,
                     "evaluation_tier": args.evaluation_tier,
-                    "enable_arbiter": bool(args.enable_arbiter_stage),
+                    "enable_arbiter": bool(
+                        args.enable_arbiter_stage and args.mode != "diag" and phase["run_ab"]
+                    ),
                     "connect_timeout_ms": 5_000,
                     "read_timeout_ms": read_timeout_ms,
                     "turn_deadline_ms": turn_deadline_ms,
@@ -1139,6 +1149,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                             port=server.port,
                             model_alias=model_id,
                             seed=args.seed,
+                            timeout_sec=python_timeout_sec,
                         )
                         diag_payload = {
                             "lacuna_unobserved": lacuna_diag,

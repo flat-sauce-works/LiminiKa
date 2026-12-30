@@ -632,47 +632,46 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
         .collect();
 
     let jobs = parse_ci_job_blocks(ci_yaml);
-    for job_name in ["rust-check-matrix"] {
-        if let Some(rust_block) = jobs.get(job_name) {
-            let active = strip_hash_comments(rust_block);
-            for pkg in &expected_no_std {
-                let needle = format!("cargo rustc --locked -p {pkg} --no-default-features");
-                if !active.contains(&needle) {
-                    violations.push(format!(
-                        "CI parity gate: `{job_name}` missing `#![no_std]` check `{needle}`"
-                    ));
-                }
-            }
-            let actual_no_std = extract_ci_flag_pkgs(&active, "cargo rustc --locked -p ");
-            for ghost in actual_no_std.difference(&expected_no_std) {
+    let job_name = "rust-check-matrix";
+    if let Some(rust_block) = jobs.get(job_name) {
+        let active = strip_hash_comments(rust_block);
+        for pkg in &expected_no_std {
+            let needle = format!("cargo rustc --locked -p {pkg} --no-default-features");
+            if !active.contains(&needle) {
                 violations.push(format!(
-                    "CI parity gate: `{job_name}` has ghost `#![no_std]` crate `{ghost}` not \
-                     marked `no_std` in WORKSPACE_CRATES"
+                    "CI parity gate: `{job_name}` missing `#![no_std]` check `{needle}`"
                 ));
             }
-            let actual_wasm = extract_ci_flag_pkgs(&active, "--target wasm32-unknown-unknown -p ");
-            push_fmt_diff(
-                &actual_wasm,
-                &expected_wasm,
-                &mut violations,
-                &format!("CI parity gate: `{job_name}` has ghost `wasm32` crate "),
-                " not marked `wasm_compatible` in WORKSPACE_CRATES",
-                &format!("CI parity gate: `{job_name}` missing `wasm32` check for "),
-                "",
+        }
+        let actual_no_std = extract_ci_flag_pkgs(&active, "cargo rustc --locked -p ");
+        for ghost in actual_no_std.difference(&expected_no_std) {
+            violations.push(format!(
+                "CI parity gate: `{job_name}` has ghost `#![no_std]` crate `{ghost}` not \
+                 marked `no_std` in WORKSPACE_CRATES"
+            ));
+        }
+        let actual_wasm = extract_ci_flag_pkgs(&active, "--target wasm32-unknown-unknown -p ");
+        push_fmt_diff(
+            &actual_wasm,
+            &expected_wasm,
+            &mut violations,
+            &format!("CI parity gate: `{job_name}` has ghost `wasm32` crate "),
+            " not marked `wasm_compatible` in WORKSPACE_CRATES",
+            &format!("CI parity gate: `{job_name}` missing `wasm32` check for "),
+            "",
+        );
+        for spec in WORKSPACE_CRATES
+            .iter()
+            .filter(|c| c.wasm_compatible && c.wasm_no_default_features)
+        {
+            let needle = format!(
+                "--target wasm32-unknown-unknown -p {} --no-default-features",
+                spec.pkg_name
             );
-            for spec in WORKSPACE_CRATES
-                .iter()
-                .filter(|c| c.wasm_compatible && c.wasm_no_default_features)
-            {
-                let needle = format!(
-                    "--target wasm32-unknown-unknown -p {} --no-default-features",
-                    spec.pkg_name
-                );
-                if !active.contains(&needle) {
-                    violations.push(format!(
-                        "CI parity gate: `{job_name}` missing minimal `wasm32` check `{needle}`"
-                    ));
-                }
+            if !active.contains(&needle) {
+                violations.push(format!(
+                    "CI parity gate: `{job_name}` missing minimal `wasm32` check `{needle}`"
+                ));
             }
         }
     }

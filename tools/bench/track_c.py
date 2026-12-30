@@ -1,7 +1,7 @@
 # name: tools/bench/track_c.py
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Three-tier Track C-Base long-horizon evaluator (Tier 1 100T closed-loop + Tier 2 log replay)."""
+"""Track C-Base long-horizon evaluator (Tier 1 100T & Tier 2 1000T schedule replay with live probes)."""
 
 from __future__ import annotations
 
@@ -635,6 +635,7 @@ def run_track_c_stage(
                 "commit_runtime": True,
                 "now_unix_sec": logical_sec,
                 "verify_replay": False,
+                "use_arbiter": False,
                 "top_logprobs": 0,
                 "retained_auto_expand": retained_auto,
                 "include_active_retained_leaf": retained_auto,
@@ -648,7 +649,14 @@ def run_track_c_stage(
                 text_out = ""
                 telemetry = None
                 err_msg = f"{type(exc).__name__}:{exc}"
-                err_kind = "timeout" if isinstance(exc, TimeoutError) else "driver_runtime_error"
+                if isinstance(exc, TimeoutError):
+                    err_kind = "timeout"
+                elif isinstance(exc, json.JSONDecodeError):
+                    err_kind = "driver_json_error"
+                elif isinstance(exc, OSError):
+                    err_kind = "driver_os_error"
+                else:
+                    err_kind = "driver_runtime_error"
                 session_committed_turns = 0
                 if recover_driver is not None:
                     recover_driver(retained_commands if stage == "2-retained" else ())

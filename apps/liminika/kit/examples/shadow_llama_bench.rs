@@ -810,7 +810,7 @@ impl DriverSession {
                 .to_string()
                 .into());
         }
-        let use_arbiter = opt_bool(obj, "use_arbiter")?.unwrap_or(self.arbiter.is_some());
+        let use_arbiter = parse_turn_use_arbiter(obj)?;
         if use_arbiter && self.arbiter.is_none() {
             return Err("arbiter_not_configured".to_string().into());
         }
@@ -1179,6 +1179,10 @@ fn opt_u8(obj: &BTreeMap<String, JVal>, key: &str) -> Result<Option<u8>, String>
             Ok(Some(val))
         }
     }
+}
+
+fn parse_turn_use_arbiter(obj: &BTreeMap<String, JVal>) -> Result<bool, String> {
+    Ok(opt_bool(obj, "use_arbiter")?.unwrap_or(false))
 }
 
 fn parse_turn_top_logprobs(obj: &BTreeMap<String, JVal>) -> Result<u8, String> {
@@ -1745,5 +1749,33 @@ mod tests {
             parse_turn_top_logprobs(&over_val),
             Err("invalid_top_logprobs".to_string())
         );
+    }
+
+    #[test]
+    fn turn_use_arbiter_defaults_to_false_opt_in() {
+        let omitted = JsonParser::new(r#"{"cmd":"turn","user_prompt":"hi"}"#)
+            .parse_root_object()
+            .expect("parse omitted");
+        assert_eq!(parse_turn_use_arbiter(&omitted), Ok(false));
+
+        let null_val = JsonParser::new(r#"{"cmd":"turn","use_arbiter":null}"#)
+            .parse_root_object()
+            .expect("parse null");
+        assert_eq!(parse_turn_use_arbiter(&null_val), Ok(false));
+
+        let false_val = JsonParser::new(r#"{"cmd":"turn","use_arbiter":false}"#)
+            .parse_root_object()
+            .expect("parse false");
+        assert_eq!(parse_turn_use_arbiter(&false_val), Ok(false));
+
+        let true_val = JsonParser::new(r#"{"cmd":"turn","use_arbiter":true}"#)
+            .parse_root_object()
+            .expect("parse true");
+        assert_eq!(parse_turn_use_arbiter(&true_val), Ok(true));
+
+        let bad_val = JsonParser::new(r#"{"cmd":"turn","use_arbiter":"yes"}"#)
+            .parse_root_object()
+            .expect("parse bad");
+        assert!(parse_turn_use_arbiter(&bad_val).is_err());
     }
 }

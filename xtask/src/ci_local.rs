@@ -773,21 +773,19 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
         plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
         plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
-    } else {
-        if impact.runtime_platform_apps || impact.adapters {
-            plan.push("no_std (3) + wasm32 (10)");
-            plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
-            plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
-        }
-        if impact.eval {
-            plan.push("archive/eval/candle_eval clippy + offline tests");
-        }
-        if impact.bench {
-            plan.push("tools/bench python -B unittest");
-        }
-        if impact.fuzz {
-            plan.push("fuzz rustfmt --edition 2024 --check");
-        }
+    } else if impact.runtime_platform_apps || impact.adapters {
+        plan.push("no_std (3) + wasm32 (10)");
+        plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
+        plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
+    }
+    if impact.eval {
+        plan.push("archive/eval/candle_eval clippy + offline tests");
+    }
+    if impact.bench {
+        plan.push("tools/bench python -B unittest");
+    }
+    if impact.fuzz {
+        plan.push("fuzz rustfmt --edition 2024 --check");
     }
     plan
 }
@@ -936,6 +934,22 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("llm/kit minimal"))
         );
+
+        let combined = DiffImpact::from_paths(&[
+            "substrate/abstraction/liminal/src/invariants.rs",
+            "tools/bench/run_bench.py",
+            "archive/eval/candle_eval/src/report.rs",
+            "fuzz/fuzz_targets/lmnk_spec.rs",
+        ]);
+        let combined_plan = plan_steps_for_impact(combined);
+        assert!(combined_plan.iter().any(|s| s.contains("Miri")));
+        assert!(combined_plan.iter().any(|s| s.contains("tools/bench")));
+        assert!(
+            combined_plan
+                .iter()
+                .any(|s| s.contains("archive/eval/candle_eval"))
+        );
+        assert!(combined_plan.iter().any(|s| s.contains("fuzz rustfmt")));
 
         let meta_change = DiffImpact::from_paths(&["xtask/src/main.rs"]);
         assert!(meta_change.envelope_or_meta);

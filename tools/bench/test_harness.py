@@ -1365,7 +1365,13 @@ class TrackCAndDiagTests(unittest.TestCase):
 
         noisy_call = {"n": 0}
 
-        def _noisy_floor_post(_h: str, _p: int, _path: str, payload: dict[str, object], **_kw: object) -> tuple[int, object]:
+        def _noisy_floor_post(
+            _h: str,
+            _p: int,
+            _path: str,
+            payload: dict[str, object],
+            **_kw: object,
+        ) -> tuple[int, object]:
             noisy_call["n"] += 1
             if noisy_call["n"] == 2:
                 return 200, {

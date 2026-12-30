@@ -1088,7 +1088,7 @@ jobs:
   license-ip-gate:
     steps:
       # - run: cargo deny --locked check advisories bans licenses sources
-      # eval/candle_eval/deny.toml
+      # archive/eval/candle_eval/deny.toml
       - run: echo "oops commented out deny"
 "#;
         let v = check_external_tool_contracts_in_yaml(truncated_ci, EXTERNAL_TOOL_CONTRACTS);

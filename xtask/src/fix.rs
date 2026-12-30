@@ -68,15 +68,13 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed == "deny.toml"
-        || FROZEN_ARCHIVE_PATHS.iter().any(|&p| {
-            if p.ends_with('/') {
-                trimmed.starts_with(p)
-            } else {
-                trimmed == p
-            }
-        })
-    {
+    if FROZEN_ARCHIVE_PATHS.iter().any(|&p| {
+        if p.ends_with('/') {
+            trimmed.starts_with(p)
+        } else {
+            trimmed == p
+        }
+    }) {
         return true;
     }
     let parts: Vec<&str> = trimmed.split('/').collect();
@@ -90,7 +88,7 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     let Some(file_name) = parts.last().copied() else {
         return true;
     };
-    if file_name == ".gitkeep" || file_name.starts_with("LICENSE") {
+    if file_name == ".gitkeep" || file_name == "deny.toml" || file_name.starts_with("LICENSE") {
         return true;
     }
     if let Some((_, ext)) = file_name.rsplit_once('.')
@@ -597,6 +595,7 @@ mod tests {
     #[test]
     fn skips_protected_paths_and_binaries() {
         assert!(should_skip_rel_path("deny.toml"));
+        assert!(should_skip_rel_path("archive/eval/candle_eval/deny.toml"));
         assert!(should_skip_rel_path("docs/paper/en/paper.tex"));
         assert!(should_skip_rel_path(
             "archive/fixtures/gcso_eval_samples.txt"

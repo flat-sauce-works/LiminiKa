@@ -212,7 +212,7 @@ pub fn audit_repo_tree_safety_and_roots(tree: &RepoTree) -> Vec<String> {
     if tree.total_bytes > MAX_REPO_TREE_TOTAL_BYTES {
         violations.push(format!(
             "Tree audit gate (total size): {} B exceeds MAX_REPO_TREE_TOTAL_BYTES ({} B); \
-             check for .gitignore leaks (target/, models/, datasets/)",
+             check for .gitignore leaks (target/, apps/liminika/models/, /.scratch/)",
             tree.total_bytes, MAX_REPO_TREE_TOTAL_BYTES
         ));
     }
@@ -426,7 +426,7 @@ pub fn audit_circular_path_membership(tree: &RepoTree) -> Vec<String> {
 /// - Root `Cargo.toml` `[workspace].members` & `[workspace].exclude` (0 reverse bridge edges)
 /// - All `Cargo.lock` files (`ALLOWED_REPO_LOCKFILES`)
 /// - All `WORKSPACE_CRATES` `has_lib` / `has_bin` / `no_std` flags
-/// - All isolated `[[bin]]` targets (`eval/candle_eval` and `fuzz`)
+/// - All isolated `[[bin]]` targets (`archive/eval/candle_eval` and `fuzz`)
 /// - Zero ghost paths in policy allowlists
 pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = audit_repo_tree_safety_and_roots(tree);

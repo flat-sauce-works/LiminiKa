@@ -27,14 +27,12 @@ SESSION_STATE.md
 # -----------------------------------------------------------------------------
 # VSCodeCounter Output
 # -----------------------------------------------------------------------------
-.VSCodeCounter/
 .VSCodeCounter*/
 
 # -----------------------------------------------------------------------------
 # Rust Build Artifacts & Cargo
 # -----------------------------------------------------------------------------
 target/
-**/target/
 archive/eval/*/Cargo.lock
 !archive/eval/candle_eval/Cargo.lock
 fuzz/Cargo.lock
@@ -57,7 +55,6 @@ cargo-timing*.html
 # C / C++ / CUDA / GPU Kernel Build Artifacts
 # -----------------------------------------------------------------------------
 build/
-**/build/
 build-*/
 cmake-build-*/
 _build/
@@ -145,15 +142,12 @@ pip-wheel-metadata/
 # Multi-Language FFI Bindings & Companion Tooling (Scoped)
 # -----------------------------------------------------------------------------
 # C# / .NET
-ffi/bindings/csharp/**/bin/
-ffi/bindings/csharp/**/obj/
 *.nupkg
 *.snupkg
 *.csproj.user
 .vs/
 
 # Go
-ffi/bindings/go/**/*.test
 coverage.out
 
 # Node / TypeScript / Web
@@ -184,13 +178,9 @@ zig-out/
 *.ot
 *.tflite
 
-# Keep directory structures via .gitkeep, ignore actual model/dataset contents
+# Keep apps/liminika/models/ via .gitkeep, ignore local model weights
 apps/liminika/models/*
 !apps/liminika/models/.gitkeep
-weights/*
-!weights/.gitkeep
-datasets/*
-!datasets/.gitkeep
 
 # -----------------------------------------------------------------------------
 # LiminiKa Runtime State & Binary Containers (Text .lmnk + 6 Binary Extensions)
@@ -209,7 +199,6 @@ datasets/*
 *.lmsn.*
 *.corrupt
 *.corrupt.*
-*.lmnk.tmp
 *.lmnkhash
 *.lmnksig
 
@@ -248,7 +237,6 @@ lmnk.conf
 .netrc
 *.token
 *.bearer
-liminika-serve.token
 *.sock
 *.pid
 

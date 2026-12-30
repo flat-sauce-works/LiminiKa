@@ -73,12 +73,13 @@ cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-defau
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-codec --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-runtime --lib --crate-type rlib -- -D warnings
-cargo check --locked --target wasm32-unknown-unknown -p liminika-runtime --all-features
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kit --no-default-features --lib --crate-type rlib -- -D warnings
+# Optional debug-profile check (non-CI; verifies `debug-inspector` also builds on wasm32)
+cargo check --locked --target wasm32-unknown-unknown -p liminika-runtime --all-features
 
 # Clippy (-D warnings) across default, all-features, minimal adapter/kit profiles, and decoupled eval
 cargo clippy --locked --workspace --all-targets -- -D warnings
