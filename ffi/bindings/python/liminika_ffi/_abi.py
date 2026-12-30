@@ -1000,7 +1000,7 @@ def resolve_library_path(lib_path: str | os.PathLike[str] | None = None) -> Path
     """Resolves and validates an explicit absolute path to the `liminika_ffi` shared library."""
     if lib_path is not None:
         return _validate_explicit_library_path(lib_path)
-    env_path = os.environ.get("LIMINIKA_FFI_LIB")
+    env_path = os.environ.get("LMNK_FFI_LIB")
     if env_path is not None:
         return _validate_explicit_library_path(env_path)
 
@@ -1009,7 +1009,7 @@ def resolve_library_path(lib_path: str | os.PathLike[str] | None = None) -> Path
     if len(parents) <= 4:
         raise FileNotFoundError(
             f"LiminiKa shared library `{filename}` not found (no repository root above package). "
-            "Pass an explicit absolute `lib_path` or set `LIMINIKA_FFI_LIB`."
+            "Pass an explicit absolute `lib_path` or set `LMNK_FFI_LIB`."
         )
     repo_root = parents[4]
     candidates = [
@@ -1022,7 +1022,8 @@ def resolve_library_path(lib_path: str | os.PathLike[str] | None = None) -> Path
     searched = ", ".join(str(p) for p in candidates)
     raise FileNotFoundError(
         f"LiminiKa shared library `{filename}` not found (checked {searched}). "
-        "Run `cargo build --locked --release -p liminika-ffi` or pass an explicit absolute `lib_path`."
+        "Run `cargo build --locked --release -p liminika-ffi`, pass an explicit absolute "
+        "`lib_path`, or set `LMNK_FFI_LIB`."
     )
 
 

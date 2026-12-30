@@ -232,6 +232,14 @@ fn home_isolation_minimal_container_precedence_and_secret_key_rules() {
     home_snap
         .lmnk_vars
         .push(("LMNK_DRIVER_BIN".to_string(), "/opt/driver".to_string()));
+    home_snap.lmnk_vars.push((
+        "LMNK_FFI_LIB".to_string(),
+        "/opt/ffi/libliminika_ffi.so".to_string(),
+    ));
+    home_snap.lmnk_vars.push((
+        "LMNK_ABI_MANIFEST".to_string(),
+        "/opt/ffi/abi_manifest.json".to_string(),
+    ));
     // Layer 2 keys are recognized as known even when resolving Layer 1 only.
     home_snap
         .lmnk_vars
@@ -261,8 +269,17 @@ fn home_isolation_minimal_container_precedence_and_secret_key_rules() {
     assert_eq!(resolved.state_dir.origin, ValueOrigin::Cli);
     assert_eq!(
         resolved.unknown_env_keys,
-        vec!["LMNK_DIFF_SEED", "LMNK_DRIVER_BIN"]
+        vec![
+            "LMNK_ABI_MANIFEST",
+            "LMNK_DIFF_SEED",
+            "LMNK_DRIVER_BIN",
+            "LMNK_FFI_LIB",
+        ]
     );
+    let home_redacted_json = format_redacted_environment_json(&resolved.redacted_view());
+    assert!(home_redacted_json.contains("\"LMNK_FFI_LIB\""));
+    assert!(home_redacted_json.contains("\"LMNK_ABI_MANIFEST\""));
+    assert!(!home_redacted_json.contains("/opt/ffi/"));
 
     // Config `home_dir` single-pass (never re-reads config) and overrides OsDefault for data/state.
     let mut cfg_only_snap = EnvironmentSnapshot::empty(HostPlatform::Linux);
@@ -286,8 +303,10 @@ fn home_isolation_minimal_container_precedence_and_secret_key_rules() {
     assert_eq!(sp.data_dir.path, "/opt/from_cfg_home/data");
     assert_eq!(sp.data_dir.origin, ValueOrigin::DerivedFromHome);
 
-    // Secret-key patterns rejected across LMNK_* and lmnk.conf; LMNK_DIFF_SEED allowed.
+    // Secret-key patterns rejected across LMNK_* and lmnk.conf; non-secret LMNK_* keys allowed.
     assert!(!is_forbidden_secret_key("LMNK_DIFF_SEED"));
+    assert!(!is_forbidden_secret_key("LMNK_FFI_LIB"));
+    assert!(!is_forbidden_secret_key("LMNK_ABI_MANIFEST"));
     for secret_key in [
         "LMNK_API_KEY",
         "LMNK_AUTH_TOKEN",

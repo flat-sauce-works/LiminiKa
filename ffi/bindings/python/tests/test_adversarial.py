@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from liminika_ffi import (
     LMNK_CONTAINER_FLAG_LOCAL,
@@ -67,8 +68,10 @@ SENTINEL = 0xA5
 
 
 def _manifest_path() -> Path:
-    env_p = os.environ.get("LIMINIKA_ABI_MANIFEST")
-    if env_p:
+    env_p = os.environ.get("LMNK_ABI_MANIFEST")
+    if env_p is not None:
+        if not env_p.strip():
+            raise ValueError("LMNK_ABI_MANIFEST must not be empty")
         return Path(env_p)
     return Path(__file__).resolve().parents[3] / "abi_manifest.json"
 
@@ -1023,6 +1026,67 @@ class TestPythonFfiAdversarial(unittest.TestCase):
         with self.assertRaises(TypeError):
             load_raw_library(b"/tmp/lib.so")  # type: ignore[arg-type]
 
+        # LMNK_FFI_LIB & LMNK_ABI_MANIFEST env-var contract (zero legacy alias fallback).
+        resolved_lib = _abi.resolve_library_path()
+        missing_abs = str(Path(__file__).resolve().parent / "missing_lmnk_ffi_env_xyz.so")
+        retired_lib_env = "LIMINIKA" + "_FFI_LIB"
+        retired_manifest_env = "LIMINIKA" + "_ABI_MANIFEST"
+
+        # 1. Explicit LMNK_FFI_LIB loads the real shared library cleanly.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("LMNK_FFI_LIB", retired_lib_env, "LMNK_ABI_MANIFEST", retired_manifest_env)
+        }
+        with mock.patch.dict(os.environ, {**clean_env, "LMNK_FFI_LIB": str(resolved_lib)}, clear=True):
+            self.assertEqual(_abi.resolve_library_path(), resolved_lib)
+            loaded = load_raw_library()
+            self.assertEqual(int(loaded.lmnk_abi_version_hex()), _abi.LMNK_ABI_VERSION_HEX)
+            pulse = eval_public_default([Lacuna.INTERIOR, Lacuna.EXTERIOR], locality_sig=0x11223344)
+            self.assertEqual(pulse.lacuna, Lacuna.EXTERIOR)
+
+        # 2. Missing, empty, or relative LMNK_FFI_LIB fails closed.
+        with mock.patch.dict(os.environ, {**clean_env, "LMNK_FFI_LIB": missing_abs}, clear=True):
+            with self.assertRaises(FileNotFoundError):
+                _abi.resolve_library_path()
+            with self.assertRaises(FileNotFoundError):
+                load_raw_library()
+        for bad_env_val in ("", "   ", "liminika_ffi.dll", "./libliminika_ffi.so"):
+            with mock.patch.dict(os.environ, {**clean_env, "LMNK_FFI_LIB": bad_env_val}, clear=True):
+                with self.assertRaises(ValueError):
+                    _abi.resolve_library_path()
+
+        # 3. Retired legacy env var alone is strictly ignored (zero compatibility alias).
+        with mock.patch.dict(
+            os.environ, {**clean_env, retired_lib_env: "relative_retired_alias.so"}, clear=True
+        ):
+            try:
+                fallback_path = _abi.resolve_library_path()
+                self.assertEqual(fallback_path.name, _abi._platform_cdylib_filename())
+            except FileNotFoundError as exc:
+                self.assertNotIn("relative_retired_alias", str(exc))
+        with mock.patch.dict(
+            os.environ,
+            {**clean_env, "LMNK_FFI_LIB": missing_abs, retired_lib_env: str(resolved_lib)},
+            clear=True,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                _abi.resolve_library_path()
+
+        # 4. LMNK_ABI_MANIFEST resolves explicitly, rejects blank fail-closed, and ignores legacy name.
+        repo_manifest = Path(__file__).resolve().parents[3] / "abi_manifest.json"
+        with mock.patch.dict(
+            os.environ, {**clean_env, "LMNK_ABI_MANIFEST": str(repo_manifest)}, clear=True
+        ):
+            self.assertEqual(_manifest_path(), repo_manifest)
+        with mock.patch.dict(os.environ, {**clean_env, "LMNK_ABI_MANIFEST": "  "}, clear=True):
+            with self.assertRaises(ValueError):
+                _manifest_path()
+        with mock.patch.dict(
+            os.environ, {**clean_env, retired_manifest_env: missing_abs}, clear=True
+        ):
+            self.assertEqual(_manifest_path(), repo_manifest)
+
     # -----------------------------------------------------------------------
     # Pillar 6 + Python Check 5: GC storm, 8-thread GIL concurrency, non-ASCII DLL
     # -----------------------------------------------------------------------
@@ -1145,18 +1209,24 @@ class TestPythonFfiAdversarial(unittest.TestCase):
             shutil.copyfile(resolved_lib, copied_lib)
 
             child_code = (
-                "import sys\n"
+                "import os, sys\n"
                 f"sys.path.insert(0, {ascii(py_pkg_root)})\n"
                 "from liminika_ffi import Lacuna, ShadowArbiter, ShadowBranch, _abi\n"
                 f"target = {ascii(str(copied_lib))}\n"
+                "if 'LMNK_FFI_LIB' in os.environ or 'LMNK_ABI_MANIFEST' in os.environ:\n"
+                "    raise SystemExit(3)\n"
                 "resolved = _abi.resolve_library_path(target)\n"
-                "arb = ShadowArbiter(resolved)\n"
+                "os.environ['LMNK_FFI_LIB'] = target\n"
+                "if _abi.resolve_library_path() != resolved:\n"
+                "    raise SystemExit(4)\n"
+                "arb = ShadowArbiter()\n"
                 "v = arb.select_public([ShadowBranch(Lacuna.INTERIOR, cost=5, branch_tag=1234)])\n"
                 "if v.selected_branch_tag != 1234 or v.outcome_lacuna != Lacuna.INTERIOR:\n"
                 "    raise SystemExit(2)\n"
             )
             env = dict(os.environ)
-            env.pop("LIMINIKA_FFI_LIB", None)
+            env.pop("LMNK_FFI_LIB", None)
+            env.pop("LMNK_ABI_MANIFEST", None)
             env.pop("PYTHONOPTIMIZE", None)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHONUTF8"] = "1"

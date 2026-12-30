@@ -73,6 +73,6 @@ if(LMNK_TEST_SHARED AND TARGET liminika_ffi_shared)
     )
     set_tests_properties(liminika_python_ffi_adversarial_test PROPERTIES
         ENVIRONMENT
-            "LIMINIKA_FFI_LIB=${_LMNK_PY_SHARED_LIB};LIMINIKA_ABI_MANIFEST=${CMAKE_SOURCE_DIR}/abi_manifest.json;PYTHONPATH=${CMAKE_SOURCE_DIR}/bindings/python;PYTHONDONTWRITEBYTECODE=1"
+            "LMNK_FFI_LIB=${_LMNK_PY_SHARED_LIB};LMNK_ABI_MANIFEST=${CMAKE_SOURCE_DIR}/abi_manifest.json;PYTHONPATH=${CMAKE_SOURCE_DIR}/bindings/python;PYTHONDONTWRITEBYTECODE=1"
     )
 endif()

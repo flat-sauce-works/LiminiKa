@@ -65,17 +65,17 @@ list(APPEND _LMNK_LIB_SEARCH_PATHS
     "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug"
 )
 
-find_library(LIMINIKA_FFI_LIB
+find_library(LMNK_FFI_STATIC_LIB
     NAMES libliminika_ffi.a liminika_ffi.lib liminika_ffi
     PATHS ${_LMNK_LIB_SEARCH_PATHS}
     NO_DEFAULT_PATH
 )
 
-if(NOT LIMINIKA_FFI_LIB)
+if(NOT LMNK_FFI_STATIC_LIB)
     message(FATAL_ERROR
         "Rust static library `liminika_ffi` was not found in "
         "`${_LMNK_LIB_SEARCH_PATHS}`. "
-        "Run `cargo build --release -p liminika-ffi` before configuring CMake, "
+        "Run `cargo build --locked --release -p liminika-ffi` before configuring CMake, "
         "or pass `-DLMNK_RUST_LIB_DIR=/path/to/target/release`."
     )
 endif()
@@ -83,7 +83,7 @@ endif()
 add_library(liminika_ffi INTERFACE)
 target_link_libraries(liminika_ffi INTERFACE
     liminika_headers
-    "${LIMINIKA_FFI_LIB}"
+    "${LMNK_FFI_STATIC_LIB}"
 )
 if(WIN32)
     target_link_libraries(liminika_ffi INTERFACE
