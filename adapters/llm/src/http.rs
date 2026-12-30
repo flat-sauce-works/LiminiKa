@@ -39,6 +39,10 @@ pub const MAX_CHUNK_LINE_BYTES: usize = 1024;
 /// Default ceiling for cumulative HTTP response body bytes (`4 MiB`).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Hard stack-bounded prefix probe length for classifying HTTP `400` / `413` context-overflow
+/// errors (`<= 1 KiB`, zero heap allocation, full drop-scrubbed via `ScrubBytesGuard`).
+const MAX_ERROR_BODY_PROBE_BYTES: usize = 1024;
+
 /// Control directive returned by the streaming consumer callback after inspecting each [`TokenEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamControl {
@@ -256,6 +260,15 @@ where
         )));
     }
     if !(200..=299).contains(&head.status) {
+        if matches!(head.status, 400 | 413)
+            && probe_context_overflow_error_body(reader, &initial_body.0, head.framing)
+        {
+            return Err(E::from(WireProtocolError::Http(
+                HttpError::ContextOverflow {
+                    status: head.status,
+                },
+            )));
+        }
         return Err(E::from(WireProtocolError::Http(HttpError::HttpStatus {
             status: head.status,
         })));
@@ -928,5 +941,256 @@ impl SseDecoder {
         };
         self.data_buf.scrub_and_clear();
         on_event(parsed?)
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|win| win.eq_ignore_ascii_case(needle))
+}
+
+fn contains_context_overflow_marker(bytes: &[u8]) -> bool {
+    contains_ascii_ignore_case(bytes, b"exceed_context_size_error")
+        || contains_ascii_ignore_case(bytes, b"exceeds the available context size")
+}
+
+struct StackErrorProbeReader<'a, R: Read> {
+    reader: &'a mut R,
+    initial: &'a [u8],
+    initial_pos: usize,
+}
+
+impl<'a, R: Read> StackErrorProbeReader<'a, R> {
+    fn new(reader: &'a mut R, initial: &'a [u8]) -> Self {
+        Self {
+            reader,
+            initial,
+            initial_pos: 0,
+        }
+    }
+
+    fn read_some(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.initial_pos < self.initial.len() {
+            let avail = self.initial.len() - self.initial_pos;
+            let take = avail.min(out.len());
+            out[..take].copy_from_slice(&self.initial[self.initial_pos..self.initial_pos + take]);
+            self.initial_pos += take;
+            return Some(take);
+        }
+        read_retry_eintr(self.reader, out).ok()
+    }
+
+    fn read_byte(&mut self) -> Option<u8> {
+        let mut b = [0u8; 1];
+        match self.read_some(&mut b) {
+            Some(1) => Some(b[0]),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded zero-heap, drop-scrubbed (`ScrubBytesGuard<1024>`) reader classifying HTTP `400`/`413`
+/// context-overflow responses without retaining raw response bytes or hanging on open sockets.
+fn probe_context_overflow_error_body<R: Read>(
+    reader: &mut R,
+    initial_body: &[u8],
+    framing: BodyFraming,
+) -> bool {
+    let mut probe = ScrubBytesGuard::<MAX_ERROR_BODY_PROBE_BYTES>::zeroed();
+    let mut src = StackErrorProbeReader::new(reader, initial_body);
+    let mut filled = 0usize;
+
+    match framing {
+        BodyFraming::ContentLength(cl) => {
+            let limit = cl.min(MAX_ERROR_BODY_PROBE_BYTES);
+            while filled < limit {
+                let Some(n) = src.read_some(&mut probe.as_mut_array()[filled..limit]) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+                if contains_context_overflow_marker(&probe.as_slice()[..filled]) {
+                    return true;
+                }
+            }
+        }
+        BodyFraming::CloseDelimited => {
+            while filled < MAX_ERROR_BODY_PROBE_BYTES {
+                let Some(n) =
+                    src.read_some(&mut probe.as_mut_array()[filled..MAX_ERROR_BODY_PROBE_BYTES])
+                else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+                if contains_context_overflow_marker(&probe.as_slice()[..filled]) {
+                    return true;
+                }
+            }
+        }
+        BodyFraming::Chunked => {
+            let mut line = ScrubBytesGuard::<64>::zeroed();
+            while filled < MAX_ERROR_BODY_PROBE_BYTES {
+                let mut line_len = 0usize;
+                loop {
+                    let Some(b) = src.read_byte() else {
+                        return contains_context_overflow_marker(&probe.as_slice()[..filled]);
+                    };
+                    if b == b'\n' {
+                        if line_len == 0 || line.as_slice()[line_len - 1] != b'\r' {
+                            return contains_context_overflow_marker(&probe.as_slice()[..filled]);
+                        }
+                        line_len -= 1;
+                        break;
+                    }
+                    if line_len >= line.as_slice().len() {
+                        return contains_context_overflow_marker(&probe.as_slice()[..filled]);
+                    }
+                    line.as_mut_array()[line_len] = b;
+                    line_len += 1;
+                }
+                let Ok(line_str) = core::str::from_utf8(&line.as_slice()[..line_len]) else {
+                    break;
+                };
+                let size_part = line_str.split(';').next().unwrap_or("").trim();
+                if size_part.is_empty()
+                    || size_part.len() > 16
+                    || !size_part.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    break;
+                }
+                let Ok(mut chunk_rem) = usize::from_str_radix(size_part, 16) else {
+                    break;
+                };
+                if chunk_rem == 0 {
+                    break;
+                }
+                while chunk_rem > 0 && filled < MAX_ERROR_BODY_PROBE_BYTES {
+                    let want = chunk_rem.min(MAX_ERROR_BODY_PROBE_BYTES - filled);
+                    let Some(n) = src.read_some(&mut probe.as_mut_array()[filled..filled + want])
+                    else {
+                        return contains_context_overflow_marker(&probe.as_slice()[..filled]);
+                    };
+                    if n == 0 {
+                        return contains_context_overflow_marker(&probe.as_slice()[..filled]);
+                    }
+                    filled += n;
+                    chunk_rem -= n;
+                    if contains_context_overflow_marker(&probe.as_slice()[..filled]) {
+                        return true;
+                    }
+                }
+                if filled >= MAX_ERROR_BODY_PROBE_BYTES {
+                    break;
+                }
+                let cr = src.read_byte();
+                let lf = src.read_byte();
+                if cr != Some(b'\r') || lf != Some(b'\n') {
+                    break;
+                }
+            }
+        }
+    }
+
+    contains_context_overflow_marker(&probe.as_slice()[..filled])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_400_and_413_context_overflow_classified_across_framings_without_raw_leak() {
+        let body = concat!(
+            r#"{"error":{"code":400,"#,
+            r#""message":"request (4500 tokens) exceeds the available context size (4096 tokens)","#,
+            r#""type":"exceed_context_size_error"}}"#,
+        );
+        let cl_resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut cursor = std::io::Cursor::new(cl_resp.as_bytes());
+        let err = stream_http_sse::<_, WireProtocolError, _>(
+            &mut cursor,
+            WireDialect::OpenAiChatCompletions,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            |_| Ok(StreamControl::Continue),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            WireProtocolError::Http(HttpError::ContextOverflow { status: 400 })
+        );
+        assert!(!format!("{err}").contains("4500"));
+
+        // Chunked HTTP 413 with message-only match split across chunks.
+        let p1 = r#"{"error":{"message":"input exceeds the "#;
+        let p2 = r#"available context size limit"}}"#;
+        let chunked_resp = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            p1.len(),
+            p1,
+            p2.len(),
+            p2
+        );
+        let mut c2 = std::io::Cursor::new(chunked_resp.as_bytes());
+        let err2 = stream_http_sse::<_, WireProtocolError, _>(
+            &mut c2,
+            WireDialect::NativeCompletion,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            |_| Ok(StreamControl::Continue),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err2,
+            WireProtocolError::Http(HttpError::ContextOverflow { status: 413 })
+        );
+
+        // Generic HTTP 400 without overflow marker stays HttpStatus { status: 400 }.
+        let generic =
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 23\r\n\r\n{\"error\":\"bad_request\"}";
+        let mut c3 = std::io::Cursor::new(generic.as_bytes());
+        let err3 = stream_http_sse::<_, WireProtocolError, _>(
+            &mut c3,
+            WireDialect::OpenAiChatCompletions,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            |_| Ok(StreamControl::Continue),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err3,
+            WireProtocolError::Http(HttpError::HttpStatus { status: 400 })
+        );
+
+        // Marker beyond 1 KiB cap is not read (bounded probe) -> falls back to HttpStatus.
+        let huge_prefix = "x".repeat(MAX_ERROR_BODY_PROBE_BYTES + 32);
+        let huge_body = format!("{huge_prefix}exceed_context_size_error");
+        let huge_resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{}",
+            huge_body.len(),
+            huge_body
+        );
+        let mut c4 = std::io::Cursor::new(huge_resp.as_bytes());
+        let err4 = stream_http_sse::<_, WireProtocolError, _>(
+            &mut c4,
+            WireDialect::OpenAiChatCompletions,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            |_| Ok(StreamControl::Continue),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err4,
+            WireProtocolError::Http(HttpError::HttpStatus { status: 400 })
+        );
     }
 }

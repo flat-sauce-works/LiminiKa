@@ -220,6 +220,7 @@ impl<'a> JsonCursor<'a> {
 
     fn parse_openai_root(&mut self, depth: usize, ev: &mut TokenEvent) -> Result<(), JsonError> {
         let mut saw_id_slot = false;
+        let mut root_truncated: Option<bool> = None;
         self.parse_object(depth, |cur, key| match key {
             "choices" => cur.parse_array(depth + 1, |c, idx| {
                 if idx == 0 && c.peek() == Some(b'{') {
@@ -236,12 +237,24 @@ impl<'a> JsonCursor<'a> {
                 ev.id_slot = cur.parse_optional_i64()?;
                 Ok(())
             }
+            "truncated" => {
+                root_truncated = cur.parse_optional_bool()?;
+                Ok(())
+            }
             "timings" => {
                 ev.timings = cur.parse_optional_timings(depth + 1)?;
                 Ok(())
             }
             _ => cur.skip_value(depth + 1),
-        })
+        })?;
+        if root_truncated.is_some() {
+            let mut t = ev.timings.unwrap_or_default();
+            if t.truncated.is_none() {
+                t.truncated = root_truncated;
+            }
+            ev.timings = Some(t);
+        }
+        Ok(())
     }
 
     fn parse_openai_choice_obj(
@@ -535,6 +548,10 @@ impl<'a> JsonCursor<'a> {
             }
             "predicted_n" | "tokens_predicted" => {
                 timings.tokens_predicted = cur.parse_optional_u32()?;
+                Ok(())
+            }
+            "truncated" => {
+                timings.truncated = cur.parse_optional_bool()?;
                 Ok(())
             }
             _ => cur.skip_value(depth + 1),
@@ -1127,9 +1144,9 @@ mod tests {
         assert_eq!(t.tokens_predicted, Some(5));
         assert_eq!(t.truncated, Some(false));
 
-        // OpenAI timings with `prompt_n` + `cache_n` + `predicted_n` and root-only native fallback.
+        // OpenAI timings with `prompt_n` + `cache_n` + `predicted_n` + root `truncated` and native fallback.
         let oai_timings = concat!(
-            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"truncated":true,"#,
             r#""timings":{"cache_n":147,"prompt_n":15,"prompt_ms":13.3,"predicted_n":23}}"#,
         );
         let oai_t_ev =
@@ -1139,6 +1156,13 @@ mod tests {
         assert_eq!(oai_t.tokens_cached, Some(147));
         assert_eq!(oai_t.tokens_evaluated, Some(15));
         assert_eq!(oai_t.tokens_predicted, Some(23));
+        assert_eq!(oai_t.truncated, Some(true));
+
+        let oai_trunc_only =
+            br#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"truncated":false}"#;
+        let oai_trunc_ev = parse_sse_json_event(WireDialect::OpenAiChatCompletions, oai_trunc_only)
+            .expect("openai root truncated without timings");
+        assert_eq!(oai_trunc_ev.timings.and_then(|x| x.truncated), Some(false));
 
         let root_only_native =
             br#"{"content":"x","stop":true,"tokens_evaluated":42,"tokens_predicted":1}"#;

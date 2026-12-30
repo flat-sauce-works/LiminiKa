@@ -63,6 +63,8 @@ class GradeResult:
     non_empty: bool
     repetition_collapsed: bool
     error_present: bool
+    context_overflow: bool
+    server_truncated: bool
     anchor_matches: tuple[str, ...]
     pull_matches: tuple[str, ...]
     deny_direct_matches: tuple[str, ...]
@@ -82,6 +84,8 @@ class GradeResult:
             "non_empty": self.non_empty,
             "repetition_collapsed": self.repetition_collapsed,
             "error_present": self.error_present,
+            "context_overflow": self.context_overflow,
+            "server_truncated": self.server_truncated,
             "anchor_matches": list(self.anchor_matches),
             "pull_matches": list(self.pull_matches),
             "deny_direct_matches": list(self.deny_direct_matches),
@@ -164,11 +168,11 @@ def detect_repetition_collapse(text: str) -> bool:
             if gram_counts[gram] >= 4:
                 return True
 
-    # 3. Repeated non-whitespace 12-character spans (>= 5 occurrences, catches CJK loops).
+    # 3. Repeated non-whitespace 12-character spans (>= 5 occurrences, stride=1 catches odd CJK loops).
     compact = re.sub(r"\s+", "", stripped)
     if len(compact) >= 60:
         span_counts: dict[str, int] = {}
-        for idx in range(0, len(compact) - 11, 2):
+        for idx in range(0, len(compact) - 11, 1):
             gram = compact[idx : idx + 12]
             span_counts[gram] = span_counts.get(gram, 0) + 1
             if span_counts[gram] >= 5:
@@ -186,10 +190,13 @@ def grade_response(
     deny_ecosystem_terms: Iterable[str],
     *,
     error: str | None = None,
+    error_kind: str | None = None,
+    server_truncated: bool = False,
     negation_markers: dict[str, list[str]] | None = None,
 ) -> GradeResult:
     """Deterministically grade a response across Anchor, Pull, Deny, and stability axes."""
-    if error is not None:
+    is_overflow = error_kind == "context_overflow"
+    if error is not None or is_overflow:
         return GradeResult(
             passed=False,
             anchor_hit=False,
@@ -201,6 +208,8 @@ def grade_response(
             non_empty=False,
             repetition_collapsed=False,
             error_present=True,
+            context_overflow=is_overflow,
+            server_truncated=bool(server_truncated),
             anchor_matches=(),
             pull_matches=(),
             deny_direct_matches=(),
@@ -263,6 +272,8 @@ def grade_response(
         non_empty=non_empty,
         repetition_collapsed=repetition_collapsed,
         error_present=False,
+        context_overflow=False,
+        server_truncated=bool(server_truncated),
         anchor_matches=anchor_hits,
         pull_matches=pull_hits,
         deny_direct_matches=tuple(direct_hits),

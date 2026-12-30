@@ -2,8 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thin stdin/stdout JSON-Lines production driver calling official `liminika-kit` public APIs
-//! (`0` float, `0` external crates, `0 std::net`, `0 std::fs`, `0 std::env`, `0 std::time`,
-//! `0 std::process`, `0` panics/unwraps).
+//! (`0` float, `0` external crates, `0 std::net`, `0 std::fs`, `0 std::time`, `0 std::process`,
+//! `0` panics/unwraps).
+//!
+//! One-shot CLI entrypoint:
+//! - `--resolve-env [--config <path>] [--home-dir <path>] [--data-dir <path>]`
+//!   `[--state-dir <path>] [--models-dir <path>] [--model-path <path>] [--inference-bin <path>]`
+//!   collects an [`EnvironmentSnapshot`] strictly at this CLI entrypoint, resolves Layer 1+2 via
+//!   `liminika_kit::environment`, emits `{"ok":true,"resolved_paths":{...},"redacted_view":{...}}`
+//!   on stdout, and exits. The stdin/stdout JSON-Lines loop uses `0 std::env` and `0 std::fs`.
 //!
 //! Supported stdin JSON-Lines commands:
 //! - `{"cmd":"self_check"}` — runs the offline WASM-clean [`ShadowBoardSandboxTarget`] contract.
@@ -12,8 +19,10 @@
 //!   endpoint.
 //! - `{"cmd":"turn", ...}` — runs one public `Shadow` x `Llama` turn via
 //!   [`execute_shadow_llama_public_retained_turn`] (supporting `retained_slots`,
-//!   `expand_retained_digests`, and optional `PublicStreamArbiter`) and emits response text +
-//!   unified NDJSON telemetry.
+//!   `retained_auto_expand`, `expand_retained_digests`, `top_logprobs`, and optional
+//!   [`PublicStreamArbiter`]) and emits response text + unified NDJSON telemetry.
+//! - `{"cmd":"confined_diag_turn", ...}` — runs one isolated confined native `/completion` turn
+//!   with synchronous `/slots/{id}?action=erase` and returns strictly non-secret metadata.
 //! - `{"cmd":"retained_append", ...}` — appends one public record into `PublicRetainedStore`.
 //! - `{"cmd":"retained_flush"}` — flushes the active public retained leaf to `MemoryBlobStore`.
 //! - `{"cmd":"reset_retained"}` — resets the in-memory `PublicRetainedStore` and blob store.
@@ -25,36 +34,44 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
 
 use liminika_kit::{
-    CompositeBranchInput, MAX_IR_RETAINED_SLOTS, PublicHostAxisSnapshot, PublicIrText,
-    RetainedContextSlot, SandboxContractConfig, ShadowAblationStage, ShadowBoardSandboxTarget,
-    ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaCallContext, ShadowLlamaTurnInput,
-    ShadowRetainedSession, UnifiedLlamaTurnTelemetry, WasmDeterministicCryptoBackend,
-    erase_shadow_llama_public_retained_kv_slot, execute_shadow_llama_public_retained_turn,
+    CompositeBranchInput, EnvironmentCliOverrides, EnvironmentError, EnvironmentSlot,
+    EnvironmentSnapshot, EvaluationTier, HostPlatform, KitError, MAX_IR_RETAINED_SLOTS,
+    PublicHostAxisSnapshot, PublicIrText, RetainedContextSlot, SandboxContractConfig,
+    ShadowAblationStage, ShadowBoardSandboxTarget, ShadowCompositeBoard, ShadowLaneFragment,
+    ShadowLlamaCallContext, ShadowLlamaConfinedInput, ShadowLlamaTurnInput, ShadowRetainedSession,
+    UnifiedLlamaTurnTelemetry, WasmDeterministicCryptoBackend, absolutize_cli_path,
+    erase_shadow_llama_public_retained_kv_slot, execute_shadow_llama_confined_retained_turn,
+    execute_shadow_llama_public_retained_turn, format_redacted_environment_json,
     format_sandbox_contract_report_json, format_unified_llama_turn_ndjson,
-    open_loopback_llama_client, reset_shadow_llama_public_retained_session,
+    open_loopback_llama_client, reset_shadow_llama_public_retained_session, resolve_environment,
     run_app_sandbox_contract, verify_board_level1_replay,
 };
 use liminika_llama::{
-    ArbiterConfig, LlamaSidecarClient, LoopbackTarget, MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES,
-    PublicArbiterSession, PublicStreamArbiter, SidecarClientConfig, StopSequences,
-    TcpLoopbackTransport, WireDialect, default_stream_arbiter_policy,
-    default_stream_arbiter_topology,
+    ArbiterConfig, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget,
+    MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES, PublicArbiterSession, PublicStreamArbiter,
+    SidecarClientConfig, StopSequences, StreamTransport, TcpLoopbackTransport, WireDialect,
+    default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
-use liminika_llm::confinement::PublicText;
+use liminika_llm::confinement::{ConfinedText, PublicText};
 use liminika_llm::diagnostics::{CoalescingEventRing, LatencyPressureConfig};
 use liminika_llm::packer::BudgetHint;
 use liminika_platform_net::LoopbackTransportConfig;
 use liminika_runtime::{
     AgeEpochs, AxisId, BaseArtifactPolicy, DecayUnitSec, GraphBlueprint, KernelInput,
-    LACUNA_CODE_EXTERIOR, MemoryBlobStore, NoopStateStore, PortObservation, PublicRetainedStore,
-    Q7_MAX, RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig, Runtime, ScopeFrame,
-    ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget, StepRequest, WallClockSec,
-    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, escape_json,
+    LACUNA_CODE_EXTERIOR, MemoryBlobStore, NoopStateStore, POLICY_TAG_SECRET, PortObservation,
+    PublicRetainedStore, Q7_MAX, RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig,
+    Runtime, ScopeFrame, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget, StepRequest,
+    WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
+    escape_json,
 };
-use liminika_shadow::{ExpansionPolicy, ExternalScoreSlot, NullContextProvider};
+use liminika_shadow::{
+    ExpansionPolicy, ExternalScoreSlot, LocalFrameSpec, NullContextProvider, ObservationSignal,
+};
 use liminika_spec::parse_and_validate_lmnk;
 
 const DRIVER_BLUEPRINT: &str = r#"// name: bench_driver.lmnk
@@ -84,6 +101,11 @@ space root_public {
         tags = egress_sink
     }
 
+    port local_port {
+        slot = 3
+        role = subspace
+    }
+
     lane public_egress_lane {
         ports = anchor_port | pub_port | egress_port
         required = anchor_port | egress_port
@@ -94,6 +116,12 @@ space root_public {
     lane public_lane {
         ports = anchor_port | pub_port
         required = anchor_port
+        bypass_ok = true
+    }
+
+    lane local_lane {
+        ports = anchor_port | local_port
+        required = anchor_port | local_port
         bypass_ok = true
     }
 }
@@ -134,9 +162,17 @@ space public_branch {
         bypass_ok = true
     }
 }
+
+space confined_branch {
+    parents = root_public:local_port
+    zone = confined
+    tags = secret
+    cadence = 10m
+}
 "#;
 
 const PUBLIC_SPACE: SpaceId = SpaceId(1);
+const CONFINED_SPACE: SpaceId = SpaceId(2);
 const DRIVER_RETAINED_DOMAIN_TAG: u64 = 0x5348_4144_4F57_0001;
 const MAX_JSON_NESTING: usize = 8;
 const MAX_INPUT_LINE_BYTES: usize = 1_048_576;
@@ -422,6 +458,17 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+enum DriverErr {
+    Plain(String),
+    ContextOverflow { status: u16, msg: String },
+}
+
+impl From<String> for DriverErr {
+    fn from(msg: String) -> Self {
+        Self::Plain(msg)
+    }
+}
+
 struct DriverSession {
     blueprint: GraphBlueprint,
     mint_rt: Runtime,
@@ -429,6 +476,7 @@ struct DriverSession {
     mint_tick: u64,
     retained_seq: u64,
     default_attach_runtime: bool,
+    evaluation_tier: EvaluationTier,
     target: LoopbackTarget,
     session: ShadowRetainedSession,
     blob_store: MemoryBlobStore,
@@ -471,6 +519,11 @@ impl DriverSession {
             .ok_or_else(|| "invalid_ablation_stage".to_string())?;
 
         let attach_rt = opt_bool(obj, "attach_runtime")?.unwrap_or(true);
+        let evaluation_tier = match opt_str(obj, "evaluation_tier")? {
+            None => EvaluationTier::BaseVanilla,
+            Some(raw) => EvaluationTier::parse_ascii_label(raw)
+                .ok_or_else(|| "invalid_evaluation_tier".to_string())?,
+        };
         let mut board = ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, stage)
             .map_err(|e| format!("{e:?}"))?;
         if attach_rt {
@@ -565,6 +618,7 @@ impl DriverSession {
             mint_tick: 1_000,
             retained_seq: 0,
             default_attach_runtime: attach_rt,
+            evaluation_tier,
             target,
             session,
             blob_store: MemoryBlobStore::new(),
@@ -574,13 +628,16 @@ impl DriverSession {
         })
     }
 
-    fn step_public_outcome(&mut self) -> Result<liminika_runtime::StepOutcome, String> {
+    fn step_space_outcome(
+        &mut self,
+        focus_id: SpaceId,
+    ) -> Result<liminika_runtime::StepOutcome, String> {
         self.mint_tick = self.mint_tick.saturating_add(1);
         let node = *self
             .mint_rt
             .graph()
-            .node(PUBLIC_SPACE)
-            .ok_or_else(|| "missing_public_node".to_string())?;
+            .node(focus_id)
+            .ok_or_else(|| "missing_target_space_node".to_string())?;
         let sig = node.locality_sig_hint;
         let mut input = KernelInput::empty();
         input.scope = ScopeFrame::from_masks(ScopeMasks {
@@ -608,7 +665,7 @@ impl DriverSession {
         self.mint_rt
             .step_space(
                 StepRequest {
-                    focus_id: PUBLIC_SPACE,
+                    focus_id,
                     base_input: &input,
                     query_sig: sig,
                     telemetry: &telemetry,
@@ -620,14 +677,18 @@ impl DriverSession {
             .map_err(|e| format!("{e:?}"))
     }
 
-    fn handle_turn(&mut self, obj: &BTreeMap<String, JVal>) -> Result<String, String> {
+    fn step_public_outcome(&mut self) -> Result<liminika_runtime::StepOutcome, String> {
+        self.step_space_outcome(PUBLIC_SPACE)
+    }
+
+    fn handle_turn(&mut self, obj: &BTreeMap<String, JVal>) -> Result<String, DriverErr> {
         let model = opt_str(obj, "model")?.unwrap_or("local");
         let user_prompt =
             opt_str(obj, "user_prompt")?.ok_or_else(|| "missing_user_prompt".to_string())?;
         let dialect = match opt_str(obj, "dialect")?.unwrap_or("openai_chat") {
             "openai_chat" => WireDialect::OpenAiChatCompletions,
             "native" => WireDialect::NativeCompletion,
-            _ => return Err("invalid_dialect".to_string()),
+            _ => return Err("invalid_dialect".to_string().into()),
         };
 
         let mut input = ShadowLlamaTurnInput::new_chat(
@@ -647,6 +708,12 @@ impl DriverSession {
             input = input
                 .with_temperature_milli(temp_milli)
                 .map_err(|e| format!("{e:?}"))?;
+        }
+        if let Some(top_lp) = opt_u8(obj, "top_logprobs")? {
+            if top_lp > 20 {
+                return Err("invalid_top_logprobs".to_string().into());
+            }
+            input.request.top_logprobs = top_lp;
         }
         if let Some(seed) = opt_u32(obj, "seed")? {
             input.request.seed = Some(seed);
@@ -705,21 +772,49 @@ impl DriverSession {
         // Pre-validate every turn member (`INV-11` atomicity) BEFORE mutating the `0x0405`
         // retained reference ring or stepping the mint runtime.
         let expand_digests = parse_hex_digests(obj, "expand_retained_digests")?;
+        let retained_auto_expand = opt_bool(obj, "retained_auto_expand")?.unwrap_or(false);
+        let retained_max_leaves = opt_u64(obj, "retained_max_leaves")?.unwrap_or(4);
+        if retained_max_leaves > 4 {
+            return Err("invalid_retained_max_leaves".to_string().into());
+        }
         let include_active_leaf = opt_bool(obj, "include_active_retained_leaf")?.unwrap_or(false);
         let mut explicit_slots = Vec::new();
         parse_retained_slots(obj, "retained_slots", &mut explicit_slots)?;
         parse_deny_guard_terms(obj, "deny_guard_terms", &mut input.deny_guard_terms)?;
 
+        self.evaluation_tier
+            .validate_turn_inputs(input.deny_guard_terms.len(), expand_digests.len())
+            .map_err(|_| "base_vanilla_forbids_manual_overrides".to_string())?;
+        if retained_auto_expand && !expand_digests.is_empty() {
+            return Err("conflicting_retained_expand_modes".to_string().into());
+        }
+
         let verify_now = opt_bool(obj, "verify_replay")?.unwrap_or(false);
         if verify_now && (self.session.board().runtime().is_none() || !input.commit_runtime) {
-            return Err("verify_replay_requires_attached_commit_runtime".to_string());
+            return Err("verify_replay_requires_attached_commit_runtime"
+                .to_string()
+                .into());
         }
         let use_arbiter = opt_bool(obj, "use_arbiter")?.unwrap_or(self.arbiter.is_some());
         if use_arbiter && self.arbiter.is_none() {
-            return Err("arbiter_not_configured".to_string());
+            return Err("arbiter_not_configured".to_string().into());
         }
 
-        if !expand_digests.is_empty() || include_active_leaf {
+        if retained_auto_expand {
+            let backend = WasmDeterministicCryptoBackend;
+            let expansion = self
+                .session
+                .expand_public_retained_autonomous(
+                    retained_max_leaves as usize,
+                    include_active_leaf,
+                    &self.blob_store,
+                    &BaseArtifactPolicy::RequireContentHash,
+                    &backend,
+                    &backend,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            input.retained_slots.extend(expansion.slots);
+        } else if !expand_digests.is_empty() || include_active_leaf {
             let backend = WasmDeterministicCryptoBackend;
             let expansion = self
                 .session
@@ -760,7 +855,15 @@ impl DriverSession {
             },
             &mut self.llm_sink,
         )
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| match e {
+            KitError::Llama(LlamaClientError::ContextOverflow { status }) => {
+                DriverErr::ContextOverflow {
+                    status,
+                    msg: format!("{e:?}"),
+                }
+            }
+            other => DriverErr::Plain(format!("{other:?}")),
+        })?;
 
         let replay_rep = if verify_now {
             Some(
@@ -771,7 +874,8 @@ impl DriverSession {
             None
         };
 
-        let mut tel = UnifiedLlamaTurnTelemetry::new(&outcome);
+        let mut tel =
+            UnifiedLlamaTurnTelemetry::new(&outcome).with_evaluation_tier(self.evaluation_tier);
         if let Some(ref rep) = replay_rep {
             tel = tel.with_replay_report(rep);
         }
@@ -782,6 +886,99 @@ impl DriverSession {
         let safe_text = escape_json(&outcome.inference.text);
         Ok(format!(
             "{{\"ok\":true,\"cmd\":\"turn\",\"text\":\"{safe_text}\",\"telemetry\":{telemetry_json}}}"
+        ))
+    }
+
+    fn handle_confined_diag_turn(
+        &mut self,
+        obj: &BTreeMap<String, JVal>,
+    ) -> Result<String, DriverErr> {
+        let model = opt_str(obj, "model")?.unwrap_or("local");
+        let canary_prompt =
+            opt_str(obj, "canary_prompt")?.ok_or_else(|| "missing_canary_prompt".to_string())?;
+        if canary_prompt.is_empty() {
+            return Err("empty_canary_prompt".to_string().into());
+        }
+        let slot_id = opt_u32(obj, "slot_id")?.unwrap_or(0);
+        let max_tokens = opt_u32(obj, "max_tokens")?.unwrap_or(16);
+        let temp_milli = opt_u32(obj, "temperature_milli")?.unwrap_or(0);
+        let seed = opt_u32(obj, "seed")?;
+        let now_unix_sec = opt_u64(obj, "now_unix_sec")?.unwrap_or(self.mint_tick);
+
+        let mut req = LoopbackConfinedRequest::new(
+            self.target,
+            WireDialect::NativeCompletion,
+            PublicText::new(model),
+            ConfinedText::new(canary_prompt),
+        )
+        .with_temperature_milli(temp_milli)
+        .map_err(|e| format!("{e:?}"))?;
+        req.max_tokens = max_tokens;
+        req.top_logprobs = 0;
+        req.dedicated_slot_id = Some(slot_id);
+        req.seed = seed;
+
+        let mut step_out = self.step_space_outcome(CONFINED_SPACE)?;
+        let clearance = step_out
+            .decision
+            .junctions
+            .primary_action_clearance
+            .take()
+            .ok_or_else(|| "clearance_denied".to_string())?;
+        let confined_crc32 = self
+            .mint_rt
+            .graph()
+            .node(CONFINED_SPACE)
+            .ok_or_else(|| "missing_confined_space".to_string())?
+            .topology_crc32;
+        let mut sig = ObservationSignal::unobserved(0xC0FF_EE01);
+        sig.policy_tag = POLICY_TAG_SECRET;
+        let root_spec = LocalFrameSpec {
+            scope_masks: ScopeMasks {
+                focal: 1,
+                read: 1,
+                write: 0,
+            },
+            signal: sig,
+            base_cost: 8,
+            is_required_guard: false,
+            is_vetoed: false,
+            is_masked: false,
+            weak_evidence: false,
+        };
+
+        let (_plan, turn_res) = execute_shadow_llama_confined_retained_turn(
+            &mut self.session,
+            &mut self.client,
+            ShadowLlamaConfinedInput {
+                root_spec: &root_spec,
+                children: &[],
+                request: &req,
+                commit_target: None,
+                now_unix_sec,
+            },
+            ShadowLlamaCallContext {
+                provider: &NullContextProvider,
+                clearance,
+                topology_crc32: confined_crc32,
+            },
+            &mut self.llm_sink,
+        )
+        .map_err(|e| match e {
+            KitError::Llama(LlamaClientError::ContextOverflow { status }) => {
+                DriverErr::ContextOverflow {
+                    status,
+                    msg: format!("{e:?}"),
+                }
+            }
+            other => DriverErr::Plain(format!("{other:?}")),
+        })?;
+        let slot_erased = !turn_res.kv_tainted_by_confined;
+        let elapsed_ms = self.client.transport().last_attempt_elapsed_ms();
+        drop(turn_res);
+        Ok(format!(
+            "{{\"ok\":true,\"cmd\":\"confined_diag_turn\",\"slot_id\":{slot_id},\
+             \"slot_erased\":{slot_erased},\"elapsed_ms\":{elapsed_ms}}}"
         ))
     }
 
@@ -838,7 +1035,7 @@ impl DriverSession {
             RetainedStoreConfig::default(),
         )
         .map_err(|e| format!("{e:?}"))?;
-        *self.session.public_retained_mut() = fresh;
+        self.session.reset_public_retained(fresh);
         self.blob_store = MemoryBlobStore::new();
         self.retained_seq = 0;
         Ok("{\"ok\":true,\"cmd\":\"reset_retained\"}".to_string())
@@ -1273,46 +1470,61 @@ fn dispatch_line(line: &str, session: &mut Option<DriverSession>) -> (String, bo
             );
         }
     };
-    let res = match cmd {
+    let res: Result<String, DriverErr> = match cmd {
         "quit" => return ("{\"ok\":true,\"cmd\":\"quit\"}".to_string(), true),
-        "self_check" => handle_self_check(),
-        "configure" => DriverSession::open(&parsed).map(|s| {
-            *session = Some(s);
-            "{\"ok\":true,\"cmd\":\"configure\"}".to_string()
-        }),
+        "self_check" => handle_self_check().map_err(DriverErr::from),
+        "configure" => DriverSession::open(&parsed)
+            .map(|s| {
+                *session = Some(s);
+                "{\"ok\":true,\"cmd\":\"configure\"}".to_string()
+            })
+            .map_err(DriverErr::from),
         "turn" => match session.as_mut() {
             Some(s) => s.handle_turn(&parsed),
-            None => Err("not_configured".to_string()),
+            None => Err("not_configured".to_string().into()),
+        },
+        "confined_diag_turn" => match session.as_mut() {
+            Some(s) => s.handle_confined_diag_turn(&parsed),
+            None => Err("not_configured".to_string().into()),
         },
         "retained_append" => match session.as_mut() {
-            Some(s) => s.handle_retained_append(&parsed),
-            None => Err("not_configured".to_string()),
+            Some(s) => s.handle_retained_append(&parsed).map_err(DriverErr::from),
+            None => Err("not_configured".to_string().into()),
         },
         "retained_flush" => match session.as_mut() {
-            Some(s) => s.handle_retained_flush(),
-            None => Err("not_configured".to_string()),
+            Some(s) => s.handle_retained_flush().map_err(DriverErr::from),
+            None => Err("not_configured".to_string().into()),
         },
         "reset_retained" => match session.as_mut() {
-            Some(s) => s.handle_reset_retained(),
-            None => Err("not_configured".to_string()),
+            Some(s) => s.handle_reset_retained().map_err(DriverErr::from),
+            None => Err("not_configured".to_string().into()),
         },
         "reset" => match session.as_mut() {
-            Some(s) => s.handle_reset(&parsed),
-            None => Err("not_configured".to_string()),
+            Some(s) => s.handle_reset(&parsed).map_err(DriverErr::from),
+            None => Err("not_configured".to_string().into()),
         },
         "erase_slot" => match session.as_mut() {
-            Some(s) => s.handle_erase_slot(&parsed),
-            None => Err("not_configured".to_string()),
+            Some(s) => s.handle_erase_slot(&parsed).map_err(DriverErr::from),
+            None => Err("not_configured".to_string().into()),
         },
         "verify_replay" => match session.as_ref() {
-            Some(s) => s.handle_verify_replay(),
-            None => Err("not_configured".to_string()),
+            Some(s) => s.handle_verify_replay().map_err(DriverErr::from),
+            None => Err("not_configured".to_string().into()),
         },
-        _ => Err("unknown_cmd".to_string()),
+        _ => Err("unknown_cmd".to_string().into()),
     };
     match res {
         Ok(out) => (out, false),
-        Err(err) => (
+        Err(DriverErr::ContextOverflow { status, msg }) => (
+            format!(
+                "{{\"ok\":false,\"cmd\":\"{}\",\"error_kind\":\"context_overflow\",\
+                 \"http_status\":{status},\"error\":\"{}\"}}",
+                escape_json(cmd),
+                escape_json(&msg)
+            ),
+            false,
+        ),
+        Err(DriverErr::Plain(err)) => (
             format!(
                 "{{\"ok\":false,\"cmd\":\"{}\",\"error\":\"{}\"}}",
                 escape_json(cmd),
@@ -1323,16 +1535,138 @@ fn dispatch_line(line: &str, session: &mut Option<DriverSession>) -> (String, bo
     }
 }
 
-fn main() {
-    let stdin = io::stdin();
+fn collect_driver_env_snapshot() -> EnvironmentSnapshot {
+    let mut snapshot = EnvironmentSnapshot::empty(HostPlatform::current());
+    for (raw_k, raw_v) in std::env::vars_os() {
+        let b = OsStr::as_encoded_bytes(&raw_k);
+        if b.len() >= 5 && b[..4].eq_ignore_ascii_case(b"LMNK") && b[4] == b'_' {
+            match (raw_k.to_str(), raw_v.to_str()) {
+                (Some(k), Some(v)) => snapshot.lmnk_vars.push((k.to_string(), v.to_string())),
+                _ => snapshot.has_invalid_utf8_lmnk_var = true,
+            }
+        }
+    }
+    let read_os = |k: &str| std::env::var_os(k).and_then(|v| v.to_str().map(str::to_string));
+    snapshot.os_local_app_data = read_os("LOCALAPPDATA");
+    snapshot.os_home = read_os("HOME");
+    snapshot.os_xdg_config_home = read_os("XDG_CONFIG_HOME");
+    snapshot.os_xdg_data_home = read_os("XDG_DATA_HOME");
+    snapshot.os_xdg_state_home = read_os("XDG_STATE_HOME");
+    snapshot
+}
+
+fn fmt_opt_json_str(opt: Option<&str>) -> String {
+    opt.map_or_else(|| "null".to_string(), |s| format!("\"{}\"", escape_json(s)))
+}
+
+fn emit_cli_err(out: &mut impl Write, msg: &str, code: u8) -> ExitCode {
+    let _ = writeln!(out, "{{\"ok\":false,\"error\":\"{}\"}}", escape_json(msg));
+    ExitCode::from(code)
+}
+
+fn run_resolve_env_cli(args: &[String], out: &mut impl Write) -> ExitCode {
+    if args.first().map(String::as_str) != Some("--resolve-env") {
+        return emit_cli_err(out, "unsupported_cli_args", 2);
+    }
+    let mut raw = EnvironmentCliOverrides::default();
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        idx += 1;
+        let slot: Option<&mut Option<String>> = match flag {
+            "--config" => Some(&mut raw.config_path),
+            "--home-dir" => Some(&mut raw.home_dir),
+            "--data-dir" => Some(&mut raw.data_dir),
+            "--state-dir" => Some(&mut raw.state_dir),
+            "--models-dir" => Some(&mut raw.models_dir),
+            "--model-path" => Some(&mut raw.model_path),
+            "--inference-bin" => Some(&mut raw.inference_bin),
+            _ => None,
+        };
+        let Some(target) = slot else {
+            return emit_cli_err(out, &format!("unknown_flag:{flag}"), 2);
+        };
+        if target.is_some() {
+            return emit_cli_err(out, &format!("duplicate_flag:{flag}"), 2);
+        }
+        let Some(val) = args.get(idx) else {
+            return emit_cli_err(out, &format!("missing_value:{flag}"), 2);
+        };
+        idx += 1;
+        *target = Some(val.clone());
+    }
+
+    let snapshot = collect_driver_env_snapshot();
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string));
+    let abs =
+        |opt: Option<String>, s: EnvironmentSlot| -> Result<Option<String>, EnvironmentError> {
+            opt.map(|p| absolutize_cli_path(&p, cwd.as_deref(), snapshot.platform, s))
+                .transpose()
+        };
+    let resolved_res = (|| -> Result<_, EnvironmentError> {
+        let overrides = EnvironmentCliOverrides {
+            config_path: abs(raw.config_path, EnvironmentSlot::ConfigPath)?,
+            home_dir: abs(raw.home_dir, EnvironmentSlot::HomeDir)?,
+            data_dir: abs(raw.data_dir, EnvironmentSlot::DataDir)?,
+            state_dir: abs(raw.state_dir, EnvironmentSlot::StateDir)?,
+            models_dir: abs(raw.models_dir, EnvironmentSlot::ModelsDir)?,
+            model_path: abs(raw.model_path, EnvironmentSlot::ModelPath)?,
+            inference_bin: abs(raw.inference_bin, EnvironmentSlot::InferenceBin)?,
+        };
+        resolve_environment(&snapshot, &overrides)
+    })();
+
+    match resolved_res {
+        Ok(res) => {
+            let redacted = format_redacted_environment_json(&res.redacted_view());
+            let _ = writeln!(
+                out,
+                "{{\"ok\":true,\"resolved_paths\":{{\"config_path\":\"{}\",\"home_dir\":{},\
+                 \"data_dir\":\"{}\",\"state_dir\":\"{}\",\"models_dir\":\"{}\",\
+                 \"model_path\":{},\"inference_bin\":{}}},\"redacted_view\":{redacted}}}",
+                escape_json(&res.base.config_path.path),
+                fmt_opt_json_str(res.base.home_dir.as_ref().map(|e| e.path.as_str())),
+                escape_json(&res.base.data_dir.path),
+                escape_json(&res.base.state_dir.path),
+                escape_json(&res.inference.models_dir.path),
+                fmt_opt_json_str(res.inference.model_path.as_ref().map(|e| e.path.as_str())),
+                fmt_opt_json_str(
+                    res.inference
+                        .inference_bin
+                        .as_ref()
+                        .map(|e| e.path.as_str())
+                ),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let code = if matches!(err, EnvironmentError::ConfigIo(_)) {
+                1
+            } else {
+                3
+            };
+            emit_cli_err(out, &err.to_string(), code)
+        }
+    }
+}
+
+fn main() -> ExitCode {
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if !cli_args.is_empty() {
+        return run_resolve_env_cli(&cli_args, &mut out);
+    }
+
+    let stdin = io::stdin();
     let mut session: Option<DriverSession> = None;
 
     for raw in stdin.lock().lines() {
         let line = match raw {
             Ok(l) => l,
-            Err(_) => return,
+            Err(_) => return ExitCode::SUCCESS,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1340,10 +1674,11 @@ fn main() {
         }
         let (reply, should_quit) = dispatch_line(trimmed, &mut session);
         if writeln!(out, "{reply}").is_err() || out.flush().is_err() {
-            return;
+            return ExitCode::SUCCESS;
         }
         if should_quit {
             break;
         }
     }
+    ExitCode::SUCCESS
 }

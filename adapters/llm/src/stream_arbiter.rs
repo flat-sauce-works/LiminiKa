@@ -779,4 +779,71 @@ mod tests {
         );
         assert!(matches!(repacked, ScopedPackOutcome::Local { .. }));
     }
+
+    #[test]
+    fn public_stream_arbiter_zero_logprobs_runs_deny_and_repetition_guards_without_false_distress()
+    {
+        let topo = default_stream_arbiter_topology().expect("topo");
+        let policy = default_stream_arbiter_policy();
+        let cfg = ArbiterConfig {
+            repeat_token_limit: 3,
+            whitespace_token_limit: 3,
+            trigger_hold_tokens: 1,
+            ..ArbiterConfig::conservative()
+        };
+        let mut arb = PublicStreamArbiter::new(
+            topo,
+            policy,
+            PublicArbiterSession {
+                config: cfg,
+                base_budget: BudgetHint::nominal(256, 256, 64),
+                anchor_locality_sig: 0x33,
+                requests_egress: true,
+            },
+        )
+        .expect("arbiter");
+        assert!(arb.upward_mut().register_deny_term("iPhone"));
+        let mut sink = CoalescingEventRing::<16>::new();
+
+        // 1. Clean stream with zero logprobs (`top_logprobs = 0`) commits cleanly.
+        for tok in ["Orchard ", "harvest ", "inventory."] {
+            let mut ev = TokenEvent::default();
+            ev.text = tok.to_string();
+            let out = arb.step_token(&ev, false, &mut sink);
+            assert_eq!(out.upward.entropy_milli_nats, 0);
+            assert_eq!(out.upward.margin_milli_nats, u32::MAX);
+            assert!(!out.upward.signal_distressed);
+            assert_eq!(out.action, ArbiterAction::Continue);
+        }
+        assert_eq!(arb.finalize_stream(&mut sink), ArbiterAction::Continue);
+        assert_eq!(arb.take_committed_text(), "Orchard harvest inventory.");
+
+        // 2. Deny guard still aborts immediately at hold=1 with zero logprobs.
+        arb.reset_for_new_turn();
+        let mut hit = TokenEvent::default();
+        hit.text = "Use iPhone here.".to_string();
+        let out_hit = arb.step_token(&hit, false, &mut sink);
+        assert!(out_hit.upward.deny_guard_triggered);
+        assert!(matches!(
+            out_hit.action,
+            ArbiterAction::EarlyAbortAndRepack(_)
+        ));
+
+        // 3. Repetition guard still triggers with zero logprobs.
+        arb.reset_for_new_turn();
+        let mut rep_triggered = false;
+        for _ in 0..4 {
+            let mut ev = TokenEvent::default();
+            ev.text = "loop".to_string();
+            let out = arb.step_token(&ev, false, &mut sink);
+            if matches!(out.action, ArbiterAction::EarlyAbortAndRepack(_)) {
+                rep_triggered = true;
+                break;
+            }
+        }
+        assert!(
+            rep_triggered,
+            "repetition guard must fire with top_logprobs=0"
+        );
+    }
 }

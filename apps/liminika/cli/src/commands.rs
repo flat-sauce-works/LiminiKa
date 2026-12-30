@@ -15,6 +15,7 @@
 //! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
 //! - `init <out.lmnk> [--force] [--json]`
 //! - `hash <file> [--json]`
+//! - `env [--config <path>] [--home-dir <path>] [--json]`
 //! - `serve [--shadow] [--bind <127.x.y.z:port|[::1]:port>]`
 //!   `(--bearer-file <path> | --generate-bearer-file <path> [--force])`
 //!   `[--ablation <stage>] [--telemetry-log <path>] [--max-requests <N>] [--json]`
@@ -24,7 +25,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use liminika_kit::{
-    GatewayError, KitError, PackBlueprintOptions, blueprint_rel_label, check_blueprint_file,
+    EnvironmentError, EnvironmentSnapshot, GatewayError, HostPlatform, KitError,
+    PackBlueprintOptions, blueprint_rel_label, check_blueprint_file,
     generate_signing_keypair_files, hash_bounded_file_blake3, pack_blueprint_file,
     render_ddmin_map_json, render_ddmin_map_mermaid, simulate_blueprint_file,
     simulate_package_file, verify_package_file, write_starter_blueprint_file,
@@ -39,6 +41,7 @@ use liminika_runtime::{
 };
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
+use crate::env_cmd::{EnvCommandOptions, cmd_env, parse_env_args};
 use crate::serve::{ServeOptions, cmd_serve, parse_serve_args};
 use crate::verify_conformance::{
     VerifyConformanceOptions, cmd_verify_conformance, parse_verify_conformance_args,
@@ -136,6 +139,8 @@ pub enum CliCommand {
         /// Emit canonical machine-readable JSON output with zero host paths.
         json: bool,
     },
+    /// Inspect redacted environment and `lmnk.conf` path resolution (zero host paths).
+    Env(EnvCommandOptions),
     /// Serve the domain-agnostic `Shadow` local loopback gateway.
     Serve(ServeOptions),
     /// Run seeded adversarial conformance checks (`verify --conformance`) with automatic `ddmin`
@@ -337,6 +342,10 @@ impl From<KitError> for CliError {
             KitError::Process(e) => Self::PolicyRejected(e.to_string()),
             KitError::Shadow(e) => Self::PolicyRejected(e.to_string()),
             KitError::ShadowBridge(e) => Self::PolicyRejected(e.to_string()),
+            KitError::Environment(EnvironmentError::ConfigIo(kind)) => {
+                Self::Io(format!("config I/O error ({kind:?})"))
+            }
+            KitError::Environment(e) => Self::PolicyRejected(e.to_string()),
             KitError::Broadcast(e) => Self::PolicyRejected(e.to_string()),
             KitError::Verify(e) => Self::PolicyRejected(e.to_string()),
             KitError::TraceCodec(e) => Self::PolicyRejected(e.to_string()),
@@ -394,6 +403,7 @@ where
         "keygen" => parse_keygen_args(&mut it),
         "init" => parse_init_args(&mut it),
         "hash" => parse_hash_args(&mut it),
+        "env" => parse_env_args(&mut it),
         "serve" => parse_serve_args(&mut it),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}' (run `liminika --help`)"
@@ -923,24 +933,55 @@ fn parse_hash_scheme(raw: &str) -> Result<HashScheme, CliError> {
 /// Parses and executes CLI arguments, writing deterministic output to `out`.
 ///
 /// # Errors
-/// Returns [`CliError`] on argument errors, path guard violations, validation/audit failures,
-/// package integrity errors, or I/O errors.
+/// Returns [`CliError`] on usage, path guard, validation, integrity, or I/O errors.
 pub fn run_cli_args<I, S, W>(args: I, out: &mut W) -> Result<(), CliError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
     W: Write,
 {
+    let empty = EnvironmentSnapshot::empty(HostPlatform::current());
+    run_cli_args_with_env(args, &empty, None, out)
+}
+
+/// Parses and executes CLI arguments with a caller-supplied [`EnvironmentSnapshot`] and `cwd`.
+///
+/// # Errors
+/// Returns [`CliError`] on usage, path guard, configuration, validation, integrity, or I/O errors.
+pub fn run_cli_args_with_env<I, S, W>(
+    args: I,
+    snapshot: &EnvironmentSnapshot,
+    cwd: Option<&str>,
+    out: &mut W,
+) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    W: Write,
+{
     let cmd = parse_cli_args(args)?;
-    execute_command(&cmd, out)
+    execute_command_with_env(&cmd, snapshot, cwd, out)
 }
 
 /// Executes a parsed [`CliCommand`], writing deterministic output to `out`.
 ///
 /// # Errors
-/// Returns [`CliError`] on path guard violations, `.lmnk` spec or graph validation failures,
-/// package validation-gate rejections, cryptographic verification errors, or I/O failures.
+/// Returns [`CliError`] on path guard, validation, integrity, or I/O failures.
 pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), CliError> {
+    let empty = EnvironmentSnapshot::empty(HostPlatform::current());
+    execute_command_with_env(cmd, &empty, None, out)
+}
+
+/// Executes a parsed [`CliCommand`] with a caller-supplied [`EnvironmentSnapshot`] and `cwd`.
+///
+/// # Errors
+/// Returns [`CliError`] on path guard, configuration, validation, integrity, or I/O failures.
+pub fn execute_command_with_env<W: Write>(
+    cmd: &CliCommand,
+    snapshot: &EnvironmentSnapshot,
+    cwd: Option<&str>,
+    out: &mut W,
+) -> Result<(), CliError> {
     match cmd {
         CliCommand::Help => write_usage(out),
         CliCommand::Version => write_line(out, &format!("liminika {}", env!("CARGO_PKG_VERSION"))),
@@ -1005,6 +1046,7 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             json,
         } => cmd_init(output, *force, *json, out),
         CliCommand::Hash { input, json } => cmd_hash(input, *json, out),
+        CliCommand::Env(opts) => cmd_env(opts, snapshot, cwd, out),
         CliCommand::Serve(opts) => cmd_serve(opts, out),
         CliCommand::VerifyConformance(opts) => cmd_verify_conformance(opts, out),
     }
@@ -1028,6 +1070,7 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
                liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
                liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\
                liminika hash <file> [--json]\n\
+               liminika env [--config <path>] [--home-dir <path>] [--json]\n\
                liminika serve [--shadow] [--bind <127.x.y.z:port|[::1]:port>] \
              (--bearer-file <path> | --generate-bearer-file <path> [--force]) \
              [--ablation <stage>] [--telemetry-log <path>] [--telemetry-max-bytes <N>] \
@@ -1668,53 +1711,32 @@ mod tests {
     #[test]
     fn cli_error_boundary_matrix_fires_all_six_cli_error_variants() {
         use std::fs;
-
+        let check = |input: PathBuf| CliCommand::Check {
+            input,
+            detach_local: false,
+            json: false,
+        };
         let mut out = Vec::new();
         assert!(matches!(
             parse_cli_args(["unknown-subcmd"]),
             Err(CliError::Usage(_))
         ));
         assert!(matches!(
-            execute_command(
-                &CliCommand::Check {
-                    input: PathBuf::from(""),
-                    detach_local: false,
-                    json: false,
-                },
-                &mut out,
-            ),
+            execute_command(&check(PathBuf::from("")), &mut out),
             Err(CliError::PathGuard(_))
         ));
-
         let tmp =
             std::env::temp_dir().join(format!("liminika_cli_err_matrix_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::create_dir_all(&tmp);
-
-        let missing_lmnk = tmp.join("missing_file.lmnk");
         assert!(matches!(
-            execute_command(
-                &CliCommand::Check {
-                    input: missing_lmnk,
-                    detach_local: false,
-                    json: false,
-                },
-                &mut out,
-            ),
+            execute_command(&check(tmp.join("missing_file.lmnk")), &mut out),
             Err(CliError::Io(_))
         ));
-
         let bad_lmnk = tmp.join("bad_syntax.lmnk");
         fs::write(&bad_lmnk, "lmnk 1.0\nspace broken {").expect("write bad lmnk");
         assert!(matches!(
-            execute_command(
-                &CliCommand::Check {
-                    input: bad_lmnk,
-                    detach_local: false,
-                    json: false,
-                },
-                &mut out,
-            ),
+            execute_command(&check(bad_lmnk), &mut out),
             Err(CliError::Compile(_))
         ));
 

@@ -11,9 +11,9 @@
 //!   strictly at identical `(budget_chars, budget_tokens)` ceiling `B` (no boundary confinement).
 //! - Mode 3 (`sidecar`, Sidecar LiminiKa): `PagedLlmRuntime::new_sidecar` +
 //!   `process_sidecar_turn` + `LlmContourDirective` (`0` `.lmnkc` disk loads, `0 B` `.lmnkc` RAM,
-//!   `0 B` VRAM delta).
+//!   `0 B` device_mem delta).
 //! - Mode 4 (`embedded`, Embedded LiminiKa): `PagedLlmRuntime::new` + `process_llm_turn` +
-//!   `.lmnkc` v2 + `GroundedCorpus` + `DeepRopeSteerer` (`0 B` per-space VRAM delta).
+//!   `.lmnkc` v2 + `GroundedCorpus` + `DeepRopeSteerer` (`0 B` per-space device_mem delta).
 //!
 //! Also measures single-pass vs chunked prefill parity, `F32` vs `F16` KV cache parity, and
 //! `Paged(lru=2)` vs `Unpaged(lru=16)` long-context parity.
@@ -850,9 +850,9 @@ fn run_single_mode(
     };
 
     let mut now_sec = 1_770_000_000_u64;
-    let vram_init = sample_device_mem_metrics();
-    let device_mem_q15 = vram_init.load_q15.min(Q15_UNIT);
-    m.peak_device_mem_mib = vram_init.gpu_used_median_mib;
+    let device_mem_init = sample_device_mem_metrics();
+    let device_mem_q15 = device_mem_init.load_q15.min(Q15_UNIT);
+    m.peak_device_mem_mib = device_mem_init.gpu_used_median_mib;
 
     // Seed confidential local_confined in sidecar and embedded modes, and verify PublicOnly hides it.
     if let (Some(sp), Some(su)) = (sidecar_paged.as_mut(), sidecar_unpaged.as_mut()) {
@@ -1377,8 +1377,8 @@ fn run_single_mode(
         }));
     }
 
-    let vram_end = sample_device_mem_metrics();
-    m.peak_device_mem_mib = m.peak_device_mem_mib.max(vram_end.gpu_used_max_mib);
+    let device_mem_end = sample_device_mem_metrics();
+    m.peak_device_mem_mib = m.peak_device_mem_mib.max(device_mem_end.gpu_used_max_mib);
     if let Some(rss) = query_process_rss_mib() {
         m.peak_rss_mib = rss;
     }
@@ -1424,7 +1424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (blueprint, public_id, confined_id, archive_id) = compile_shared_blueprint()?;
 
     let gpu_info = query_gpu_info();
-    let vram_before_load = sample_device_mem_metrics();
+    let device_mem_before_load = sample_device_mem_metrics();
     println!("========================================================================");
     println!(
         "LiminiKa Long-Context 4-Mode Evaluation | model={} | kv={} | chunk={} | max_seq={}",
@@ -1442,15 +1442,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let t_load = Instant::now();
     let mut backend = LiveBackend::load_with_config(cli.model, &repo_root, cli.model_cfg)?;
-    let vram_after_load = sample_device_mem_metrics();
+    let device_mem_after_load = sample_device_mem_metrics();
     println!(
-        "Loaded {} in {:.2} s | VRAM: {} -> {} / {} MiB (PID: {})",
+        "Loaded {} in {:.2} s | device_mem: {} -> {} / {} MiB (PID: {})",
         cli.model.label(),
         t_load.elapsed().as_secs_f64(),
-        vram_before_load.gpu_used_median_mib,
-        vram_after_load.gpu_used_median_mib,
-        vram_after_load.gpu_total_mib,
-        vram_after_load.pid_summary(),
+        device_mem_before_load.gpu_used_median_mib,
+        device_mem_after_load.gpu_used_median_mib,
+        device_mem_after_load.gpu_total_mib,
+        device_mem_after_load.pid_summary(),
     );
 
     let needs_embedded = cli.modes.contains(&EvalMode::Embedded);
@@ -1625,7 +1625,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "  {:<52} | C1_Recall={:>5.1}% ({:>2}/{:>2} [S:{}/{} M:{}/{} E:{}/{}]) | \
                  C2_Contra={:>5.1}% ({}/{}) sem_forb={}/{} | C3_Veto={}/{} Leak={} | \
                  C4_OOD_KL={:.6} match={}/{} | nominal={:>5.1}% unobs={:>5.1}% | \
-                 TTFT_p50={:.0}ms {:.1}tok/s | VRAM={}MiB | PagedDiff={:.6}",
+                 TTFT_p50={:.0}ms {:.1}tok/s | device_mem={}MiB | PagedDiff={:.6}",
                 m.mode_name,
                 pct(m.cat1_slot_hits, m.cat1_slot_tot),
                 m.cat1_slot_hits,
@@ -1699,8 +1699,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "max_gen_tokens": cli.max_tokens,
                 "temperature": 0.0,
             },
-            "device_mem_before_load": device_mem_to_json(vram_before_load),
-            "device_mem_after_load": device_mem_to_json(vram_after_load),
+            "device_mem_before_load": device_mem_to_json(device_mem_before_load),
+            "device_mem_after_load": device_mem_to_json(device_mem_after_load),
             "anchor_source": anchor_source,
             "layer_mask_override": cli.layer_mask.map(|m| format!("0x{m:08X}")),
             "num_layers": backend.num_layers(),

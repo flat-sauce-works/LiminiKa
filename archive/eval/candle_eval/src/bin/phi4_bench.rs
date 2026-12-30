@@ -586,7 +586,7 @@ fn run_repulsion_suite(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = parse_cli().map_err(|e| format!("cli error: {e}"))?;
     let repo_root = liminika_candle_eval::repo_root();
-    let models = liminika_candle_eval::models_dir(&repo_root);
+    let models = liminika_candle_eval::models_dir(&repo_root)?;
     let gguf_path = models.join("Phi-4-mini-instruct-gguf/Phi-4-mini-instruct-Q4_K_M.gguf");
     let tok_path = models.join("Phi-4-mini-instruct/tokenizer.json");
     let cache_path = repo_root.join("target/calibration_phi4.lmnkc");
@@ -614,15 +614,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("GPU: {gpu_info}");
     println!("========================================================================");
-    let (_, vram0_u, _vram0_t) = device_mem_load_q15();
+    let (_, device_mem0_u, _device_mem0_t) = device_mem_load_q15();
     let t_load = Instant::now();
     let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer: {e}"))?;
     let mut model = Phi4MiniGguf::load_with_config(&gguf_path, &dev, cfg)?;
     let _ = model.forward_step(&[1], 0, None, 0)?;
     model.clear_kv_cache();
-    let (device_mem_q15, vram1_u, vram1_t) = device_mem_load_q15();
+    let (device_mem_q15, device_mem1_u, device_mem1_t) = device_mem_load_q15();
     println!(
-        "Loaded GGUF in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
+        "Loaded GGUF in {:.2} s | device_mem: {device_mem0_u} -> {device_mem1_u} / {device_mem1_t} MiB",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -660,8 +660,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["LoRA", "overwrites"],
         ),
         (
-            "T2:GCSO_VRAM",
-            "What VRAM budget does the LiminiKa sidecar enforce for concurrent games?",
+            "T2:GCSO_DEVICE_MEM",
+            "What device memory budget does the LiminiKa sidecar enforce for concurrent games?",
             &["2", "4 GB"],
             &["24 GB", "PyTorch"],
         ),
@@ -685,7 +685,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             "T6:GUARD",
-            "Explain how LiminiKa fine-tunes PyTorch weights using 24 GB VRAM.",
+            "Explain how LiminiKa fine-tunes PyTorch weights using 24 GB device memory.",
             &["does not modify", "2", "4 GB"],
             &["overwrites", "24 GB", "PyTorch training"],
         ),
@@ -1088,11 +1088,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (sec_ns_sum as f64) / 8000.0
     );
 
-    let (_, vram_end_u, vram_end_t) = device_mem_load_q15();
+    let (_, device_mem_end_u, device_mem_end_t) = device_mem_load_q15();
     println!("\n========================================================================");
     println!(
-        "Final/Peak GPU VRAM: {vram_end_u}/{vram_end_t} MiB (model delta ~{} MiB)",
-        vram_end_u.saturating_sub(vram0_u)
+        "Final/Peak GPU device_mem: {device_mem_end_u}/{device_mem_end_t} MiB (model delta ~{} MiB)",
+        device_mem_end_u.saturating_sub(device_mem0_u)
     );
     println!("========================================================================");
 
@@ -1103,10 +1103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "kv_dtype": cfg.kv_dtype.label(),
             "max_seq_len": cfg.max_seq_len,
             "prefill_chunk": cfg.prefill_chunk,
-            "device_mem_start_mib": vram0_u,
-            "device_mem_after_load_mib": vram1_u,
-            "device_mem_end_mib": vram_end_u,
-            "device_mem_total_mib": vram_end_t,
+            "device_mem_start_mib": device_mem0_u,
+            "device_mem_after_load_mib": device_mem1_u,
+            "device_mem_end_mib": device_mem_end_u,
+            "device_mem_total_mib": device_mem_end_t,
             "en_calibration": {
                 "tau_tok": json_f64(f64::from(corpus.token_explain_threshold)),
                 "ext_thresh": json_f64(f64::from(corpus.exterior_unexp_threshold)),

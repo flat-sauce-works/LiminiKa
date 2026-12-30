@@ -8,7 +8,8 @@
 //! Dispatches `R2` workflows strictly through [`liminika_kit`] over [`liminika_runtime`]:
 //! - [`blueprint`]: Pure in-memory starter `.lmnk` blueprint generator (`init`).
 //! - [`commands`]: Zero-external-dependency argument parser and thin subcommand dispatcher
-//!   (`check`, `pack`, `verify`, `inspect`, `keygen`, `init`, `hash`, `serve`).
+//!   (`check`, `pack`, `verify`, `inspect`, `keygen`, `init`, `hash`, `env`, `serve`).
+//! - [`env_cmd`]: Domain-agnostic redacted environment diagnostics subcommand (`env`).
 //! - [`serve`]: Domain-agnostic `Shadow` local loopback gateway subcommand (`serve`).
 //! - [`verify_conformance`]: Seeded adversarial conformance verification subcommand
 //!   (`verify --conformance`).
@@ -22,8 +23,10 @@
 /// Pure in-memory starter `.lmnk` blueprint generator (`init`).
 pub mod blueprint;
 /// Command-line argument parser and thin subcommand dispatcher (`check`, `pack`, `verify`,
-/// `inspect`, `keygen`, `init`, `hash`, `serve`).
+/// `inspect`, `keygen`, `init`, `hash`, `env`, `serve`).
 pub mod commands;
+/// Domain-agnostic redacted environment diagnostics CLI subcommand (`env`).
+pub mod env_cmd;
 /// Domain-agnostic `Shadow` local loopback gateway CLI subcommand (`serve`).
 pub mod serve;
 /// Seeded adversarial conformance verification CLI subcommand (`verify --conformance`).
@@ -31,8 +34,10 @@ pub mod verify_conformance;
 
 pub use self::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 pub use self::commands::{
-    CliCommand, CliError, execute_command, format_cli_error_json, parse_cli_args, run_cli_args,
+    CliCommand, CliError, execute_command, execute_command_with_env, format_cli_error_json,
+    parse_cli_args, run_cli_args, run_cli_args_with_env,
 };
+pub use self::env_cmd::EnvCommandOptions;
 pub use self::serve::{ServeBearerSource, ServeOptions};
 pub use self::verify_conformance::VerifyConformanceOptions;
 pub use liminika_runtime::{

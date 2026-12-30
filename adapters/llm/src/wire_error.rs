@@ -117,6 +117,11 @@ pub enum HttpError {
         /// HTTP status code (e.g., `404`, `429`, `503`).
         status: u16,
     },
+    /// Prompt or input exceeded the inference server's available context window (`400` / `413`).
+    ContextOverflow {
+        /// HTTP status code (`400` or `413`) returned by the server.
+        status: u16,
+    },
 }
 
 impl fmt::Display for HttpError {
@@ -147,6 +152,9 @@ impl fmt::Display for HttpError {
             }
             Self::InvalidUtf8 => f.write_str("http stream invalid utf-8"),
             Self::HttpStatus { status } => write!(f, "http error status {status}"),
+            Self::ContextOverflow { status } => {
+                write!(f, "http context overflow error (status {status})")
+            }
         }
     }
 }
@@ -546,6 +554,7 @@ mod tests {
             WireProtocolError::InvalidRequest,
             WireProtocolError::ConfinedDialectUnsupported,
             WireProtocolError::Http(HttpError::HeaderInjection),
+            WireProtocolError::Http(HttpError::ContextOverflow { status: 400 }),
             WireProtocolError::Json(JsonError::NonFiniteFloat),
             WireProtocolError::Io {
                 kind: std::io::ErrorKind::BrokenPipe,

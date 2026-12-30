@@ -28,6 +28,9 @@
 
 /// Irreversible `PublicOnly` broadcast lockout and frame projection (WASM-compatible).
 pub mod broadcast;
+/// Portable, fail-closed `LMNK_*` and `lmnk.conf` environment resolver (WASM-compatible).
+pub mod environment;
+mod environment_parse;
 /// Strictly `Copy`, zero-`String` security-boundary error enum (`EA-04`, WASM-compatible).
 pub mod error;
 /// Pluggable colorless inbound gateway port, independent security boundary, and pure HTTP/1.1
@@ -51,6 +54,7 @@ pub mod slot_seal;
 pub mod verify_replay;
 
 pub use self::broadcast::*;
+pub use self::environment::*;
 pub use self::error::KitError;
 pub use self::gateway::*;
 #[cfg(feature = "llama")]

@@ -16,6 +16,7 @@ use liminika_runtime::{
 };
 use liminika_shadow::{ShadowBridgeError, ShadowSearchError};
 
+use crate::environment::EnvironmentError;
 use crate::gateway::GatewayError;
 
 /// Sanitized, strictly `Copy`, zero-`String` error returned across all `liminika-kit`
@@ -70,6 +71,8 @@ pub enum KitError {
     Shadow(ShadowSearchError),
     /// Autonomous `Shadow` single-commit runtime bridge error.
     ShadowBridge(ShadowBridgeError),
+    /// Portable environment or `lmnk.conf` resolution error.
+    Environment(EnvironmentError),
     /// Local loopback inference client operation failed (`feature = "llama"`).
     #[cfg(feature = "llama")]
     Llama(LlamaClientError),
@@ -155,6 +158,7 @@ impl fmt::Display for KitError {
             Self::Gateway(e) => write!(f, "{e}"),
             Self::Shadow(e) => write!(f, "{e}"),
             Self::ShadowBridge(e) => write!(f, "{e}"),
+            Self::Environment(e) => write!(f, "{e}"),
             #[cfg(feature = "llama")]
             Self::Llama(e) => write!(f, "{e}"),
         }
@@ -262,6 +266,12 @@ impl From<ShadowSearchError> for KitError {
 impl From<ShadowBridgeError> for KitError {
     fn from(e: ShadowBridgeError) -> Self {
         Self::ShadowBridge(e)
+    }
+}
+
+impl From<EnvironmentError> for KitError {
+    fn from(e: EnvironmentError) -> Self {
+        Self::Environment(e)
     }
 }
 

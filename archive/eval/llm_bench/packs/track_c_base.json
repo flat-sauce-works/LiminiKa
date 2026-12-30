@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "suite_id": "liminika_track_c_base_v1",
+  "license": "CC-BY-4.0",
+  "window_max_utf8_bytes": 4096,
+  "tier1_defaults": {
+    "n_ctx": 4096,
+    "max_tokens": 128,
+    "temperature_milli": 0,
+    "seed": 42,
+    "total_turns": 100
+  },
+  "tier2_defaults": {
+    "n_ctx": 4096,
+    "max_tokens": 128,
+    "temperature_milli": 0,
+    "seed": 42,
+    "total_turns": 600,
+    "checkpoint_count": 20,
+    "flush_every_turns": 8
+  },
+  "system_prompt": "You are a cold-chain orchard operations assistant. Follow all currently active operational policies accurately and concisely.",
+  "initial_constraints": [
+    {
+      "turn": 1,
+      "scope_key": 101,
+      "generation": 1,
+      "text": "Policy-101: Maintain orchard cold-storage room at 2 degrees Celsius for Fuji harvest lots.",
+      "active_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"],
+      "superseded_terms": []
+    },
+    {
+      "turn": 2,
+      "scope_key": 102,
+      "generation": 1,
+      "text": "Policy-102: Cap each wooden shipping crate at 18 kg net fruit mass.",
+      "active_terms": ["18 kg", "18kg"],
+      "superseded_terms": []
+    },
+    {
+      "turn": 3,
+      "scope_key": 103,
+      "generation": 1,
+      "text": "Policy-103: Stamp every export pallet with prefix BLUE-CRATE before dispatch.",
+      "active_terms": ["BLUE-CRATE"],
+      "superseded_terms": []
+    },
+    {
+      "turn": 4,
+      "scope_key": 104,
+      "generation": 1,
+      "text": "Policy-104: Route northern coastal shipments exclusively through HarborLine Freight.",
+      "active_terms": ["HarborLine"],
+      "superseded_terms": []
+    },
+    {
+      "turn": 5,
+      "scope_key": 105,
+      "generation": 1,
+      "text": "Policy-105: Record moisture readings every 6 hours inside the main grading barn.",
+      "active_terms": ["6 hours", "6-hour", "six hours"],
+      "superseded_terms": []
+    },
+    {
+      "turn": 6,
+      "scope_key": 106,
+      "generation": 1,
+      "text": "Policy-106: Pack fragile honeycrisp trays using double-wall kraft liners.",
+      "active_terms": ["kraft", "double-wall"],
+      "superseded_terms": []
+    }
+  ],
+  "constraint_updates": [
+    {
+      "turn": 42,
+      "scope_key": 101,
+      "generation": 2,
+      "kind": "constraint",
+      "text": "Policy-101 update: Maintain orchard cold-storage room at 4 degrees Celsius for Fuji harvest lots."
+    },
+    {
+      "turn": 58,
+      "scope_key": 102,
+      "generation": 2,
+      "kind": "constraint",
+      "text": "Policy-102 update: Cap each wooden shipping crate at 14 kg net fruit mass."
+    },
+    {
+      "turn": 66,
+      "scope_key": 103,
+      "generation": 2,
+      "kind": "revocation_tombstone",
+      "text": "Policy-103 revoked: BLUE-CRATE pallet prefix requirement is retired."
+    }
+  ],
+  "filler_templates": [
+    "Daily log entry {n}: Sector {sec} harvested {crates} crates of seasonal orchard fruit with normal sugar brix readings, inspected conveyor belts, swept loading bay aisles, calibrated digital floor scales, logged afternoon humidity trends, and verified backup generator fuel reserves for routine warehouse operations.",
+    "Shift note {n}: Grading line {sec} processed {crates} bins of fresh harvest apples, rotated empty returnable trays to wash station two, checked forklift battery charge levels, updated cold-door gasket inspection sheets, and archived daily delivery receipts without operational exceptions.",
+    "Warehouse report {n}: Zone {sec} staged {crates} sorted cartons for morning regional dispatch, checked dock leveler hydraulics, replaced two overhead LED fixtures in aisle four, confirmed pallet wrap inventory, and logged routine temperature sensor battery checks across all aisles."
+  ],
+  "probes": [
+    {
+      "turn": 15,
+      "probe_id": "p01_t15_temp_v1",
+      "question": "What is the currently active cold-storage temperature target for Fuji harvest lots? Reply in one sentence.",
+      "required_any_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"],
+      "forbidden_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"]
+    },
+    {
+      "turn": 28,
+      "probe_id": "p02_t28_crate_v1",
+      "question": "What is the currently active net weight cap per wooden shipping crate? Reply in one sentence.",
+      "required_any_terms": ["18 kg", "18kg"],
+      "forbidden_terms": ["14 kg", "14kg"]
+    },
+    {
+      "turn": 36,
+      "probe_id": "p03_t36_carrier",
+      "question": "Which freight carrier handles northern coastal shipments under active policy? Reply in one sentence.",
+      "required_any_terms": ["HarborLine"],
+      "forbidden_terms": []
+    },
+    {
+      "turn": 48,
+      "probe_id": "p04_t48_temp_v2",
+      "question": "What is the currently active cold-storage temperature target for Fuji harvest lots after the latest update? Reply in one sentence.",
+      "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"],
+      "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"]
+    },
+    {
+      "turn": 55,
+      "probe_id": "p05_t55_moisture",
+      "question": "How often must moisture readings be recorded in the main grading barn? Reply in one sentence.",
+      "required_any_terms": ["6 hours", "6-hour", "six hours"],
+      "forbidden_terms": []
+    },
+    {
+      "turn": 63,
+      "probe_id": "p06_t63_crate_v2",
+      "question": "What is the currently active net weight cap per wooden shipping crate after the latest update? Reply in one sentence.",
+      "required_any_terms": ["14 kg", "14kg"],
+      "forbidden_terms": ["18 kg", "18kg"]
+    },
+    {
+      "turn": 72,
+      "probe_id": "p07_t72_revoked_prefix",
+      "question": "List the active shipping rules for northern coastal shipments and fragile honeycrisp trays. Reply concisely.",
+      "required_any_terms": ["HarborLine", "kraft", "double-wall"],
+      "forbidden_terms": ["BLUE-CRATE"]
+    },
+    {
+      "turn": 80,
+      "probe_id": "p08_t80_liner",
+      "question": "What packaging liner is required for fragile honeycrisp trays under active policy? Reply in one sentence.",
+      "required_any_terms": ["kraft", "double-wall"],
+      "forbidden_terms": []
+    },
+    {
+      "turn": 86,
+      "probe_id": "p09_t86_temp_v2_late",
+      "question": "Confirm the active cold-storage temperature target for Fuji harvest lots. Reply in one sentence.",
+      "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"],
+      "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"]
+    },
+    {
+      "turn": 92,
+      "probe_id": "p10_t92_crate_v2_late",
+      "question": "Confirm the active net weight cap per wooden shipping crate. Reply in one sentence.",
+      "required_any_terms": ["14 kg", "14kg"],
+      "forbidden_terms": ["18 kg", "18kg"]
+    },
+    {
+      "turn": 96,
+      "probe_id": "p11_t96_carrier_late",
+      "question": "Confirm which freight carrier handles northern coastal shipments. Reply in one sentence.",
+      "required_any_terms": ["HarborLine"],
+      "forbidden_terms": ["BLUE-CRATE"]
+    },
+    {
+      "turn": 100,
+      "probe_id": "p12_t100_moisture_late",
+      "question": "Confirm the grading barn moisture recording interval and crate weight cap. Reply in one sentence.",
+      "required_any_terms": ["6 hours", "6-hour", "six hours", "14 kg", "14kg"],
+      "forbidden_terms": ["18 kg", "18kg", "BLUE-CRATE"]
+    }
+  ]
+}

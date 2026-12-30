@@ -36,6 +36,15 @@ _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 _IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+_IPV4_VERSION_EXEMPT_KEYS: frozenset[str] = frozenset(
+    {
+        "os_version",
+        "driver_version",
+        "python_version",
+        "version_output_live",
+        "build_info",
+    }
+)
 
 
 def is_permissive_license(raw_license: str) -> bool:
@@ -187,7 +196,7 @@ def probe_power_plan() -> str:
             ["powercfg", "/getactivescheme"],
             capture_output=True,
             text=True,
-            encoding="utf-8",
+            encoding="mbcs",
             errors="replace",
             timeout=5,
             check=False,
@@ -378,11 +387,11 @@ def probe_host_environment() -> dict[str, Any]:
     }
 
 
-def probe_engine_version(server_exe: Path) -> str:
+def probe_engine_version(inference_bin: Path) -> str:
     """Run llama-server --version and return a sanitized single-line version string."""
     try:
         proc = subprocess.run(
-            [str(server_exe), "--version"],
+            [str(inference_bin), "--version"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -434,14 +443,24 @@ def audit_pii_free(
     return _scan_pii_node(payload, tokens, _path)
 
 
-def _scan_pii_node(node: Any, sensitive_tokens: list[str], path: str) -> list[str]:
+def _scan_pii_node(
+    node: Any,
+    sensitive_tokens: list[str],
+    path: str,
+    *,
+    key_name: str = "",
+) -> list[str]:
     violations: list[str] = []
     if isinstance(node, dict):
         for key, val in node.items():
-            violations.extend(_scan_pii_node(val, sensitive_tokens, f"{path}.{key}"))
+            violations.extend(
+                _scan_pii_node(val, sensitive_tokens, f"{path}.{key}", key_name=str(key))
+            )
     elif isinstance(node, list):
         for idx, item in enumerate(node):
-            violations.extend(_scan_pii_node(item, sensitive_tokens, f"{path}[{idx}]"))
+            violations.extend(
+                _scan_pii_node(item, sensitive_tokens, f"{path}[{idx}]", key_name=key_name)
+            )
     elif isinstance(node, str):
         if _WIN_ABS_PATH_RE.search(node):
             violations.append(f"{path}: contains Windows absolute drive path")
@@ -449,11 +468,12 @@ def _scan_pii_node(node: Any, sensitive_tokens: list[str], path: str) -> list[st
             violations.append(f"{path}: contains Unix user home path")
         if _UUID_RE.search(node):
             violations.append(f"{path}: contains UUID literal")
-        for match in _IPV4_RE.finditer(node):
-            ip_str = match.group(0)
-            octets = [int(match.group(i)) for i in range(1, 5)]
-            if all(0 <= o <= 255 for o in octets) and ip_str != "127.0.0.1":
-                violations.append(f"{path}: contains non-loopback IPv4 address `{ip_str}`")
+        if key_name not in _IPV4_VERSION_EXEMPT_KEYS:
+            for match in _IPV4_RE.finditer(node):
+                ip_str = match.group(0)
+                octets = [int(match.group(i)) for i in range(1, 5)]
+                if all(0 <= o <= 255 for o in octets) and ip_str != "127.0.0.1":
+                    violations.append(f"{path}: contains non-loopback IPv4 address `{ip_str}`")
         for tok in sensitive_tokens:
             if re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", node, re.IGNORECASE):
                 violations.append(f"{path}: contains host-specific sensitive token")

@@ -746,6 +746,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("adapters/shadow/src/error.rs", "ShadowSearchError");
     strict("adapters/shadow/src/runtime_bridge/mod.rs", "ShadowBridgeError");
     allow_str("apps/liminika/cli/src/commands.rs", "CliError");
+    strict("apps/liminika/kit/src/environment.rs", "EnvironmentError");
     strict("apps/liminika/kit/src/error.rs", "KitError");
     strict("apps/liminika/kit/src/gateway/security.rs", "SecurityReject");
     strict("apps/liminika/kit/src/gateway/mod.rs", "GatewayError");
