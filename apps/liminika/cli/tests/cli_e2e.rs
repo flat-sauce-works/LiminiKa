@@ -271,7 +271,7 @@ fn cli_packs_and_verifies_immutable_blake3_resource_and_rejects_mismatch() {
     let tmp = fresh_temp_dir("immutable_res");
     let assets_dir = tmp.join("assets");
     fs::create_dir_all(&assets_dir).unwrap();
-    let payload = b"immutable-reference-knowledge-blob-v0.7";
+    let payload = b"immutable-reference-knowledge-blob-v1";
     fs::write(assets_dir.join("ref.bin"), payload).unwrap();
     let b3_hex = digest_to_hex(&compute_blake3_bytes(payload));
 

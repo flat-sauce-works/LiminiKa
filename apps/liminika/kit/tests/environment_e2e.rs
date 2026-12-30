@@ -153,6 +153,8 @@ fn three_os_defaults_and_syntax_parity_cover_windows_linux_and_macos() {
         (HostPlatform::Windows, r"//server/share/dir"),
         (HostPlatform::Windows, r"\\.\C:\dir"),
         (HostPlatform::Windows, r"\\?\UNC\server\share\dir"),
+        (HostPlatform::Windows, r"\\?\C:/dir"),
+        (HostPlatform::Windows, r"\\?\C:\sub/dir"),
         (HostPlatform::Windows, r"C:relative\dir"),
         (HostPlatform::Windows, r"C:\a\..\b"),
         (HostPlatform::Windows, r"C:\a\CON\b"),
@@ -357,6 +359,19 @@ fn home_isolation_minimal_container_precedence_and_secret_key_rules() {
         ),
         Err(EnvironmentError::UnsupportedFormatVersion)
     );
+    for non_canonical in [
+        b"format_version = +1\n".as_slice(),
+        b"format_version = 0001\n",
+    ] {
+        assert_eq!(
+            resolve_base_environment_in_memory(
+                &base_snap,
+                &EnvironmentCliOverrides::default(),
+                Some(non_canonical)
+            ),
+            Err(EnvironmentError::UnsupportedFormatVersion)
+        );
+    }
     assert_eq!(
         resolve_base_environment_in_memory(
             &base_snap,
@@ -598,23 +613,28 @@ fn native_fs_probing_enforces_explicit_existence_kind_and_two_tier_symlinks() {
     let link_data = base.join("link_data");
     let link_state = base.join("link_state");
     #[cfg(unix)]
-    let links_ok = {
+    {
         std::os::unix::fs::symlink(&real_data, &link_data).expect("symlink data");
         std::os::unix::fs::symlink(&real_state, &link_state).expect("symlink state");
-        true
-    };
+    }
     #[cfg(windows)]
-    let links_ok = std::process::Command::new("cmd")
-        .args([
-            "/C",
-            "mklink",
-            "/J",
-            &link_data.to_string_lossy(),
-            &real_data.to_string_lossy(),
-        ])
-        .output()
-        .is_ok_and(|o| o.status.success())
-        && std::process::Command::new("cmd")
+    {
+        let out_data = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_data.to_string_lossy(),
+                &real_data.to_string_lossy(),
+            ])
+            .output()
+            .expect("invoke cmd mklink /J for data_dir");
+        assert!(
+            out_data.status.success(),
+            "mklink /J for data_dir must succeed without admin: {:?}",
+            String::from_utf8_lossy(&out_data.stderr)
+        );
+        let out_state = std::process::Command::new("cmd")
             .args([
                 "/C",
                 "mklink",
@@ -623,11 +643,16 @@ fn native_fs_probing_enforces_explicit_existence_kind_and_two_tier_symlinks() {
                 &real_state.to_string_lossy(),
             ])
             .output()
-            .is_ok_and(|o| o.status.success());
-    #[cfg(not(any(unix, windows)))]
-    let links_ok = false;
+            .expect("invoke cmd mklink /J for state_dir");
+        assert!(
+            out_state.status.success(),
+            "mklink /J for state_dir must succeed without admin: {:?}",
+            String::from_utf8_lossy(&out_state.stderr)
+        );
+    }
 
-    if links_ok {
+    #[cfg(any(unix, windows))]
+    {
         let cli_link_data = EnvironmentCliOverrides {
             data_dir: Some(link_data.to_str().expect("utf8").to_string()),
             ..EnvironmentCliOverrides::default()

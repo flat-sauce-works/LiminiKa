@@ -50,6 +50,11 @@ impl StreamTransport for TcpLoopbackTransport {
         self.last_attempt_elapsed_ms
     }
 
+    #[inline]
+    fn clear_last_attempt_elapsed_ms(&mut self) {
+        self.last_attempt_elapsed_ms = 0;
+    }
+
     fn execute_sse_post(
         &mut self,
         params: SsePostParams<'_>,

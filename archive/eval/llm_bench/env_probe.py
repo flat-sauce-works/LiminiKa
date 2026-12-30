@@ -297,21 +297,9 @@ def build_host_axis_fields(
     """Project live numeric device-memory/RAM/thermal probes into PublicHostAxisSnapshot fields."""
     fields: dict[str, Any] = {}
     avail = bool(gpu_snap.get("available"))
-    mem_total = (
-        gpu_snap.get("device_mem_total_mib", gpu_snap.get("vram_total_mib"))
-        if avail
-        else None
-    )
-    mem_used = (
-        gpu_snap.get("device_mem_used_mib", gpu_snap.get("vram_used_mib"))
-        if avail
-        else None
-    )
-    mem_free = (
-        gpu_snap.get("device_mem_free_mib", gpu_snap.get("vram_free_mib"))
-        if avail
-        else None
-    )
+    mem_total = gpu_snap.get("device_mem_total_mib") if avail else None
+    mem_used = gpu_snap.get("device_mem_used_mib") if avail else None
+    mem_free = gpu_snap.get("device_mem_free_mib") if avail else None
     temp_c = gpu_snap.get("temp_c") if avail else None
 
     if isinstance(mem_total, int) and mem_total > 0 and isinstance(mem_free, int):
@@ -443,6 +431,32 @@ def audit_pii_free(
     return _scan_pii_node(payload, tokens, _path)
 
 
+def _scan_pii_str(
+    text: str,
+    sensitive_tokens: list[str],
+    path: str,
+    *,
+    key_name: str = "",
+) -> list[str]:
+    violations: list[str] = []
+    if _WIN_ABS_PATH_RE.search(text):
+        violations.append(f"{path}: contains Windows absolute drive path")
+    if _UNIX_HOME_RE.search(text):
+        violations.append(f"{path}: contains Unix user home path")
+    if _UUID_RE.search(text):
+        violations.append(f"{path}: contains UUID literal")
+    if key_name not in _IPV4_VERSION_EXEMPT_KEYS:
+        for match in _IPV4_RE.finditer(text):
+            ip_str = match.group(0)
+            octets = [int(match.group(i)) for i in range(1, 5)]
+            if all(0 <= o <= 255 for o in octets) and ip_str != "127.0.0.1":
+                violations.append(f"{path}: contains non-loopback IPv4 address `{ip_str}`")
+    for tok in sensitive_tokens:
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", text, re.IGNORECASE):
+            violations.append(f"{path}: contains host-specific sensitive token")
+    return violations
+
+
 def _scan_pii_node(
     node: Any,
     sensitive_tokens: list[str],
@@ -453,8 +467,12 @@ def _scan_pii_node(
     violations: list[str] = []
     if isinstance(node, dict):
         for key, val in node.items():
+            key_str = str(key)
             violations.extend(
-                _scan_pii_node(val, sensitive_tokens, f"{path}.{key}", key_name=str(key))
+                _scan_pii_str(key_str, sensitive_tokens, f"{path}.<key>", key_name="<key>")
+            )
+            violations.extend(
+                _scan_pii_node(val, sensitive_tokens, f"{path}.{key_str}", key_name=key_str)
             )
     elif isinstance(node, list):
         for idx, item in enumerate(node):
@@ -462,19 +480,5 @@ def _scan_pii_node(
                 _scan_pii_node(item, sensitive_tokens, f"{path}[{idx}]", key_name=key_name)
             )
     elif isinstance(node, str):
-        if _WIN_ABS_PATH_RE.search(node):
-            violations.append(f"{path}: contains Windows absolute drive path")
-        if _UNIX_HOME_RE.search(node):
-            violations.append(f"{path}: contains Unix user home path")
-        if _UUID_RE.search(node):
-            violations.append(f"{path}: contains UUID literal")
-        if key_name not in _IPV4_VERSION_EXEMPT_KEYS:
-            for match in _IPV4_RE.finditer(node):
-                ip_str = match.group(0)
-                octets = [int(match.group(i)) for i in range(1, 5)]
-                if all(0 <= o <= 255 for o in octets) and ip_str != "127.0.0.1":
-                    violations.append(f"{path}: contains non-loopback IPv4 address `{ip_str}`")
-        for tok in sensitive_tokens:
-            if re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", node, re.IGNORECASE):
-                violations.append(f"{path}: contains host-specific sensitive token")
+        violations.extend(_scan_pii_str(node, sensitive_tokens, path, key_name=key_name))
     return violations

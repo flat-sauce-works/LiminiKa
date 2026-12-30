@@ -11,6 +11,62 @@ from typing import Any, Sequence
 WILSON_Z_95: float = 1.959963984540054
 ALLOWED_EVALUATION_TIERS: frozenset[str] = frozenset({"base_vanilla", "full_stack"})
 
+_STATIC_ERROR_KINDS: frozenset[str] = frozenset(
+    {
+        "context_overflow",
+        "timeout",
+        "driver_eof",
+        "driver_cmd_mismatch",
+        "driver_json_error",
+        "driver_os_error",
+        "driver_runtime_error",
+        "turn_failed",
+    }
+)
+
+
+def classify_error_code(error: str | None, error_kind: str | None = None) -> str:
+    """Normalize arbitrary error strings into a PII-free static ASCII classification code."""
+    if error_kind is not None:
+        norm_kind = str(error_kind).strip().lower()
+        if norm_kind in _STATIC_ERROR_KINDS:
+            return norm_kind
+    raw = "" if error is None else str(error)
+    low = raw.lower()
+    if "contextoverflow" in low or "context_overflow" in low:
+        return "context_overflow"
+    if "mediationunsatisfiable" in low:
+        return "shadow_mediation_unsatisfiable"
+    if "failclosedaborted" in low:
+        return "llama_fail_closed_aborted"
+    if "turndeadlineexceeded" in low:
+        return "llama_turn_deadline_exceeded"
+    if "readtimeout" in low or "timeouterror" in low or "timeout" in low:
+        return "timeout"
+    if "retrybudgetexhausted" in low:
+        return "llama_retry_budget_exhausted"
+    if "invalidrequest" in low:
+        return "llama_invalid_request"
+    if "httpstatus" in low or "llama(http(" in low:
+        return "llama_http_error"
+    if "jsondecodeerror" in low:
+        return "driver_json_error"
+    if "driver_cmd_mismatch" in low:
+        return "driver_cmd_mismatch"
+    if "driver_eof" in low or "driver_exited" in low:
+        return "driver_eof"
+    if "oserror" in low or "brokenpipeerror" in low:
+        return "driver_os_error"
+    if "runtimeerror" in low:
+        return "driver_runtime_error"
+    if low.startswith("shadow("):
+        return "shadow_error"
+    if low.startswith("llama("):
+        return "llama_error"
+    if low == "turn_failed":
+        return "turn_failed"
+    return "other_error"
+
 
 def assert_uniform_evaluation_tier(records: Sequence[dict[str, Any]]) -> str | None:
     """Fail closed with ValueError if records mix distinct evaluation_tier values."""
@@ -211,7 +267,7 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
         if err_kind == "context_overflow" or grade.get("context_overflow"):
             context_overflow_count += 1
         if err is not None:
-            key = "context_overflow" if err_kind == "context_overflow" else str(err)
+            key = classify_error_code(str(err), err_kind)
             error_counts[key] = error_counts.get(key, 0) + 1
             continue
         ok_turns += 1

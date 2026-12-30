@@ -17,8 +17,8 @@ use liminika_llm::packer::PublicPackedContext;
 use liminika_llm::wire::{GuidedPrefill, LoopbackConfinedRequest, PublicCompletionRequest};
 use liminika_runtime::{Action, Clearance, JunctionMatchInfo, Runtime, SpaceId};
 use liminika_shadow::{
-    ConfinedContinuationPlan, ContextProvider, ExternalScoreSlot, LocalFrameSpec,
-    SHADOW_TREE_MAX_WIDTH, TelemetryDecisionKind,
+    ConfinedContinuationPlan, ContextProvider, ContinuationAction, ExternalScoreSlot,
+    LocalFrameSpec, SHADOW_TREE_MAX_WIDTH, TelemetryDecisionKind,
 };
 
 use crate::error::KitError;
@@ -602,17 +602,34 @@ where
     }
 }
 
+fn prevalidate_confined_request(request: &LoopbackConfinedRequest) -> Result<(), KitError> {
+    if request.dialect == WireDialect::OpenAiChatCompletions
+        && !request.allow_unverified_openai_dialect
+    {
+        return Err(KitError::Llama(
+            LlamaClientError::ConfinedDialectUnsupported,
+        ));
+    }
+    let probe_body = request
+        .encode_confined_body()
+        .map_err(LlamaClientError::from)?;
+    drop(probe_body);
+    Ok(())
+}
+
 /// Executes one isolated `Confined` Shadow x Llama turn:
-/// - Validates the authentic `Clearance` into a [`liminika_runtime::LoopbackConfinedPermit`],
+/// - Validates the authentic `Clearance` into a [`liminika_runtime::LoopbackConfinedPermit`] and
+///   pre-validates `input.request` fail-closed before mutating board or runtime state (`INV-11`),
 /// - Runs `ShadowCompositeBoard::step_confined_isolated` (strict 0-bit non-interference with
-///   public telemetry rings, cold NDJSON sinks, and public sector/fold state),
+///   public telemetry rings, cold NDJSON sinks, and public sector/fold state) and halts
+///   fail-closed without touching `client` whenever `ContinuationAction::HaltFailClosed` fires,
 /// - Runs `LlamaSidecarClient::run_confined_turn` (forcing `cache_prompt: false`, invalidating
 ///   any tracked Public `StablePrefix` KV reuse state immediately, latching KV taint, and issuing
 ///   `/slots/{id}?action=erase`).
 ///
 /// # Errors
-/// Returns [`KitError`] fail-closed on denied clearance, unsupported confined dialect, `Shadow`
-/// rejection, or loopback transport/wire error.
+/// Returns [`KitError`] fail-closed on denied clearance, unsupported confined dialect, invalid
+/// request parameters, `Shadow` rejection or `HaltFailClosed`, or loopback transport/wire error.
 pub fn execute_shadow_llama_confined_turn<T, S>(
     board: &mut ShadowCompositeBoard,
     client: &mut LlamaSidecarClient<T>,
@@ -627,6 +644,7 @@ where
     S: EventSink,
 {
     let permit = mint_verified_confined_loopback_permit(clearance, topology_crc32)?;
+    prevalidate_confined_request(input.request)?;
     let shadow_plan = board.step_confined_isolated(
         input.root_spec,
         input.children,
@@ -634,18 +652,27 @@ where
         input.commit_target,
         input.now_unix_sec,
     )?;
+    if matches!(
+        shadow_plan.action(),
+        ContinuationAction::HaltFailClosed { .. }
+    ) {
+        return Err(KitError::Llama(LlamaClientError::FailClosedAborted));
+    }
     let turn_res = client.run_confined_turn(input.request, permit, llm_sink)?;
     Ok((shadow_plan, turn_res))
 }
 
-/// Executes one isolated `Confined` Shadow x Llama turn through [`ShadowRetainedSession`] without
-/// exposing `&mut ShadowCompositeBoard` publicly, failing closed whenever irreversible broadcast
-/// lockout is active (`INV-09`).
+/// Executes one isolated `Confined` Shadow x Llama turn through [`ShadowRetainedSession`] via
+/// [`ShadowRetainedSession::step_confined_isolated`] (reusing the session's owned
+/// `ConfinedRetainedZone` scratch state rather than bypassing through a public bridge), failing
+/// closed and immediately scrubbing any confined zone whenever irreversible broadcast lockout is
+/// active (`INV-09`), pre-validating `input.request` (`INV-11`), and halting before network I/O
+/// on `ContinuationAction::HaltFailClosed`.
 ///
 /// # Errors
-/// Returns [`KitError::Retained`] (`BroadcastLockoutActive`) when broadcast-locked, or any
-/// clearance, `Shadow`, dialect, or loopback transport error from
-/// [`execute_shadow_llama_confined_turn`].
+/// Returns [`KitError::Retained`] (`BroadcastLockoutActive`) when broadcast-locked or detached
+/// from a confined zone, or any clearance, `Shadow`, `HaltFailClosed`, dialect, or loopback
+/// transport error.
 pub fn execute_shadow_llama_confined_retained_turn<T, S>(
     session: &mut ShadowRetainedSession,
     client: &mut LlamaSidecarClient<T>,
@@ -657,20 +684,24 @@ where
     T: StreamTransport,
     S: EventSink,
 {
-    if session.is_broadcast_locked() {
-        return Err(KitError::Retained(
-            liminika_runtime::RetainedStoreError::BroadcastLockoutActive,
-        ));
-    }
-    execute_shadow_llama_confined_turn(
-        session.board_mut_for_public_bridge(),
-        client,
-        input,
+    session.enforce_not_broadcast_locked()?;
+    let permit = mint_verified_confined_loopback_permit(call.clearance, call.topology_crc32)?;
+    prevalidate_confined_request(input.request)?;
+    let shadow_plan = session.step_confined_isolated(
+        input.root_spec,
+        input.children,
         call.provider,
-        call.clearance,
-        call.topology_crc32,
-        llm_sink,
-    )
+        input.commit_target,
+        input.now_unix_sec,
+    )?;
+    if matches!(
+        shadow_plan.action(),
+        ContinuationAction::HaltFailClosed { .. }
+    ) {
+        return Err(KitError::Llama(LlamaClientError::FailClosedAborted));
+    }
+    let turn_res = client.run_confined_turn(input.request, permit, llm_sink)?;
+    Ok((shadow_plan, turn_res))
 }
 
 fn derive_public_locality_sig(input: &ShadowLlamaTurnInput) -> u32 {

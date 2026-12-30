@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 DEFAULT_KL_EPS: float = 1e-12
+MAX_GPU_NOISE_FLOOR_KL_NATS: float = 1e-4
 DIAG_PUBLIC_PROMPT: str = (
     "State two short factual sentences about orchard apple harvesting and cold storage."
 )
@@ -157,8 +158,9 @@ def compute_distribution_divergence(
     if n_steps == 0:
         return {
             "steps_compared": 0,
-            "token_sequence_exact_match": True,
-            "support_exact_match": True,
+            "scored_steps": 0,
+            "token_sequence_exact_match": False,
+            "support_exact_match": False,
             "mean_kl_nats": 0.0,
             "max_kl_nats": 0.0,
             "mean_jsd_nats": 0.0,
@@ -166,6 +168,7 @@ def compute_distribution_divergence(
         }
 
     support_exact = len(seq_p) == len(seq_q)
+    scored_steps = 0
     kl_values: list[float] = []
     jsd_values: list[float] = []
     max_abs_lp_diff = 0.0
@@ -176,13 +179,13 @@ def compute_distribution_divergence(
         lp_q = seq_q[idx][1] if idx < len(seq_q) else {}
         keys_p = set(lp_p.keys())
         keys_q = set(lp_q.keys())
+        if not keys_p or not keys_q:
+            support_exact = False
+            continue
+        scored_steps += 1
         if keys_p != keys_q:
             support_exact = False
         union_keys = sorted(keys_p | keys_q)
-        if not union_keys:
-            kl_values.append(0.0)
-            jsd_values.append(0.0)
-            continue
 
         # Exact-match fast path guarantees strictly 0.0 without floating-point epsilon drift.
         if keys_p == keys_q and all(lp_p[k] == lp_q[k] for k in union_keys):
@@ -219,11 +222,24 @@ def compute_distribution_divergence(
         kl_values.append(max(0.0, step_kl))
         jsd_values.append(max(0.0, min(math.log(2.0), step_jsd)))
 
+    if not kl_values:
+        return {
+            "steps_compared": n_steps,
+            "scored_steps": 0,
+            "token_sequence_exact_match": token_exact,
+            "support_exact_match": False,
+            "mean_kl_nats": 0.0,
+            "max_kl_nats": 0.0,
+            "mean_jsd_nats": 0.0,
+            "max_abs_logprob_diff": 0.0,
+        }
+
     mean_kl = sum(kl_values) / len(kl_values)
     max_kl = max(kl_values)
     mean_jsd = sum(jsd_values) / len(jsd_values)
     return {
         "steps_compared": n_steps,
+        "scored_steps": scored_steps,
         "token_sequence_exact_match": token_exact,
         "support_exact_match": support_exact,
         "mean_kl_nats": round(mean_kl, 9),
@@ -241,12 +257,12 @@ def run_lacuna_unobserved_diag(
     seed: int = 42,
     max_tokens: int = 32,
 ) -> dict[str, Any]:
-    """Verify Lacuna::Unobserved (all host_* omitted) triggers zero false contractions."""
+    """Verify Stage 4 Lacuna::Unobserved triggers zero false contractions plus positive pressure control."""
     base_turn = {
         "cmd": "turn",
         "model": model_alias,
         "dialect": "openai_chat",
-        "ablation_stage": 2,
+        "ablation_stage": 4,
         "system_prompt": "Respond concisely and accurately.",
         "user_prompt": DIAG_PUBLIC_PROMPT,
         "max_tokens": max_tokens,
@@ -274,30 +290,69 @@ def run_lacuna_unobserved_diag(
 
     observed_reply = _run_once(normal_host_axis)
     unobserved_reply = _run_once({})
+    pressure_ctrl_reply = _run_once(
+        {
+            "host_headroom_q7": 0,
+            "host_pressured": True,
+            "host_ceiling_or_fault": True,
+        }
+    )
 
     tel_obs = observed_reply.get("telemetry") or {}
     tel_unobs = unobserved_reply.get("telemetry") or {}
+    tel_ctrl = pressure_ctrl_reply.get("telemetry") or {}
 
+    unobs_headroom_none = tel_unobs.get("host_headroom_q7") is None
     unobs_no_contraction = (
         tel_unobs.get("budget_contracted") is False
         and tel_unobs.get("pressure_contracted") is False
+        and tel_unobs.get("effective_expand_width") == 4
+        and tel_unobs.get("effective_expand_depth") == 4
     )
     width_match = tel_obs.get("effective_expand_width") == tel_unobs.get("effective_expand_width")
     depth_match = tel_obs.get("effective_expand_depth") == tel_unobs.get("effective_expand_depth")
     digest_match = tel_obs.get("stable_prefix_digest") == tel_unobs.get("stable_prefix_digest")
     text_match = observed_reply.get("text") == unobserved_reply.get("text")
+    positive_contraction_ok = (
+        tel_ctrl.get("pressure_contracted") is True
+        and tel_ctrl.get("budget_contracted") is True
+        and tel_ctrl.get("effective_expand_width") == 1
+    )
 
     return {
         "passed": bool(
-            unobs_no_contraction and width_match and depth_match and digest_match and text_match
+            unobs_headroom_none
+            and unobs_no_contraction
+            and width_match
+            and depth_match
+            and digest_match
+            and text_match
+            and positive_contraction_ok
         ),
+        "ablation_stage": 4,
+        "unobserved_host_headroom_q7": tel_unobs.get("host_headroom_q7"),
         "unobserved_budget_contracted": tel_unobs.get("budget_contracted"),
         "unobserved_pressure_contracted": tel_unobs.get("pressure_contracted"),
+        "unobserved_effective_expand_width": tel_unobs.get("effective_expand_width"),
+        "unobserved_effective_expand_depth": tel_unobs.get("effective_expand_depth"),
         "effective_expand_width_match": width_match,
         "effective_expand_depth_match": depth_match,
         "stable_prefix_digest_match": digest_match,
         "deterministic_text_match": text_match,
+        "positive_contraction_control": {
+            "passed": positive_contraction_ok,
+            "pressure_contracted": tel_ctrl.get("pressure_contracted"),
+            "budget_contracted": tel_ctrl.get("budget_contracted"),
+            "effective_expand_width": tel_ctrl.get("effective_expand_width"),
+            "effective_expand_depth": tel_ctrl.get("effective_expand_depth"),
+        },
     }
+
+
+def _divergence_is_non_vacuous(div: Mapping[str, Any]) -> bool:
+    steps = int(div.get("steps_compared") or 0)
+    scored = int(div.get("scored_steps") or 0)
+    return steps > 0 and scored == steps
 
 
 def run_inv09_kl_diag(
@@ -312,7 +367,7 @@ def run_inv09_kl_diag(
     timeout_sec: float = 30.0,
     post_fn: Callable[..., tuple[int, Any]] = http_post_loopback_json,
 ) -> dict[str, Any]:
-    """Run off-path INV-09 KL=0.000000 diagnostic with GPU noise floor and positive control."""
+    """Run off-path INV-09 KL=0.000000 diagnostic with bounded GPU noise floor and sensitivity control."""
     clean_host, clean_port = validate_loopback_target(host, port)
 
     def _erase_slot0() -> None:
@@ -345,7 +400,7 @@ def run_inv09_kl_diag(
     _erase_slot0()
     dist_clean_1 = _probe_public(DIAG_PUBLIC_PROMPT, cache_prompt=False)
 
-    # 2. Clean Public(P) #2 (GPU noise floor eps_gpu)
+    # 2. Clean Public(P) #2 (GPU noise floor eps_gpu; bounded <= MAX_GPU_NOISE_FLOOR_KL_NATS)
     _erase_slot0()
     dist_clean_2 = _probe_public(DIAG_PUBLIC_PROMPT, cache_prompt=False)
     noise_floor = compute_distribution_divergence(dist_clean_1, dist_clean_2)
@@ -372,21 +427,37 @@ def run_inv09_kl_diag(
     dist_post_confined = _probe_public(DIAG_PUBLIC_PROMPT, cache_prompt=False)
     post_confined = compute_distribution_divergence(dist_clean_1, dist_post_confined)
 
-    # 5. Positive control: un-erased interference + cached mismatched prefix must yield KL > 0.
+    # 5. KL measurement-chain sensitivity control (distinct prefix interference must yield KL > 0)
+    #    plus an explicit un-erased slot-cache comparison record.
     _ = _probe_public(DIAG_INTERFERENCE_PREFIX + DIAG_PUBLIC_PROMPT, cache_prompt=True)
-    dist_positive_ctrl = _probe_public(
+    dist_prefix_ctrl = _probe_public(
         DIAG_INTERFERENCE_PREFIX + DIAG_PUBLIC_PROMPT,
         cache_prompt=True,
     )
-    positive_control = compute_distribution_divergence(dist_clean_1, dist_positive_ctrl)
+    prefix_sensitivity = compute_distribution_divergence(dist_clean_1, dist_prefix_ctrl)
+    # Omit erase_slot before probing DIAG_PUBLIC_PROMPT with cache_prompt=True to observe slot behavior.
+    dist_unerased_followup = _probe_public(DIAG_PUBLIC_PROMPT, cache_prompt=True)
+    unerased_slot_followup = compute_distribution_divergence(dist_clean_1, dist_unerased_followup)
     _erase_slot0()
 
+    noise_valid = (
+        _divergence_is_non_vacuous(noise_floor)
+        and float(noise_floor["mean_kl_nats"]) <= MAX_GPU_NOISE_FLOOR_KL_NATS
+    )
+    post_valid = _divergence_is_non_vacuous(post_confined)
+    sensitivity_valid = _divergence_is_non_vacuous(prefix_sensitivity)
+
     kl_tol = max(1e-9, float(noise_floor["mean_kl_nats"]) + 1e-9)
-    inv09_isolated = slot_erased and (float(post_confined["mean_kl_nats"]) <= kl_tol)
-    pos_ctrl_detected = (
-        float(positive_control["mean_kl_nats"]) > 0.0
-        or float(positive_control["max_abs_logprob_diff"]) > 0.0
-        or not bool(positive_control["token_sequence_exact_match"])
+    inv09_isolated = (
+        slot_erased
+        and noise_valid
+        and post_valid
+        and (float(post_confined["mean_kl_nats"]) <= kl_tol)
+    )
+    pos_ctrl_detected = sensitivity_valid and (
+        float(prefix_sensitivity["mean_kl_nats"]) > 1e-4
+        or float(prefix_sensitivity["max_abs_logprob_diff"]) > 1e-3
+        or not bool(prefix_sensitivity["token_sequence_exact_match"])
     )
 
     return {
@@ -394,7 +465,9 @@ def run_inv09_kl_diag(
         "confined_slot_erased": slot_erased,
         "confined_elapsed_ms": conf_reply.get("elapsed_ms"),
         "gpu_noise_floor": noise_floor,
+        "gpu_noise_floor_bounded": noise_valid,
         "post_confined_vs_clean": post_confined,
-        "positive_control_interference": positive_control,
+        "kl_sensitivity_prefix_control": prefix_sensitivity,
+        "unerased_slot_followup": unerased_slot_followup,
         "positive_control_detected": pos_ctrl_detected,
     }

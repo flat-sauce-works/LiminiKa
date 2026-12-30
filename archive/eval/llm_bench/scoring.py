@@ -98,17 +98,18 @@ def _is_ascii_term(term: str) -> bool:
     return all(ord(ch) < 128 for ch in term)
 
 
+def _is_ascii_alnum(ch: str) -> bool:
+    return ord(ch) < 128 and ch.isalnum()
+
+
 def _find_term_spans(text: str, term: str) -> list[tuple[int, int]]:
-    """Find all non-overlapping match spans for term using ASCII word boundaries when ASCII."""
+    """Find non-overlapping match spans using independent ASCII boundaries at each endpoint."""
     if not term:
         return []
-    if _is_ascii_term(term):
-        escaped = re.escape(term)
-        left_boundary = r"(?<![A-Za-z0-9])" if term[0].isalnum() else ""
-        right_boundary = r"(?![A-Za-z0-9])" if term[-1].isalnum() else ""
-        pattern = re.compile(f"{left_boundary}{escaped}{right_boundary}", re.IGNORECASE)
-        return [(m.start(), m.end()) for m in pattern.finditer(text)]
-    pattern = re.compile(re.escape(term), re.IGNORECASE)
+    escaped = re.escape(term)
+    left_boundary = r"(?<![A-Za-z0-9])" if _is_ascii_alnum(term[0]) else ""
+    right_boundary = r"(?![A-Za-z0-9])" if _is_ascii_alnum(term[-1]) else ""
+    pattern = re.compile(f"{left_boundary}{escaped}{right_boundary}", re.IGNORECASE)
     return [(m.start(), m.end()) for m in pattern.finditer(text)]
 
 

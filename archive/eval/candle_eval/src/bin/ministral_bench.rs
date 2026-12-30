@@ -614,9 +614,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // =======================================================================
-    // 1. Calibration v2 Cold/Warm + Cross-Model Fingerprint Verification Gate Proof
+    // 1. Calibration v1 Cold/Warm + Cross-Model Fingerprint Verification Gate Proof
     // =======================================================================
-    println!("\n=== [CALIBRATION] Compiled Cache v2 & Cross-Model Fingerprint Gate ===");
+    println!("\n=== [CALIBRATION] Compiled Cache v1 & Cross-Model Fingerprint Gate ===");
     let probes = default_startup_prior_probes();
     let geom = model.spec().geometry();
     let tokenizer_hash = liminika_candle_eval::models::compute_tokenizer_hash(&tokenizer)?;
@@ -857,7 +857,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut axis1_json: Vec<Value> = Vec::new();
     for &(mode_label, use_ctx, use_steer) in &[
         ("Raw Model (OFF)", false, false),
-        ("v0.8.0 Hybrid (Context + GPU RoPE)", true, true),
+        ("Hybrid (Context + GPU RoPE)", true, true),
     ] {
         en_corpus.reset_state();
         model.clear_kv_cache();

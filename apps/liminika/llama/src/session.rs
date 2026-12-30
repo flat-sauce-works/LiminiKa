@@ -158,6 +158,12 @@ pub trait StreamTransport: Send {
         0
     }
 
+    /// Clears the transport's cached per-attempt elapsed milliseconds back to `0` (invoked on
+    /// every exit of `run_confined_turn` to preserve `INV-09` 0-bit non-interference from the
+    /// public side).
+    #[inline]
+    fn clear_last_attempt_elapsed_ms(&mut self) {}
+
     /// Sends a `POST` request described by `params` (consuming a Clearance-minted
     /// [`LoopbackAttemptPermit`] by value and optional [`ConfinedOutboundBearerToken`]) and streams decoded
     /// [`TokenEvent`] chunks to `on_event`.

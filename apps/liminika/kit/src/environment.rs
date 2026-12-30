@@ -23,7 +23,7 @@ use std::path::Path;
 
 #[cfg(feature = "native")]
 use liminika_runtime::StorageError;
-use liminika_runtime::{PathGuardError, escape_json};
+use liminika_runtime::{PathGuardError, ScrubVecGuard, escape_json};
 #[cfg(feature = "llama")]
 use liminika_runtime::{PathSyntaxReason, find_host_path_fragment, validate_path_segment};
 
@@ -506,7 +506,7 @@ fn resolve_merged_slots<F>(
     read_config: F,
 ) -> Result<MergedSlots, EnvironmentError>
 where
-    F: FnOnce(&str, ValueOrigin) -> Result<(Option<Vec<u8>>, Option<bool>), EnvironmentError>,
+    F: FnOnce(&str, ValueOrigin) -> Result<(Option<ScrubVecGuard>, Option<bool>), EnvironmentError>,
 {
     let platform = snapshot.platform;
     let env_vars = parse_lmnk_env_vars(snapshot)?;
@@ -549,6 +549,8 @@ where
     };
 
     // Step 2: Load and strictly parse lmnk.conf (single pass; never re-reads on config home_dir).
+    // Wrapped in `ScrubVecGuard` so rejected buffers (including `ForbiddenSecretKey`) are
+    // deterministically full-capacity scrubbed on drop (`EA-04`).
     let (cfg_bytes, config_exists) = read_config(&config_path_str, config_origin)?;
     let cfg = match cfg_bytes {
         Some(bytes) => {
@@ -638,9 +640,9 @@ where
 fn read_in_memory_config(
     config_bytes: Option<&[u8]>,
     origin: ValueOrigin,
-) -> Result<(Option<Vec<u8>>, Option<bool>), EnvironmentError> {
+) -> Result<(Option<ScrubVecGuard>, Option<bool>), EnvironmentError> {
     match config_bytes {
-        Some(bytes) => Ok((Some(bytes.to_vec()), Some(true))),
+        Some(bytes) => Ok((Some(ScrubVecGuard::from_slice(bytes)), Some(true))),
         None if origin.is_explicit() => Err(EnvironmentError::MissingExplicitPath(
             EnvironmentSlot::ConfigPath,
         )),
@@ -742,7 +744,7 @@ fn probe_resolved_entry(
 fn read_native_config(
     config_path: &str,
     origin: ValueOrigin,
-) -> Result<(Option<Vec<u8>>, Option<bool>), EnvironmentError> {
+) -> Result<(Option<ScrubVecGuard>, Option<bool>), EnvironmentError> {
     let path = Path::new(config_path);
     let probe = liminika_platform_fs::probe_read_path(
         path,
@@ -768,7 +770,7 @@ fn read_native_config(
             StorageError::TransientIo(kind) => EnvironmentError::ConfigIo(kind),
             _ => EnvironmentError::ConfigIo(std::io::ErrorKind::Other),
         })?;
-    Ok((Some(bytes), Some(true)))
+    Ok((Some(ScrubVecGuard::new(bytes)), Some(true)))
 }
 
 /// Resolves Layer 1 ([`BaseEnvironment`]) with read-only local filesystem probing via

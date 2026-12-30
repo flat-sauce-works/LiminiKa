@@ -1083,7 +1083,7 @@ fn run_single_mode(
                 }
             }
             EvalMode::Embedded => {
-                // Mode 4 (embedded): .lmnkc v2 + GroundedCorpus + process_llm_turn + RoPE.
+                // Mode 4 (embedded): .lmnkc v1 + GroundedCorpus + process_llm_turn + RoPE.
                 let calibration = ctx.calibration.expect("embedded calibration");
                 let corpus = ctx.corpus.as_mut().expect("embedded corpus");
                 let (macro_q, micro_toks) =
@@ -1458,7 +1458,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (calibration, expected_fp, cache_hit) =
             backend.load_or_calibrate_with_mask(cli.rebuild_cache, cli.layer_mask)?;
         println!(
-            "Calibration v2 (.lmnkc): cache_hit={cache_hit} | layer_mask=0x{:08X} (override={}) | \
+            "Calibration v1 (.lmnkc): cache_hit={cache_hit} | layer_mask=0x{:08X} (override={}) | \
              fp_crc32=0x{:08X}",
             calibration.layer_mask,
             cli.layer_mask
@@ -1467,7 +1467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         (Some(calibration), Some(expected_fp), Some(cache_hit))
     } else {
-        println!("Calibration v2 (.lmnkc): skipped (0 B loaded; embedded mode not selected)");
+        println!("Calibration v1 (.lmnkc): skipped (0 B loaded; embedded mode not selected)");
         (None, None, None)
     };
     println!(

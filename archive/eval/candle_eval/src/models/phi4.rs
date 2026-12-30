@@ -204,7 +204,7 @@ impl RotaryTable {
     }
 
     /// Applies `HalfSplit` RoPE on `[1, heads, seq_len, head_dim]` using the standard short table
-    /// (preserving `v0.8.0` parity for `offset + seq_len <= 4096`).
+    /// (preserving short-context parity for `offset + seq_len <= 4096`).
     ///
     /// # Errors
     /// Returns a Candle error if `offset + seq_len` exceeds the active table capacity.

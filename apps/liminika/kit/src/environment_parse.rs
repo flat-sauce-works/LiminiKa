@@ -141,9 +141,12 @@ pub fn validate_host_path(
                 return Err(ns_err());
             }
             let rem = if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                if stripped.contains('/') {
+                    return Err(ns_err());
+                }
                 let sb = stripped.as_bytes();
                 if sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
-                    if sb.len() < 3 || !matches!(sb[2], b'\\' | b'/') {
+                    if sb.len() < 3 || sb[2] != b'\\' {
                         return Err(drv_err());
                     }
                     &stripped[3..]
@@ -438,7 +441,8 @@ pub(crate) fn parse_config_bytes(bytes: &[u8]) -> Result<ParsedConfigFile, Envir
             return Err(EnvironmentError::DuplicateKey);
         }
         if key == "format_version" {
-            if val.parse::<u32>() != Ok(ENVIRONMENT_CONFIG_FORMAT_VERSION) {
+            const _: () = assert!(ENVIRONMENT_CONFIG_FORMAT_VERSION == 1);
+            if val != "1" {
                 return Err(EnvironmentError::UnsupportedFormatVersion);
             }
             saw_version = true;

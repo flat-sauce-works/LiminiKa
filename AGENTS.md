@@ -31,9 +31,9 @@ Use generated SSOT maps; never hardcode counts.
 
 - `adapters/{projection,shadow,llm}` (`0 unsafe/ext/fs/net`, WASM): `projection` (PCA/SimHash/Procrustes); `shadow` (`zero_float`, 4x4 tree, `Sector`, Box-Pareto, 3+1 lanes, `56 B` telemetry); `llm` (`default = ["runtime"]`, `PagedLlmRuntime`, `ConfinedText`, `StreamSketcher`, `LlmSlotCache`, `R1` wire, `PublicStreamArbiter`/`ConfinedStreamArbiter`).
 - `platform/{fs,crypto,net,process}` (`R2` over `codec` only, `0 runtime`/cross-layer, `Law R2 = 0`): `fs` (`FsSlotStore`, `OwnerOnlyAppendFile`, `path_guard`, ACL), `crypto` (6 audited crates), `net` (loopback client/`TcpLoopbackListener`, sole `std::net`/`Instant`), `process` (`VerifiedProcessLauncher`).
-- `apps/liminika/{cli,kit,llama}`: `cli` (`0 std::fs/env` in `commands`/`serve`/`verify_conformance`); `kit` (`default=["native","serve","llama"]`, 10th WASM `--no-default-features`, `InboundGatewayPort`, `ShadowCompositeBoard`, `ShadowRetainedSession`, `device_mem_*`, `R2` facades, `0` OS I/O, `Copy` `KitError`); `llama` (`0 platform/{fs,crypto,process}`, `arbitration.rs`). Models gitignored in `apps/liminika/models/`.
+- `apps/liminika/{cli,kit,llama}`: `cli` (`0 std::fs/env` in `commands`/`env_cmd`/`serve`/`verify_conformance`, `liminika env`); `kit` (`default=["native","serve","llama"]`, 10th WASM `--no-default-features`, `InboundGatewayPort`, `ShadowCompositeBoard`, `ShadowRetainedSession`, `environment` [`LMNK_*`/`lmnk.conf`], `device_mem_*`, `R2` facades, `0` OS I/O, `Copy` `KitError`); `llama` (`0 platform/{fs,crypto,process}`, `arbitration.rs`). Models gitignored in `apps/liminika/models/`.
 - `xtask/` (`Envelope`, `0 unsafe/ext/ws deps`): [`envelope/`](./xtask/src/envelope/mod.rs) (`EA-01..EA-05`), [`RustIr`](./xtask/src/scanner/rust_ir.rs), `gates/`, `render/`, `perf_radar.rs`.
-- `archive/`: frozen fixtures/eval. `ffi/`: C11/C++20 + zero-`pip` Python `>= 3.10` + `6/6` CTest. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer (`0` `fuzz/Cargo.lock`).
+- `archive/`: frozen fixtures/eval + `archive/eval/llm_bench/` (`python -B -m unittest`, wired into `--ci-local --eval` and CI). `ffi/`: C11/C++20 + zero-`pip` Python `>= 3.10` + `6/6` CTest. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer (`0` `fuzz/Cargo.lock`).
 
 ## 2. Principles & Hard Invariants
 

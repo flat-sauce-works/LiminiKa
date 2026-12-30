@@ -182,7 +182,6 @@ pub struct ShadowRetainedSession {
     board: ShadowCompositeBoard,
     public_retained: PublicRetainedStore,
     active_scope_constraints: BTreeMap<u64, ActiveScopeConstraint>,
-    revoked_scope_generations: BTreeMap<u64, u64>,
     reopened_cold_leaves: Vec<RetainedNodeRef>,
     confined_zone: Option<ConfinedRetainedZone>,
     broadcast_locked: bool,
@@ -215,7 +214,6 @@ impl ShadowRetainedSession {
             board,
             public_retained,
             active_scope_constraints: BTreeMap::new(),
-            revoked_scope_generations: BTreeMap::new(),
             reopened_cold_leaves: Vec::new(),
             confined_zone,
             broadcast_locked: already_locked,
@@ -279,10 +277,27 @@ impl ShadowRetainedSession {
         &self.public_retained
     }
 
-    /// Mutably borrows the public `.lmnkb` `4^d` [`PublicRetainedStore`].
-    #[inline]
-    pub const fn public_retained_mut(&mut self) -> &mut PublicRetainedStore {
-        &mut self.public_retained
+    /// Persists the active public revocation watermark checkpoint (`0x0502`) to `store` without
+    /// exposing `&mut PublicRetainedStore` publicly (preventing active-constraint index drift).
+    ///
+    /// # Errors
+    /// Returns [`KitError::Retained`] on tamper in existing checkpoint, encoding, signing, or
+    /// storage failure.
+    pub fn persist_public_retained_watermarks_checkpoint(
+        &mut self,
+        store: &dyn LocalBlobStore,
+        digest_port: &dyn DigestPort,
+        signer: Option<PublicRetainedSigner<'_>>,
+    ) -> Result<(), KitError> {
+        Ok(self
+            .public_retained
+            .persist_watermarks_checkpoint(store, digest_port, signer)?)
+    }
+
+    #[cfg(feature = "llama")]
+    pub(crate) fn enforce_not_broadcast_locked(&mut self) -> Result<(), KitError> {
+        let _ = self.enforce_confined_mutable()?;
+        Ok(())
     }
 
     /// Returns `true` when irreversible `PublicOnly` broadcast lockout is active on either this
@@ -453,7 +468,6 @@ impl ShadowRetainedSession {
     pub fn reset_public_retained(&mut self, fresh: PublicRetainedStore) {
         self.public_retained = fresh;
         self.active_scope_constraints.clear();
-        self.revoked_scope_generations.clear();
         self.reopened_cold_leaves.clear();
     }
 
@@ -609,7 +623,6 @@ impl ShadowRetainedSession {
         }
 
         self.active_scope_constraints = rebuilt_constraints;
-        self.revoked_scope_generations.clear();
         self.reopened_cold_leaves = ordered_leaves;
         Ok(self.active_scope_constraints.len())
     }
@@ -775,12 +788,10 @@ impl ShadowRetainedSession {
         match kind {
             RetainedRecordKind::Fact => {}
             RetainedRecordKind::RevocationTombstone => {
-                let revoked_gen = self
-                    .revoked_scope_generations
-                    .entry(scope_key)
-                    .and_modify(|g| *g = (*g).max(generation))
-                    .or_insert(generation);
-                let cut = *revoked_gen;
+                let cut = self
+                    .public_retained
+                    .scope_revoked_up_to(scope_key)
+                    .map_or(generation, |rev| rev.max(generation));
                 if self
                     .active_scope_constraints
                     .get(&scope_key)
@@ -790,10 +801,9 @@ impl ShadowRetainedSession {
                 }
             }
             RetainedRecordKind::Constraint => {
-                if self
-                    .revoked_scope_generations
-                    .get(&scope_key)
-                    .is_some_and(|&rev| generation <= rev)
+                if !self
+                    .public_retained
+                    .scope_allows_constraint(scope_key, generation)
                 {
                     return;
                 }
@@ -1082,7 +1092,8 @@ fn select_bounded_ir_slots(records: &[OpaqueRetainedRecord]) -> (Vec<RetainedCon
             .then_with(|| b.span_id.cmp(&a.span_id))
     });
 
-    let mut admitted: Vec<(usize, RetainedContextSlot)> = Vec::with_capacity(MAX_IR_RETAINED_SLOTS);
+    let mut admitted: Vec<(u64, u64, usize, RetainedContextSlot)> =
+        Vec::with_capacity(MAX_IR_RETAINED_SLOTS);
     let mut used_bytes = 0usize;
 
     for cand in constraints.into_iter().chain(facts) {
@@ -1093,11 +1104,11 @@ fn select_bounded_ir_slots(records: &[OpaqueRetainedRecord]) -> (Vec<RetainedCon
             continue;
         }
         used_bytes = next_bytes;
-        admitted.push((cand.orig_idx, cand.slot));
+        admitted.push((cand.epoch, cand.span_id, cand.orig_idx, cand.slot));
     }
 
-    admitted.sort_by_key(|(idx, _)| *idx);
-    let slots = admitted.into_iter().map(|(_, s)| s).collect();
+    admitted.sort_by_key(|(epoch, span_id, orig_idx, _)| (*epoch, *span_id, *orig_idx));
+    let slots = admitted.into_iter().map(|(_, _, _, s)| s).collect();
     (slots, skipped_records)
 }
 
@@ -1625,8 +1636,7 @@ mod tests {
 
         // Reopen from cold persisted rollup/leaf digests on a brand-new session & verify index.
         session
-            .public_retained_mut()
-            .persist_watermarks_checkpoint(&store, &backend, None)
+            .persist_public_retained_watermarks_checkpoint(&store, &backend, None)
             .expect("persist watermark");
         let persisted_roots: Vec<[u8; 32]> = session
             .public_retained()

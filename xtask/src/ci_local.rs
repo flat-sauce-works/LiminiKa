@@ -45,7 +45,7 @@ pub struct DiffImpact {
     pub runtime_platform_apps: bool,
     /// Touched `adapters/{projection,llm,shadow}`.
     pub adapters: bool,
-    /// Touched `archive/eval/candle_eval`.
+    /// Touched `archive/eval/candle_eval` or `archive/eval/llm_bench`.
     pub eval: bool,
     /// Touched `fuzz/`.
     pub fuzz: bool,
@@ -74,7 +74,9 @@ impl DiffImpact {
                 impact.runtime_platform_apps = true;
             } else if p.starts_with("adapters/") {
                 impact.adapters = true;
-            } else if p.starts_with("archive/eval/candle_eval/") {
+            } else if p.starts_with("archive/eval/candle_eval/")
+                || p.starts_with("archive/eval/llm_bench/")
+            {
                 impact.eval = true;
             } else if p.starts_with("fuzz/") {
                 impact.fuzz = true;
@@ -101,7 +103,7 @@ impl DiffImpact {
             (self.core_low, "core-low (liminal/kernel/core/ffi)"),
             (self.runtime_platform_apps, "runtime-platform-apps"),
             (self.adapters, "adapters (projection/llm/shadow)"),
-            (self.eval, "eval (archive/eval/candle_eval)"),
+            (self.eval, "eval (archive/eval/{candle_eval,llm_bench})"),
             (self.fuzz, "fuzz"),
             (
                 self.envelope_or_meta,
@@ -212,6 +214,29 @@ fn run_cmd_checked(
     remove_rustflags: bool,
 ) -> Result<(), String> {
     run_cmd_capture_stdout(bin, args, cwd, envs, remove_rustflags).map(|_| ())
+}
+
+fn run_llm_bench_unittest(root: &Path) -> Result<(), String> {
+    let args = [
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "archive/eval/llm_bench",
+        "-p",
+        "test_*.py",
+        "-v",
+    ];
+    let primary = if cfg!(windows) { "python" } else { "python3" };
+    let fallback = if cfg!(windows) { "python3" } else { "python" };
+    match run_cmd_checked(std::ffi::OsStr::new(primary), &args, root, &[], false) {
+        Ok(()) => Ok(()),
+        Err(first_err) if first_err.starts_with("failed to launch") => {
+            run_cmd_checked(std::ffi::OsStr::new(fallback), &args, root, &[], false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn run_inprocess_envelope(root: &Path, results: &mut Vec<StepResult>) {
@@ -683,6 +708,14 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         },
     );
 
+    if include_eval {
+        run_step(
+            &mut results,
+            "python -B unittest (archive/eval/llm_bench)",
+            || run_llm_bench_unittest(root),
+        );
+    }
+
     verify_shadow::run_verify_shadow_steps(root, &mut results);
 
     if opts.full {
@@ -742,7 +775,7 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
             plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
         }
         if impact.eval {
-            plan.push("archive/eval/candle_eval clippy + offline tests (--lib --bins)");
+            plan.push("archive/eval/candle_eval clippy + offline tests & llm_bench unittest");
         }
         if impact.fuzz {
             plan.push("fuzz rustfmt --edition 2024 --check");
@@ -816,7 +849,7 @@ pub fn run_verify_diff(
     if impact.eval {
         run_step(
             &mut results,
-            "archive/eval/candle_eval clippy + offline tests",
+            "archive/eval/candle_eval clippy + offline tests & llm_bench unittest",
             || {
                 run_cargo_line(
                     root,
@@ -827,7 +860,8 @@ pub fn run_verify_diff(
                     root,
                     "test --locked --manifest-path archive/eval/candle_eval/Cargo.toml --lib --bins",
                     &[],
-                )
+                )?;
+                run_llm_bench_unittest(root)
             },
         );
     }
@@ -858,6 +892,14 @@ mod tests {
             plan_steps_for_impact(eval_only)
                 .iter()
                 .any(|s| s.contains("archive/eval/candle_eval"))
+        );
+
+        let llm_bench_only = DiffImpact::from_paths(&["archive/eval/llm_bench/run_bench.py"]);
+        assert!(llm_bench_only.eval && !llm_bench_only.core_low && !llm_bench_only.is_docs_only());
+        assert!(
+            plan_steps_for_impact(llm_bench_only)
+                .iter()
+                .any(|s| s.contains("llm_bench"))
         );
 
         let core_change =
