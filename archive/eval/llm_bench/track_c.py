@@ -614,6 +614,7 @@ def run_track_c_stage(
             retained_auto = True
 
         # Preserve exact equal denominator in Stage 1b-full even after overflow latch.
+        eff_top_lp: int | None = None
         if stage == "1b-full" and overflow_latched_full:
             text_out = ""
             telemetry = None
@@ -634,6 +635,7 @@ def run_track_c_stage(
                 "commit_runtime": True,
                 "now_unix_sec": logical_sec,
                 "verify_replay": False,
+                "top_logprobs": 0,
                 "retained_auto_expand": retained_auto,
                 "include_active_retained_leaf": retained_auto,
                 "retained_max_leaves": 4,
@@ -656,6 +658,8 @@ def run_track_c_stage(
                 if reply.get("ok"):
                     text_out = str(reply.get("text", ""))
                     telemetry = reply.get("telemetry")
+                    raw_eff_lp = reply.get("top_logprobs")
+                    eff_top_lp = raw_eff_lp if isinstance(raw_eff_lp, int) else None
                     err_msg = None
                     err_kind = None
                     if isinstance(telemetry, dict) and telemetry.get("runtime_committed"):
@@ -691,6 +695,8 @@ def run_track_c_stage(
             "live_executed": True,
             "probe_id": probe["probe_id"] if probe is not None else None,
             "prompt_utf8_bytes": len(user_prompt.encode("utf-8")),
+            "top_logprobs_requested": 0,
+            "top_logprobs_effective": eff_top_lp,
             "response_text": text_out,
             "error": err_msg,
             "error_kind": err_kind,

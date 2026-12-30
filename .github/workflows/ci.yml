@@ -296,9 +296,38 @@ jobs:
           cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path archive/eval/candle_eval/Cargo.toml --lib --bins
 
-      - name: Run zero-pip Python llm_bench offline unit tests
+  # =========================================================================
+  # 2A-3. CROSS-OS ZERO-PIP PYTHON LLM_BENCH UNIT MATRIX (3-OS)
+  # =========================================================================
+  llm-bench-unit-matrix:
+    name: Python llm_bench Unit Matrix (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') && (needs.changes.outputs.eval == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zero-pip Python llm_bench offline unit tests (Linux/macOS)
+        if: ${{ runner.os != 'Windows' }}
         run: |
           python3 -B -m unittest discover -s archive/eval/llm_bench -p "test_*.py" -v
+
+      - name: Run zero-pip Python llm_bench offline unit tests (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s archive/eval/llm_bench -p "test_*.py" -v
 
   # =========================================================================
   # 2B. LAYER 2: HYGIENE, VERSION PARITY & ARCHITECTURE CHECK

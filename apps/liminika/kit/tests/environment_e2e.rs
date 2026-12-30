@@ -754,3 +754,120 @@ fn all_environment_error_variants_format_without_host_paths_and_wrap_into_kit_er
         Ok(r"D:\workspace\conf\lmnk.conf".to_string())
     );
 }
+
+#[cfg(feature = "llama")]
+#[test]
+fn manually_constructed_resolved_environment_redacts_trailing_sep_unc_drive_and_control_paths() {
+    use liminika_kit::{
+        BaseEnvironment, InferenceEnvironment, ResolvedEnvironment, ResolvedPathEntry,
+    };
+
+    let make_env = |model_path: &str, bin_path: &str, unknown_keys: Vec<String>| {
+        let mk = |p: &str| ResolvedPathEntry {
+            path: p.to_string(),
+            origin: ValueOrigin::Cli,
+            exists: None,
+        };
+        ResolvedEnvironment {
+            base: BaseEnvironment {
+                platform: HostPlatform::Windows,
+                config_path: mk(r"C:\Users\alice\lmnk.conf"),
+                home_dir: Some(mk(r"C:\Users\alice")),
+                data_dir: mk(r"C:\Users\alice\data"),
+                state_dir: mk(r"C:\Users\alice\state"),
+                unknown_env_keys: unknown_keys,
+            },
+            inference: InferenceEnvironment {
+                models_dir: mk(r"C:\Users\alice\models"),
+                model_path: Some(mk(model_path)),
+                inference_bin: Some(mk(bin_path)),
+            },
+        }
+    };
+
+    // Unsafe manually constructed paths must all fail closed to "<file>".
+    for unsafe_path in [
+        "",
+        "   ",
+        r"C:\Users\alice\",
+        "/home/alice/",
+        r"\\server\share",
+        "//server/share",
+        r"\\?\UNC\server\share",
+        r"\\?\UNC\server\share\",
+        r"\\.\PhysicalDrive0",
+        "//./COM1",
+        "C:",
+        r"\\?\C:",
+        r"\\?\C:\",
+        r"\\?\C:\Users\alice",
+        r"C:\Users\alice",
+        "/home/alice",
+        "/Users/alice",
+        "/root",
+        "~alice",
+        ".",
+        "..",
+        r"C:\models\..\secret.gguf",
+        "file:///etc/passwd",
+        "C:\\models\\bad\0name.gguf",
+        "C:\\models\\bad\u{202E}name.gguf",
+        "C:\\models\\CON.gguf",
+    ] {
+        let env = make_env(unsafe_path, unsafe_path, vec![]);
+        let view = env.redacted_view();
+        let inf = view.inference.as_ref().expect("inference view");
+        assert_eq!(
+            inf.model_path.logical_label, "<file>",
+            "unsafe model_path `{unsafe_path}` must fail closed"
+        );
+        assert_eq!(
+            inf.inference_bin.logical_label, "<file>",
+            "unsafe inference_bin `{unsafe_path}` must fail closed"
+        );
+        let json = format_redacted_environment_json(&view);
+        assert!(
+            find_host_path_fragment(&json).is_none(),
+            "redacted JSON leaked host path for `{unsafe_path}`: {json}"
+        );
+    }
+
+    // Valid file paths (Windows, POSIX, verbatim, UNC with file) extract safe basename only.
+    for (valid_path, expected) in [
+        (r"C:\Users\alice\models\model.gguf", "model.gguf"),
+        ("/home/alice/models/model.gguf", "model.gguf"),
+        (r"\\?\C:\Users\alice\models\model.gguf", "model.gguf"),
+        (r"\\server\share\weights\model.gguf", "model.gguf"),
+        (r"\\?\UNC\server\share\weights\model.gguf", "model.gguf"),
+        (r"C:\tools\bin\runner.exe", "runner.exe"),
+    ] {
+        let env = make_env(valid_path, valid_path, vec!["LMNK_CUSTOM_FLAG".to_string()]);
+        let view = env.redacted_view();
+        let inf = view.inference.as_ref().expect("inference view");
+        assert_eq!(inf.model_path.logical_label, expected);
+        assert_eq!(inf.inference_bin.logical_label, expected);
+        assert_eq!(view.unknown_env_keys, vec!["LMNK_CUSTOM_FLAG"]);
+    }
+
+    // Manually injected non-LMNK, secret, or host-path entries in unknown_env_keys fail closed.
+    let bad_keys_env = make_env(
+        r"C:\models\ok.gguf",
+        r"C:\bin\ok.exe",
+        vec![
+            "LMNK_SAFE_TAG".to_string(),
+            "LMNK_API_TOKEN".to_string(),
+            r"C:\Users\alice\secret".to_string(),
+            "UNRELATED_KEY".to_string(),
+        ],
+    );
+    let bad_keys_view = bad_keys_env.redacted_view();
+    assert_eq!(
+        bad_keys_view.unknown_env_keys,
+        vec![
+            "LMNK_SAFE_TAG",
+            "<redacted_key>",
+            "<redacted_key>",
+            "<redacted_key>",
+        ]
+    );
+}

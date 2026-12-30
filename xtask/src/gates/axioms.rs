@@ -39,6 +39,108 @@ const RUST_UNARY_DEREF_PRECEDING_KEYWORDS: &[&str] = &[
     "ref", "mut", "const", "let", "yield", "unsafe", "move", "where",
 ];
 
+fn split_attr_top_level_items(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'r' if i + 1 < bytes.len() && matches!(bytes[i + 1], b'#' | b'"') => {
+                let mut hashes = 0usize;
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'"'
+                            && bytes[j + 1..].len() >= hashes
+                            && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            j += 1 + hashes;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                let seg = inner[start..i].trim();
+                if !seg.is_empty() {
+                    items.push(seg);
+                }
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+fn attr_item_has_path_redirection(item: &str) -> bool {
+    let trimmed = item.trim();
+    if let Some(eq_idx) = trimmed.find('=') {
+        let before_eq = &trimmed[..eq_idx];
+        if !before_eq.contains('(') && !before_eq.contains('"') {
+            return before_eq == "path" || before_eq.ends_with("::path");
+        }
+    }
+    if let Some(open_p) = trimmed.find('(')
+        && trimmed.ends_with(')')
+    {
+        let head = &trimmed[..open_p];
+        if head == "cfg_attr" || head.ends_with("::cfg_attr") {
+            let inside = &trimmed[open_p + 1..trimmed.len() - 1];
+            return split_attr_top_level_items(inside)
+                .into_iter()
+                .skip(1)
+                .any(attr_item_has_path_redirection);
+        }
+    }
+    false
+}
+
+fn compact_attr_has_path_redirection(compact: &str) -> bool {
+    compact
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(attr_item_has_path_redirection)
+}
+
 fn check_ea01_std_sub_capability(
     sub: &str,
     leaf: Option<&str>,
@@ -112,11 +214,10 @@ pub fn audit_axiom_ea01_source(
         }
     }
 
-    // 2. Ban `#[path = "..."]` module inclusion and `include!(...)` macro splicing in `src/`.
+    // 2. Ban `#[path = "..."]` module inclusion (including nested/multi-item `cfg_attr`) and
+    //    `include!(...)` macro splicing in `src/`.
     for attr in ir.iter_attributes(source, false) {
-        if !attr.is_inner
-            && (attr.compact.starts_with("[path=") || attr.compact.contains("::path="))
-        {
+        if !attr.is_inner && compact_attr_has_path_redirection(&attr.compact) {
             violations.push(format!(
                 "Envelope Axiom EA-01 (source confinement): {rel_path}:{}: `#[path = ...]` is \
                  forbidden in System production code",
@@ -718,7 +819,8 @@ mod tests {
             ir_cap.parse_errors.is_empty() && ir_cap.extract_prod_use_paths(cap_src).is_empty()
         );
 
-        // `extern crate`, `std::{os,env}`, `#[path = ...]`, and `include!` fail EA-01.
+        // `extern crate`, `std::{os,env}`, `#[path = ...]` (direct and `cfg_attr`), and `include!`
+        // fail EA-01; doc attributes mentioning `path =` in string literals must not false-positive.
         for bad in [
             "extern crate std as s;\npub fn f() {}\n",
             "extern crate core;\npub fn f() {}\n",
@@ -726,9 +828,25 @@ mod tests {
             "pub fn f() { let _ = std::os::unix::fs::symlink(\"a\", \"b\"); }\n",
             "pub fn f() { let _ = std::env::var(\"SECRET\"); }\n",
             "#[path = \"../evil.rs\"]\nmod evil;\n",
+            "#[cfg_attr(all(), path = \"../evil.rs\")]\nmod evil;\n",
+            "#[cfg_attr(unix, inline, path = \"../evil.rs\")]\nmod evil;\n",
+            "#[cfg_attr(all(), cfg_attr(unix, path = \"../evil.rs\"))]\nmod evil;\n",
+            "#[cfg_attr(all(), core::path = \"../evil.rs\")]\nmod evil;\n",
+            "#[cfg_attr(all(), doc = \"a,b\", path = \"../evil.rs\")]\nmod evil;\n",
             "include!(\"evil.rs\");\n",
         ] {
             assert!(!ea01(bad).is_empty(), "expected EA-01 hit for `{bad}`");
+        }
+        for good in [
+            "#[doc = \"path = \\\"ok\\\"\"]\npub fn doc_ok() {}\n",
+            "#[cfg_attr(all(), doc = \"x, path = \\\"ok\\\"\")]\npub fn cfg_doc_ok() {}\n",
+            "#[cfg_attr(all(), doc = r#\"x, path = \"ok\"\"#)]\npub fn cfg_raw_doc_ok() {}\n",
+        ] {
+            assert!(
+                ea01(good).is_empty(),
+                "unexpected EA-01 false positive for `{good}`: {:?}",
+                ea01(good)
+            );
         }
 
         // `return *p`, non-allowlisted unsafe calls, non-root `ffi_guard`, and `C-unwind` fail EA-03.

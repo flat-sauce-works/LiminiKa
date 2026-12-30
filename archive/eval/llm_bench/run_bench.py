@@ -370,8 +370,11 @@ def _build_turn_command(
     pull: str | None = None,
     deny: str | None = None,
     use_arbiter: bool = False,
-    top_logprobs: int | None = None,
+    top_logprobs: int = 0,
 ) -> dict[str, Any]:
+    top_lp = int(top_logprobs)
+    if top_lp < 0 or top_lp > 20:
+        raise ValueError(f"invalid top_logprobs: {top_lp}")
     ablation_code = 1 if stage in ("1a", "1b") else 2 if stage == "2_arb" else int(stage)
     cmd: dict[str, Any] = {
         "cmd": "turn",
@@ -388,9 +391,8 @@ def _build_turn_command(
         "now_unix_sec": now_unix_sec,
         "verify_replay": False,
         "use_arbiter": use_arbiter,
+        "top_logprobs": top_lp,
     }
-    if top_logprobs is not None:
-        cmd["top_logprobs"] = int(top_logprobs)
     if stage not in ("1a", "1b"):
         if anchor is not None:
             cmd["anchor"] = anchor
@@ -437,13 +439,17 @@ def _run_warmup(
         commit_runtime=False,
         now_unix_sec=1_000,
         host_axis=host_axis,
+        top_logprobs=0,
     )
     reply = driver.send_command(warm_cmd)
     _safe_reset_and_erase(driver)
     raw_err = reply.get("error")
+    eff_lp = reply.get("top_logprobs")
     return {
         "ok": bool(reply.get("ok")),
         "elapsed_ms": (reply.get("telemetry") or {}).get("elapsed_ms"),
+        "top_logprobs_requested": 0,
+        "top_logprobs_effective": eff_lp if isinstance(eff_lp, int) else None,
         "error": classify_error_code(raw_err, reply.get("error_kind")) if raw_err is not None else None,
     }
 
@@ -473,7 +479,7 @@ def _execute_turn_non_crashing(
     turn_cmd: dict[str, Any],
     timeout_sec: float,
     configure_payload: dict[str, Any] | None = None,
-) -> tuple[str, dict[str, Any] | None, str | None, str | None, bool]:
+) -> tuple[str, dict[str, Any] | None, str | None, str | None, bool, int | None]:
     try:
         reply = driver.send_command(turn_cmd, timeout_sec=timeout_sec)
     except (TimeoutError, RuntimeError, OSError, json.JSONDecodeError) as exc:
@@ -489,10 +495,12 @@ def _execute_turn_non_crashing(
             kind = "driver_os_error"
         else:
             kind = "driver_runtime_error"
-        return "", None, f"{type(exc).__name__}:{exc}", kind, restarted
+        return "", None, f"{type(exc).__name__}:{exc}", kind, restarted, None
     if not reply.get("ok"):
-        return "", None, str(reply.get("error") or "turn_failed"), reply.get("error_kind"), False
-    return str(reply.get("text", "")), reply.get("telemetry"), None, None, False
+        return "", None, str(reply.get("error") or "turn_failed"), reply.get("error_kind"), False, None
+    raw_eff_lp = reply.get("top_logprobs")
+    eff_lp = raw_eff_lp if isinstance(raw_eff_lp, int) else None
+    return str(reply.get("text", "")), reply.get("telemetry"), None, None, False, eff_lp
 
 
 def _run_track_a_for_model(
@@ -555,10 +563,10 @@ def _run_track_a_for_model(
                 pull=case.pull_text if stage in ("2", "2_arb") else None,
                 deny=case.deny_text if stage in ("2", "2_arb") else None,
                 use_arbiter=use_arb,
-                top_logprobs=arbiter_top_logprobs if use_arb else None,
+                top_logprobs=arbiter_top_logprobs if use_arb else 0,
             )
 
-            text, telemetry, error, error_kind, _restarted = _execute_turn_non_crashing(
+            text, telemetry, error, error_kind, _restarted, eff_lp = _execute_turn_non_crashing(
                 driver, cmd, turn_timeout_sec, configure_payload
             )
             srv_trunc = bool((telemetry or {}).get("server_truncated") is True)
@@ -587,6 +595,8 @@ def _run_track_a_for_model(
                     "stage": stage,
                     "latin_order": order,
                     "latin_position": pos,
+                    "top_logprobs_requested": cmd["top_logprobs"],
+                    "top_logprobs_effective": eff_lp,
                     "user_prompt_sent": user_prompt,
                     "response_text": text,
                     "error": error,
@@ -674,10 +684,10 @@ def _run_track_b_for_model(
                     pull=pull_text if stage in ("2", "2_arb") else None,
                     deny=deny_text if stage in ("2", "2_arb") else None,
                     use_arbiter=use_arb,
-                    top_logprobs=arbiter_top_logprobs if use_arb else None,
+                    top_logprobs=arbiter_top_logprobs if use_arb else 0,
                 )
 
-                text, telemetry, error, error_kind, restarted = _execute_turn_non_crashing(
+                text, telemetry, error, error_kind, restarted, eff_lp = _execute_turn_non_crashing(
                     driver, cmd, turn_timeout_sec, configure_payload
                 )
                 if restarted:
@@ -704,6 +714,8 @@ def _run_track_b_for_model(
                         "evaluation_tier": evaluation_tier,
                         "turn_index": turn_spec["turn_index"],
                         "flipped": flipped,
+                        "top_logprobs_requested": cmd["top_logprobs"],
+                        "top_logprobs_effective": eff_lp,
                         "question": question,
                         "response_text": text,
                         "error": error,
@@ -1118,7 +1130,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                         lacuna_diag = run_lacuna_unobserved_diag(
                             lambda p: driver.send_command(p, timeout_sec=python_timeout_sec),
                             model_alias=model_id,
-                            normal_host_axis=warm_axis,
+                            live_host_axis=warm_axis,
                             seed=args.seed,
                         )
                         inv09_diag = run_inv09_kl_diag(

@@ -67,7 +67,7 @@ pub struct PublicCompletionRequest {
     pub max_tokens: u32,
     /// Sampling temperature as finite `f64` (`>= 0.0`).
     pub temperature: f64,
-    /// Requested top-K logprob alternatives per token (`0..=20`).
+    /// Requested top-K logprob alternatives per token (`0..=20`, opt-in default `0`).
     pub top_logprobs: u8,
     /// Server-side KV prompt-cache preference (forced `false` when KV taint latch is active).
     pub cache_prompt: bool,
@@ -104,7 +104,7 @@ impl PublicCompletionRequest {
             packed_context: None,
             max_tokens: 256,
             temperature: 0.0,
-            top_logprobs: 5,
+            top_logprobs: 0,
             cache_prompt: true,
             slot_id: None,
             n_keep: None,
@@ -452,7 +452,7 @@ pub struct LoopbackConfinedRequest {
     pub max_tokens: u32,
     /// Sampling temperature (`>= 0.0`, finite).
     pub temperature: f64,
-    /// Requested top-K logprob alternatives (`0..=20`).
+    /// Requested top-K logprob alternatives (`0..=20`, opt-in default `0`).
     pub top_logprobs: u8,
     /// Optional dedicated server KV slot identifier for explicit post-turn erasure.
     pub dedicated_slot_id: Option<u32>,
@@ -491,7 +491,7 @@ impl LoopbackConfinedRequest {
             confined_context: None,
             max_tokens: 256,
             temperature: 0.0,
-            top_logprobs: 5,
+            top_logprobs: 0,
             dedicated_slot_id: None,
             allow_unverified_openai_dialect: false,
             stop: StopSequences::default(),
@@ -1409,5 +1409,75 @@ mod tests {
             ),
             Err(WireProtocolError::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn top_logprobs_defaults_to_zero_and_emits_only_when_explicitly_opted_in() {
+        let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+
+        // 1. Default PublicCompletionRequest (OpenAI & Native) omits logprobs/n_probs.
+        for dialect in [
+            WireDialect::OpenAiChatCompletions,
+            WireDialect::NativeCompletion,
+        ] {
+            let mut req = PublicCompletionRequest::new(
+                target,
+                dialect,
+                PublicText::new("local"),
+                PublicText::new("ping"),
+            );
+            assert_eq!(req.top_logprobs, 0);
+            let wire0 = req.encode_confined_wire_body(false).expect("encode 0");
+            assert!(wire0.zero_realloc_verified());
+            let json0 = std::str::from_utf8(wire0.as_wire_bytes()).expect("utf8");
+            assert!(!json0.contains("\"logprobs\""));
+            assert!(!json0.contains("\"top_logprobs\""));
+            assert!(!json0.contains("\"n_probs\""));
+
+            req.top_logprobs = 5;
+            let wire5 = req.encode_confined_wire_body(false).expect("encode 5");
+            assert!(wire5.zero_realloc_verified());
+            let json5 = std::str::from_utf8(wire5.as_wire_bytes()).expect("utf8");
+            match dialect {
+                WireDialect::OpenAiChatCompletions => {
+                    assert!(json5.contains("\"logprobs\":true,\"top_logprobs\":5"));
+                }
+                WireDialect::NativeCompletion => {
+                    assert!(json5.contains("\"n_probs\":5"));
+                }
+            }
+        }
+
+        // 2. Default LoopbackConfinedRequest (Native & opt-in OpenAI) also defaults to 0.
+        let mut conf_nat = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("secret"),
+        );
+        assert_eq!(conf_nat.top_logprobs, 0);
+        let conf_wire0 = conf_nat.encode_confined_body().expect("conf native 0");
+        assert!(conf_wire0.zero_realloc_verified());
+        let conf_json0 = std::str::from_utf8(conf_wire0.as_wire_bytes()).expect("utf8");
+        assert!(!conf_json0.contains("\"n_probs\""));
+        assert!(!conf_json0.contains("\"top_logprobs\""));
+
+        conf_nat.top_logprobs = 5;
+        let conf_wire5 = conf_nat.encode_confined_body().expect("conf native 5");
+        assert!(conf_wire5.zero_realloc_verified());
+        let conf_json5 = std::str::from_utf8(conf_wire5.as_wire_bytes()).expect("utf8");
+        assert!(conf_json5.contains("\"n_probs\":5"));
+
+        let conf_oai = LoopbackConfinedRequest::new_openai_permanent_taint(
+            target,
+            PublicText::new("local"),
+            ConfinedText::new("secret"),
+        );
+        assert_eq!(conf_oai.top_logprobs, 0);
+        let oai_wire0 = conf_oai.encode_confined_body().expect("conf openai 0");
+        assert!(oai_wire0.zero_realloc_verified());
+        let oai_json0 = std::str::from_utf8(oai_wire0.as_wire_bytes()).expect("utf8");
+        assert!(!oai_json0.contains("\"logprobs\""));
+        assert!(!oai_json0.contains("\"top_logprobs\""));
     }
 }

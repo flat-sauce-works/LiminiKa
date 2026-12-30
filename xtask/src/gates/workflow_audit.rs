@@ -767,15 +767,46 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
         }
     }
 
-    if let Some(eval_block) = jobs.get("eval-supply-chain-gate") {
-        let active = strip_hash_comments(eval_block);
-        let unittest_needle =
+    if let Some(py_job) = wf.jobs.iter().find(|j| j.id == "llm-bench-unit-matrix") {
+        let block = jobs.get("llm-bench-unit-matrix").map_or("", String::as_str);
+        let active = strip_hash_comments(block);
+        for req_os in ["ubuntu-latest", "windows-latest", "macos-latest"] {
+            if !active.contains(req_os) {
+                violations.push(format!(
+                    "CI parity gate: `llm-bench-unit-matrix` missing required OS `{req_os}`"
+                ));
+            }
+        }
+        let unix_needle =
             "python3 -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\"";
-        if !active.contains(unittest_needle) {
+        let win_needle =
+            "python -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\"";
+        let has_unix = py_job.steps.iter().any(|s| {
+            s.has_run
+                && s.if_expr.as_deref().is_some_and(expr_excludes_windows)
+                && s.run_body.contains(unix_needle)
+        });
+        let has_win = py_job.steps.iter().any(|s| {
+            s.has_run
+                && s.if_expr.as_deref().is_some_and(expr_requires_windows_only)
+                && s.shell.as_deref() == Some("pwsh")
+                && s.run_body.contains(win_needle)
+        });
+        if !has_unix {
             violations.push(format!(
-                "CI parity gate: `eval-supply-chain-gate` missing Python llm_bench unittest `{unittest_needle}`"
+                "CI parity gate: `llm-bench-unit-matrix` missing Unix Python llm_bench unittest \
+                 `{unix_needle}`"
             ));
         }
+        if !has_win {
+            violations.push(format!(
+                "CI parity gate: `llm-bench-unit-matrix` missing Windows `shell: pwsh` Python \
+                 llm_bench unittest `{win_needle}`"
+            ));
+        }
+    } else {
+        violations
+            .push("CI parity gate: missing 3-OS `llm-bench-unit-matrix` job in ci.yml".to_string());
     }
     if let Some(changes_block) = jobs.get("changes") {
         let active = strip_hash_comments(changes_block);
@@ -1130,16 +1161,40 @@ mod tests {
                 .any(|v| v.contains("app_sandbox_runtime_e2e"))
         );
 
-        let missing_py_eval = live_ci.replacen(
+        let missing_py_unix = live_ci.replacen(
             "python3 -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\"",
             "true",
             1,
         );
-        assert_ne!(missing_py_eval, live_ci);
+        assert_ne!(missing_py_unix, live_ci);
         assert!(
-            audit_ci_yaml_pins_and_matrix(&missing_py_eval)
+            audit_ci_yaml_pins_and_matrix(&missing_py_unix)
                 .iter()
-                .any(|v| v.contains("eval-supply-chain-gate") && v.contains("llm_bench"))
+                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("Unix Python"))
+        );
+
+        let missing_py_win = live_ci.replacen(
+            "python -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\"",
+            "Write-Output ok",
+            1,
+        );
+        assert_ne!(missing_py_win, live_ci);
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&missing_py_win)
+                .iter()
+                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("Windows `shell: pwsh`"))
+        );
+
+        let missing_py_macos = live_ci.replacen(
+            "os: [ubuntu-latest, windows-latest, macos-latest]",
+            "os: [ubuntu-latest, windows-latest]",
+            1,
+        );
+        assert_ne!(missing_py_macos, live_ci);
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&missing_py_macos)
+                .iter()
+                .any(|v| v.contains("llm-bench-unit-matrix") && v.contains("macos-latest"))
         );
     }
 }

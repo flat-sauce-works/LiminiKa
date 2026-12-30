@@ -728,12 +728,8 @@ impl DriverSession {
                 .with_temperature_milli(temp_milli)
                 .map_err(|e| format!("{e:?}"))?;
         }
-        if let Some(top_lp) = opt_u8(obj, "top_logprobs")? {
-            if top_lp > 20 {
-                return Err("invalid_top_logprobs".to_string().into());
-            }
-            input.request.top_logprobs = top_lp;
-        }
+        let effective_top_logprobs = parse_turn_top_logprobs(obj)?;
+        input.request.top_logprobs = effective_top_logprobs;
         if let Some(seed) = opt_u32(obj, "seed")? {
             input.request.seed = Some(seed);
         }
@@ -904,7 +900,8 @@ impl DriverSession {
         let telemetry_json = format_unified_llama_turn_ndjson(&tel);
         let safe_text = escape_json(&outcome.inference.text);
         Ok(format!(
-            "{{\"ok\":true,\"cmd\":\"turn\",\"text\":\"{safe_text}\",\"telemetry\":{telemetry_json}}}"
+            "{{\"ok\":true,\"cmd\":\"turn\",\"top_logprobs\":{effective_top_logprobs},\
+             \"text\":\"{safe_text}\",\"telemetry\":{telemetry_json}}}"
         ))
     }
 
@@ -1181,6 +1178,14 @@ fn opt_u8(obj: &BTreeMap<String, JVal>, key: &str) -> Result<Option<u8>, String>
             let val = u8::try_from(n).map_err(|_| format!("overflow_{key}"))?;
             Ok(Some(val))
         }
+    }
+}
+
+fn parse_turn_top_logprobs(obj: &BTreeMap<String, JVal>) -> Result<u8, String> {
+    match opt_u8(obj, "top_logprobs")? {
+        Some(top_lp) if top_lp <= 20 => Ok(top_lp),
+        Some(_) => Err("invalid_top_logprobs".to_string()),
+        None => Ok(0),
     }
 }
 
@@ -1700,4 +1705,45 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_top_logprobs_defaults_to_zero_and_validates_explicit_bounds() {
+        let omitted = JsonParser::new(r#"{"cmd":"turn","user_prompt":"hi"}"#)
+            .parse_root_object()
+            .expect("parse omitted");
+        assert_eq!(parse_turn_top_logprobs(&omitted), Ok(0));
+
+        let null_val = JsonParser::new(r#"{"cmd":"turn","top_logprobs":null}"#)
+            .parse_root_object()
+            .expect("parse null");
+        assert_eq!(parse_turn_top_logprobs(&null_val), Ok(0));
+
+        let zero_val = JsonParser::new(r#"{"cmd":"turn","top_logprobs":0}"#)
+            .parse_root_object()
+            .expect("parse 0");
+        assert_eq!(parse_turn_top_logprobs(&zero_val), Ok(0));
+
+        let five_val = JsonParser::new(r#"{"cmd":"turn","top_logprobs":5}"#)
+            .parse_root_object()
+            .expect("parse 5");
+        assert_eq!(parse_turn_top_logprobs(&five_val), Ok(5));
+
+        let twenty_val = JsonParser::new(r#"{"cmd":"turn","top_logprobs":20}"#)
+            .parse_root_object()
+            .expect("parse 20");
+        assert_eq!(parse_turn_top_logprobs(&twenty_val), Ok(20));
+
+        let over_val = JsonParser::new(r#"{"cmd":"turn","top_logprobs":21}"#)
+            .parse_root_object()
+            .expect("parse 21");
+        assert_eq!(
+            parse_turn_top_logprobs(&over_val),
+            Err("invalid_top_logprobs".to_string())
+        );
+    }
 }

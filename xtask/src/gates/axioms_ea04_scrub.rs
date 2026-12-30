@@ -10,11 +10,88 @@ use crate::envelope::{
     EA04_TRUSTED_SCRUB_GUARDS, SecretScrubDuty,
 };
 use crate::gates::axioms_ea04::{
-    WorkspaceTypeIndex, collect_type_idents_in_range, extract_field_type_refs,
+    TypeFieldRef, WorkspaceTypeIndex, collect_type_idents_in_range, extract_field_type_refs,
     extract_prod_impl_blocks,
 };
 use crate::scanner::rust_ir::TypeDefSpan;
 use crate::scanner::{RustIr, TokKind};
+
+/// Extracts top-level / module-level production `type Name = Rhs;` aliases (skipping associated
+/// types inside `impl`/`trait` blocks and bodies of `fn`/`struct`/`enum`) so EA-04-1 resolves
+/// workspace type aliases transitively while failing closed on unindexed/external types.
+pub(crate) fn extract_prod_type_aliases(
+    ir: &RustIr,
+    source: &str,
+) -> Vec<(String, usize, Vec<TypeFieldRef>)> {
+    let mut out = Vec::new();
+    let n = ir.tokens.len();
+    let mut i = 0usize;
+    while i + 1 < n {
+        let tok = ir.tokens[i];
+        if ir.is_in_cfg_test(tok.start) {
+            i += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident {
+            let kw = &source[tok.start..tok.end];
+            if matches!(kw, "impl" | "trait" | "fn" | "struct" | "enum") {
+                let mut k = i + 1;
+                while k < n {
+                    match ir.tokens[k].kind {
+                        TokKind::OpenParen | TokKind::OpenBracket => {
+                            k = ir.tokens[k].pair.map_or(k + 1, |c| c + 1);
+                        }
+                        TokKind::OpenBrace => {
+                            i = ir.tokens[k].pair.map_or(k + 1, |c| c + 1);
+                            break;
+                        }
+                        TokKind::Punct(b';') => {
+                            i = k + 1;
+                            break;
+                        }
+                        _ => k += 1,
+                    }
+                }
+                if k >= n {
+                    break;
+                }
+                continue;
+            }
+            if kw == "type" && ir.tokens[i + 1].kind == TokKind::Ident {
+                let name = ir.ident_text(ir.tokens[i + 1], source).to_string();
+                let line = tok.line;
+                let mut k = i + 2;
+                let mut eq_idx = None;
+                let mut semi_idx = None;
+                while k < n {
+                    match ir.tokens[k].kind {
+                        TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                            k = ir.tokens[k].pair.map_or(k + 1, |c| c + 1);
+                        }
+                        TokKind::Punct(b'=') if eq_idx.is_none() => {
+                            eq_idx = Some(k);
+                            k += 1;
+                        }
+                        TokKind::Punct(b';') => {
+                            semi_idx = Some(k);
+                            break;
+                        }
+                        _ => k += 1,
+                    }
+                }
+                if let (Some(eq), Some(semi)) = (eq_idx, semi_idx) {
+                    let mut refs = Vec::new();
+                    collect_type_idents_in_range(ir, source, eq + 1, semi, &mut refs);
+                    out.push((name, line, refs));
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
 
 /// Rejects unrestricted `pub` raw-buffer fields (`[u8...]`, `String`, `Vec`, `str`, `Cow`,
 /// `PathBuf`, `OsString`, `CStr`, `CString`, `Box`) on sealed secret-bearing structs.
@@ -114,6 +191,103 @@ pub(crate) fn audit_sealed_pub_raw_fields(
     }
 }
 
+/// Extracts parameter names typed as `&mut ...` or `&'lt mut ...` from a function parameter list
+/// `(open_paren + 1)..close_paren`.
+fn extract_mut_ref_param_names<'a>(
+    ir: &RustIr,
+    source: &'a str,
+    open_paren: usize,
+    close_paren: usize,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut p = open_paren + 1;
+    while p < close_paren {
+        let param_start = p;
+        let mut angle = 0usize;
+        let mut colon_idx = None;
+        while p < close_paren {
+            match ir.tokens[p].kind {
+                TokKind::Punct(b'<') => {
+                    angle += 1;
+                    p += 1;
+                }
+                TokKind::Punct(b'>') => {
+                    if !(p > 0 && ir.tokens[p - 1].kind == TokKind::Punct(b'-')) {
+                        angle = angle.saturating_sub(1);
+                    }
+                    p += 1;
+                }
+                TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                    p = ir.tokens[p].pair.map_or(p + 1, |c| c + 1);
+                }
+                TokKind::Punct(b':') if angle == 0 && colon_idx.is_none() => {
+                    colon_idx = Some(p);
+                    p += 1;
+                }
+                TokKind::Punct(b',') if angle == 0 => break,
+                _ => p += 1,
+            }
+        }
+        let param_end = p;
+        if let Some(colon) = colon_idx
+            && colon > param_start
+            && ir.tokens[colon - 1].kind == TokKind::Ident
+            && colon + 2 < param_end
+            && ir.tokens[colon + 1].kind == TokKind::Punct(b'&')
+        {
+            let mut ty_idx = colon + 2;
+            if ty_idx < param_end && ir.tokens[ty_idx].kind == TokKind::Lifetime {
+                ty_idx += 1;
+            }
+            if ty_idx < param_end
+                && ir.tokens[ty_idx].kind == TokKind::Ident
+                && &source[ir.tokens[ty_idx].start..ir.tokens[ty_idx].end] == "mut"
+            {
+                out.push(ir.ident_text(ir.tokens[colon - 1], source));
+            }
+        }
+        p += 1;
+    }
+    out
+}
+
+/// Returns parameter names from `mut_params` that are NOT shadowed by a `let [mut] <name>` local
+/// binding inside `body_range`.
+fn filter_unshadowed_mut_params<'a>(
+    ir: &RustIr,
+    source: &'a str,
+    body_range: std::ops::Range<usize>,
+    mut_params: Vec<&'a str>,
+) -> Vec<&'a str> {
+    if mut_params.is_empty() {
+        return mut_params;
+    }
+    let end = body_range.end.min(ir.tokens.len());
+    let mut shadowed = Vec::new();
+    let mut i = body_range.start;
+    while i + 1 < end {
+        if ir.tokens[i].kind == TokKind::Ident
+            && &source[ir.tokens[i].start..ir.tokens[i].end] == "let"
+        {
+            let mut j = i + 1;
+            if j < end
+                && ir.tokens[j].kind == TokKind::Ident
+                && &source[ir.tokens[j].start..ir.tokens[j].end] == "mut"
+            {
+                j += 1;
+            }
+            if j < end && ir.tokens[j].kind == TokKind::Ident {
+                shadowed.push(ir.ident_text(ir.tokens[j], source));
+            }
+        }
+        i += 1;
+    }
+    mut_params
+        .into_iter()
+        .filter(|name| !shadowed.contains(name))
+        .collect()
+}
+
 /// Verifies Stage (a) of Axiom EA-04-3: canonical shared scrub primitive definitions themselves
 /// take `&mut`, invoke `black_box` over `&mut` (or the `&mut` parameter) strictly BEFORE emitting
 /// `compiler_fence(...SeqCst)`.
@@ -156,19 +330,12 @@ pub fn audit_axiom_ea04_3_scrub_primitives(
                     continue;
                 };
                 found = true;
-                let mut mut_param_names: Vec<&str> = Vec::new();
-                for idx in (p + 1)..close_p {
-                    if ir.tokens[idx].kind == TokKind::Punct(b'&')
-                        && idx + 1 < close_p
-                        && ir.tokens[idx + 1].kind == TokKind::Ident
-                        && &source[ir.tokens[idx + 1].start..ir.tokens[idx + 1].end] == "mut"
-                        && idx >= p + 3
-                        && ir.tokens[idx - 1].kind == TokKind::Punct(b':')
-                        && ir.tokens[idx - 2].kind == TokKind::Ident
-                    {
-                        mut_param_names.push(ir.ident_text(ir.tokens[idx - 2], source));
-                    }
-                }
+                let mut_param_names = filter_unshadowed_mut_params(
+                    ir,
+                    source,
+                    (bo + 1)..bc,
+                    extract_mut_ref_param_names(ir, source, p, close_p),
+                );
                 let has_mut_param = !mut_param_names.is_empty();
                 let mut first_mut_bb_idx: Option<usize> = None;
                 let mut fence_seq_cst_idx: Option<usize> = None;
@@ -242,11 +409,13 @@ pub fn audit_axiom_ea04_3_scrub_primitives(
 
 /// Scans every `black_box(<arg>)` invocation inside a `Drop` / `zero_scrub` / `scrub` body
 /// (regardless of statement form: `let _ =`, assignment, bare call, tuple, etc.) and rejects any
-/// argument that is not `&mut`, a known `&mut` parameter, or a mutable slice accessor.
+/// argument that is not `&mut`, a verified unshadowed `&mut` parameter from the enclosing
+/// function signature, or a mutable slice accessor.
 fn scan_scrub_range_for_by_value_black_box(
     ir: &RustIr,
     source: &str,
     range: std::ops::Range<usize>,
+    mut_param_names: &[&str],
     rel_path: &str,
     scope: &str,
     violations: &mut Vec<String>,
@@ -267,10 +436,7 @@ fn scan_scrub_range_for_by_value_black_box(
                 && &source[ir.tokens[arg_start + 1].start..ir.tokens[arg_start + 1].end] == "mut";
             let is_known_mut_ident = arg_start + 1 == arg_end
                 && ir.tokens[arg_start].kind == TokKind::Ident
-                && matches!(
-                    ir.ident_text(ir.tokens[arg_start], source),
-                    "buf" | "slot" | "slice" | "dst"
-                );
+                && mut_param_names.contains(&ir.ident_text(ir.tokens[arg_start], source));
             let calls_mut_accessor = (arg_start..arg_end).any(|idx| {
                 ir.tokens[idx].kind == TokKind::Ident
                     && matches!(
@@ -307,6 +473,7 @@ pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &st
                 ir,
                 source,
                 (imp.body_open + 1)..imp.body_close,
+                &[],
                 rel_path,
                 &format!("impl Drop for {}", imp.target_type),
                 &mut violations,
@@ -333,11 +500,21 @@ pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &st
                 && (matches!(fn_name, "zero_scrub" | "scrub") || fn_name.starts_with("scrub_"))
             {
                 let mut k = i + 2;
+                let mut sig_paren: Option<(usize, usize)> = None;
                 while k < n
                     && ir.tokens[k].kind != TokKind::OpenBrace
                     && ir.tokens[k].kind != TokKind::Punct(b';')
                 {
-                    if matches!(ir.tokens[k].kind, TokKind::OpenParen | TokKind::OpenBracket) {
+                    if ir.tokens[k].kind == TokKind::OpenParen {
+                        if let Some(cp) = ir.tokens[k].pair {
+                            if sig_paren.is_none() {
+                                sig_paren = Some((k, cp));
+                            }
+                            k = cp + 1;
+                        } else {
+                            k += 1;
+                        }
+                    } else if ir.tokens[k].kind == TokKind::OpenBracket {
                         k = ir.tokens[k].pair.map_or(k + 1, |c| c + 1);
                     } else {
                         k += 1;
@@ -347,10 +524,19 @@ pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &st
                     && ir.tokens[k].kind == TokKind::OpenBrace
                     && let Some(close) = ir.tokens[k].pair
                 {
+                    let mut_params = sig_paren.map_or_else(Vec::new, |(op, cp)| {
+                        filter_unshadowed_mut_params(
+                            ir,
+                            source,
+                            (k + 1)..close,
+                            extract_mut_ref_param_names(ir, source, op, cp),
+                        )
+                    });
                     scan_scrub_range_for_by_value_black_box(
                         ir,
                         source,
                         (k + 1)..close,
+                        &mut_params,
                         rel_path,
                         &format!("fn {fn_name}"),
                         &mut violations,
@@ -954,6 +1140,51 @@ mod tests {
                 .iter()
                 .any(|h| h.contains("by-value black_box DSE")),
             "by-value black_box inside ScrubBytesGuard Drop must fail closed, got {guard_dse_hits:?}"
+        );
+
+        // 8. Positive/negative controls for signature-derived `&mut` parameter verification in
+        //    EA-04-3 DSE scanning (closing hardcoded `buf|slot|slice|dst` name spoofing).
+        let ok_sig_src = concat!(
+            "pub fn scrub_custom(data: &mut [u8]) { let _ = core::hint::black_box(data); }\n",
+            "pub fn scrub_lt<'a>(target: &'a mut [u8]) { let _ = core::hint::black_box(target); }\n",
+        );
+        assert!(
+            audit_axiom_ea04_3_black_box_dse(
+                ok_sig_src,
+                &RustIr::parse(ok_sig_src),
+                "a/src/ok_sig.rs"
+            )
+            .is_empty()
+        );
+        let spoof_sig_src = concat!(
+            "impl Drop for SpoofDrop {\n",
+            "    fn drop(&mut self) {\n",
+            "        let buf = self.len;\n",
+            "        let _ = core::hint::black_box(buf);\n",
+            "    }\n",
+            "}\n",
+            "pub fn scrub_by_val(buf: [u8; 32], slot: u64) {\n",
+            "    let _ = core::hint::black_box(buf);\n",
+            "    let _ = core::hint::black_box(slot);\n",
+            "}\n",
+            "pub fn scrub_immut(slice: &[u8], dst: &u64) {\n",
+            "    let _ = core::hint::black_box(slice);\n",
+            "    let _ = core::hint::black_box(dst);\n",
+            "}\n",
+            "pub fn scrub_shadow(buf: &mut [u8]) {\n",
+            "    let buf = 0usize;\n",
+            "    let _ = core::hint::black_box(buf);\n",
+            "}\n",
+        );
+        let spoof_hits = audit_axiom_ea04_3_black_box_dse(
+            spoof_sig_src,
+            &RustIr::parse(spoof_sig_src),
+            "a/src/spoof_sig.rs",
+        );
+        assert_eq!(
+            spoof_hits.len(),
+            6,
+            "expected all 6 non-&mut / shadowed black_box hits, got {spoof_hits:?}"
         );
     }
 }
