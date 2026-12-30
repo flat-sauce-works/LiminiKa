@@ -153,6 +153,7 @@ pub const HASH_HEADER_EXTS: &[&str] = &["py", "sh", "cmake", "yml", "yaml"];
 pub const HASH_HEADER_NAMES: &[&str] = &[
     "Cargo.toml",
     "config.toml",
+    "deny.toml",
     "CMakeLists.txt",
     ".clang-format",
     ".editorconfig",

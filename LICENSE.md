@@ -9,7 +9,7 @@ Unless otherwise noted, all software source code, C/C++ header files, build conf
 - **MIT License** (see [LICENSE-MIT](LICENSE-MIT))
 - **Apache License, Version 2.0** (see [LICENSE-APACHE](LICENSE-APACHE))
 
-This dual-licensing applies comprehensively to all files under `src/`, `include/`, `tests/`, `benches/`, `examples/`, build configuration files (`CMakeLists.txt`, `Cargo.toml`), and any other software source or build components.
+This dual-licensing applies to software source code, headers, tests, benchmarks, and scripts under `substrate/`, `adapters/`, `platform/`, `apps/`, `ffi/`, `xtask/`, `tools/`, `archive/eval/candle_eval/`, `fuzz/`, and `examples/`, build, policy, and CI configuration files (`Cargo.toml`, `CMakeLists.txt`, `deny.toml`, `.cargo/`, `.github/workflows/`), and any other software source or build components.
 
 ## Documentation & Written Material
 
@@ -17,7 +17,7 @@ All research papers, architecture specifications, design guidelines, whitepapers
 
 - **Creative Commons Attribution 4.0 International (CC BY 4.0)** (see [LICENSE-CC-BY-4.0](LICENSE-CC-BY-4.0))
 
-This applies comprehensively to all files under `docs/`, `README.md`, `README_ja.md`, `CONTRIBUTING.md`, `CITATION.cff`, and any other written or educational content.
+This applies comprehensively to all files under `docs/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, `README.md`, `README_ja.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CITATION.cff`, `.github/SECURITY.md`, and any other Markdown, text, written, or educational content.
 
 ---
 
