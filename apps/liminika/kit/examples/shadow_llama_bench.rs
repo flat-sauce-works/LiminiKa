@@ -487,6 +487,9 @@ fn classify_kit_error_kind(err: &KitError) -> (&'static str, Option<u16>) {
             ("retry_budget_exhausted", Some(*last_status))
         }
         KitError::Llama(LlamaClientError::InvalidRequest) => ("invalid_request", None),
+        KitError::Llama(LlamaClientError::Http(liminika_llama::HttpError::HttpStatus {
+            status,
+        })) => ("http_error", Some(*status)),
         KitError::Llama(LlamaClientError::Http(_)) => ("http_error", None),
         _ => ("turn_failed", None),
     }
@@ -903,6 +906,7 @@ impl DriverSession {
         } else {
             None
         };
+        self.client.clear_public_failure_telemetry();
         let outcome = execute_shadow_llama_public_retained_turn(
             &mut self.session,
             &mut self.client,
@@ -917,7 +921,11 @@ impl DriverSession {
         )
         .map_err(|e| {
             let (error_kind, http_status) = classify_kit_error_kind(&e);
-            let partial = self.client.last_public_failure_telemetry();
+            let partial = if matches!(e, KitError::Llama(_)) {
+                self.client.last_public_failure_telemetry()
+            } else {
+                None
+            };
             DriverErr::TurnFailed {
                 error_kind,
                 http_status,

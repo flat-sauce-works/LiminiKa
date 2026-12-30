@@ -1,9 +1,9 @@
 // name: adapters/llm/src/stream_arbiter_signals.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure signal primitives, zero-allocation repetition/deny-guard windows, integer milli-unit
-//! configuration, and Stage 3 [`DownwardInterpreter`] shared by [`crate::PublicStreamArbiter`]
-//! and [`crate::ConfinedStreamArbiter`] (`0 std::net`, `0 std::fs`, `0 unsafe`, WASM-compatible).
+//! Pure signal primitives, integer milli-unit configuration, and Stage 3 [`DownwardInterpreter`]
+//! shared by [`crate::PublicStreamArbiter`] and [`crate::ConfinedStreamArbiter`] (`0 std::net`,
+//! `0 std::fs`, `0 unsafe`, WASM-compatible).
 
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
@@ -239,7 +239,8 @@ pub struct UpwardTokenMetrics {
     pub repetition_detected: bool,
     /// `true` when `TrailingDenyWindow` detected a registered exclusion term (`hold = 1`).
     pub deny_guard_triggered: bool,
-    /// `true` when entropy, margin, repetition, deny-guard, or fault indicates distress.
+    /// `true` when conjunctive high-entropy/low-margin distress, extreme entropy, invalid
+    /// logprobs, repetition, deny-guard, or an external fault indicates distress.
     pub signal_distressed: bool,
     /// Quantized pressure sample fed into `KernelInput::load_sample_q15`.
     pub load_sample_q15: u16,
@@ -472,8 +473,9 @@ pub(crate) fn build_upward_kernel_input(
         blended.clamp((u32::from(Q15_UNIT) * 55 / 100) as u16, Q15_UNIT)
     } else {
         let denom = u64::from(entropy_limit.max(100)).saturating_mul(2);
-        let scaled = ((u64::from(entropy_milli_nats) * u64::from(Q15_UNIT)) / denom) as u16;
-        scaled.min((u32::from(Q15_UNIT) * 45 / 100) as u16)
+        let cap = (u64::from(Q15_UNIT) * 45) / 100;
+        let scaled = ((u64::from(entropy_milli_nats) * u64::from(Q15_UNIT)) / denom).min(cap);
+        scaled as u16
     };
 
     let conflict_q7 = if signal_distressed {

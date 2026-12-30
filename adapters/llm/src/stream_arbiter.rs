@@ -961,5 +961,30 @@ mod tests {
             }
         }
         assert_eq!(pub_arb.downward().rewinds_used(), 1);
+
+        // Regression: valid low entropy_alert_milli_nats with high margin enters the non-distressed
+        // scaling branch where numerator/denom exceeds u16::MAX; clamping in u64 prevents wraparound.
+        let low_cfg = ArbiterConfig::try_new(100, 100, 4, 4, 3, 2, 1).expect("valid low cfg");
+        let mut low_arb = PublicStreamArbiter::new(
+            topo,
+            policy,
+            PublicArbiterSession {
+                config: low_cfg,
+                base_budget: BudgetHint::nominal(256, 256, 64),
+                anchor_locality_sig: 0x44,
+                requests_egress: true,
+            },
+        )
+        .expect("low arbiter");
+        let mut ev_hi = TokenEvent::default();
+        ev_hi.text = "steady ".to_string();
+        ev_hi.logprob = Some(-0.15);
+        ev_hi.top_logprobs = vec![-0.15, -1.95];
+        let out_hi = low_arb.step_token(&ev_hi, false, &mut sink);
+        assert!(!out_hi.upward.signal_distressed);
+        assert_eq!(
+            out_hi.upward.load_sample_q15,
+            ((u64::from(liminika_liminal::Q15_UNIT) * 45) / 100) as u16
+        );
     }
 }

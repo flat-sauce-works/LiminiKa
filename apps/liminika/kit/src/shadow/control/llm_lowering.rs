@@ -468,7 +468,7 @@ fn collect_admissible_ascii_words(text: &str, out: &mut Vec<String>) {
 }
 
 fn has_ascii_word_bounded_match(src_lower: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() || needle_lower.len() > src_lower.len() {
+    if needle_lower.is_empty() || !needle_lower.is_ascii() || needle_lower.len() > src_lower.len() {
         return false;
     }
     let src_bytes = src_lower.as_bytes();
@@ -512,7 +512,10 @@ fn appears_in_admissible_text(
             has_ascii_word_bounded_match(&src_lower, &lower)
         });
     }
-    admissible_texts.iter().any(|src| src.contains(candidate))
+    let cand_lower = candidate.to_ascii_lowercase();
+    admissible_texts
+        .iter()
+        .any(|src| src.to_ascii_lowercase().contains(&cand_lower))
 }
 
 fn push_deny_guard_term(out: &mut Vec<String>, raw: &str) {
@@ -685,7 +688,9 @@ pub(crate) fn collect_public_deny_terms(ir: &PublicMediationIr) -> Vec<String> {
             if char_count < 2 || span.chars().all(is_hiragana_char) {
                 continue;
             }
-            if !appears_in_admissible_text(span, &admissible_texts, &admissible_ascii) {
+            if (!span.is_ascii() || !is_ascii_guard_stopword(span))
+                && !appears_in_admissible_text(span, &admissible_texts, &admissible_ascii)
+            {
                 push_deny_guard_term(&mut out, span);
             }
             // Also extract embedded high-signal ASCII identifiers/acronyms inside mixed spans.
@@ -1007,7 +1012,8 @@ mod tests {
         );
         let anchor = ShadowLaneFragment::parse_public(concat!(
             "Commercial planning with JavaScript tooling, Java coffee procurement, ",
-            "\u{3068}BetaOS\u{9023}\u{643A}\u{306E}\u{7BA1}\u{7406}."
+            "\u{3068}BetaOS\u{9023}\u{643A}\u{306E}\u{7BA1}\u{7406}\u{3068}",
+            "cedar\u{30AF}\u{30E9}\u{30A6}\u{30C9}\u{76E3}\u{8996}."
         ))
         .expect("anchor");
         let pull = ShadowLaneFragment::parse_public(
@@ -1016,7 +1022,8 @@ mod tests {
         .expect("pull");
         let deny = ShadowLaneFragment::parse_public(concat!(
             "Apple Inc. and Python software ecosystems include iOS, macOS, App Store, AWS, ",
-            "Spring, Berry Corp, Box Cloud, and BetaOS. Java runtime targets JVM."
+            "Spring, Berry Corp, Box Cloud, and BetaOS. Java runtime targets JVM. ",
+            "system\u{306E}CEDAR\u{30AF}\u{30E9}\u{30A6}\u{30C9}."
         ))
         .expect("deny");
 
@@ -1045,8 +1052,18 @@ mod tests {
         let ir = PublicMediationIr::from_llama_turn(&input, &outcome);
         let terms = collect_public_deny_terms(&ir);
 
-        // Singular/plural inflected forms present in trusted Pull must NOT register bare nouns.
-        for exempt in ["apple", "python", "berry", "box", "betaos", "java"] {
+        // Singular/plural inflected forms, mixed-case non-ASCII spans present in trusted Anchor,
+        // and pure-ASCII stopwords inside non-ASCII clauses must NOT register as deny terms.
+        for exempt in [
+            "apple",
+            "python",
+            "berry",
+            "box",
+            "betaos",
+            "java",
+            "system",
+            "CEDAR\u{30AF}\u{30E9}\u{30A6}\u{30C9}",
+        ] {
             assert!(
                 !terms.iter().any(|t| t.eq_ignore_ascii_case(exempt)),
                 "admissible inflected/CJK-adjacent/second-match term `{exempt}` must not be registered: {terms:?}"

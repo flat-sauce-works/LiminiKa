@@ -18,6 +18,7 @@ from ctypes import (
     c_size_t,
     c_uint8,
     c_uint32,
+    c_uint64,
     cast,
     memmove,
     memset,
@@ -112,7 +113,9 @@ def _build_valid_topology(lib: ctypes.CDLL) -> _abi.LmnkSpaceTopology:
     topo.lanes[1].lane_flags = _abi.LMNK_LANE_FLAG_EGRESS_PATH
     topo.tag_clauses[0].watch_mask = _abi.LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD
     topo.tag_clauses[0].bad_pattern = _abi.LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD
-    assert lib.lmnk_topology_finalize(byref(topo)) == _abi.LMNK_OK
+    rc = lib.lmnk_topology_finalize(byref(topo))
+    if rc != _abi.LMNK_OK:
+        raise AssertionError(f"lmnk_topology_finalize failed with status {rc}")
     return topo
 
 
@@ -360,7 +363,9 @@ class TestPythonFfiAdversarial(unittest.TestCase):
 
         # 4: lmnk_abi_info NULL (-2) > misaligned (+1/+2/+4 -> -3)
         self.assertEqual(self.lib.lmnk_abi_info(None), _abi.LMNK_ERR_NULL_POINTER)
-        raw = (c_uint8 * 128)(*([SENTINEL] * 128))
+        raw_aligned = (c_uint64 * 16)()
+        memset(byref(raw_aligned), SENTINEL, sizeof(raw_aligned))
+        raw = (c_uint8 * 128).from_buffer(raw_aligned)
         base_addr = addressof(raw)
         for off in (1, 2, 4):
             before = bytes(raw)
@@ -372,7 +377,9 @@ class TestPythonFfiAdversarial(unittest.TestCase):
         # 5..6: topology validate / finalize NULL + misaligned (+1)
         self.assertEqual(self.lib.lmnk_topology_validate(None), _abi.LMNK_ERR_NULL_POINTER)
         self.assertEqual(self.lib.lmnk_topology_finalize(None), _abi.LMNK_ERR_NULL_POINTER)
-        raw_t = (c_uint8 * 256)(*([SENTINEL] * 256))
+        raw_t_aligned = (c_uint64 * 32)()
+        memset(byref(raw_t_aligned), SENTINEL, sizeof(raw_t_aligned))
+        raw_t = (c_uint8 * 256).from_buffer(raw_t_aligned)
         mis_t = cast(addressof(raw_t) + 1, POINTER(_abi.LmnkSpaceTopology))
         before_t = bytes(raw_t)
         self.assertEqual(self.lib.lmnk_topology_validate(mis_t), _abi.LMNK_ERR_ALIGNMENT)
@@ -459,7 +466,9 @@ class TestPythonFfiAdversarial(unittest.TestCase):
         tested.add("lmnk_lacuna_table_apply_reject")
 
         # 13: lmnk_shadow_select_best overlap
-        shared_s = (c_uint8 * 96)(*([SENTINEL] * 96))
+        shared_s_aligned = (c_uint64 * 12)()
+        memset(byref(shared_s_aligned), SENTINEL, sizeof(shared_s_aligned))
+        shared_s = (c_uint8 * 96).from_buffer(shared_s_aligned)
         sp = _abi.LmnkShadowSelectParams.init()
         sp.reserved_tail = 1
         memmove(addressof(shared_s), byref(sp), sizeof(sp))
@@ -510,7 +519,9 @@ class TestPythonFfiAdversarial(unittest.TestCase):
         tested.add("lmnk_bound_bank_observe")
 
         # 16..18: container write / verify / find_section overlap
-        arena = (c_uint8 * 384)(*([SENTINEL] * 384))
+        arena_aligned = (c_uint64 * 48)()
+        memset(byref(arena_aligned), SENTINEL, sizeof(arena_aligned))
+        arena = (c_uint8 * 384).from_buffer(arena_aligned)
         wp = _abi.LmnkContainerWriteParams.init()
         wp.profile_kind = LMNK_CONTAINER_PROFILE_STATE
         wp.container_flags = LMNK_CONTAINER_FLAG_SNAPSHOT
@@ -535,7 +546,9 @@ class TestPythonFfiAdversarial(unittest.TestCase):
             LMNK_CONTAINER_FLAG_SNAPSHOT,
             [(LMNK_SECTION_KERNEL_STATE, bytes(range(16)))],
         )
-        buf = (c_uint8 * 384)(*([SENTINEL] * 384))
+        buf_aligned = (c_uint64 * 48)()
+        memset(byref(buf_aligned), SENTINEL, sizeof(buf_aligned))
+        buf = (c_uint8 * 384).from_buffer(buf_aligned)
         memmove(addressof(buf), blob, len(blob))
         rsz = c_uint32(sizeof(_abi.LmnkContainerVerifyReport))
         memmove(addressof(buf) + 128, byref(rsz), sizeof(rsz))
@@ -1064,7 +1077,9 @@ class TestPythonFfiAdversarial(unittest.TestCase):
         def _worker(iters: int) -> tuple[bytes, int, int, int]:
             pol = _build_valid_policy()
             st = _abi.LmnkKernelState()
-            assert self.lib.lmnk_kernel_state_init(8192, 0, byref(st)) == 0
+            init_rc = self.lib.lmnk_kernel_state_init(8192, 0, byref(st))
+            if init_rc != 0:
+                raise AssertionError(f"lmnk_kernel_state_init failed: {init_rc}")
             pulse = _abi.LmnkBoundaryPulse()
             dec = _abi.LmnkKernelStepDecision.init()
             last_crc = 0
@@ -1073,14 +1088,17 @@ class TestPythonFfiAdversarial(unittest.TestCase):
             for i in range(iters):
                 par = _build_valid_step_params()
                 par.load_sample_q15 = 4096 + (i % 32) * 128
-                assert (
-                    self.lib.lmnk_kernel_step(
-                        byref(shared_topo), byref(pol), byref(st), byref(par), byref(pulse), byref(dec)
-                    )
-                    == 0
+                step_rc = self.lib.lmnk_kernel_step(
+                    byref(shared_topo), byref(pol), byref(st), byref(par), byref(pulse), byref(dec)
                 )
+                if step_rc != 0:
+                    raise AssertionError(f"lmnk_kernel_step failed: {step_rc}")
                 lac = c_uint8(0xFF)
-                assert self.lib.lmnk_lacuna_table_eval(byref(shared_tbl), i & 0xFF, 0x0F, byref(lac)) == 0
+                eval_rc = self.lib.lmnk_lacuna_table_eval(
+                    byref(shared_tbl), i & 0xFF, 0x0F, byref(lac)
+                )
+                if eval_rc != 0:
+                    raise AssertionError(f"lmnk_lacuna_table_eval failed: {eval_rc}")
                 v = self.arbiter.select_public(
                     [
                         ShadowBranch(Lacuna.INTERIOR, cost=10 + (i % 16), branch_tag=500 + i),
@@ -1124,23 +1142,31 @@ class TestPythonFfiAdversarial(unittest.TestCase):
             sub_dir = Path(tmp_dir) / "\u30c6\u30b9\u30c8"
             sub_dir.mkdir(parents=True, exist_ok=True)
             copied_lib = sub_dir / resolved_lib.name
-            shutil.copy2(resolved_lib, copied_lib)
+            shutil.copyfile(resolved_lib, copied_lib)
 
             child_code = (
-                "import sys; "
-                f"sys.path.insert(0, {py_pkg_root!r}); "
-                "from liminika_ffi import Lacuna, ShadowArbiter, ShadowBranch; "
-                f"arb = ShadowArbiter({str(copied_lib)!r}); "
-                "v = arb.select_public([ShadowBranch(Lacuna.INTERIOR, cost=5, branch_tag=1234)]); "
-                "assert v.selected_branch_tag == 1234 and v.outcome_lacuna == Lacuna.INTERIOR"
+                "import sys\n"
+                f"sys.path.insert(0, {ascii(py_pkg_root)})\n"
+                "from liminika_ffi import Lacuna, ShadowArbiter, ShadowBranch, _abi\n"
+                f"target = {ascii(str(copied_lib))}\n"
+                "resolved = _abi.resolve_library_path(target)\n"
+                "arb = ShadowArbiter(resolved)\n"
+                "v = arb.select_public([ShadowBranch(Lacuna.INTERIOR, cost=5, branch_tag=1234)])\n"
+                "if v.selected_branch_tag != 1234 or v.outcome_lacuna != Lacuna.INTERIOR:\n"
+                "    raise SystemExit(2)\n"
             )
             env = dict(os.environ)
+            env.pop("LIMINIKA_FFI_LIB", None)
+            env.pop("PYTHONOPTIMIZE", None)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONUTF8"] = "1"
             proc = subprocess.run(
                 [sys.executable, "-B", "-c", child_code],
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=False,
             )

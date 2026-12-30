@@ -232,6 +232,15 @@ def resolve_output_dir(
       3. Default -> `<repo_root>/.scratch/bench/{mode}/{run_id}`
          (`origin = "repo_scratch_default"`)
     """
+    if mode not in ("dev", "eval", "diag"):
+        raise ValueError(f"unsupported benchmark mode: {mode!r}")
+    if (
+        not isinstance(run_id, str)
+        or extract_safe_basename(run_id) != run_id
+        or "/" in run_id
+        or "\\" in run_id
+    ):
+        raise ValueError("run_id must be a single safe filename segment without separators")
     base_cwd = Path.cwd() if cwd is None else cwd
     if cli_output_dir is not None:
         if not cli_output_dir.strip():
@@ -257,13 +266,21 @@ def resolve_output_dir(
             safe_root = _validate_output_target_safe(repo_root / ".scratch" / "bench", repo_root)
             origin = "repo_scratch_default"
 
-    out_dir = (safe_root / mode / run_id).resolve()
+    raw_out = safe_root / mode / run_id
+    if raw_out.is_symlink():
+        raise FileExistsError(f"refusing to write through symlink run path: {run_id}")
+    out_dir = raw_out.resolve()
+    try:
+        out_dir.relative_to(safe_root.resolve())
+    except ValueError as exc:
+        raise ValueError("resolved output run directory escaped output root") from exc
     _validate_output_target_safe(out_dir, repo_root)
-    if not resume and out_dir.exists():
-        if out_dir.is_file() or any(out_dir.iterdir()):
-            raise FileExistsError(
-                f"refusing to overwrite existing non-empty run directory without --resume: {run_id}"
-            )
+    if out_dir.exists() and not out_dir.is_dir():
+        raise FileExistsError(f"output run path already exists as non-directory: {run_id}")
+    if not resume and out_dir.exists() and any(out_dir.iterdir()):
+        raise FileExistsError(
+            f"refusing to overwrite existing non-empty run directory without --resume: {run_id}"
+        )
     return out_dir, origin
 
 
@@ -1130,7 +1147,6 @@ def run_benchmark(args: argparse.Namespace) -> int:
         resume=bool(args.resume),
         cwd=Path.cwd(),
     )
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     host_env = probe_host_environment()
     engine_version_live = probe_engine_version(inference_bin)
@@ -1186,6 +1202,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
     )
     if preflight_hits:
         raise RuntimeError(f"Preflight PII audit failed before GPU launch: {preflight_hits[:5]}")
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     turn_deadline_ms, read_timeout_ms, python_timeout_sec = compute_timeout_contract(
         args.turn_timeout_sec

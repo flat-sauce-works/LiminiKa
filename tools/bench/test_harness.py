@@ -495,13 +495,31 @@ class PackAndProvenanceTests(unittest.TestCase):
         self.assertFalse(is_permissive_license("proprietary-noncommercial"))
 
     def test_pii_zero_audit_and_props_sanitization(self) -> None:
+        import os
+        from unittest import mock
+        import env_probe
+
         clean_payload = {
             "host": "127.0.0.1",
             "model_filename": "demo.gguf",
             "power_plan": "Balanced",
             "device_mem_free_mib": 9000,
         }
-        self.assertEqual(audit_pii_free(clean_payload, ["AliceHost", "aliceuser"]), [])
+        isolated_env = {
+            "USERNAME": "synthuser99",
+            "USER": "synthuser99",
+            "LOGNAME": "synthuser99",
+            "COMPUTERNAME": "synthbox99",
+            "USERDOMAIN": "synthdom99",
+        }
+        with (
+            mock.patch.dict(os.environ, isolated_env, clear=False),
+            mock.patch.object(env_probe.platform, "node", return_value="synthnode99"),
+        ):
+            self.assertEqual(audit_pii_free(clean_payload, ["AliceHost", "aliceuser"]), [])
+            self.assertGreaterEqual(len(audit_pii_free({"msg": "built on synthbox99"})), 1)
+            self.assertGreaterEqual(len(audit_pii_free({"msg": "owner synthuser99"})), 1)
+            self.assertGreaterEqual(len(audit_pii_free({"msg": "node synthnode99"})), 1)
 
         dirty_payload = {
             "bad_win": "C:\\Users\\aliceuser\\file.gguf",
@@ -1523,7 +1541,7 @@ class TrackCAndDiagTests(unittest.TestCase):
         )
         drv = ShadowBenchDriver(Path(sys.executable), default_timeout_sec=5.0)
         drv.proc = subprocess.Popen(
-            [sys.executable, "-B", "-c", script],
+            [sys.executable, "-B", "-X", "utf8", "-c", script],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1671,6 +1689,17 @@ class CrossOsPathAndPiiTests(unittest.TestCase):
             self.assertNotIn("basename", attrs, fn.__name__)
 
     def test_pii_audit_and_props_sanitization_comprehensive_3os(self) -> None:
+        import os
+        from unittest import mock
+        import env_probe
+
+        isolated_env = {
+            "USERNAME": "synthuser99",
+            "USER": "synthuser99",
+            "LOGNAME": "synthuser99",
+            "COMPUTERNAME": "synthbox99",
+            "USERDOMAIN": "synthdom99",
+        }
         leak_vectors = {
             "win_abs": r"C:\Users\aliceuser\models\demo.gguf",
             "win_verbatim": r"\\?\C:\Users\aliceuser\models\demo.gguf",
@@ -1716,7 +1745,11 @@ class CrossOsPathAndPiiTests(unittest.TestCase):
             "model_filename": "demo.gguf",
             "label": "TrackA:apple_en_forward:anchor:apple",
         }
-        self.assertEqual(audit_pii_free(clean, ["aliceuser", "AliceHost"]), [])
+        with (
+            mock.patch.dict(os.environ, isolated_env, clear=False),
+            mock.patch.object(env_probe.platform, "node", return_value="synthnode99"),
+        ):
+            self.assertEqual(audit_pii_free(clean, ["aliceuser", "AliceHost"]), [])
 
         # Unknown /props keys, path-bearing nested fields, and trailing-slash/UNC model_path
         # must never leak usernames, hostnames, or share names.
@@ -1757,10 +1790,14 @@ class CrossOsPathAndPiiTests(unittest.TestCase):
         self.assertEqual(sanitized["modalities"], {"vision": False, "audio": False})
         self.assertEqual(sanitized["chat_template_caps"], {"supports_tools": True, "nested": {}})
         self.assertEqual(sanitized["default_generation_settings"]["n_ctx"], 8192)
-        self.assertEqual(
-            audit_pii_free(sanitized, ["aliceuser", "fileserver", "share"]),
-            [],
-        )
+        with (
+            mock.patch.dict(os.environ, isolated_env, clear=False),
+            mock.patch.object(env_probe.platform, "node", return_value="synthnode99"),
+        ):
+            self.assertEqual(
+                audit_pii_free(sanitized, ["aliceuser", "fileserver", "share"]),
+                [],
+            )
 
     def test_manifest_pack_path_guards_and_cross_os_probes(self) -> None:
         import json
@@ -1864,7 +1901,18 @@ class CrossOsPathAndPiiTests(unittest.TestCase):
             self.assertEqual(probe_engine_version(Path("llama-server")), "unknown")
 
         # 5. Cross-OS mocked platform.system() / release() (WSL2 4-part kernel & macOS).
+        import os
+
+        isolated_env = {
+            "USERNAME": "synthuser99",
+            "USER": "synthuser99",
+            "LOGNAME": "synthuser99",
+            "COMPUTERNAME": "synthbox99",
+            "USERDOMAIN": "synthdom99",
+        }
         with (
+            mock.patch.dict(os.environ, isolated_env, clear=False),
+            mock.patch.object(env_probe.platform, "node", return_value="synthnode99"),
             mock.patch.object(env_probe.platform, "system", return_value="Linux"),
             mock.patch.object(
                 env_probe.platform, "release", return_value="5.15.167.4-microsoft-standard-WSL2"
