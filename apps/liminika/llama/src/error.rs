@@ -23,6 +23,11 @@ pub enum LlamaClientError {
     ConfinedDialectUnsupported,
     /// Underlying HTTP/1.1 or SSE framing error.
     Http(HttpError),
+    /// Prompt or input exceeded the inference server's available context window (`400` / `413`).
+    ContextOverflow {
+        /// HTTP status code (`400` or `413`) returned by the server.
+        status: u16,
+    },
     /// Underlying RFC 8259 streaming JSON error.
     Json(JsonError),
     /// Socket read/write timeout exceeded on a single chunk or handshake.
@@ -48,7 +53,10 @@ pub enum LlamaClientError {
 impl From<HttpError> for LlamaClientError {
     #[inline]
     fn from(err: HttpError) -> Self {
-        Self::Http(err)
+        match err {
+            HttpError::ContextOverflow { status } => Self::ContextOverflow { status },
+            other => Self::Http(other),
+        }
     }
 }
 
@@ -66,7 +74,7 @@ impl From<WireProtocolError> for LlamaClientError {
             WireProtocolError::InvalidTarget => Self::DisallowedEndpoint,
             WireProtocolError::InvalidRequest => Self::InvalidRequest,
             WireProtocolError::ConfinedDialectUnsupported => Self::ConfinedDialectUnsupported,
-            WireProtocolError::Http(e) => Self::Http(e),
+            WireProtocolError::Http(e) => Self::from(e),
             WireProtocolError::Json(e) => Self::Json(e),
             WireProtocolError::Io { kind } => match kind {
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Self::ReadTimeout,
@@ -116,6 +124,9 @@ impl fmt::Display for LlamaClientError {
                 "confined request requires native /completion dialect unless permanent-taint opt-in is enabled",
             ),
             Self::Http(err) => write!(f, "llama client http error: {err}"),
+            Self::ContextOverflow { status } => {
+                write!(f, "llama client context overflow (status {status})")
+            }
             Self::Json(err) => write!(f, "llama client json error: {err}"),
             Self::ReadTimeout => f.write_str("llama client transport read timeout"),
             Self::TurnDeadlineExceeded => f.write_str("llama client turn deadline exceeded"),

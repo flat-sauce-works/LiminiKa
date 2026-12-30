@@ -111,6 +111,13 @@ impl fmt::Display for ConfinedTurnResult {
     }
 }
 
+/// Returns `true` when `err` represents a transport or server fault that should latch latency
+/// pressure contraction (`ContextOverflow` is a prompt-length rejection, not a latency fault).
+#[inline]
+pub(crate) const fn is_latency_fault(err: &LlamaClientError) -> bool {
+    !matches!(err, LlamaClientError::ContextOverflow { .. })
+}
+
 /// Draws the next affine single-attempt permit from `slot`, splitting a leaf retry permit while
 /// extra budget remains and moving the final permit out on the last attempt.
 #[inline]
@@ -634,7 +641,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let attempt_permit = match take_next_attempt_permit(&mut permit_slot) {
                 Ok(p) => p,
                 Err(err) => {
-                    let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    if is_latency_fault(&err) {
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    }
                     return Err(err);
                 }
             };
@@ -692,7 +701,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     }
                 }
                 Err(err) => {
-                    let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    if is_latency_fault(&err) {
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    }
                     return Err(err);
                 }
             }
@@ -731,7 +742,10 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let attempt_permit = match take_next_attempt_permit(&mut permit_slot) {
                 Ok(p) => p,
                 Err(err) => {
-                    let _ = self.record_latency(None, None, true, PackScope::LocalInclusive, sink);
+                    if is_latency_fault(&err) {
+                        let _ =
+                            self.record_latency(None, None, true, PackScope::LocalInclusive, sink);
+                    }
                     return Err(err);
                 }
             };
@@ -769,7 +783,10 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     }
                 }
                 Err(err) => {
-                    let _ = self.record_latency(None, None, true, PackScope::LocalInclusive, sink);
+                    if is_latency_fault(&err) {
+                        let _ =
+                            self.record_latency(None, None, true, PackScope::LocalInclusive, sink);
+                    }
                     return Err(err);
                 }
             }

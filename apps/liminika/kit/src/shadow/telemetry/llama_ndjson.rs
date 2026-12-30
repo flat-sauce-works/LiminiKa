@@ -36,6 +36,7 @@
 
 use core::fmt::Write as _;
 
+use liminika_llama::LlamaClientError;
 use liminika_runtime::Level1ReplayReport;
 
 use crate::error::KitError;
@@ -45,11 +46,70 @@ use crate::shadow::telemetry::format::ColdTelemetrySink;
 /// Current schema version for unified public `Shadow` x `Llama` NDJSON telemetry records (`1`).
 pub const UNIFIED_LLAMA_TELEMETRY_SCHEMA_VERSION: u32 = 1;
 
+/// Mechanical separation between vanilla runtime evaluation (`BaseVanilla`: zero external
+/// teacher contours, zero pre-baked contours, zero manual deny-term or answer-key injection) and
+/// add-on full-stack runs (`FullStack`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EvaluationTier {
+    /// Vanilla runtime profile forbidding manual deny-term injection and manual retained digests.
+    #[default]
+    BaseVanilla = 0,
+    /// Full add-on profile permitting external contours and explicit manual expansion directives.
+    FullStack = 1,
+}
+
+impl EvaluationTier {
+    /// Returns the static lowercase ASCII identifier emitted into unified NDJSON telemetry.
+    #[inline]
+    #[must_use]
+    pub const fn as_ascii_label(self) -> &'static str {
+        match self {
+            Self::BaseVanilla => "base_vanilla",
+            Self::FullStack => "full_stack",
+        }
+    }
+
+    /// Parses a strict lowercase ASCII evaluation tier identifier (`"base_vanilla"` or
+    /// `"full_stack"`), failing closed (`None`) on any unknown string.
+    #[inline]
+    #[must_use]
+    pub fn parse_ascii_label(raw: &str) -> Option<Self> {
+        match raw {
+            "base_vanilla" => Some(Self::BaseVanilla),
+            "full_stack" => Some(Self::FullStack),
+            _ => None,
+        }
+    }
+
+    /// Fail-closed non-cheating guard enforcing that [`Self::BaseVanilla`] turns never accept
+    /// manual `deny_guard_terms` overrides or manual `expand_retained_digests` lists.
+    ///
+    /// # Errors
+    /// Returns [`KitError::Llama`] (`InvalidRequest`) when `self == BaseVanilla` and either count
+    /// is non-zero.
+    #[inline]
+    pub const fn validate_turn_inputs(
+        self,
+        explicit_deny_terms_len: usize,
+        manual_expand_digests_len: usize,
+    ) -> Result<(), KitError> {
+        if matches!(self, Self::BaseVanilla)
+            && (explicit_deny_terms_len > 0 || manual_expand_digests_len > 0)
+        {
+            return Err(KitError::Llama(LlamaClientError::InvalidRequest));
+        }
+        Ok(())
+    }
+}
+
 /// Borrowed strictly public bundle formatted into one RFC 8259 NDJSON telemetry line.
 #[derive(Debug, Clone, Copy)]
 pub struct UnifiedLlamaTurnTelemetry<'a> {
     /// Completed strictly public `Shadow` x `Llama` turn outcome.
     pub outcome: &'a ShadowLlamaTurnOutcome,
+    /// Evaluation capability tier stamped into every unified NDJSON line.
+    pub evaluation_tier: EvaluationTier,
     /// Optional off-timer `0x0403` Level-1 replay verification summary.
     pub replay_report: Option<&'a Level1ReplayReport>,
     /// Optional anonymous numeric public host-axis reading (`0` device names, `0` PII).
@@ -57,15 +117,25 @@ pub struct UnifiedLlamaTurnTelemetry<'a> {
 }
 
 impl<'a> UnifiedLlamaTurnTelemetry<'a> {
-    /// Constructs a unified telemetry input from a strictly public [`ShadowLlamaTurnOutcome`].
+    /// Constructs a unified telemetry input from a strictly public [`ShadowLlamaTurnOutcome`]
+    /// defaulting to [`EvaluationTier::BaseVanilla`].
     #[inline]
     #[must_use]
     pub const fn new(outcome: &'a ShadowLlamaTurnOutcome) -> Self {
         Self {
             outcome,
+            evaluation_tier: EvaluationTier::BaseVanilla,
             replay_report: None,
             host_axis: None,
         }
+    }
+
+    /// Stamps the explicit [`EvaluationTier`] onto this unified telemetry record.
+    #[inline]
+    #[must_use]
+    pub const fn with_evaluation_tier(mut self, tier: EvaluationTier) -> Self {
+        self.evaluation_tier = tier;
+        self
     }
 
     /// Attaches an optional off-timer `0x0403` [`Level1ReplayReport`].
@@ -172,6 +242,7 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
         out,
         concat!(
             "{{\"schema_version\":{},\"record_kind\":\"shadow_llama_turn\",",
+            "\"evaluation_tier\":\"{}\",",
             "\"step_seq\":{},\"ablation_code\":{},\"ablation_stage\":\"{}\",",
             "\"decision\":\"{}\",\"lacuna\":\"{}\",\"active_width\":{},",
             "\"max_depth_reached\":{},\"expanded_nodes\":{},\"pruned_nodes\":{},",
@@ -194,6 +265,7 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
             "\"latency_pressured\":{},\"latency_ceiling_or_fault\":{}"
         ),
         UNIFIED_LLAMA_TELEMETRY_SCHEMA_VERSION,
+        input.evaluation_tier.as_ascii_label(),
         ev.step_seq,
         ev.ablation_code,
         stage_label,
@@ -324,4 +396,41 @@ pub fn emit_unified_llama_turn_ndjson(
     sink.emit_ndjson_line(&line)?;
     sink.flush()?;
     Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluation_tier_parses_strictly_and_blocks_base_vanilla_manual_injection() {
+        assert_eq!(EvaluationTier::default(), EvaluationTier::BaseVanilla);
+        assert_eq!(EvaluationTier::BaseVanilla.as_ascii_label(), "base_vanilla");
+        assert_eq!(EvaluationTier::FullStack.as_ascii_label(), "full_stack");
+        assert_eq!(
+            EvaluationTier::parse_ascii_label("base_vanilla"),
+            Some(EvaluationTier::BaseVanilla)
+        );
+        assert_eq!(
+            EvaluationTier::parse_ascii_label("full_stack"),
+            Some(EvaluationTier::FullStack)
+        );
+        assert_eq!(EvaluationTier::parse_ascii_label("vanilla"), None);
+        assert_eq!(EvaluationTier::parse_ascii_label(""), None);
+
+        assert!(
+            EvaluationTier::BaseVanilla
+                .validate_turn_inputs(0, 0)
+                .is_ok()
+        );
+        assert_eq!(
+            EvaluationTier::BaseVanilla.validate_turn_inputs(1, 0),
+            Err(KitError::Llama(LlamaClientError::InvalidRequest))
+        );
+        assert_eq!(
+            EvaluationTier::BaseVanilla.validate_turn_inputs(0, 1),
+            Err(KitError::Llama(LlamaClientError::InvalidRequest))
+        );
+        assert!(EvaluationTier::FullStack.validate_turn_inputs(3, 2).is_ok());
+    }
 }

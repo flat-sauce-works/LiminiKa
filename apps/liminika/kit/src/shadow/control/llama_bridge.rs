@@ -638,6 +638,41 @@ where
     Ok((shadow_plan, turn_res))
 }
 
+/// Executes one isolated `Confined` Shadow x Llama turn through [`ShadowRetainedSession`] without
+/// exposing `&mut ShadowCompositeBoard` publicly, failing closed whenever irreversible broadcast
+/// lockout is active (`INV-09`).
+///
+/// # Errors
+/// Returns [`KitError::Retained`] (`BroadcastLockoutActive`) when broadcast-locked, or any
+/// clearance, `Shadow`, dialect, or loopback transport error from
+/// [`execute_shadow_llama_confined_turn`].
+pub fn execute_shadow_llama_confined_retained_turn<T, S>(
+    session: &mut ShadowRetainedSession,
+    client: &mut LlamaSidecarClient<T>,
+    input: ShadowLlamaConfinedInput<'_>,
+    call: ShadowLlamaCallContext<'_>,
+    llm_sink: &mut S,
+) -> Result<(ConfinedContinuationPlan, ConfinedTurnResult), KitError>
+where
+    T: StreamTransport,
+    S: EventSink,
+{
+    if session.is_broadcast_locked() {
+        return Err(KitError::Retained(
+            liminika_runtime::RetainedStoreError::BroadcastLockoutActive,
+        ));
+    }
+    execute_shadow_llama_confined_turn(
+        session.board_mut_for_public_bridge(),
+        client,
+        input,
+        call.provider,
+        call.clearance,
+        call.topology_crc32,
+        llm_sink,
+    )
+}
+
 fn derive_public_locality_sig(input: &ShadowLlamaTurnInput) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     for &b in input.request.user_prompt.as_str().as_bytes() {

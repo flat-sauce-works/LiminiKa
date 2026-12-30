@@ -1,15 +1,17 @@
 # Real-LLM Shadow Evaluation Harness
 
-Zero-dependency CPython (`>= 3.10`) benchmark harness and original directionless `.txt` polysemy lane-inversion packs driving the production Rust binary `target/release/examples/shadow_llama_bench.exe`.
+Zero-dependency CPython (`>= 3.10`) benchmark harness, off-path diagnostic runner, and original directionless `.txt` / JSON scenario suites driving the production Rust binary `target/release/examples/shadow_llama_bench` across Windows, Linux, and macOS.
 
 ## Design Principles
 
-- **Production Execution Only**: Never re-implements `Shadow` mediation, partitioning, tree search, or KV tracking in Python; every turn invokes `shadow_llama_bench.exe` over BOM-free UTF-8 JSON-Lines.
+- **Production Execution Only**: Never re-implements `Shadow` mediation, partitioning, tree search, stream arbitration, retained archive indexing, or KV tracking in Python; every turn invokes `shadow_llama_bench` over BOM-free UTF-8 JSON-Lines.
+- **Single Rust Environment SSOT**: Resolves `LMNK_*` environment variables and `lmnk.conf` strictly by invoking `shadow_llama_bench --resolve-env` (`--config`, `--home-dir`, `--models-dir`, `--model-path`, `--inference-bin`), using `resolved_paths` solely for local process/file opens and recording only `redacted_view` in `summary.json`. Repository-default fallbacks apply strictly when `origin == "os_default"` and `exists == false` (never escaping an explicit `LMNK_HOME`).
 - **Zero External Dependencies**: Uses strictly the Python standard library (`http.client`, `math`, `subprocess`, `json`, `unittest`) with `python -B` (`PYTHONDONTWRITEBYTECODE=1`).
+- **Mechanical Tier & Diagnostic Separation**: Enforces `EvaluationTier` (`base_vanilla` vs. `full_stack`) with fail-closed cross-tier merge rejection, keeps `Lacuna::Unobserved` and `INV-09` KL divergence probes off timed paths under `--mode diag`, and always launches `llama-server` with `--no-context-shift` and `--slots`.
 - **Four-Tier Storage Separation**:
-  - Local inference binaries and weights stay untracked in `.scratch/tools/` and `apps/liminika/models/`.
-  - Raw run logs, NDJSON telemetry, server logs, and diagnostic summaries stay untracked in `.scratch/llm_bench/dev/<run_id>/` or `.scratch/llm_bench/eval/<run_id>/`.
-  - Tracked files under `archive/eval/llm_bench/` hold strictly reusable harness modules, original directionless `.txt` packs, and offline unit tests.
+  - Local inference binaries and weights stay untracked in `.scratch/tools/` and `apps/liminika/models/` (or an isolated `LMNK_HOME` / `lmnk.conf` path).
+  - Raw run logs, NDJSON telemetry, server logs, and diagnostic summaries stay untracked in `.scratch/llm_bench/{dev,eval,diag}/<run_id>/`.
+  - Tracked files under `archive/eval/llm_bench/` hold strictly reusable harness modules, original packs, and offline unit tests.
 - **Strict Clean-Tree Eval Mode**: `--mode eval` fails closed when `git status --porcelain` is non-empty.
 
 ## Usage
@@ -20,8 +22,14 @@ Run offline unit tests (no GPU or external binary required):
 python -B -m unittest discover -s archive/eval/llm_bench -p "test_*.py" -v
 ```
 
-Run an exploratory Dev benchmark against locally staged models listed in `.scratch/tools/acquisition_manifest.json`:
+Run off-path diagnostics (`Lacuna::Unobserved` + `INV-09` `KL = 0.000000` proof):
 
 ```bash
-python -B archive/eval/llm_bench/run_bench.py --mode dev
+python -B archive/eval/llm_bench/run_bench.py --mode diag
+```
+
+Run Track A/B exploratory Dev benchmark (or `--track c1` / `--track c2` for long-horizon Track C-Base):
+
+```bash
+python -B archive/eval/llm_bench/run_bench.py --mode dev --track ab
 ```

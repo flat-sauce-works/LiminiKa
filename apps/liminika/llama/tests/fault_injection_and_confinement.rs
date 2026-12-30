@@ -1534,3 +1534,111 @@ fn public_session_reset_erase_and_rewind_prefix_invalidation_preserve_confined_t
         LlamaClientError::Http(HttpError::HttpStatus { status: 405 })
     );
 }
+
+#[test]
+fn context_overflow_does_not_latch_latency_contraction_on_public_or_arbitrated_turns() {
+    use liminika_llama::stream_arbiter::{
+        ArbiterConfig, PublicArbiterSession, PublicStreamArbiter, default_stream_arbiter_policy,
+        default_stream_arbiter_topology,
+    };
+    use liminika_llm::packer::BudgetHint;
+
+    let ep = LoopbackTarget::parse_numeric_loopback("127.0.0.1:8080").unwrap();
+    let axis = AxisId::new(0).expect("axis");
+    let overflow_body = concat!(
+        r#"{"error":{"code":400,"#,
+        r#""message":"request (5120 tokens) exceeds the available context size (4096 tokens)","#,
+        r#""type":"exceed_context_size_error"}}"#,
+    );
+    let overflow_http = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        overflow_body.len(),
+        overflow_body
+    );
+    let ok_http = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}";
+
+    let mut transport = MockScriptTransport::new();
+    transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(overflow_http.as_bytes().to_vec()));
+    transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(overflow_http.as_bytes().to_vec()));
+    transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(ok_http.as_bytes().to_vec()));
+    transport
+        .responses
+        .push_back(ScriptedResponse::RawHttp(server_500.as_bytes().to_vec()));
+
+    let mut client = LlamaSidecarClient::new(transport, SidecarClientConfig::new(axis));
+    let mut sink = CoalescingEventRing::<16>::new();
+    let req = PublicCompletionRequest::new(
+        ep,
+        WireDialect::OpenAiChatCompletions,
+        PublicText::new("local"),
+        PublicText::new("oversized prompt"),
+    );
+
+    // 1. Non-arbitrated public ContextOverflow returns ContextOverflow { status: 400 } and does
+    //    NOT latch latency `ceiling_or_fault`.
+    let err1 = client
+        .run_public_turn(&req, mint_test_public_permit(), &mut sink)
+        .expect_err("overflow expected");
+    assert_eq!(err1, LlamaClientError::ContextOverflow { status: 400 });
+    assert!(!format!("{err1}").is_empty());
+    assert!(
+        !client.latest_latency_sample().ceiling_or_fault,
+        "ContextOverflow must not latch ceiling_or_fault"
+    );
+
+    // 2. Arbitrated public ContextOverflow also does NOT latch `ceiling_or_fault`.
+    let mut arbiter = PublicStreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        PublicArbiterSession {
+            config: ArbiterConfig::conservative(),
+            base_budget: BudgetHint::nominal(512, 512, 128),
+            anchor_locality_sig: 0,
+            requests_egress: true,
+        },
+    )
+    .expect("arbiter");
+    let err2 = client
+        .run_public_arbitrated_turn(
+            &req,
+            &[],
+            &mut arbiter,
+            mint_test_public_permit(),
+            |s| s.len().div_ceil(4),
+            &mut sink,
+        )
+        .expect_err("arbitrated overflow expected");
+    assert_eq!(err2, LlamaClientError::ContextOverflow { status: 400 });
+    assert!(
+        !client.latest_latency_sample().ceiling_or_fault,
+        "arbitrated ContextOverflow must not latch ceiling_or_fault"
+    );
+
+    // 3. Subsequent normal turn succeeds uncontaminated.
+    let ok_res = client
+        .run_public_turn(&req, mint_test_public_permit(), &mut sink)
+        .expect("subsequent turn succeeds");
+    assert_eq!(ok_res.text, "ok");
+    assert!(!ok_res.latency_sample.ceiling_or_fault);
+
+    // 4. Positive control: real HTTP 500 server fault STILL latches `ceiling_or_fault`.
+    let err3 = client
+        .run_public_turn(&req, mint_test_public_permit(), &mut sink)
+        .expect_err("500 fault expected");
+    assert_eq!(
+        err3,
+        LlamaClientError::Http(HttpError::HttpStatus { status: 500 })
+    );
+    assert!(client.latest_latency_sample().ceiling_or_fault);
+}

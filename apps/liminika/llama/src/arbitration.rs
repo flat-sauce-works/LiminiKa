@@ -31,7 +31,8 @@ use liminika_llm::wire_error::WireDialect;
 use liminika_runtime::EgressPermit;
 
 use crate::client::{
-    LlamaSidecarClient, OutboundPayload, merge_server_timings, take_next_attempt_permit,
+    LlamaSidecarClient, OutboundPayload, is_latency_fault, merge_server_timings,
+    take_next_attempt_permit,
 };
 use crate::error::{HttpError, LlamaClientError};
 use crate::loopback_target_to_endpoint;
@@ -231,7 +232,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 Ok(v) => v,
                 Err(err) => {
                     self.public_session.kv_prefix.invalidate();
-                    let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    if is_latency_fault(&err) {
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                    }
                     return Err(err);
                 }
             };

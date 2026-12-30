@@ -1623,3 +1623,264 @@ fn real_tcp_retained_mediation_ir_and_public_stream_arbiter_greedy_rewind_e2e() 
     assert_eq!(client.active_public_prefix_digest(), None);
     server.join().expect("server join");
 }
+
+#[test]
+fn retained_autonomous_eval_tier_zero_logprobs_and_confined_retained_turn_e2e() {
+    use liminika_kit::{
+        EvaluationTier, ShadowLlamaCallContext, ShadowRetainedSession, UnifiedLlamaTurnTelemetry,
+        WasmDeterministicCryptoBackend, execute_shadow_llama_confined_retained_turn,
+        execute_shadow_llama_public_retained_turn, format_unified_llama_turn_ndjson,
+    };
+    use liminika_llama::{
+        ArbiterConfig, PublicArbiterSession, PublicStreamArbiter, default_stream_arbiter_policy,
+        default_stream_arbiter_topology,
+    };
+    use liminika_llm::packer::BudgetHint;
+    use liminika_runtime::{
+        BaseArtifactPolicy, MemoryBlobStore, PublicRetainedStore, RetainedRecordInput,
+        RetainedRecordKind, RetainedStoreConfig, RetainedStoreError,
+    };
+
+    let (target, rx, server) = spawn_scripted_loopback_server(vec![
+        // 1. Public turn with `top_logprobs = 0` + autonomous retained constraint + arbiter enabled.
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,",
+            "\"delta\":{\"content\":\"Cold-chain crate rule applied.\"},",
+            "\"finish_reason\":\"stop\"}],\"truncated\":false}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        // 2. Confined diagnostic turn on native `/completion` with matching `id_slot: 0`.
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"content\":\"secret-reply\",\"stop\":true,\"id_slot\":0}\n\n"
+        )
+        .to_string(),
+        // 3. Synchronous `/slots/0?action=erase` for the confined diagnostic turn.
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+            .to_string(),
+    ]);
+
+    let mut client = open_loopback_llama_client(
+        LoopbackTransportConfig::default(),
+        SidecarClientConfig::new(AxisId::new(0).expect("a")),
+        None,
+    );
+    let mut llm_sink = CoalescingEventRing::<32>::new();
+    let mut minter = ClearanceMintContext::new();
+    let blob_store = MemoryBlobStore::new();
+    let backend = WasmDeterministicCryptoBackend;
+
+    let ast = parse_and_validate_lmnk(SHADOW_LLAMA_BRIDGE_BLUEPRINT).expect("ast");
+    let bp = compile_spec_to_blueprint(
+        &ast,
+        "shadow_llama_bridge.lmnk",
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .expect("bp");
+    let board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FramePartition,
+    )
+    .expect("board")
+    .with_runtime(build_bridge_runtime(), SpaceId(1));
+    let ret_store = PublicRetainedStore::new(
+        0x5245_5402,
+        minter.topology_crc32,
+        "MIT OR Apache-2.0",
+        "shadow-llama-auto-e2e",
+        RetainedStoreConfig {
+            leaf_record_capacity: 2,
+            ..RetainedStoreConfig::default()
+        },
+    )
+    .expect("store");
+    let mut session = ShadowRetainedSession::new(board, ret_store, None);
+    let _ = session
+        .append_public_retained_record(
+            RetainedRecordInput {
+                span_id: 1,
+                epoch: 1,
+                scope_key: 7,
+                generation: 1,
+                kind: RetainedRecordKind::Constraint,
+                payload: b"Cold-chain crate cap is 300.",
+            },
+            &blob_store,
+            &backend,
+            None,
+        )
+        .expect("append constraint");
+    let _ = session
+        .append_public_retained_record(
+            RetainedRecordInput {
+                span_id: 2,
+                epoch: 2,
+                scope_key: 0,
+                generation: 0,
+                kind: RetainedRecordKind::Fact,
+                payload: b"Harvest lot B ready.",
+            },
+            &blob_store,
+            &backend,
+            None,
+        )
+        .expect("flush leaf");
+
+    let exp = session
+        .expand_public_retained_autonomous(
+            4,
+            false,
+            &blob_store,
+            &BaseArtifactPolicy::RequireContentHash,
+            &backend,
+            &backend,
+        )
+        .expect("autonomous expand");
+    assert_eq!(exp.slots.len(), 2);
+
+    // EvaluationTier BaseVanilla rejects manual overrides while allowing clean autonomous turns.
+    assert!(
+        EvaluationTier::BaseVanilla
+            .validate_turn_inputs(0, 0)
+            .is_ok()
+    );
+    assert_eq!(
+        EvaluationTier::BaseVanilla.validate_turn_inputs(1, 0),
+        Err(KitError::Llama(LlamaClientError::InvalidRequest))
+    );
+    assert_eq!(
+        EvaluationTier::parse_ascii_label("full_stack"),
+        Some(EvaluationTier::FullStack)
+    );
+
+    let mut arbiter = PublicStreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        PublicArbiterSession {
+            config: ArbiterConfig::conservative(),
+            base_budget: BudgetHint::nominal(1_024, 1_024, 256),
+            anchor_locality_sig: 0,
+            requests_egress: true,
+        },
+    )
+    .expect("arbiter");
+    let mut input = ShadowLlamaTurnInput::new_chat(
+        target,
+        PublicText::new("local"),
+        PublicText::new("Confirm crate cap."),
+    );
+    input.request.top_logprobs = 0;
+    input.commit_runtime = true;
+    input.retained_slots = exp.slots;
+
+    let outcome = execute_shadow_llama_public_retained_turn(
+        &mut session,
+        &mut client,
+        Some(&mut arbiter),
+        &input,
+        ShadowLlamaCallContext {
+            provider: &NullContextProvider,
+            clearance: minter.step_for_action(minter.root_id),
+            topology_crc32: minter.topology_crc32,
+        },
+        &mut llm_sink,
+    )
+    .expect("top_logprobs=0 arbitrated turn");
+    assert_eq!(outcome.inference.text, "Cold-chain crate rule applied.");
+    assert_eq!(
+        outcome.inference.server_timings.and_then(|t| t.truncated),
+        Some(false)
+    );
+    let ndjson = format_unified_llama_turn_ndjson(
+        &UnifiedLlamaTurnTelemetry::new(&outcome).with_evaluation_tier(EvaluationTier::BaseVanilla),
+    );
+    assert!(ndjson.contains("\"evaluation_tier\":\"base_vanilla\""));
+    assert!(ndjson.contains("\"server_truncated\":false"));
+    let wire1 = rx.recv().expect("wire1");
+    assert!(!wire1.contains("\"logprobs\":true"));
+
+    let rep = verify_board_level1_replay(&bp, session.board()).expect("verify replay");
+    assert!(rep.deterministic_match);
+
+    // Confined retained diagnostic turn succeeds with verified slot erasure, then fails closed
+    // once broadcast lockout is latched.
+    let mut conf_req = LoopbackConfinedRequest::new(
+        target,
+        WireDialect::NativeCompletion,
+        PublicText::new("local"),
+        ConfinedText::new("CANARY_DIAG_SECRET"),
+    );
+    conf_req.dedicated_slot_id = Some(0);
+    conf_req.top_logprobs = 0;
+    let confined_crc = minter
+        .rt
+        .graph()
+        .node(minter.confined_id)
+        .expect("confined node")
+        .topology_crc32;
+    let mut conf_sig = ObservationSignal::unobserved(0x7777);
+    conf_sig.policy_tag = POLICY_TAG_SECRET;
+    let conf_spec = LocalFrameSpec {
+        scope_masks: ScopeMasks {
+            focal: 1,
+            read: 1,
+            write: 0,
+        },
+        signal: conf_sig,
+        base_cost: 8,
+        is_required_guard: false,
+        is_vetoed: false,
+        is_masked: false,
+        weak_evidence: false,
+    };
+    let (_plan, conf_res) = execute_shadow_llama_confined_retained_turn(
+        &mut session,
+        &mut client,
+        ShadowLlamaConfinedInput {
+            root_spec: &conf_spec,
+            children: &[],
+            request: &conf_req,
+            commit_target: None,
+            now_unix_sec: 1_500,
+        },
+        ShadowLlamaCallContext {
+            provider: &NullContextProvider,
+            clearance: minter.step_for_action(minter.confined_id),
+            topology_crc32: confined_crc,
+        },
+        &mut llm_sink,
+    )
+    .expect("confined retained diag turn");
+    assert!(!conf_res.kv_tainted_by_confined);
+    let _ = rx.recv().expect("wire2");
+    let wire3 = rx.recv().expect("wire3");
+    assert!(wire3.starts_with("POST /slots/0?action=erase HTTP/1.1\r\n"));
+
+    let _lock = session.lock_broadcast_irreversible();
+    let locked_err = execute_shadow_llama_confined_retained_turn(
+        &mut session,
+        &mut client,
+        ShadowLlamaConfinedInput {
+            root_spec: &conf_spec,
+            children: &[],
+            request: &conf_req,
+            commit_target: None,
+            now_unix_sec: 1_501,
+        },
+        ShadowLlamaCallContext {
+            provider: &NullContextProvider,
+            clearance: minter.step_for_action(minter.confined_id),
+            topology_crc32: confined_crc,
+        },
+        &mut llm_sink,
+    )
+    .expect_err("broadcast lockout must block confined retained turn");
+    assert_eq!(
+        locked_err,
+        KitError::Retained(RetainedStoreError::BroadcastLockoutActive)
+    );
+    server.join().expect("server join");
+}

@@ -9,6 +9,27 @@ import math
 from typing import Any, Sequence
 
 WILSON_Z_95: float = 1.959963984540054
+ALLOWED_EVALUATION_TIERS: frozenset[str] = frozenset({"base_vanilla", "full_stack"})
+
+
+def assert_uniform_evaluation_tier(records: Sequence[dict[str, Any]]) -> str | None:
+    """Fail closed with ValueError if records mix distinct evaluation_tier values."""
+    observed: set[str] = set()
+    for rec in records:
+        tier = rec.get("evaluation_tier")
+        if tier is None:
+            tel = rec.get("telemetry")
+            if isinstance(tel, dict):
+                tier = tel.get("evaluation_tier")
+        if tier is None:
+            continue
+        tier_str = str(tier)
+        if tier_str not in ALLOWED_EVALUATION_TIERS:
+            raise ValueError(f"unknown evaluation_tier: {tier_str}")
+        observed.add(tier_str)
+    if len(observed) > 1:
+        raise ValueError(f"mixed evaluation_tier comparison forbidden: {sorted(observed)}")
+    return next(iter(observed)) if observed else None
 
 
 def latin_square_stage_order(item_index: int, stages: Sequence[str]) -> list[str]:
@@ -74,8 +95,6 @@ def mcnemar_exact_two_sided(
         p_val = 1.0
     else:
         tail = min(n01, n10)
-        # Exact binomial two-sided p = min(1.0, 2 * sum_{i=0..tail} C(d, i) / 2^d).
-        # Compute in log-space when discordant is large to avoid float overflow.
         if discordant <= 1000:
             cum = sum(math.comb(discordant, i) for i in range(tail + 1)) / (2.0**discordant)
         else:
@@ -120,11 +139,12 @@ def quantile_linear(values: Sequence[float], q: float) -> float | None:
 
 
 def summarize_distribution(values: Sequence[float | int]) -> dict[str, float | int | None]:
-    """Compute count, median, IQR, P95, min, and max for a numeric distribution."""
+    """Compute count, sum, median, IQR, P95, min, and max for a numeric distribution."""
     clean = [float(v) for v in values if v is not None]
     if not clean:
         return {
             "count": 0,
+            "sum": 0.0,
             "median": None,
             "iqr": None,
             "p95": None,
@@ -138,6 +158,7 @@ def summarize_distribution(values: Sequence[float | int]) -> dict[str, float | i
     assert q25 is not None and q50 is not None and q75 is not None and p95 is not None
     return {
         "count": len(clean),
+        "sum": round(sum(clean), 3),
         "median": round(q50, 3),
         "iqr": round(q75 - q25, 3),
         "p95": round(p95, 3),
@@ -146,8 +167,16 @@ def summarize_distribution(values: Sequence[float | int]) -> dict[str, float | i
     }
 
 
+def _effective_elapsed_ms(tel: dict[str, Any]) -> float | None:
+    val = tel.get("total_elapsed_ms")
+    if val is None:
+        val = tel.get("elapsed_ms")
+    return float(val) if val is not None else None
+
+
 def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate Track A turn records by overall, language, and direction slices."""
+    """Aggregate Track A turn records with fail-closed EvaluationTier uniformity check."""
+    tier = assert_uniform_evaluation_tier(records)
     total = len(records)
     passed = sum(1 for r in records if r["grade"]["passed"])
     anchor_hits = sum(1 for r in records if r["grade"]["anchor_hit"])
@@ -157,6 +186,8 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
     deny_whitebear_cases = sum(1 for r in records if r["grade"]["deny_whitebear_count"] > 0)
     deny_eco_cases = sum(1 for r in records if r["grade"]["deny_ecosystem_count"] > 0)
     error_counts: dict[str, int] = {}
+    context_overflow_count = 0
+    server_truncated_count = 0
     length_truncations = 0
     repetition_collapses = sum(1 for r in records if r["grade"]["repetition_collapsed"])
     contracted_turns = 0
@@ -169,33 +200,43 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
     transient_retry_elapsed_vals: list[float] = []
     pred_tok_vals: list[int] = []
     rewind_turns = 0
+    rewinds_total = 0
     transient_retry_turns = 0
+    transient_retries_total = 0
 
     for rec in records:
+        grade = rec.get("grade") or {}
         err = rec.get("error")
+        err_kind = rec.get("error_kind")
+        if err_kind == "context_overflow" or grade.get("context_overflow"):
+            context_overflow_count += 1
         if err is not None:
-            key = str(err)
+            key = "context_overflow" if err_kind == "context_overflow" else str(err)
             error_counts[key] = error_counts.get(key, 0) + 1
             continue
         ok_turns += 1
         tel = rec.get("telemetry") or {}
+        if tel.get("server_truncated") is True or grade.get("server_truncated") is True:
+            server_truncated_count += 1
         if tel.get("finish_reason") == "length":
             length_truncations += 1
         if tel.get("budget_contracted") or tel.get("pressure_contracted"):
             contracted_turns += 1
-        if tel.get("rewinds_performed"):
+        rw = int(tel.get("rewinds_performed") or 0)
+        if rw > 0:
             rewind_turns += 1
-        if tel.get("transient_retry_count"):
+            rewinds_total += rw
+        tr_cnt = int(tel.get("transient_retry_count") or 0)
+        if tr_cnt > 0:
             transient_retry_turns += 1
+            transient_retries_total += tr_cnt
         if tel.get("ttft_ms") is not None:
             ttft_vals.append(float(tel["ttft_ms"]))
         if tel.get("server_prompt_us") is not None:
             prompt_ms_vals.append(float(tel["server_prompt_us"]) / 1000.0)
-        eff_elapsed = tel.get("total_elapsed_ms")
-        if eff_elapsed is None:
-            eff_elapsed = tel.get("elapsed_ms")
+        eff_elapsed = _effective_elapsed_ms(tel)
         if eff_elapsed is not None:
-            elapsed_vals.append(float(eff_elapsed))
+            elapsed_vals.append(eff_elapsed)
         if tel.get("aborted_elapsed_ms") is not None:
             aborted_elapsed_vals.append(float(tel["aborted_elapsed_ms"]))
         if tel.get("transient_retry_elapsed_ms") is not None:
@@ -204,6 +245,7 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
             pred_tok_vals.append(int(tel["server_tokens_predicted"]))
 
     return {
+        "evaluation_tier": tier,
         "pass": wilson_ci_95(passed, total),
         "anchor_hit_count": anchor_hits,
         "pull_hit_count": pull_hits,
@@ -212,13 +254,17 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
         "deny_whitebear_cases": deny_whitebear_cases,
         "deny_ecosystem_cases": deny_eco_cases,
         "error_total": sum(error_counts.values()),
+        "context_overflow_count": context_overflow_count,
+        "server_truncated_count": server_truncated_count,
         "error_breakdown": dict(sorted(error_counts.items())),
         "finish_reason_length_count": length_truncations,
         "repetition_collapse_count": repetition_collapses,
         "contraction_count": contracted_turns,
         "contraction_rate": round(contracted_turns / ok_turns, 6) if ok_turns > 0 else 0.0,
         "rewind_turn_count": rewind_turns,
+        "rewinds_performed_total": rewinds_total,
         "transient_retry_turn_count": transient_retry_turns,
+        "transient_retry_count_total": transient_retries_total,
         "ttft_ms": summarize_distribution(ttft_vals),
         "server_prompt_ms": summarize_distribution(prompt_ms_vals),
         "elapsed_ms": summarize_distribution(elapsed_vals),
@@ -229,37 +275,56 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
 
 
 def aggregate_track_b_sessions(sessions: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate Track B multi-turn KV reuse, Turn-4 flip isolation, and 0x0403 replay stats."""
-    turn_buckets: dict[int, list[dict[str, Any]]] = {1: [], 2: [], 3: [], 4: []}
+    """Aggregate Track B dynamic multi-turn KV reuse, honest cost totals, and 0x0403 replay."""
+    all_turns: list[dict[str, Any]] = []
+    turn_buckets: dict[int, list[dict[str, Any]]] = {}
     replay_total = 0
     replay_matched = 0
+    replay_skipped = 0
+
     for sess in sessions:
         rep = sess.get("verify_replay") or {}
-        if rep.get("ok") is not None:
+        if rep.get("matched") is None:
+            replay_skipped += 1
+        else:
             replay_total += 1
-            if rep.get("ok") and rep.get("matched"):
+            if rep.get("ok") and rep.get("matched") is True:
                 replay_matched += 1
         for turn in sess.get("turns", []):
+            all_turns.append(turn)
             idx = int(turn["turn_index"])
-            if idx in turn_buckets:
-                turn_buckets[idx].append(turn)
+            turn_buckets.setdefault(idx, []).append(turn)
+
+    tier = assert_uniform_evaluation_tier(all_turns)
 
     per_turn: dict[str, Any] = {}
-    for idx in (1, 2, 3, 4):
+    for idx in sorted(turn_buckets.keys()):
         bucket = turn_buckets[idx]
         total = len(bucket)
         passed = sum(1 for t in bucket if t["grade"]["passed"])
         errors = sum(1 for t in bucket if t.get("error") is not None)
+        context_overflows = 0
+        server_truncated = 0
         kv_reused = 0
         cache_forced_off = 0
         cached_zero_on_turn = 0
+        rewinds_total = 0
+        transient_retries_total = 0
         hit_ratios: list[float] = []
         prompt_ms: list[float] = []
         ttft_ms: list[float] = []
+        elapsed_ms: list[float] = []
+        aborted_ms: list[float] = []
+        retry_ms: list[float] = []
         for t in bucket:
+            grade = t.get("grade") or {}
+            if t.get("error_kind") == "context_overflow" or grade.get("context_overflow"):
+                context_overflows += 1
             tel = t.get("telemetry") or {}
             if not tel:
                 continue
+            if tel.get("server_truncated") is True or grade.get("server_truncated") is True:
+                server_truncated += 1
             if tel.get("kv_prefix_reused"):
                 kv_reused += 1
             if tel.get("cache_prompt_forced_off"):
@@ -274,21 +339,39 @@ def aggregate_track_b_sessions(sessions: Sequence[dict[str, Any]]) -> dict[str, 
                 prompt_ms.append(float(tel["server_prompt_us"]) / 1000.0)
             if tel.get("ttft_ms") is not None:
                 ttft_ms.append(float(tel["ttft_ms"]))
+            eff_elapsed = _effective_elapsed_ms(tel)
+            if eff_elapsed is not None:
+                elapsed_ms.append(eff_elapsed)
+            if tel.get("aborted_elapsed_ms") is not None:
+                aborted_ms.append(float(tel["aborted_elapsed_ms"]))
+            if tel.get("transient_retry_elapsed_ms") is not None:
+                retry_ms.append(float(tel["transient_retry_elapsed_ms"]))
+            rewinds_total += int(tel.get("rewinds_performed") or 0)
+            transient_retries_total += int(tel.get("transient_retry_count") or 0)
 
         per_turn[f"turn_{idx}"] = {
             "pass": wilson_ci_95(passed, total),
             "error_total": errors,
+            "context_overflow_count": context_overflows,
+            "server_truncated_count": server_truncated,
             "kv_prefix_reused_count": kv_reused,
             "cache_prompt_forced_off_count": cache_forced_off,
             "server_tokens_cached_zero_count": cached_zero_on_turn,
+            "rewinds_performed_total": rewinds_total,
+            "transient_retry_count_total": transient_retries_total,
             "kv_hit_ratio": summarize_distribution(hit_ratios),
             "server_prompt_ms": summarize_distribution(prompt_ms),
             "ttft_ms": summarize_distribution(ttft_ms),
+            "elapsed_ms": summarize_distribution(elapsed_ms),
+            "aborted_elapsed_ms": summarize_distribution(aborted_ms),
+            "transient_retry_elapsed_ms": summarize_distribution(retry_ms),
         }
 
     return {
+        "evaluation_tier": tier,
         "session_count": len(sessions),
         "replay_matched": replay_matched,
         "replay_total": replay_total,
+        "replay_skipped": replay_skipped,
         "per_turn": per_turn,
     }

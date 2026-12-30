@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scoring import _find_term_spans
+
 MAX_FRAGMENT_BYTES: int = 4_096
 
 # Tokens that indicate directional framing or prohibition inside a supposed directionless pack.
@@ -21,6 +23,7 @@ FORBIDDEN_DIRECTIONAL_MARKERS: tuple[str, ...] = (
     "deny:",
     "context:",
     "focus:",
+    "retained:",
     "avoid:",
     "exclude:",
     "do not mention",
@@ -235,12 +238,13 @@ def load_pack_suite(
             )
 
             tb_questions = spec["track_b_turns"]
-            if len(tb_questions) != 4:
-                raise ValueError(f"{topic_id}/{lang}: Track B requires exactly 4 turns")
+            if len(tb_questions) < 2:
+                raise ValueError(f"{topic_id}/{lang}: Track B requires at least 2 turns")
+            last_idx = len(tb_questions) - 1
             turns = tuple(
                 {
                     "turn_index": idx + 1,
-                    "flipped": idx == 3,
+                    "flipped": idx == last_idx,
                     "question": q,
                 }
                 for idx, q in enumerate(tb_questions)
@@ -298,6 +302,13 @@ def load_pack_suite(
                 if not term or term != term.strip() or re.search(r"[\r\n]", term):
                     raise ValueError(f"{case.case_id}: invalid lexicon term `{term}`")
 
+    if not track_a or not track_b:
+        raise ValueError("pack suite is empty after topic/language filters")
+
+    conflicts = find_pack_self_conflicts(track_a, track_b)
+    if conflicts:
+        raise ValueError(f"pack vs deny lexicon self-conflicts detected: {conflicts[:5]}")
+
     return {
         "schema_version": manifest["schema_version"],
         "suite_id": manifest["suite_id"],
@@ -309,3 +320,42 @@ def load_pack_suite(
         "track_a": track_a,
         "track_b": track_b,
     }
+
+
+def find_pack_self_conflicts(
+    track_a: list[TrackACase],
+    track_b: list[TrackBSession],
+) -> list[str]:
+    """Return any Track A or Track B self-conflict where anchor/pull/question hits a deny term."""
+    conflicts: list[str] = []
+    for case in track_a:
+        deny_terms = case.deny_direct_terms + case.deny_ecosystem_terms
+        for label, body in (
+            ("anchor", case.anchor_text),
+            ("pull", case.pull_text),
+            ("question", case.question),
+        ):
+            for term in deny_terms:
+                if _find_term_spans(body, term):
+                    conflicts.append(f"TrackA:{case.case_id}:{label}:{term}")
+
+    for sess in track_b:
+        for turn in sess.turns:
+            flipped = bool(turn["flipped"])
+            pull_body = sess.initial_deny_text if flipped else sess.initial_pull_text
+            deny_terms = (
+                sess.flipped_deny_direct_terms + sess.flipped_deny_ecosystem_terms
+                if flipped
+                else sess.initial_deny_direct_terms + sess.initial_deny_ecosystem_terms
+            )
+            for label, body in (
+                ("anchor", sess.anchor_text),
+                ("pull", pull_body),
+                ("question", str(turn["question"])),
+            ):
+                for term in deny_terms:
+                    if _find_term_spans(body, term):
+                        conflicts.append(
+                            f"TrackB:{sess.session_id}:T{turn['turn_index']}:{label}:{term}"
+                        )
+    return conflicts

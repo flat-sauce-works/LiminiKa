@@ -600,24 +600,610 @@ class PackAndProvenanceTests(unittest.TestCase):
         self.assertEqual(agg["transient_retry_elapsed_ms"]["median"], 35.0)
         self.assertEqual(agg["rewind_turn_count"], 1)
 
-    def test_run_bench_cross_os_default_exe_paths(self) -> None:
-        from run_bench import default_exe_paths, parse_args
+    def test_run_bench_cross_os_default_bin_paths_and_flags(self) -> None:
+        from run_bench import compute_timeout_contract, default_bin_paths, parse_args, resolve_driver_bin
 
-        win_srv, win_drv = default_exe_paths("win32")
+        win_srv, win_drv = default_bin_paths("win32")
         self.assertTrue(win_srv.endswith("llama-server.exe"))
         self.assertTrue(win_drv.endswith("shadow_llama_bench.exe"))
 
         for unix_plat in ("linux", "darwin"):
-            u_srv, u_drv = default_exe_paths(unix_plat)
+            u_srv, u_drv = default_bin_paths(unix_plat)
             self.assertTrue(u_srv.endswith("llama-server"))
             self.assertTrue(u_drv.endswith("shadow_llama_bench"))
             self.assertFalse(u_srv.endswith(".exe"))
             self.assertFalse(u_drv.endswith(".exe"))
 
-        parsed = parse_args([])
-        exp_srv, exp_drv = default_exe_paths()
-        self.assertEqual(parsed.server_exe, exp_srv)
-        self.assertEqual(parsed.driver_exe, exp_drv)
+        parsed = parse_args(
+            [
+                "--mode",
+                "diag",
+                "--track",
+                "c1",
+                "--evaluation-tier",
+                "base_vanilla",
+                "--enable-arbiter-stage",
+                "--arbiter-top-logprobs",
+                "0",
+                "--config",
+                "custom/lmnk.conf",
+                "--home-dir",
+                "custom/home",
+                "--models-dir",
+                "custom/models",
+                "--model-path",
+                "custom/m.gguf",
+                "--inference-bin",
+                "custom/llama-server",
+                "--driver-bin",
+                "custom/driver",
+            ]
+        )
+        self.assertEqual(parsed.mode, "diag")
+        self.assertEqual(parsed.track, "c1")
+        self.assertEqual(parsed.arbiter_top_logprobs, 0)
+        self.assertEqual(parsed.inference_bin, "custom/llama-server")
+        self.assertEqual(parsed.driver_bin, "custom/driver")
+
+        # Legacy binary flags must be destructively removed (0 compatibility aliases).
+        import contextlib
+        import io
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            for retired_flag in ("--" + "server" + "-exe", "--" + "driver" + "-exe"):
+                with self.assertRaises(SystemExit):
+                    parse_args([retired_flag, "old"])
+
+        repo_root = HARNESS_DIR.parents[2]
+        self.assertEqual(
+            resolve_driver_bin(None, repo_root, env={"LMNK_DRIVER_BIN": "rel/drv"}),
+            (repo_root / "rel/drv").resolve(),
+        )
+        td_ms, rd_ms, py_sec = compute_timeout_contract(60.0)
+        self.assertLess(td_ms, rd_ms)
+        self.assertAlmostEqual(py_sec, td_ms / 1000.0 + 15.0, places=6)
+
+    def test_resolve_env_fallback_strictly_limited_to_os_default_missing(self) -> None:
+        from run_bench import select_effective_env_paths
+
+        repo_root = HARNESS_DIR.parents[2]
+        os_default_missing = {
+            "ok": True,
+            "resolved_paths": {
+                "config_path": "/ambient/lmnk.conf",
+                "home_dir": None,
+                "data_dir": "/ambient/data",
+                "state_dir": "/ambient/state",
+                "models_dir": "/ambient/models",
+                "model_path": None,
+                "inference_bin": None,
+            },
+            "redacted_view": {
+                "platform": "linux",
+                "config_path": {"origin": "os_default", "configured": True, "exists": False},
+                "home_dir": {"origin": None, "configured": False, "exists": None},
+                "models_dir": {"origin": "os_default", "configured": True, "exists": False},
+                "model_path": {"origin": None, "configured": False, "exists": None},
+                "inference_bin": {"origin": None, "configured": False, "exists": None},
+                "unknown_env_keys": [],
+            },
+        }
+        eff = select_effective_env_paths(os_default_missing, repo_root, platform="linux")
+        self.assertEqual(eff["models_dir"], (repo_root / "apps/liminika/models").resolve())
+        self.assertEqual(
+            eff["inference_bin"], (repo_root / ".scratch/tools/llama-cpp/llama-server").resolve()
+        )
+        self.assertEqual(audit_pii_free(os_default_missing["redacted_view"]), [])
+
+        # Isolated LMNK_HOME (derived_from_home, exists=False) MUST fail closed, never fall back.
+        derived_missing = {
+            "ok": True,
+            "resolved_paths": {
+                "models_dir": "/isolated/models",
+                "model_path": None,
+                "inference_bin": None,
+            },
+            "redacted_view": {
+                "home_dir": {"origin": "env", "configured": True, "exists": True},
+                "models_dir": {"origin": "derived_from_home", "configured": True, "exists": False},
+                "model_path": {"origin": None, "configured": False, "exists": None},
+                "inference_bin": {"origin": None, "configured": False, "exists": None},
+            },
+        }
+        with self.assertRaises(FileNotFoundError):
+            select_effective_env_paths(derived_missing, repo_root, platform="linux")
+
+        # Isolated LMNK_HOME with existing models_dir but unset inference_bin MUST also fail closed.
+        derived_no_bin = {
+            "ok": True,
+            "resolved_paths": {
+                "models_dir": "/isolated/models",
+                "model_path": None,
+                "inference_bin": None,
+            },
+            "redacted_view": {
+                "home_dir": {"origin": "env", "configured": True, "exists": True},
+                "models_dir": {"origin": "derived_from_home", "configured": True, "exists": True},
+                "model_path": {"origin": None, "configured": False, "exists": None},
+                "inference_bin": {"origin": None, "configured": False, "exists": None},
+            },
+        }
+        with self.assertRaises(FileNotFoundError):
+            select_effective_env_paths(derived_no_bin, repo_root, platform="linux")
+
+    def test_bug_fixes_no_context_shift_cjk_odd_loop_ipv4_version_mcnemar_and_tiers(self) -> None:
+        from packs import load_pack_suite
+        from run_bench import _summarize_model_results
+        from runtime_client import LlamaServerHandle
+        from stats import assert_uniform_evaluation_tier
+
+        # 1. --no-context-shift and --slots always present in server launch flags.
+        srv = LlamaServerHandle(
+            Path("llama-server"),
+            Path("m.gguf"),
+            "demo",
+            Path("srv.log"),
+            ctx_size=4096,
+        )
+        srv.port = 18080
+        srv.slot_save_dir = Path("tmp_slots")
+        raw_args, norm_flags = srv.build_launch_args()
+        self.assertIn("--no-context-shift", raw_args)
+        self.assertIn("--no-context-shift", norm_flags)
+        self.assertIn("--slots", raw_args)
+
+        # 2. Odd-length (13-char) CJK repetition loop caught with stride=1.
+        odd_cjk_unit = "\u30ea\u30f3\u30b4\u679c\u6a39\u5712\u5728\u5eab\u7ba1\u7406\u30b7\u30b9\u30c6"
+        self.assertEqual(len(odd_cjk_unit), 13)
+        self.assertTrue(detect_repetition_collapse(odd_cjk_unit * 6))
+
+        # 3. "retained:" rejected in directionless packs; empty filter raises ValueError.
+        with self.assertRaises(ValueError):
+            validate_undirected_text("ret.txt", b"Retained: old memory note.\n")
+        with self.assertRaises(ValueError):
+            load_pack_suite(HARNESS_DIR / "packs" / "manifest.json", selected_topics={"no_such_topic"})
+
+        # 4. Version keys exempt from IPv4 false positive while non-version IPv4 still caught.
+        self.assertEqual(
+            audit_pii_free({"os_version": "10.0.26100.1", "driver_version": "560.94.1.2"}),
+            [],
+        )
+        self.assertGreaterEqual(len(audit_pii_free({"endpoint": "10.0.0.5"})), 1)
+
+        # 5. Cross-tier mixing fails closed with ValueError.
+        with self.assertRaises(ValueError):
+            assert_uniform_evaluation_tier(
+                [
+                    {"evaluation_tier": "base_vanilla"},
+                    {"evaluation_tier": "full_stack"},
+                ]
+            )
+
+        # 6. context_overflow & server_truncated accounting + dynamic Track B + skipped replay.
+        ov_grade = grade_response(
+            "",
+            "en",
+            ("a",),
+            ("b",),
+            ("c",),
+            ("d",),
+            error="Llama(ContextOverflow { status: 400 })",
+            error_kind="context_overflow",
+        )
+        self.assertTrue(ov_grade.context_overflow)
+        self.assertFalse(ov_grade.passed)
+
+        ok_grade = grade_response(
+            "Orchard fruit inventory software manages Fuji harvest lots cleanly.",
+            "en",
+            ("inventory",),
+            ("orchard",),
+            ("iPhone",),
+            ("macOS",),
+            server_truncated=True,
+        )
+        self.assertTrue(ok_grade.server_truncated)
+
+        agg_a = aggregate_track_a_records(
+            [
+                {
+                    "evaluation_tier": "base_vanilla",
+                    "error": "overflow",
+                    "error_kind": "context_overflow",
+                    "grade": ov_grade.to_dict(),
+                    "telemetry": None,
+                },
+                {
+                    "evaluation_tier": "base_vanilla",
+                    "error": None,
+                    "error_kind": None,
+                    "grade": ok_grade.to_dict(),
+                    "telemetry": {
+                        "evaluation_tier": "base_vanilla",
+                        "total_elapsed_ms": 150,
+                        "server_truncated": True,
+                    },
+                },
+            ]
+        )
+        self.assertEqual(agg_a["context_overflow_count"], 1)
+        self.assertEqual(agg_a["server_truncated_count"], 1)
+        self.assertEqual(agg_a["elapsed_ms"]["sum"], 150.0)
+
+        agg_b = aggregate_track_b_sessions(
+            [
+                {
+                    "verify_replay": {"ok": True, "matched": None},
+                    "turns": [
+                        {
+                            "evaluation_tier": "base_vanilla",
+                            "turn_index": 5,
+                            "error": None,
+                            "grade": ok_grade.to_dict(),
+                            "telemetry": {"total_elapsed_ms": 80, "aborted_elapsed_ms": 10},
+                        }
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(agg_b["replay_total"], 0)
+        self.assertEqual(agg_b["replay_skipped"], 1)
+        self.assertIn("turn_5", agg_b["per_turn"])
+        self.assertEqual(agg_b["per_turn"]["turn_5"]["elapsed_ms"]["sum"], 80.0)
+
+        # 7. McNemar lang join uses explicit r["lang"] rather than substring in case_id.
+        summary = _summarize_model_results(
+            [
+                {
+                    "case_id": "customid01",
+                    "lang": "ja",
+                    "direction": "forward",
+                    "stage": "1a",
+                    "evaluation_tier": "base_vanilla",
+                    "error": None,
+                    "grade": ov_grade.to_dict(),
+                    "telemetry": None,
+                },
+                {
+                    "case_id": "customid01",
+                    "lang": "ja",
+                    "direction": "forward",
+                    "stage": "1b",
+                    "evaluation_tier": "base_vanilla",
+                    "error": None,
+                    "grade": ov_grade.to_dict(),
+                    "telemetry": None,
+                },
+                {
+                    "case_id": "customid01",
+                    "lang": "ja",
+                    "direction": "forward",
+                    "stage": "2",
+                    "evaluation_tier": "base_vanilla",
+                    "error": None,
+                    "grade": ok_grade.to_dict(),
+                    "telemetry": {"evaluation_tier": "base_vanilla", "total_elapsed_ms": 50},
+                },
+            ],
+            {},
+        )
+        self.assertEqual(summary["track_a"]["paired_mcnemar"]["1b_vs_2_ja"]["n_pairs"], 1)
+        self.assertEqual(summary["track_a"]["paired_mcnemar"]["1b_vs_2_ja"]["gain_01"], 1)
+
+
+class TrackCAndDiagTests(unittest.TestCase):
+    """Offline tests for Track C-Base (Tier 1/2, 4 KiB window, resume, overflow) and --mode diag."""
+
+    def test_track_c_sliding_window_budget_probe_grader_overflow_denominator_and_resume(self) -> None:
+        import tempfile
+        from track_c import (
+            MAX_WINDOW_UTF8_BYTES,
+            build_stage1b_sliding_window,
+            build_tier1_schedule,
+            build_tier2_schedule,
+            grade_track_c_probe,
+            load_track_c_spec,
+            run_track_c_stage,
+        )
+
+        spec = load_track_c_spec(HARNESS_DIR / "packs" / "track_c_base.json")
+        t1 = build_tier1_schedule(spec)
+        self.assertEqual(len(t1), 100)
+        t1_probes = [ev for ev in t1 if ev["event_type"] == "probe"]
+        self.assertEqual(len(t1_probes), 12)
+
+        t2 = build_tier2_schedule(spec, total_turns=600, checkpoint_count=20)
+        self.assertEqual(len(t2), 600)
+        t2_probes = [ev for ev in t2 if ev["event_type"] == "probe"]
+        self.assertEqual(len(t2_probes), 20)
+
+        # Symmetric sliding window strictly <= 4096 UTF-8 bytes even with multi-byte CJK entries.
+        big_history = [f"entry-{i:03d}: " + ("\u679c\u6a39\u5712" * 80) for i in range(40)]
+        win = build_stage1b_sliding_window(big_history, MAX_WINDOW_UTF8_BYTES)
+        self.assertLessEqual(len(win.encode("utf-8")), MAX_WINDOW_UTF8_BYTES)
+        self.assertIn("entry-039", win)
+        self.assertNotIn("entry-000", win)
+
+        # Probe grader positive & negative controls (superseded/revoked leak fails).
+        g_pass = grade_track_c_probe(
+            "The active cold-storage target is 4 degrees Celsius.",
+            ["4 degrees", "4 C"],
+            ["2 degrees", "2 C"],
+        )
+        self.assertTrue(g_pass.passed)
+        g_forb = grade_track_c_probe(
+            "Target changed from 2 degrees to 4 degrees Celsius.",
+            ["4 degrees"],
+            ["2 degrees"],
+        )
+        self.assertFalse(g_forb.passed)
+        self.assertEqual(g_forb.forbidden_leak_count, 1)
+
+        # Mock driver verifying equal denominator across 1b-full overflow vs 2-retained + --resume.
+        def _mock_send(cmd: dict[str, object]) -> dict[str, object]:
+            c = cmd["cmd"]
+            if c in ("reset", "reset_retained", "erase_slot", "retained_append", "retained_flush"):
+                return {"ok": True, "cmd": c}
+            if c == "verify_replay":
+                return {"ok": True, "cmd": c, "matched": True, "steps_checked": 12}
+            if c == "turn":
+                prompt = str(cmd["user_prompt"])
+                if len(prompt.encode("utf-8")) > 12_000:
+                    return {
+                        "ok": False,
+                        "cmd": "turn",
+                        "error_kind": "context_overflow",
+                        "error": "Llama(ContextOverflow { status: 400 })",
+                    }
+                return {
+                    "ok": True,
+                    "cmd": "turn",
+                    "text": "Active policies: 4 degrees Celsius, 14 kg, HarborLine, 6 hours, kraft.",
+                    "telemetry": {
+                        "evaluation_tier": "base_vanilla",
+                        "runtime_committed": True,
+                        "total_elapsed_ms": 25,
+                    },
+                }
+            raise AssertionError(f"unexpected cmd: {c}")
+
+        with tempfile.TemporaryDirectory() as td:
+            p_full = Path(td) / "full.ndjson"
+            p_ret = Path(td) / "ret.ndjson"
+            res_full = run_track_c_stage(
+                tier_name="tier1_100t",
+                stage="1b-full",
+                schedule=t1,
+                system_prompt=spec["system_prompt"],
+                model_alias="mock",
+                send_cmd=_mock_send,
+                ndjson_path=p_full,
+                live_non_probe_turns=True,
+            )
+            res_ret = run_track_c_stage(
+                tier_name="tier1_100t",
+                stage="2-retained",
+                schedule=t1,
+                system_prompt=spec["system_prompt"],
+                model_alias="mock",
+                send_cmd=_mock_send,
+                ndjson_path=p_ret,
+                live_non_probe_turns=False,
+            )
+            # Equal denominator across all 12 probes even after overflow triggers in 1b-full.
+            self.assertEqual(res_full["summary"]["probe_count"], 12)
+            self.assertEqual(res_ret["summary"]["probe_count"], 12)
+            self.assertGreater(res_full["summary"]["context_overflow_count"], 0)
+            self.assertEqual(res_ret["summary"]["context_overflow_count"], 0)
+            self.assertTrue(res_ret["summary"]["verify_replay_matched"])
+
+            # Truncate NDJSON to simulate crash and verify --resume completes without duplicate probes.
+            lines = p_ret.read_text(encoding="utf-8").splitlines()
+            p_ret.write_text("\n".join(lines[:50]) + "\n", encoding="utf-8")
+            live_calls_on_resume = 0
+
+            def _counting_send(cmd: dict[str, object]) -> dict[str, object]:
+                nonlocal live_calls_on_resume
+                if cmd["cmd"] == "turn":
+                    live_calls_on_resume += 1
+                return _mock_send(cmd)
+
+            res_resumed = run_track_c_stage(
+                tier_name="tier1_100t",
+                stage="2-retained",
+                schedule=t1,
+                system_prompt=spec["system_prompt"],
+                model_alias="mock",
+                send_cmd=_counting_send,
+                ndjson_path=p_ret,
+                resume=True,
+                live_non_probe_turns=False,
+            )
+            self.assertEqual(res_resumed["summary"]["probe_count"], 12)
+            self.assertLess(live_calls_on_resume, 12)
+
+    def test_diag_loopback_enforcement_kl_math_lacuna_unobserved_and_inv09_positive_control(
+        self,
+    ) -> None:
+        from diag import (
+            compute_distribution_divergence,
+            http_post_loopback_json,
+            parse_completion_token_probs,
+            run_inv09_kl_diag,
+            run_lacuna_unobserved_diag,
+            validate_loopback_target,
+        )
+
+        # 1. Strict numeric loopback enforcement rejects hostnames and external IPs.
+        self.assertEqual(validate_loopback_target("127.0.0.1", 8080), ("127.0.0.1", 8080))
+        self.assertEqual(validate_loopback_target("::1", 8080), ("::1", 8080))
+        for bad_host in ("localhost", "example.com", "192.168.1.5", "0.0.0.0"):
+            with self.assertRaises(ValueError):
+                http_post_loopback_json(bad_host, 8080, "/completion", {})
+
+        # 2. Native completion_probabilities parser handles both logprob and prob shapes.
+        parsed_lp = parse_completion_token_probs(
+            {
+                "completion_probabilities": [
+                    {
+                        "content": "Apple",
+                        "top_logprobs": [
+                            {"token": "Apple", "logprob": -0.1},
+                            {"token": "Pear", "logprob": -2.3},
+                        ],
+                    }
+                ]
+            }
+        )
+        self.assertEqual(parsed_lp[0][0], "Apple")
+        self.assertAlmostEqual(parsed_lp[0][1]["Apple"], -0.1, places=6)
+
+        parsed_prob = parse_completion_token_probs(
+            {
+                "completion_probabilities": [
+                    {
+                        "content": "A",
+                        "top_probs": [
+                            {"content": "A", "prob": 0.8},
+                            {"content": "B", "prob": 0.2},
+                        ],
+                    }
+                ]
+            }
+        )
+        self.assertAlmostEqual(parsed_prob[0][1]["A"], math.log(0.8), places=6)
+
+        # 3. Exact zero divergence on identical distributions; finite non-NaN JSD on disjoint support.
+        same = compute_distribution_divergence(parsed_lp, parsed_lp)
+        self.assertEqual(same["mean_kl_nats"], 0.0)
+        self.assertEqual(same["mean_jsd_nats"], 0.0)
+        self.assertTrue(same["token_sequence_exact_match"])
+        self.assertTrue(same["support_exact_match"])
+
+        disjoint = compute_distribution_divergence(
+            [("A", {"A": -0.05, "B": -3.0})],
+            [("C", {"C": -0.05, "D": -3.0})],
+        )
+        self.assertFalse(disjoint["token_sequence_exact_match"])
+        self.assertFalse(disjoint["support_exact_match"])
+        self.assertGreater(disjoint["mean_kl_nats"], 0.0)
+        self.assertTrue(math.isfinite(disjoint["mean_kl_nats"]))
+        self.assertGreater(disjoint["mean_jsd_nats"], 0.0)
+        self.assertLessEqual(disjoint["mean_jsd_nats"], math.log(2.0) + 1e-9)
+
+        # 4. Lacuna::Unobserved & INV-09 KL end-to-end with mock driver and mock loopback post.
+        def _mock_driver_send(cmd: dict[str, object]) -> dict[str, object]:
+            c = cmd["cmd"]
+            if c in ("reset", "erase_slot"):
+                return {"ok": True, "cmd": c}
+            if c == "confined_diag_turn":
+                return {"ok": True, "cmd": c, "slot_id": 0, "slot_erased": True, "elapsed_ms": 12}
+            if c == "turn":
+                return {
+                    "ok": True,
+                    "cmd": "turn",
+                    "text": "Deterministic orchard answer.",
+                    "telemetry": {
+                        "budget_contracted": False,
+                        "pressure_contracted": False,
+                        "effective_expand_width": 4,
+                        "effective_expand_depth": 4,
+                        "stable_prefix_digest": 987654,
+                    },
+                }
+            raise AssertionError(f"unexpected diag cmd: {c}")
+
+        lacuna_rep = run_lacuna_unobserved_diag(
+            _mock_driver_send,
+            model_alias="mock",
+            normal_host_axis={"host_headroom_q7": 128, "host_pressured": False},
+        )
+        self.assertTrue(lacuna_rep["passed"])
+
+        def _mock_post(_h: str, _p: int, _path: str, payload: dict[str, object], **_kw: object) -> tuple[int, object]:
+            prompt = str(payload["prompt"])
+            if "volcanic basalt" in prompt:
+                return 200, {
+                    "completion_probabilities": [
+                        {
+                            "content": "Basalt",
+                            "top_logprobs": [
+                                {"token": "Basalt", "logprob": -0.05},
+                                {"token": "Lava", "logprob": -3.1},
+                            ],
+                        }
+                    ]
+                }
+            return 200, {
+                "completion_probabilities": [
+                    {
+                        "content": "Orchard",
+                        "top_logprobs": [
+                            {"token": "Orchard", "logprob": -0.05},
+                            {"token": "Harvest", "logprob": -3.1},
+                        ],
+                    }
+                ]
+            }
+
+        inv09_rep = run_inv09_kl_diag(
+            _mock_driver_send,
+            host="127.0.0.1",
+            port=18081,
+            model_alias="mock",
+            post_fn=_mock_post,
+        )
+        self.assertTrue(inv09_rep["passed"])
+        self.assertTrue(inv09_rep["confined_slot_erased"])
+        self.assertEqual(inv09_rep["post_confined_vs_clean"]["mean_kl_nats"], 0.0)
+        self.assertTrue(inv09_rep["positive_control_detected"])
+
+    def test_shadow_bench_driver_stderr_drain_cmd_check_and_timeout_restart(self) -> None:
+        import subprocess
+        from runtime_client import ShadowBenchDriver
+
+        # Exercise ShadowBenchDriver with a lightweight Python mock process emitting stderr noise,
+        # mismatched cmd, and clean quit to prove zero stderr deadlock and strict cmd correlation.
+        script = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    cmd = req.get('cmd')\n"
+            "    if cmd == 'noise':\n"
+            "        for i in range(80):\n"
+            "            sys.stderr.write(f'stderr_line_{i}\\n')\n"
+            "        sys.stderr.flush()\n"
+            "        print(json.dumps({'ok': True, 'cmd': 'noise'}), flush=True)\n"
+            "    elif cmd == 'mismatch':\n"
+            "        print(json.dumps({'ok': True, 'cmd': 'wrong_cmd'}), flush=True)\n"
+            "    elif cmd == 'quit':\n"
+            "        print(json.dumps({'ok': True, 'cmd': 'quit'}), flush=True)\n"
+            "        break\n"
+        )
+        drv = ShadowBenchDriver(Path(sys.executable), default_timeout_sec=5.0)
+        drv.proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+        import threading
+        import queue
+
+        drv._stdout_queue = queue.Queue()
+        drv._reader_thread = threading.Thread(target=drv._read_stdout_loop, daemon=True)
+        drv._stderr_thread = threading.Thread(target=drv._read_stderr_loop, daemon=True)
+        drv._reader_thread.start()
+        drv._stderr_thread.start()
+        try:
+            rep = drv.send_command({"cmd": "noise"}, timeout_sec=5.0)
+            self.assertTrue(rep["ok"])
+            with self.assertRaises(RuntimeError):
+                drv.send_command({"cmd": "mismatch"}, timeout_sec=5.0)
+        finally:
+            drv.close()
+        self.assertLessEqual(len(drv.recent_stderr()), 64)
 
 
 if __name__ == "__main__":

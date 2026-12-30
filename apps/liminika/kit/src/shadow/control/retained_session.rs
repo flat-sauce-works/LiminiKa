@@ -22,14 +22,15 @@
 //! }
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use liminika_runtime::{
     AeadCipherPort, BaseArtifactPolicy, BroadcastProfile, ConfinedExpansionBatch,
-    ConfinedRetainedStore, DigestPort, LocalBlobStore, PublicRetainedExpansion,
-    PublicRetainedStore, RetainedNodeDigest, RetainedNodeRef, RetainedRecordInput,
-    RetainedRecordKind, RetainedStoreError, SignatureVerifierPort, SigningKeyPort, SlotKek,
-    SpaceId, TempNonceSource,
+    ConfinedRetainedStore, DigestPort, LocalBlobStore, OpaqueRetainedRecord,
+    PublicRetainedExpansion, PublicRetainedStore, RETAINED_STORE_WIDTH, RetainedNodeDigest,
+    RetainedNodeRef, RetainedRecordInput, RetainedRecordKind, RetainedStoreError,
+    SignatureVerifierPort, SigningKeyPort, SlotKek, SpaceId, TempNonceSource,
 };
 use liminika_shadow::{
     ConfinedContinuationPlan, ConfinedFoldLog, ConfinedSectorTree, ContextProvider, LocalFrameSpec,
@@ -165,12 +166,24 @@ pub struct PublicRetainedIrExpansion {
     pub skipped_records: usize,
 }
 
+/// Deterministic index entry tracking the latest surviving public `Constraint` for one non-zero
+/// `scope_key` and the cold leaf `.lmnkb` digest holding it (`None` while buffered in active leaf).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveScopeConstraint {
+    generation: u64,
+    epoch: u64,
+    leaf_digest: Option<[u8; 32]>,
+}
+
 /// WASM-compatible dual-zone session orchestrating [`ShadowCompositeBoard`],
 /// [`PublicRetainedStore`], optional [`ConfinedRetainedZone`], Level-1 `0x0405` retained-reference
 /// tracing, 3-depth `Release`, and irreversible [`BroadcastProfile`] lockout.
 pub struct ShadowRetainedSession {
     board: ShadowCompositeBoard,
     public_retained: PublicRetainedStore,
+    active_scope_constraints: BTreeMap<u64, ActiveScopeConstraint>,
+    revoked_scope_generations: BTreeMap<u64, u64>,
+    reopened_cold_leaves: Vec<RetainedNodeRef>,
     confined_zone: Option<ConfinedRetainedZone>,
     broadcast_locked: bool,
 }
@@ -180,7 +193,9 @@ impl ShadowRetainedSession {
     /// [`PublicRetainedStore`], and optional [`ConfinedRetainedStore`].
     ///
     /// If the attached `Runtime` is already broadcast-locked, any supplied confined store is
-    /// immediately locked, scrubbed, and dropped.
+    /// immediately locked, scrubbed, and dropped. When reopening a pre-populated store, call
+    /// [`Self::sync_public_retained_index`] or [`Self::reopen_public_retained_from_digests`] to
+    /// rebuild the deterministic active-constraint leaf index.
     #[must_use]
     pub fn new(
         board: ShadowCompositeBoard,
@@ -199,6 +214,9 @@ impl ShadowRetainedSession {
         Self {
             board,
             public_retained,
+            active_scope_constraints: BTreeMap::new(),
+            revoked_scope_generations: BTreeMap::new(),
+            reopened_cold_leaves: Vec::new(),
             confined_zone,
             broadcast_locked: already_locked,
         }
@@ -327,7 +345,8 @@ impl ShadowRetainedSession {
 
     /// Appends one strictly public opaque record into [`PublicRetainedStore`], recording any
     /// newly persisted cold `.lmnkb` node digests into the attached runtime's `0x0405`
-    /// `PublicRetainedRefRing` (`INV-09`: zero access to confined state).
+    /// `PublicRetainedRefRing` and updating the deterministic active-constraint index (`INV-09`:
+    /// zero access to confined state).
     ///
     /// # Errors
     /// Returns [`KitError::Retained`] on store cap, digest, encoding, or storage error.
@@ -346,11 +365,52 @@ impl ShadowRetainedSession {
                 .board
                 .record_public_retained_ref(node_ref.domain_tag, node_ref.node_blake3);
         }
+        let flushed_leaves: Vec<[u8; 32]> = persisted
+            .iter()
+            .filter(|r| r.depth == 0)
+            .map(|r| r.node_blake3)
+            .collect();
+        match flushed_leaves.as_slice() {
+            [] => {
+                self.observe_public_index_record(
+                    input.scope_key,
+                    input.generation,
+                    input.epoch,
+                    input.kind,
+                    None,
+                );
+            }
+            [only_leaf] => {
+                self.bind_active_leaf_constraints(*only_leaf);
+                let input_leaf = if self.public_retained.active_leaf_len() == 0 {
+                    Some(*only_leaf)
+                } else {
+                    None
+                };
+                self.observe_public_index_record(
+                    input.scope_key,
+                    input.generation,
+                    input.epoch,
+                    input.kind,
+                    input_leaf,
+                );
+            }
+            [pre_leaf, now_leaf, ..] => {
+                self.bind_active_leaf_constraints(*pre_leaf);
+                self.observe_public_index_record(
+                    input.scope_key,
+                    input.generation,
+                    input.epoch,
+                    input.kind,
+                    Some(*now_leaf),
+                );
+            }
+        }
         Ok(persisted)
     }
 
-    /// Explicitly flushes the active public retained leaf and records any persisted `.lmnkb` nodes
-    /// into the attached runtime's `0x0405` `PublicRetainedRefRing`.
+    /// Explicitly flushes the active public retained leaf, binds buffered active-leaf constraint
+    /// index entries to the persisted `.lmnkb` digest, and records persisted nodes into `0x0405`.
     ///
     /// # Errors
     /// Returns [`KitError::Retained`] on ceiling, encoding, or storage error.
@@ -368,12 +428,289 @@ impl ShadowRetainedSession {
                 .board
                 .record_public_retained_ref(node_ref.domain_tag, node_ref.node_blake3);
         }
+        if let Some(leaf) = persisted.iter().find(|r| r.depth == 0) {
+            self.bind_active_leaf_constraints(leaf.node_blake3);
+        }
         Ok(persisted)
+    }
+
+    /// Structurally revokes public `scope_key` up to `generation` at Depth 1 (Scope Mask),
+    /// pruning superseded entries from the deterministic active-constraint index immediately.
+    pub fn mask_public_retained_scope(&mut self, scope_key: u64, generation: u64) {
+        self.public_retained
+            .mask_scope_depth1(scope_key, generation);
+        self.observe_public_index_record(
+            scope_key,
+            generation,
+            0,
+            RetainedRecordKind::RevocationTombstone,
+            None,
+        );
+    }
+
+    /// Replaces the public retained store cleanly and clears all tracked active-constraint and
+    /// reopened cold-leaf indexes.
+    pub fn reset_public_retained(&mut self, fresh: PublicRetainedStore) {
+        self.public_retained = fresh;
+        self.active_scope_constraints.clear();
+        self.revoked_scope_generations.clear();
+        self.reopened_cold_leaves.clear();
+    }
+
+    /// Rebuilds the deterministic active-constraint leaf index from the currently attached
+    /// [`PublicRetainedStore`]'s cold leaves, active leaf, and any persisted `0x0502` watermark
+    /// checkpoint in `store` without mutating `0x0405` trace state.
+    ///
+    /// Returns the number of active non-revoked constraint scopes indexed.
+    ///
+    /// # Errors
+    /// Returns [`KitError::Retained`] fail-closed on tamper, signature, or storage failure.
+    pub fn sync_public_retained_index(
+        &mut self,
+        store: &dyn LocalBlobStore,
+        policy: &BaseArtifactPolicy,
+        digest_port: &dyn DigestPort,
+        sig_port: &dyn SignatureVerifierPort,
+    ) -> Result<usize, KitError> {
+        let leaf_digests: Vec<[u8; 32]> = self
+            .public_retained
+            .leaf_refs()
+            .iter()
+            .map(|r| r.node_blake3)
+            .collect();
+        self.reopen_public_retained_from_digests(
+            &leaf_digests,
+            store,
+            policy,
+            digest_port,
+            sig_port,
+        )
+    }
+
+    /// Reopens and rebuilds the deterministic active-constraint and cold-leaf indexes from
+    /// persisted public `.lmnkb` root or leaf digests (plus any `0x0502` watermark checkpoint and
+    /// buffered active leaf) without mutating `0x0405` trace state.
+    ///
+    /// Returns the number of active non-revoked constraint scopes indexed.
+    ///
+    /// # Errors
+    /// Returns [`KitError::Retained`] fail-closed on tamper, cycle, signature, or storage failure.
+    pub fn reopen_public_retained_from_digests(
+        &mut self,
+        root_or_leaf_digests: &[[u8; 32]],
+        store: &dyn LocalBlobStore,
+        policy: &BaseArtifactPolicy,
+        digest_port: &dyn DigestPort,
+        sig_port: &dyn SignatureVerifierPort,
+    ) -> Result<usize, KitError> {
+        let _ = self.public_retained.load_watermarks_checkpoint(
+            store,
+            policy,
+            digest_port,
+            sig_port,
+        )?;
+
+        let mut discovered_leaves: BTreeMap<[u8; 32], RetainedNodeRef> = BTreeMap::new();
+        for leaf in self.public_retained.leaf_refs() {
+            discovered_leaves.insert(leaf.node_blake3, *leaf);
+        }
+
+        let mut visited_rollups: BTreeMap<[u8; 32], u8> = BTreeMap::new();
+        let mut stack: Vec<[u8; 32]> = root_or_leaf_digests.to_vec();
+        while let Some(digest) = stack.pop() {
+            if discovered_leaves.contains_key(&digest) || visited_rollups.contains_key(&digest) {
+                continue;
+            }
+            match self.public_retained.inspect_node_children(
+                &digest,
+                store,
+                policy,
+                digest_port,
+                sig_port,
+            ) {
+                Ok(insp) => {
+                    visited_rollups.insert(digest, insp.node_ref.depth);
+                    for child in insp.child_digests {
+                        stack.push(child);
+                    }
+                }
+                Err(RetainedStoreError::MalformedPayload) => {
+                    // `inspect_node_children` returns `MalformedPayload` when `depth == 0` (leaf);
+                    // verify and index the leaf via `expand_nodes`.
+                    let exp = self.public_retained.expand_nodes(
+                        &[digest],
+                        false,
+                        store,
+                        policy,
+                        digest_port,
+                        sig_port,
+                    )?;
+                    if let Some(leaf_ref) = exp
+                        .expanded_node_refs
+                        .iter()
+                        .copied()
+                        .find(|r| r.depth == 0 && r.node_blake3 == digest)
+                    {
+                        discovered_leaves.insert(digest, leaf_ref);
+                    } else {
+                        return Err(KitError::Retained(RetainedStoreError::MalformedPayload));
+                    }
+                }
+                Err(err) => return Err(KitError::Retained(err)),
+            }
+        }
+
+        let mut ordered_leaves: Vec<RetainedNodeRef> = discovered_leaves.into_values().collect();
+        ordered_leaves.sort_by_key(|r| (r.min_epoch, r.max_epoch, r.node_blake3));
+
+        let mut rebuilt_constraints: BTreeMap<u64, ActiveScopeConstraint> = BTreeMap::new();
+        for leaf in &ordered_leaves {
+            let exp = self.public_retained.expand_nodes(
+                &[leaf.node_blake3],
+                false,
+                store,
+                policy,
+                digest_port,
+                sig_port,
+            )?;
+            for rec in &exp.records {
+                if rec.meta.kind == RetainedRecordKind::Constraint && rec.meta.scope_key != 0 {
+                    record_rebuilt_constraint(
+                        &mut rebuilt_constraints,
+                        rec.meta.scope_key,
+                        rec.meta.generation,
+                        rec.meta.epoch,
+                        Some(leaf.node_blake3),
+                    );
+                }
+            }
+        }
+
+        if self.public_retained.active_leaf_len() > 0 {
+            let exp = self.public_retained.expand_nodes(
+                &[],
+                true,
+                store,
+                policy,
+                digest_port,
+                sig_port,
+            )?;
+            for rec in &exp.records {
+                if rec.meta.kind == RetainedRecordKind::Constraint && rec.meta.scope_key != 0 {
+                    record_rebuilt_constraint(
+                        &mut rebuilt_constraints,
+                        rec.meta.scope_key,
+                        rec.meta.generation,
+                        rec.meta.epoch,
+                        None,
+                    );
+                }
+            }
+        }
+
+        self.active_scope_constraints = rebuilt_constraints;
+        self.revoked_scope_generations.clear();
+        self.reopened_cold_leaves = ordered_leaves;
+        Ok(self.active_scope_constraints.len())
+    }
+
+    /// Returns the count of active non-revoked constraint scopes currently tracked in the
+    /// deterministic autonomous index.
+    #[inline]
+    #[must_use]
+    pub fn active_constraint_scope_count(&self) -> usize {
+        self.active_scope_constraints.len()
+    }
+
+    /// Deterministically selects and expands up to `max_leaves` (`<= 4`) cold public `.lmnkb`
+    /// leaves without any external answer key:
+    /// 1. Prioritizes distinct cold leaves holding the latest surviving `Constraint` per active
+    ///    `scope_key` (newest update first, deterministic digest tie-break),
+    /// 2. Fills any remaining leaf slots with the most recent cold leaves,
+    /// 3. Optionally includes the buffered active leaf,
+    /// 4. Expands, verifies BLAKE3/signatures, records every cold ref into `0x0405`, and applies
+    ///    the unified bounded slot admission rule (all surviving `Constraint`s prioritized before
+    ///    newest `Fact`s within `MAX_IR_RETAINED_SLOTS` / `MAX_IR_RETAINED_BYTES`, emitted in
+    ///    chronological order).
+    ///
+    /// # Errors
+    /// Returns [`KitError::Retained`] fail-closed on tamper, missing node, signature, or cap error.
+    pub fn expand_public_retained_autonomous(
+        &mut self,
+        max_leaves: usize,
+        include_active_leaf: bool,
+        store: &dyn LocalBlobStore,
+        policy: &BaseArtifactPolicy,
+        digest_port: &dyn DigestPort,
+        sig_port: &dyn SignatureVerifierPort,
+    ) -> Result<PublicRetainedIrExpansion, KitError> {
+        let leaf_cap = max_leaves.min(RETAINED_STORE_WIDTH);
+        let cold_leaves = self.merged_cold_leaf_refs();
+        let leaf_order: BTreeMap<[u8; 32], (u64, u64)> = cold_leaves
+            .iter()
+            .map(|r| (r.node_blake3, (r.min_epoch, r.max_epoch)))
+            .collect();
+
+        // 1. Aggregate latest `(epoch, generation)` per cold leaf holding surviving constraints.
+        let mut constraint_leaves: BTreeMap<[u8; 32], (u64, u64)> = BTreeMap::new();
+        for entry in self.active_scope_constraints.values() {
+            if let Some(digest) = entry.leaf_digest {
+                let rank = (entry.epoch, entry.generation);
+                constraint_leaves
+                    .entry(digest)
+                    .and_modify(|cur| {
+                        if rank > *cur {
+                            *cur = rank;
+                        }
+                    })
+                    .or_insert(rank);
+            }
+        }
+        let mut ranked_constraint_leaves: Vec<([u8; 32], (u64, u64))> =
+            constraint_leaves.into_iter().collect();
+        ranked_constraint_leaves.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut selected: Vec<[u8; 32]> = Vec::with_capacity(leaf_cap);
+        for (digest, _) in ranked_constraint_leaves {
+            if selected.len() >= leaf_cap {
+                break;
+            }
+            selected.push(digest);
+        }
+
+        // 2. Fill remaining leaf budget with the most recent cold leaves.
+        for leaf in cold_leaves.iter().rev() {
+            if selected.len() >= leaf_cap {
+                break;
+            }
+            if !selected.contains(&leaf.node_blake3) {
+                selected.push(leaf.node_blake3);
+            }
+        }
+
+        // Canonical chronological ordering so `0x0405` trace recording is 100% deterministic.
+        selected.sort_by_key(|d| {
+            let bounds = leaf_order.get(d).copied().unwrap_or((u64::MAX, u64::MAX));
+            (bounds.0, bounds.1, *d)
+        });
+
+        self.expand_public_retained_for_ir(
+            &selected,
+            include_active_leaf,
+            store,
+            policy,
+            digest_port,
+            sig_port,
+        )
     }
 
     /// Atomically verifies and expands public `.lmnkb` retained nodes into bounded, sanitized
     /// UTF-8 [`RetainedContextSlot`] entries ready for [`PublicMediationIr`] while recording every
     /// expanded cold node digest into the attached runtime's `0x0405` `PublicRetainedRefRing`.
+    ///
+    /// When surviving records exceed `MAX_IR_RETAINED_SLOTS` (`16`) or `MAX_IR_RETAINED_BYTES`
+    /// (`4 KiB`), surviving `Constraint` entries (newest first) are admitted ahead of remaining
+    /// `Fact` entries (newest first) and emitted in chronological order.
     ///
     /// # Errors
     /// Returns [`KitError::Retained`] fail-closed on tamper, cycle, `domain_tag` mismatch, missing
@@ -406,38 +743,7 @@ impl ShadowRetainedSession {
             }
         }
 
-        let mut slots = Vec::new();
-        let mut used_bytes = 0usize;
-        let mut skipped_records = 0usize;
-        for rec in &expansion.records {
-            if rec.meta.kind == RetainedRecordKind::RevocationTombstone
-                || slots.len() >= MAX_IR_RETAINED_SLOTS
-            {
-                skipped_records = skipped_records.saturating_add(1);
-                continue;
-            }
-            let Ok(text) = core::str::from_utf8(&rec.payload) else {
-                skipped_records = skipped_records.saturating_add(1);
-                continue;
-            };
-            let Some(clean) = sanitize_retained_slot_text(text) else {
-                skipped_records = skipped_records.saturating_add(1);
-                continue;
-            };
-            let next_bytes = used_bytes.saturating_add(clean.len());
-            if next_bytes > MAX_IR_RETAINED_BYTES {
-                skipped_records = skipped_records.saturating_add(1);
-                continue;
-            }
-            used_bytes = next_bytes;
-            slots.push(RetainedContextSlot {
-                scope_key: rec.meta.scope_key,
-                generation: rec.meta.generation,
-                depth: 0,
-                record_kind: rec.meta.kind,
-                content: PublicIrText::new(clean),
-            });
-        }
+        let (slots, skipped_records) = select_bounded_ir_slots(&expansion.records);
 
         Ok(PublicRetainedIrExpansion {
             slots,
@@ -445,6 +751,84 @@ impl ShadowRetainedSession {
             trace_refs_recorded,
             skipped_records,
         })
+    }
+
+    fn bind_active_leaf_constraints(&mut self, leaf_digest: [u8; 32]) {
+        for entry in self.active_scope_constraints.values_mut() {
+            if entry.leaf_digest.is_none() {
+                entry.leaf_digest = Some(leaf_digest);
+            }
+        }
+    }
+
+    fn observe_public_index_record(
+        &mut self,
+        scope_key: u64,
+        generation: u64,
+        epoch: u64,
+        kind: RetainedRecordKind,
+        leaf_digest: Option<[u8; 32]>,
+    ) {
+        if scope_key == 0 {
+            return;
+        }
+        match kind {
+            RetainedRecordKind::Fact => {}
+            RetainedRecordKind::RevocationTombstone => {
+                let revoked_gen = self
+                    .revoked_scope_generations
+                    .entry(scope_key)
+                    .and_modify(|g| *g = (*g).max(generation))
+                    .or_insert(generation);
+                let cut = *revoked_gen;
+                if self
+                    .active_scope_constraints
+                    .get(&scope_key)
+                    .is_some_and(|e| e.generation <= cut)
+                {
+                    self.active_scope_constraints.remove(&scope_key);
+                }
+            }
+            RetainedRecordKind::Constraint => {
+                if self
+                    .revoked_scope_generations
+                    .get(&scope_key)
+                    .is_some_and(|&rev| generation <= rev)
+                {
+                    return;
+                }
+                let replace = self
+                    .active_scope_constraints
+                    .get(&scope_key)
+                    .is_none_or(|cur| {
+                        generation > cur.generation
+                            || (generation == cur.generation && epoch >= cur.epoch)
+                    });
+                if replace {
+                    self.active_scope_constraints.insert(
+                        scope_key,
+                        ActiveScopeConstraint {
+                            generation,
+                            epoch,
+                            leaf_digest,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn merged_cold_leaf_refs(&self) -> Vec<RetainedNodeRef> {
+        let mut by_digest: BTreeMap<[u8; 32], RetainedNodeRef> = BTreeMap::new();
+        for leaf in &self.reopened_cold_leaves {
+            by_digest.insert(leaf.node_blake3, *leaf);
+        }
+        for leaf in self.public_retained.leaf_refs() {
+            by_digest.insert(leaf.node_blake3, *leaf);
+        }
+        let mut ordered: Vec<RetainedNodeRef> = by_digest.into_values().collect();
+        ordered.sort_by_key(|r| (r.min_epoch, r.max_epoch, r.node_blake3));
+        ordered
     }
 
     /// Builds a modality-agnostic [`PublicMediationIr`] combining `input` and `outcome`.
@@ -612,6 +996,109 @@ impl ShadowRetainedSession {
             (&mut zone.sectors, &mut zone.folds),
         )
     }
+}
+
+fn record_rebuilt_constraint(
+    map: &mut BTreeMap<u64, ActiveScopeConstraint>,
+    scope_key: u64,
+    generation: u64,
+    epoch: u64,
+    leaf_digest: Option<[u8; 32]>,
+) {
+    let replace = map.get(&scope_key).is_none_or(|cur| {
+        generation > cur.generation || (generation == cur.generation && epoch >= cur.epoch)
+    });
+    if replace {
+        map.insert(
+            scope_key,
+            ActiveScopeConstraint {
+                generation,
+                epoch,
+                leaf_digest,
+            },
+        );
+    }
+}
+
+/// Unified bounded IR slot selector fixing oldest-first truncation:
+/// admits surviving `Constraint` entries (newest first) ahead of remaining `Fact` entries (newest
+/// first) within `MAX_IR_RETAINED_SLOTS` (`16`) and `MAX_IR_RETAINED_BYTES` (`4 KiB`), then
+/// returns the admitted slots sorted in chronological order.
+fn select_bounded_ir_slots(records: &[OpaqueRetainedRecord]) -> (Vec<RetainedContextSlot>, usize) {
+    struct CandidateSlot {
+        orig_idx: usize,
+        epoch: u64,
+        span_id: u64,
+        generation: u64,
+        slot: RetainedContextSlot,
+    }
+
+    let mut constraints: Vec<CandidateSlot> = Vec::new();
+    let mut facts: Vec<CandidateSlot> = Vec::new();
+    let mut skipped_records = 0usize;
+
+    for (orig_idx, rec) in records.iter().enumerate() {
+        if rec.meta.kind == RetainedRecordKind::RevocationTombstone {
+            skipped_records = skipped_records.saturating_add(1);
+            continue;
+        }
+        let Ok(text) = core::str::from_utf8(&rec.payload) else {
+            skipped_records = skipped_records.saturating_add(1);
+            continue;
+        };
+        let Some(clean) = sanitize_retained_slot_text(text) else {
+            skipped_records = skipped_records.saturating_add(1);
+            continue;
+        };
+        let cand = CandidateSlot {
+            orig_idx,
+            epoch: rec.meta.epoch,
+            span_id: rec.meta.span_id,
+            generation: rec.meta.generation,
+            slot: RetainedContextSlot {
+                scope_key: rec.meta.scope_key,
+                generation: rec.meta.generation,
+                depth: 0,
+                record_kind: rec.meta.kind,
+                content: PublicIrText::new(clean),
+            },
+        };
+        match rec.meta.kind {
+            RetainedRecordKind::Constraint => constraints.push(cand),
+            RetainedRecordKind::Fact => facts.push(cand),
+            RetainedRecordKind::RevocationTombstone => {}
+        }
+    }
+
+    constraints.sort_by(|a, b| {
+        b.epoch
+            .cmp(&a.epoch)
+            .then_with(|| b.span_id.cmp(&a.span_id))
+            .then_with(|| b.generation.cmp(&a.generation))
+    });
+    facts.sort_by(|a, b| {
+        b.epoch
+            .cmp(&a.epoch)
+            .then_with(|| b.span_id.cmp(&a.span_id))
+    });
+
+    let mut admitted: Vec<(usize, RetainedContextSlot)> = Vec::with_capacity(MAX_IR_RETAINED_SLOTS);
+    let mut used_bytes = 0usize;
+
+    for cand in constraints.into_iter().chain(facts) {
+        let len = cand.slot.content.as_str().len();
+        let next_bytes = used_bytes.saturating_add(len);
+        if admitted.len() >= MAX_IR_RETAINED_SLOTS || next_bytes > MAX_IR_RETAINED_BYTES {
+            skipped_records = skipped_records.saturating_add(1);
+            continue;
+        }
+        used_bytes = next_bytes;
+        admitted.push((cand.orig_idx, cand.slot));
+    }
+
+    admitted.sort_by_key(|(idx, _)| *idx);
+    let slots = admitted.into_iter().map(|(_, s)| s).collect();
+    (slots, skipped_records)
 }
 
 const _: () = {
@@ -961,5 +1448,251 @@ mod tests {
                 .1,
             initial_entries
         );
+    }
+
+    #[test]
+    fn autonomous_expansion_prioritizes_surviving_constraints_survives_reopen_and_matches_replay() {
+        let backend = WasmDeterministicCryptoBackend;
+        let store = MemoryBlobStore::new();
+        let cfg = RetainedStoreConfig {
+            leaf_record_capacity: 4,
+            max_expand_nodes_per_turn: 4,
+            max_expand_bytes_per_turn: 64 * 1024,
+            max_stored_nodes: 256,
+        };
+        let ast = parse_and_validate_lmnk("lmnk 1.0\nspace root {}\n").expect("ast");
+        let bp = compile_spec_to_blueprint(
+            &ast,
+            "autonomous_retained_test.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("bp");
+        let rt = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            8,
+            DecayUnitSec::DISABLED,
+            WallClockSec::new(1_000),
+        )
+        .expect("rt");
+        let board = ShadowCompositeBoard::new(
+            ExpansionPolicy::DEFAULT,
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("board")
+        .with_runtime(rt, SpaceId(0));
+        let pub_ret = PublicRetainedStore::new(
+            0x0303,
+            0x1234_5678,
+            "MIT OR Apache-2.0",
+            "kit-autonomous-test",
+            cfg,
+        )
+        .expect("pub retained");
+        let mut session = ShadowRetainedSession::new(board, pub_ret, None);
+
+        // Append 24 records (6 cold leaves -> 1 depth-1 rollup + 2 depth-0 leaves):
+        // - Leaf 0 holds surviving Constraint scope 10 gen 1 and superseded Constraint scope 20 gen 1.
+        // - Leaves 1..=4 hold 16 old Fact records (exceeding MAX_IR_RETAINED_SLOTS = 16).
+        // - Leaf 5 holds RevocationTombstone for scope 20 gen 2 + newest Constraint scope 30 gen 1.
+        let mut seq = 0u64;
+        for (scope_key, generation, kind, payload) in [
+            (10, 1, RetainedRecordKind::Constraint, "constraint_s10_keep"),
+            (20, 1, RetainedRecordKind::Constraint, "constraint_s20_old"),
+            (0, 0, RetainedRecordKind::Fact, "fact_old_01"),
+            (0, 0, RetainedRecordKind::Fact, "fact_old_02"),
+        ] {
+            seq += 1;
+            let _ = session
+                .append_public_retained_record(
+                    RetainedRecordInput {
+                        span_id: seq,
+                        epoch: seq,
+                        scope_key,
+                        generation,
+                        kind,
+                        payload: payload.as_bytes(),
+                    },
+                    &store,
+                    &backend,
+                    None,
+                )
+                .expect("append leaf 0");
+        }
+        for i in 0..16u64 {
+            seq += 1;
+            let body = format!("filler_fact_{i:02}");
+            let _ = session
+                .append_public_retained_record(
+                    RetainedRecordInput {
+                        span_id: seq,
+                        epoch: seq,
+                        scope_key: 0,
+                        generation: 0,
+                        kind: RetainedRecordKind::Fact,
+                        payload: body.as_bytes(),
+                    },
+                    &store,
+                    &backend,
+                    None,
+                )
+                .expect("append filler fact");
+        }
+        for (scope_key, generation, kind, payload) in [
+            (20, 2, RetainedRecordKind::RevocationTombstone, ""),
+            (30, 1, RetainedRecordKind::Constraint, "constraint_s30_new"),
+            (0, 0, RetainedRecordKind::Fact, "fact_recent_23"),
+            (0, 0, RetainedRecordKind::Fact, "fact_recent_24"),
+        ] {
+            seq += 1;
+            let _ = session
+                .append_public_retained_record(
+                    RetainedRecordInput {
+                        span_id: seq,
+                        epoch: seq,
+                        scope_key,
+                        generation,
+                        kind,
+                        payload: payload.as_bytes(),
+                    },
+                    &store,
+                    &backend,
+                    None,
+                )
+                .expect("append leaf 5");
+        }
+        // Active-leaf newest constraint (17th+ record overall) must NEVER be truncated!
+        seq += 1;
+        let _ = session
+            .append_public_retained_record(
+                RetainedRecordInput {
+                    span_id: seq,
+                    epoch: seq,
+                    scope_key: 40,
+                    generation: 1,
+                    kind: RetainedRecordKind::Constraint,
+                    payload: b"constraint_s40_active_newest",
+                },
+                &store,
+                &backend,
+                None,
+            )
+            .expect("append active constraint");
+
+        assert_eq!(session.active_constraint_scope_count(), 3);
+
+        // Autonomous expansion picks Leaf 0 (scope 10) + Leaf 5 (scope 30) + 2 recent leaves
+        // + active leaf (scope 40) without any answer-key digest input.
+        let exp = session
+            .expand_public_retained_autonomous(
+                4,
+                true,
+                &store,
+                &BaseArtifactPolicy::RequireContentHash,
+                &backend,
+                &backend,
+            )
+            .expect("autonomous expand");
+        let texts: Vec<&str> = exp.slots.iter().map(|s| s.content.as_str()).collect();
+        assert!(texts.contains(&"constraint_s10_keep"));
+        assert!(texts.contains(&"constraint_s30_new"));
+        assert!(texts.contains(&"constraint_s40_active_newest"));
+        assert!(!texts.contains(&"constraint_s20_old"));
+        assert!(exp.slots.len() <= MAX_IR_RETAINED_SLOTS);
+        assert_eq!(exp.trace_refs_recorded, 4);
+
+        // Step and verify Level-1 0x0405 deterministic replay match.
+        let _ = session
+            .step_public(
+                &CompositeTurnRequest {
+                    commit_runtime: true,
+                    now_unix_sec: 1_500,
+                    ..CompositeTurnRequest::default()
+                },
+                &NullContextProvider,
+            )
+            .expect("commit step");
+        #[cfg(feature = "native")]
+        {
+            let rep = crate::verify_board_level1_replay(&bp, session.board()).expect("replay");
+            assert!(rep.deterministic_match);
+        }
+
+        // Mask scope 10 via Depth-1 mask and verify autonomous index drops it immediately.
+        session.mask_public_retained_scope(10, 2);
+        assert_eq!(session.active_constraint_scope_count(), 2);
+
+        // Reopen from cold persisted rollup/leaf digests on a brand-new session & verify index.
+        session
+            .public_retained_mut()
+            .persist_watermarks_checkpoint(&store, &backend, None)
+            .expect("persist watermark");
+        let persisted_roots: Vec<[u8; 32]> = session
+            .public_retained()
+            .frontier_at_depth(1)
+            .iter()
+            .chain(session.public_retained().frontier_at_depth(0).iter())
+            .map(|r| r.node_blake3)
+            .collect();
+        let fresh_board = ShadowCompositeBoard::new(
+            ExpansionPolicy::DEFAULT,
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("fresh board");
+        let fresh_store = PublicRetainedStore::new(
+            0x0303,
+            0x1234_5678,
+            "MIT OR Apache-2.0",
+            "kit-autonomous-reopen",
+            cfg,
+        )
+        .expect("fresh store");
+        let mut reopened = ShadowRetainedSession::new(fresh_board, fresh_store, None);
+        let indexed = reopened
+            .reopen_public_retained_from_digests(
+                &persisted_roots,
+                &store,
+                &BaseArtifactPolicy::RequireContentHash,
+                &backend,
+                &backend,
+            )
+            .expect("reopen from persisted rollup + leaf digests");
+        // Scope 10 & 20 were revoked; only cold scope 30 survives in cold storage.
+        assert_eq!(indexed, 1);
+        let reopened_exp = reopened
+            .expand_public_retained_autonomous(
+                4,
+                false,
+                &store,
+                &BaseArtifactPolicy::RequireContentHash,
+                &backend,
+                &backend,
+            )
+            .expect("reopened autonomous expand");
+        let reopened_texts: Vec<&str> = reopened_exp
+            .slots
+            .iter()
+            .map(|s| s.content.as_str())
+            .collect();
+        assert!(reopened_texts.contains(&"constraint_s30_new"));
+        assert!(!reopened_texts.contains(&"constraint_s10_keep"));
+        assert!(!reopened_texts.contains(&"constraint_s20_old"));
+
+        // sync_public_retained_index & reset_public_retained work cleanly.
+        let synced = session
+            .sync_public_retained_index(
+                &store,
+                &BaseArtifactPolicy::RequireContentHash,
+                &backend,
+                &backend,
+            )
+            .expect("sync index");
+        assert_eq!(synced, 2); // cold scope 30 + active scope 40
+        let empty_store =
+            PublicRetainedStore::new(0x0303, 0x1234_5678, "MIT OR Apache-2.0", "kit-reset", cfg)
+                .expect("empty store");
+        session.reset_public_retained(empty_store);
+        assert_eq!(session.active_constraint_scope_count(), 0);
     }
 }
