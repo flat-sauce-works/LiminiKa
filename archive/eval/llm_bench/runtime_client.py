@@ -8,6 +8,7 @@ from __future__ import annotations
 import collections
 import http.client
 import json
+import math
 import queue
 import shutil
 import socket
@@ -17,6 +18,12 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from env_probe import (
+    extract_safe_basename,
+    find_host_path_violation,
+    has_disallowed_control_or_bidi,
+)
 
 
 def allocate_ephemeral_loopback_port() -> int:
@@ -99,31 +106,106 @@ def invoke_driver_resolve_env(
     return parsed
 
 
+_MAX_PROPS_NESTING_DEPTH: int = 4
+_DROP_SENTINEL = object()
+
+
+def _sanitize_props_value(value: Any, depth: int = 0) -> Any:
+    """Recursively keep strictly Positive-Only JSON primitives free of host paths."""
+    if depth > _MAX_PROPS_NESTING_DEPTH:
+        return _DROP_SENTINEL
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _DROP_SENTINEL
+    if isinstance(value, str):
+        if has_disallowed_control_or_bidi(value) or find_host_path_violation(value) is not None:
+            return _DROP_SENTINEL
+        return value
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                continue
+            if has_disallowed_control_or_bidi(k) or find_host_path_violation(k) is not None:
+                continue
+            sv = _sanitize_props_value(v, depth + 1)
+            if sv is not _DROP_SENTINEL:
+                cleaned[k] = sv
+        return cleaned
+    if isinstance(value, list):
+        items = []
+        for item in value:
+            sv = _sanitize_props_value(item, depth + 1)
+            if sv is not _DROP_SENTINEL:
+                items.append(sv)
+        return items
+    return _DROP_SENTINEL
+
+
 def sanitize_server_props(raw_props: Any) -> dict[str, Any]:
-    """Extract strictly Positive-Only technical fields from llama-server /props."""
+    """Extract strictly Positive-Only technical fields from llama-server /props OS-agnostically."""
     if not isinstance(raw_props, dict):
         return {}
     out: dict[str, Any] = {}
-    for key in (
-        "total_slots",
-        "model_alias",
-        "build_info",
-        "modalities",
-        "chat_template_caps",
+
+    total_slots = raw_props.get("total_slots")
+    if isinstance(total_slots, int) and not isinstance(total_slots, bool):
+        out["total_slots"] = total_slots
+
+    raw_alias = raw_props.get("model_alias")
+    if isinstance(raw_alias, str) and not has_disallowed_control_or_bidi(raw_alias):
+        if find_host_path_violation(raw_alias) is not None or "/" in raw_alias or "\\" in raw_alias:
+            safe_alias = extract_safe_basename(raw_alias)
+            if safe_alias is not None:
+                out["model_alias"] = safe_alias
+        elif raw_alias.strip():
+            out["model_alias"] = raw_alias
+
+    raw_build = raw_props.get("build_info")
+    if (
+        isinstance(raw_build, str)
+        and raw_build.strip()
+        and not has_disallowed_control_or_bidi(raw_build)
+        and find_host_path_violation(raw_build) is None
     ):
-        if key in raw_props:
-            out[key] = raw_props[key]
-    if isinstance(raw_props.get("model_path"), str):
-        out["model_filename"] = Path(raw_props["model_path"]).name
+        out["build_info"] = raw_build
+
+    for nested_key in ("modalities", "chat_template_caps"):
+        if nested_key in raw_props:
+            cleaned = _sanitize_props_value(raw_props[nested_key], depth=0)
+            if cleaned is not _DROP_SENTINEL:
+                out[nested_key] = cleaned
+
+    raw_model_path = raw_props.get("model_path")
+    if isinstance(raw_model_path, str):
+        safe_name = extract_safe_basename(raw_model_path)
+        if safe_name is not None:
+            out["model_filename"] = safe_name
+
     dgs = raw_props.get("default_generation_settings")
     if isinstance(dgs, dict):
+        raw_ctx = dgs.get("n_ctx")
+        clean_ctx = raw_ctx if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) else None
+        raw_params = dgs.get("params")
+        clean_params: dict[str, Any] = {}
+        if isinstance(raw_params, dict):
+            for k in ("n_predict", "seed"):
+                v = raw_params.get(k)
+                clean_params[k] = v if isinstance(v, int) and not isinstance(v, bool) else None
+            temp = raw_params.get("temperature")
+            clean_params["temperature"] = (
+                temp
+                if isinstance(temp, (int, float))
+                and not isinstance(temp, bool)
+                and math.isfinite(float(temp))
+                else None
+            )
         out["default_generation_settings"] = {
-            "n_ctx": dgs.get("n_ctx"),
-            "params": {
-                k: dgs.get("params", {}).get(k)
-                for k in ("n_predict", "temperature", "seed")
-                if isinstance(dgs.get("params"), dict)
-            },
+            "n_ctx": clean_ctx,
+            "params": clean_params,
         }
     return out
 
@@ -213,21 +295,21 @@ class LlamaServerHandle:
     def start(self) -> None:
         """Launch llama-server and wait until /health returns 200 and /props responds."""
         self.port = allocate_ephemeral_loopback_port()
-        self.slot_save_dir = Path(tempfile.mkdtemp(prefix="lmnk_slots_"))
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._log_fh = self.log_path.open("wb")
-
-        args, normalized = self.build_launch_args()
-        self.normalized_launch_flags = normalized
-
-        self.proc = subprocess.Popen(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=self._log_fh,
-            stderr=subprocess.STDOUT,
-            shell=False,
-        )
         try:
+            self.slot_save_dir = Path(tempfile.mkdtemp(prefix="lmnk_slots_"))
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_fh = self.log_path.open("wb")
+
+            args, normalized = self.build_launch_args()
+            self.normalized_launch_flags = normalized
+
+            self.proc = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+                shell=False,
+            )
             self._wait_ready()
         except Exception:
             self.close()
@@ -365,7 +447,8 @@ class ShadowBenchDriver:
         line_bytes = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
             "utf-8"
         )
-        assert not line_bytes.startswith(b"\xef\xbb\xbf")
+        if line_bytes.startswith(b"\xef\xbb\xbf"):
+            raise ValueError("driver_request_bom_forbidden")
         self.proc.stdin.write(line_bytes)
         self.proc.stdin.flush()
 
@@ -399,7 +482,7 @@ class ShadowBenchDriver:
             if proc.poll() is None:
                 try:
                     self.send_command({"cmd": "quit"}, timeout_sec=5.0)
-                except (OSError, RuntimeError, TimeoutError, json.JSONDecodeError):
+                except (OSError, ValueError, RuntimeError, TimeoutError, json.JSONDecodeError):
                     pass
                 try:
                     proc.wait(timeout=5.0)
@@ -417,6 +500,11 @@ class ShadowBenchDriver:
                         stream.close()
                     except OSError:
                         pass
+            for thr in (self._reader_thread, self._stderr_thread):
+                if thr is not None and thr.is_alive():
+                    thr.join(timeout=1.0)
+            self._reader_thread = None
+            self._stderr_thread = None
             self.proc = None
 
     def __enter__(self) -> ShadowBenchDriver:

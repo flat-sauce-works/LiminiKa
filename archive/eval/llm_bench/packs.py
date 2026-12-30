@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from env_probe import validate_safe_relative_pack_path
 from scoring import _find_term_spans
 
 MAX_FRAGMENT_BYTES: int = 4_096
@@ -162,8 +163,9 @@ def load_pack_suite(
     track_b: list[TrackBSession] = []
 
     def _load_one(rel: str) -> LoadedPackFile:
+        segs = validate_safe_relative_pack_path(rel)
         if rel not in pack_files:
-            full = packs_dir / rel
+            full = packs_dir.joinpath(*segs)
             if not full.is_file():
                 raise FileNotFoundError(f"missing pack file: {rel}")
             pack_files[rel] = validate_undirected_text(rel, full.read_bytes())
