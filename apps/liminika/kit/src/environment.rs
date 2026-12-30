@@ -23,9 +23,9 @@ use std::path::Path;
 
 #[cfg(feature = "native")]
 use liminika_runtime::StorageError;
-use liminika_runtime::{PathGuardError, ScrubVecGuard, escape_json};
+use liminika_runtime::{PathGuardError, ScrubVecGuard, escape_json, find_host_path_fragment};
 #[cfg(feature = "llama")]
-use liminika_runtime::{PathSyntaxReason, find_host_path_fragment, validate_path_segment};
+use liminika_runtime::{PathSyntaxReason, validate_path_segment};
 
 use crate::environment_parse::{
     ParsedConfigFile, join_platform_subpath, os_default_path, parse_config_bytes,
@@ -877,20 +877,106 @@ pub fn resolve_model_artifact_under_dir(
     Ok(joined)
 }
 
+fn is_disallowed_redacted_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp < 0x20
+        || cp == 0x7F
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{061C}'
+                | '\u{FEFF}'
+        )
+}
+
+#[cfg(feature = "llama")]
+fn extract_unc_leaf(rest: &str) -> Option<&str> {
+    if rest.is_empty() || rest.starts_with(['\\', '/']) {
+        return None;
+    }
+    let raw: Vec<&str> = rest.split(['\\', '/']).collect();
+    if raw.len() < 3 || raw[0].is_empty() || raw[1].is_empty() || raw.contains(&"..") {
+        return None;
+    }
+    raw[2..].iter().rev().copied().find(|s| !s.is_empty())
+}
+
 #[cfg(feature = "llama")]
 fn sanitized_file_basename(path: &str) -> String {
-    let leaf = path
-        .trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("");
-    if leaf.is_empty()
-        || validate_path_segment(leaf).is_err()
-        || find_host_path_fragment(leaf).is_some()
+    let has_uri = path.split_once("://").is_some_and(|(s, _)| {
+        let mut b = s.bytes();
+        matches!(b.next(), Some(c) if c.is_ascii_alphabetic())
+            && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    });
+    if path.trim().is_empty()
+        || path.ends_with(['/', '\\'])
+        || path.starts_with("\\/")
+        || path.starts_with("/\\")
+        || path.starts_with(r"\\.\")
+        || path.starts_with("//./")
+        || has_uri
+        || path.chars().any(is_disallowed_redacted_char)
     {
-        "<file>".to_string()
+        return "<file>".to_string();
+    }
+    let leaf: Option<&str> = if let Some(rem) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+    {
+        let sep = if path.starts_with(r"\\?\") {
+            b'\\'
+        } else {
+            b'/'
+        };
+        let b = rem.as_bytes();
+        if b.len() >= 4 && b[..3].eq_ignore_ascii_case(b"unc") && matches!(b[3], b'\\' | b'/') {
+            extract_unc_leaf(&rem[4..])
+        } else if b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == sep {
+            let segs: Vec<&str> = rem[3..]
+                .split(['\\', '/'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!(segs.is_empty()
+                || segs.contains(&"..")
+                || (segs.len() == 2 && segs[0].eq_ignore_ascii_case("users"))))
+            .then(|| segs.last().copied())
+            .flatten()
+        } else {
+            None
+        }
+    } else if let Some(rest) = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//")) {
+        extract_unc_leaf(rest)
+    } else if path.len() >= 2
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+    {
+        let body = path[2..].trim_start_matches(['\\', '/']);
+        let segs: Vec<&str> = body.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        (!(segs.is_empty()
+            || segs.contains(&"..")
+            || (segs.len() == 2 && segs[0].eq_ignore_ascii_case("users"))))
+        .then(|| segs.last().copied())
+        .flatten()
     } else {
-        leaf.to_string()
+        let abs = path.starts_with('/');
+        let segs: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        let blocked_root = (abs && segs.len() == 1 && segs[0].eq_ignore_ascii_case("root"))
+            || (abs
+                && segs.len() == 2
+                && (segs[0].eq_ignore_ascii_case("home") || segs[0].eq_ignore_ascii_case("users")))
+            || (!abs && segs.len() == 1 && segs[0].starts_with('~'));
+        (!(segs.is_empty() || segs.contains(&"..") || blocked_root))
+            .then(|| segs.last().copied())
+            .flatten()
+    };
+    match leaf {
+        Some(l) if validate_path_segment(l).is_ok() && find_host_path_fragment(l).is_none() => {
+            l.to_string()
+        }
+        _ => "<file>".to_string(),
     }
 }
 
@@ -923,7 +1009,21 @@ impl BaseEnvironment {
             state_dir: redacted_dir_entry(Some(&self.state_dir)),
             #[cfg(feature = "llama")]
             inference: None,
-            unknown_env_keys: self.unknown_env_keys.clone(),
+            unknown_env_keys: self
+                .unknown_env_keys
+                .iter()
+                .map(|k| {
+                    if k.starts_with(LMNK_ENV_PREFIX)
+                        && !is_forbidden_secret_key(k)
+                        && find_host_path_fragment(k).is_none()
+                        && !k.chars().any(is_disallowed_redacted_char)
+                    {
+                        k.clone()
+                    } else {
+                        "<redacted_key>".to_string()
+                    }
+                })
+                .collect(),
         }
     }
 }

@@ -13,6 +13,11 @@ from typing import Any, Callable, Mapping, Sequence
 ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 DEFAULT_KL_EPS: float = 1e-12
 MAX_GPU_NOISE_FLOOR_KL_NATS: float = 1e-4
+NOMINAL_DIAG_HOST_AXIS: dict[str, Any] = {
+    "host_headroom_q7": 128,
+    "host_pressured": False,
+    "host_ceiling_or_fault": False,
+}
 DIAG_PUBLIC_PROMPT: str = (
     "State two short factual sentences about orchard apple harvesting and cold storage."
 )
@@ -253,7 +258,8 @@ def run_lacuna_unobserved_diag(
     send_cmd: Callable[[dict[str, Any]], dict[str, Any]],
     *,
     model_alias: str,
-    normal_host_axis: Mapping[str, Any],
+    normal_host_axis: Mapping[str, Any] | None = None,
+    live_host_axis: Mapping[str, Any] | None = None,
     seed: int = 42,
     max_tokens: int = 32,
 ) -> dict[str, Any]:
@@ -267,6 +273,7 @@ def run_lacuna_unobserved_diag(
         "user_prompt": DIAG_PUBLIC_PROMPT,
         "max_tokens": max_tokens,
         "temperature_milli": 0,
+        "top_logprobs": 0,
         "seed": seed,
         "shared_kv_slot_id": 0,
         "commit_runtime": False,
@@ -288,7 +295,15 @@ def run_lacuna_unobserved_diag(
             raise RuntimeError(f"diag turn failed: {reply}")
         return reply
 
-    observed_reply = _run_once(normal_host_axis)
+    # Always compare `Lacuna::Unobserved` against an explicit synthetic nominal non-pressured
+    # host axis so low live free accelerator memory cannot cause false contraction mismatches.
+    nominal_axis = dict(NOMINAL_DIAG_HOST_AXIS)
+    live_observed = (
+        dict(live_host_axis)
+        if live_host_axis is not None
+        else (dict(normal_host_axis) if normal_host_axis is not None else None)
+    )
+    observed_reply = _run_once(nominal_axis)
     unobserved_reply = _run_once({})
     pressure_ctrl_reply = _run_once(
         {
@@ -330,6 +345,9 @@ def run_lacuna_unobserved_diag(
             and positive_contraction_ok
         ),
         "ablation_stage": 4,
+        "top_logprobs_requested": 0,
+        "nominal_host_axis_used": nominal_axis,
+        "live_host_axis_observed": live_observed,
         "unobserved_host_headroom_q7": tel_unobs.get("host_headroom_q7"),
         "unobserved_budget_contracted": tel_unobs.get("budget_contracted"),
         "unobserved_pressure_contracted": tel_unobs.get("pressure_contracted"),

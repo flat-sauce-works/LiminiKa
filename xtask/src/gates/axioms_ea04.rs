@@ -31,6 +31,7 @@ use crate::envelope::{
 use crate::gates::axioms_ea04_scrub::{
     audit_axiom_ea04_3_black_box_dse, audit_axiom_ea04_3_drop_scrub,
     audit_axiom_ea04_3_scrub_primitives, audit_axiom_ea04_4_public_isolation,
+    extract_prod_type_aliases,
 };
 use crate::scanner::rust_ir::TypeDefSpan;
 use crate::scanner::{RepoTree, RustIr, TokKind};
@@ -420,16 +421,22 @@ pub fn audit_axiom_ea04_1_error_closure(
                 if EA04_ALLOWED_SCALAR_LEAF_TYPES.contains(&ty_ref.as_str()) {
                     continue;
                 }
-                if visited.insert(ty_ref.clone())
-                    && let Some(next_entries) = type_index.get(&ty_ref)
-                {
-                    let next_chain = format!("{chain} -> {ty_ref}");
-                    for (nf, _, _, nrefs) in next_entries {
-                        queue.push_back((
-                            ty_ref.clone(),
-                            nf.clone(),
-                            next_chain.clone(),
-                            nrefs.clone(),
+                if visited.insert(ty_ref.clone()) {
+                    if let Some(next_entries) = type_index.get(&ty_ref) {
+                        let next_chain = format!("{chain} -> {ty_ref}");
+                        for (nf, _, _, nrefs) in next_entries {
+                            queue.push_back((
+                                ty_ref.clone(),
+                                nf.clone(),
+                                next_chain.clone(),
+                                nrefs.clone(),
+                            ));
+                        }
+                    } else {
+                        violations.push(format!(
+                            "Envelope Axiom EA-04-1 (transitive error closure): \
+                             {cur_file}:{lineno}: security error `{root_name}` references \
+                             unindexed type or alias `{ty_ref}` via `{chain} -> {ty_ref}`"
                         ));
                     }
                 }
@@ -846,6 +853,16 @@ fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceInd
                         refs,
                     ));
                 }
+                for (alias_name, alias_line, alias_refs) in
+                    extract_prod_type_aliases(&parsed.ir, &parsed.source)
+                {
+                    index.entry(alias_name).or_default().push((
+                        rel.to_string(),
+                        alias_line,
+                        false,
+                        alias_refs,
+                    ));
+                }
             }
         }
     }
@@ -1047,7 +1064,8 @@ mod tests {
 
     #[test]
     fn adversarial_positive_and_negative_controls_for_axiom_ea04() {
-        // EA-04-1: Transitive 3-hop error closure catches indirect `String` & `char` payloads.
+        // EA-04-1: Transitive 3-hop error closure catches indirect `String` & `char` payloads,
+        // resolves workspace `type` aliases transitively, and fails closed on unindexed types.
         let build_idx = |rel: &str, src: &str| {
             let ir = RustIr::parse(src);
             let mut idx: WorkspaceTypeIndex = BTreeMap::new();
@@ -1058,14 +1076,27 @@ mod tests {
                     .or_default()
                     .push((rel.to_string(), def.line, is_copy, refs));
             }
+            for (alias_name, alias_line, alias_refs) in extract_prod_type_aliases(&ir, src) {
+                idx.entry(alias_name).or_default().push((
+                    rel.to_string(),
+                    alias_line,
+                    false,
+                    alias_refs,
+                ));
+            }
             idx
         };
-        let good_src = "pub struct LeafCode { pub code: u16, pub kind: Option<std::io::ErrorKind> }\n\
-             pub enum GoodErr { Leaf(LeafCode), Empty }\n";
+        let good_src = "const MAX_TAG: usize = 16;\n\
+             pub struct LeafCode { pub code: u16, pub tag: [u8; MAX_TAG], pub kind: Option<std::io::ErrorKind> }\n\
+             pub type LeafAlias = LeafCode;\n\
+             pub enum GoodErr { Leaf(LeafAlias), Empty }\n";
         let bad_src = "pub struct HiddenLeak { pub raw: String }\n\
              pub struct MidWrap { pub inner: HiddenLeak }\n\
              pub enum BadErr { Wrapped(MidWrap) }\n\
-             pub enum CharLeakErr { BadChar(char) }\n";
+             pub enum CharLeakErr { BadChar(char) }\n\
+             type Sneaky = String;\n\
+             pub enum AliasLeakErr { SneakyPayload(Sneaky) }\n\
+             pub enum UnknownExtErr { Ext(UnregisteredExternalPayload) }\n";
         let rt_g = "substrate/interpretation/runtime/src/good.rs";
         let rt_b = "substrate/interpretation/runtime/src/bad.rs";
         assert!(
@@ -1074,11 +1105,23 @@ mod tests {
         );
         let bad_hits = audit_axiom_ea04_1_error_closure(
             &build_idx(rt_b, bad_src),
-            &[(rt_b, "BadErr"), (rt_b, "CharLeakErr")],
+            &[
+                (rt_b, "BadErr"),
+                (rt_b, "CharLeakErr"),
+                (rt_b, "AliasLeakErr"),
+                (rt_b, "UnknownExtErr"),
+            ],
         );
         assert!(
             bad_hits.iter().any(|h| h.contains("HiddenLeak -> String"))
                 && bad_hits.iter().any(|h| h.contains("CharLeakErr -> char"))
+                && bad_hits
+                    .iter()
+                    .any(|h| h.contains("AliasLeakErr -> Sneaky -> String"))
+                && bad_hits.iter().any(|h| h
+                    .contains("UnknownExtErr -> UnregisteredExternalPayload")
+                    && h.contains("unindexed")),
+            "expected all 4 EA-04-1 fail-closed hits, got: {bad_hits:?}"
         );
 
         // EA-04-2: Rejects Copy/Clone/Debug/Deref/Borrow/raw-return/closure leaks on both
