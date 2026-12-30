@@ -212,6 +212,36 @@ fn split_top_level_binop<'a>(expr: &'a str, op: &[u8; 2]) -> Vec<&'a str> {
     parts
 }
 
+fn unwrap_gh_expr(if_expr: &str) -> Option<&str> {
+    let inner = if_expr.trim();
+    if inner.is_empty() {
+        return None;
+    }
+    if let Some(rest) = inner.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) {
+        if contains_unquoted_gh_expr_delim(rest) {
+            return None;
+        }
+        Some(rest.trim())
+    } else if contains_unquoted_gh_expr_delim(inner) {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+fn normalize_gh_atom(atom: &str) -> String {
+    atom.chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| {
+            if c == '"' {
+                '\''
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
 /// Evaluates whether a GitHub Actions boolean `if:` expression guarantees `atom_ok` across every
 /// logical `||` disjunct (requiring at least one `&&` conjunct in each disjunct to satisfy
 /// `atom_ok` after whitespace removal, lowercasing, and `"` -> `'` normalization).
@@ -233,34 +263,45 @@ pub fn gh_expr_guarantees(if_expr: &str, atom_ok: fn(&str) -> bool) -> bool {
         if conjuncts.len() > 1 {
             return conjuncts.iter().any(|c| eval(c, atom_ok));
         }
-        let norm: String = trimmed
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .map(|c| {
-                if c == '"' {
-                    '\''
-                } else {
-                    c.to_ascii_lowercase()
-                }
-            })
-            .collect();
-        atom_ok(&norm)
+        atom_ok(&normalize_gh_atom(trimmed))
     }
-    let inner = if_expr.trim();
-    if inner.is_empty() {
+    let Some(body) = unwrap_gh_expr(if_expr) else {
         return false;
-    }
-    let body = if let Some(rest) = inner.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) {
-        if contains_unquoted_gh_expr_delim(rest) {
-            return false;
-        }
-        rest.trim()
-    } else if contains_unquoted_gh_expr_delim(inner) {
-        return false;
-    } else {
-        inner
     };
     eval(body, atom_ok)
+}
+
+/// Evaluates a GitHub Actions boolean `if:` expression (`||`, `&&`, unary `!`, and balanced
+/// parentheses) against `atom_val`, returning `None` on empty expressions or partial `${{ }}`
+/// string interpolations.
+pub fn gh_expr_eval(if_expr: &str, atom_val: &dyn Fn(&str) -> bool) -> Option<bool> {
+    fn eval(expr: &str, atom_val: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let trimmed = strip_balanced_outer_parens(expr);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let disjuncts = split_top_level_binop(trimmed, b"||");
+        if disjuncts.len() > 1 {
+            let mut acc = false;
+            for d in disjuncts {
+                acc |= eval(d, atom_val)?;
+            }
+            return Some(acc);
+        }
+        let conjuncts = split_top_level_binop(trimmed, b"&&");
+        if conjuncts.len() > 1 {
+            let mut acc = true;
+            for c in conjuncts {
+                acc &= eval(c, atom_val)?;
+            }
+            return Some(acc);
+        }
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            return Some(!eval(rest, atom_val)?);
+        }
+        Some(atom_val(&normalize_gh_atom(trimmed)))
+    }
+    eval(unwrap_gh_expr(if_expr)?, atom_val)
 }
 
 /// Parsed step metadata inside a GitHub Actions workflow job.
@@ -270,6 +311,8 @@ pub struct ParsedWorkflowStep {
     pub line: usize,
     /// Optional unquoted `name:` scalar.
     pub name: Option<String>,
+    /// Optional unquoted `uses:` action reference.
+    pub uses: Option<String>,
     /// Optional `if:` expression (including folded/literal block scalars).
     pub if_expr: Option<String>,
     /// Optional lowercased `shell:` value.
@@ -291,10 +334,14 @@ pub struct ParsedWorkflowJob {
     pub has_permissions: bool,
     /// Whether `runs-on:` directly names a Windows runner.
     pub runs_on_has_windows: bool,
-    /// Whether `runs-on:` references a `matrix.*` expression.
+    /// Whether `runs-on:` directly names a macOS runner.
+    pub runs_on_has_macos: bool,
+    /// Whether `runs-on:` references a `matrix.*` / `matrix[*]` expression.
     pub runs_on_uses_matrix: bool,
     /// Whether the `strategy:` block references a Windows runner.
     pub matrix_has_windows: bool,
+    /// Whether the `strategy:` block references a macOS runner.
+    pub matrix_has_macos: bool,
     /// Optional job-level `defaults.run.shell` value (lowercased).
     pub job_default_shell: Option<String>,
     /// Ordered list of steps under `steps:`.
@@ -316,8 +363,23 @@ pub struct ParsedWorkflow {
 enum WfBlockTarget {
     Skip,
     JobIf,
+    JobRunsOn,
     StepIf,
     StepRun,
+}
+
+fn scan_runner_expr_flags(
+    clean_line: &str,
+    has_windows: &mut bool,
+    has_macos: &mut bool,
+    uses_matrix: Option<&mut bool>,
+) {
+    let low = clean_line.to_ascii_lowercase();
+    *has_windows |= low.contains("windows");
+    *has_macos |= low.contains("macos");
+    if let Some(um) = uses_matrix {
+        *um |= low.contains("matrix.") || low.contains("matrix[");
+    }
 }
 
 enum WfJobSection {
@@ -371,6 +433,7 @@ fn apply_wf_step_kv(
     let is_block = is_yaml_block_scalar_header(val_part);
     match key {
         "name" if !is_block => set_non_empty(&mut step.name, unquote_yaml_scalar(val_part)),
+        "uses" if !is_block => set_non_empty(&mut step.uses, unquote_yaml_scalar(val_part)),
         "if" if is_block => {
             step.if_expr = Some(String::new());
             *block_scalar = Some((key_indent, WfBlockTarget::StepIf));
@@ -422,6 +485,16 @@ pub fn parse_workflow_yaml(yaml: &str) -> ParsedWorkflow {
                                 buf.push(' ');
                             }
                             buf.push_str(trimmed);
+                        }
+                    }
+                    WfBlockTarget::JobRunsOn => {
+                        if let Some(job) = current_job.as_mut() {
+                            scan_runner_expr_flags(
+                                trimmed,
+                                &mut job.runs_on_has_windows,
+                                &mut job.runs_on_has_macos,
+                                Some(&mut job.runs_on_uses_matrix),
+                            );
                         }
                     }
                     WfBlockTarget::StepIf => {
@@ -527,16 +600,32 @@ pub fn parse_workflow_yaml(yaml: &str) -> ParsedWorkflow {
                         block_scalar = Some((indent, WfBlockTarget::JobIf));
                     }
                     "if" => set_non_empty(&mut job.if_expr, unquote_yaml_scalar(val_part)),
-                    "runs-on" if !is_block => {
-                        let low = clean_val.to_ascii_lowercase();
-                        if low.is_empty() {
+                    "runs-on" if is_block => {
+                        block_scalar = Some((indent, WfBlockTarget::JobRunsOn));
+                    }
+                    "runs-on" => {
+                        if clean_val.is_empty() {
                             section = WfJobSection::RunsOnList;
                         } else {
-                            job.runs_on_has_windows |= low.contains("windows");
-                            job.runs_on_uses_matrix |= low.contains("matrix.");
+                            scan_runner_expr_flags(
+                                clean_val,
+                                &mut job.runs_on_has_windows,
+                                &mut job.runs_on_has_macos,
+                                Some(&mut job.runs_on_uses_matrix),
+                            );
                         }
                     }
-                    "strategy" => section = WfJobSection::Strategy,
+                    "strategy" if !is_block => {
+                        if !clean_val.is_empty() {
+                            scan_runner_expr_flags(
+                                clean_val,
+                                &mut job.matrix_has_windows,
+                                &mut job.matrix_has_macos,
+                                None,
+                            );
+                        }
+                        section = WfJobSection::Strategy;
+                    }
                     "defaults" => section = WfJobSection::Defaults(None),
                     "steps" => section = WfJobSection::Steps(None, None),
                     _ if is_block => block_scalar = Some((indent, WfBlockTarget::Skip)),
@@ -549,14 +638,20 @@ pub fn parse_workflow_yaml(yaml: &str) -> ParsedWorkflow {
         match &mut section {
             WfJobSection::None => {}
             WfJobSection::RunsOnList => {
-                let low = strip_yaml_inline_comment(trimmed).to_ascii_lowercase();
-                job.runs_on_has_windows |= low.contains("windows");
-                job.runs_on_uses_matrix |= low.contains("matrix.");
+                scan_runner_expr_flags(
+                    strip_yaml_inline_comment(trimmed),
+                    &mut job.runs_on_has_windows,
+                    &mut job.runs_on_has_macos,
+                    Some(&mut job.runs_on_uses_matrix),
+                );
             }
             WfJobSection::Strategy => {
-                job.matrix_has_windows |= strip_yaml_inline_comment(trimmed)
-                    .to_ascii_lowercase()
-                    .contains("windows");
+                scan_runner_expr_flags(
+                    strip_yaml_inline_comment(trimmed),
+                    &mut job.matrix_has_windows,
+                    &mut job.matrix_has_macos,
+                    None,
+                );
             }
             WfJobSection::Defaults(run_ind) => {
                 scan_wf_defaults_shell(
@@ -685,5 +780,39 @@ mod tests {
             j.steps[0].if_expr.as_deref().unwrap_or(""),
             is_linux
         ));
+
+        // Verify `gh_expr_eval` unary `!`, `&&`/`||`, and runner/uses parsing on macOS + block scalars.
+        assert_eq!(
+            gh_expr_eval("!cancelled() && (a || b)", &|tok| tok == "b"),
+            Some(true)
+        );
+        assert_eq!(
+            gh_expr_eval("!cancelled() && (a || b)", &|tok| tok == "cancelled()"
+                || tok == "b"),
+            Some(false)
+        );
+        assert_eq!(gh_expr_eval("${{ always() }} && a", &|_| true), None);
+
+        let mac_wf = parse_workflow_yaml(concat!(
+            "jobs:\n",
+            "  block_mac:\n",
+            "    runs-on: >-\n",
+            "      macOS-15\n",
+            "    steps:\n",
+            "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
+            "  inline_strat:\n",
+            "    strategy: { matrix: { runner: [ubuntu-latest, macos-14] } }\n",
+            "    runs-on: ${{ matrix['runner'] }}\n",
+            "    steps:\n",
+            "      - run: echo ok\n",
+        ));
+        assert_eq!(mac_wf.jobs.len(), 2);
+        assert!(mac_wf.jobs[0].runs_on_has_macos);
+        assert_eq!(
+            mac_wf.jobs[0].steps[0].uses.as_deref(),
+            Some("actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683")
+        );
+        assert!(mac_wf.jobs[1].runs_on_uses_matrix);
+        assert!(mac_wf.jobs[1].matrix_has_macos);
     }
 }
