@@ -55,7 +55,14 @@ def classify_error_code(error: str | None, error_kind: str | None = None) -> str
         return "driver_cmd_mismatch"
     if "driver_eof" in low or "driver_exited" in low:
         return "driver_eof"
-    if "oserror" in low or "brokenpipeerror" in low:
+    if (
+        "oserror" in low
+        or "brokenpipeerror" in low
+        or "filenotfounderror" in low
+        or "permissionerror" in low
+        or "connectionreseterror" in low
+        or "connectionrefusederror" in low
+    ):
         return "driver_os_error"
     if "runtimeerror" in low:
         return "driver_runtime_error"

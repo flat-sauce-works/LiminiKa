@@ -13,6 +13,7 @@ import platform
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +31,29 @@ ALLOWED_PERMISSIVE_LICENSES: frozenset[str] = frozenset(
     }
 )
 
-_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")
-_UNIX_HOME_RE = re.compile(r"(?:/home/|/Users/|/root/)")
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|[A-Za-z]:\\")
+_WIN_DRIVE_REL_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[^\s:/\\]")
+_WIN_NAMESPACE_RE = re.compile(r"(?:\\{2,}|//)[?.](?:\\+|/)")
+_UNC_PATH_RE = re.compile(
+    r"(?:\\{2,}[A-Za-z0-9_.\-\[:]+[\\/]|(?<!:)//[A-Za-z0-9_.\-\[:]+[\\/])"
+)
+_WIN_ROOT_REL_RE = re.compile(
+    r"\\+(?:Users|Windows|Program Files|ProgramData)\\+", re.IGNORECASE
+)
+_UNIX_HOME_RE = re.compile(
+    r"(?:/home/|/Users/|/root/|(?:^|[\s\"'(=])/(?:home|users|root)(?:/|$|[\s\"')]))",
+    re.IGNORECASE,
+)
+_TILDE_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])~[A-Za-z0-9._-]{0,32}/")
+_FILE_URI_RE = re.compile(r"file://", re.IGNORECASE)
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 _IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
 _IPV4_VERSION_EXEMPT_KEYS: frozenset[str] = frozenset(
     {
+        "os_display",
         "os_version",
         "driver_version",
         "python_version",
@@ -45,6 +61,199 @@ _IPV4_VERSION_EXEMPT_KEYS: frozenset[str] = frozenset(
         "build_info",
     }
 )
+_WINDOWS_FORBIDDEN_LEAF_CHARS: frozenset[str] = frozenset(':<>"|?*\\/')
+_WINDOWS_RESERVED_EXACT: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul", "clock$", "conin$", "conout$"}
+)
+_WINDOWS_RESERVED_DIGITS: frozenset[str] = frozenset(
+    {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u00b9", "\u00b2", "\u00b3"}
+)
+
+
+def has_disallowed_control_or_bidi(text: str) -> bool:
+    """Return True if text contains NUL, ASCII/Unicode control, BiDi, or invisible BOM chars."""
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F):
+            return True
+        if (
+            (0x202A <= cp <= 0x202E)
+            or (0x2066 <= cp <= 0x2069)
+            or (0x200B <= cp <= 0x200F)
+            or cp in (0x061C, 0xFEFF)
+        ):
+            return True
+        if unicodedata.category(ch) == "Cc":
+            return True
+    return False
+
+
+def _is_windows_reserved_device_name(segment: str) -> bool:
+    raw_stem = segment.split(".", 1)[0].rstrip(" ")
+    if not raw_stem:
+        return False
+    low = raw_stem.lower()
+    if low in _WINDOWS_RESERVED_EXACT:
+        return True
+    if len(low) == 4 and low[:3] in ("com", "lpt") and low[3] in _WINDOWS_RESERVED_DIGITS:
+        return True
+    return False
+
+
+def find_host_path_violation(text: str) -> str | None:
+    """Detect host filesystem path, UNC, verbatim, drive-relative, or file:// fragments OS-agnostically."""
+    if _WIN_NAMESPACE_RE.search(text):
+        return "contains Windows verbatim or device namespace path"
+    if _WIN_ABS_PATH_RE.search(text):
+        return "contains Windows absolute drive path"
+    if _UNC_PATH_RE.search(text):
+        return "contains UNC network path"
+    if _WIN_ROOT_REL_RE.search(text):
+        return "contains Windows root-relative host path"
+    if _UNIX_HOME_RE.search(text):
+        return "contains Unix user home path"
+    if _TILDE_HOME_RE.search(text):
+        return "contains tilde user home path"
+    if _FILE_URI_RE.search(text):
+        return "contains file:// URI"
+    if _WIN_DRIVE_REL_RE.search(text):
+        return "contains Windows drive-relative path"
+    return None
+
+
+def _is_safe_leaf_segment(segment: str) -> bool:
+    if not segment or segment in (".", ".."):
+        return False
+    if has_disallowed_control_or_bidi(segment):
+        return False
+    if any(ch in _WINDOWS_FORBIDDEN_LEAF_CHARS for ch in segment):
+        return False
+    if segment.endswith(".") or segment.endswith(" "):
+        return False
+    if _is_windows_reserved_device_name(segment):
+        return False
+    if find_host_path_violation(segment) is not None:
+        return False
+    return True
+
+
+def _extract_unc_leaf(rest: str) -> str | None:
+    if not rest or rest[0] in ("\\", "/"):
+        return None
+    raw_parts = re.split(r"[\\/]", rest)
+    if len(raw_parts) < 3:
+        return None
+    if not raw_parts[0] or not raw_parts[1]:
+        return None
+    tail = [p for p in raw_parts[2:] if p]
+    if not tail:
+        return None
+    if any(p == ".." for p in raw_parts):
+        return None
+    leaf = tail[-1]
+    return leaf if _is_safe_leaf_segment(leaf) else None
+
+
+def extract_safe_basename(raw_path: str) -> str | None:
+    """Pure, OS-independent file basename extractor (zero pathlib.Path or os.path usage).
+
+    Handles Windows absolute/verbatim/drive-relative/UNC, POSIX absolute/relative, and mixed
+    separators identically on Windows, Linux, and macOS. Returns None fail-closed for directories
+    (trailing separators or bare home roots), UNC roots without file parts, bare drives, roots,
+    URI schemes, traversal (`.`/`..`), blank strings, reserved device names, or control/BiDi chars.
+    """
+    if not isinstance(raw_path, str):
+        return None
+    if not raw_path or not raw_path.strip():
+        return None
+    if has_disallowed_control_or_bidi(raw_path):
+        return None
+    if raw_path.endswith("/") or raw_path.endswith("\\"):
+        return None
+    if _URI_SCHEME_RE.match(raw_path):
+        return None
+    if raw_path.startswith("\\/") or raw_path.startswith("/\\"):
+        return None
+
+    # 1. Win32 device namespace (`\\.\...`, `//./...`) always fails closed.
+    if raw_path.startswith("\\\\.\\") or raw_path.startswith("//./"):
+        return None
+
+    # 2. Windows verbatim prefix (`\\?\...` or `//?/...`).
+    if raw_path.startswith("\\\\?\\") or raw_path.startswith("//?/"):
+        is_backslash_verbatim = raw_path.startswith("\\\\?\\")
+        rem = raw_path[4:]
+        if len(rem) >= 4 and rem[:3].lower() == "unc" and rem[3] in ("\\", "/"):
+            return _extract_unc_leaf(rem[4:])
+        if (
+            len(rem) >= 4
+            and rem[0].isascii()
+            and rem[0].isalpha()
+            and rem[1] == ":"
+            and rem[2] == ("\\" if is_backslash_verbatim else "/")
+        ):
+            segs = [p for p in re.split(r"[\\/]", rem[3:]) if p]
+            if not segs or any(p == ".." for p in segs):
+                return None
+            if len(segs) == 2 and segs[0].lower() == "users":
+                return None
+            leaf = segs[-1]
+            return leaf if _is_safe_leaf_segment(leaf) else None
+        return None
+
+    # 3. UNC paths (`\\server\share\file` or `//server/share/file`).
+    if raw_path.startswith("\\\\") or raw_path.startswith("//"):
+        return _extract_unc_leaf(raw_path[2:])
+
+    # 4. Windows drive absolute (`C:\...`, `C:/...`, `C:\\...`) and drive-relative (`C:file`).
+    if len(raw_path) >= 2 and raw_path[0].isascii() and raw_path[0].isalpha() and raw_path[1] == ":":
+        after_drive = raw_path[2:]
+        if not after_drive:
+            return None
+        body = after_drive.lstrip("\\/")
+        if not body:
+            return None
+        segs = [p for p in re.split(r"[\\/]", body) if p]
+        if not segs or any(p == ".." for p in segs):
+            return None
+        if len(segs) == 2 and segs[0].lower() == "users":
+            return None
+        leaf = segs[-1]
+        return leaf if _is_safe_leaf_segment(leaf) else None
+
+    # 5. POSIX absolute or cross-OS relative path.
+    is_posix_abs = raw_path.startswith("/")
+    segs = [p for p in re.split(r"[\\/]", raw_path) if p]
+    if not segs or any(p == ".." for p in segs):
+        return None
+    if is_posix_abs:
+        if len(segs) == 1 and segs[0].lower() == "root":
+            return None
+        if len(segs) == 2 and segs[0].lower() in ("home", "users"):
+            return None
+    elif len(segs) == 1 and segs[0].startswith("~"):
+        return None
+    leaf = segs[-1]
+    return leaf if _is_safe_leaf_segment(leaf) else None
+
+
+def validate_safe_relative_pack_path(rel_path: str) -> tuple[str, ...]:
+    """Validate a POSIX-relative pack locator OS-agnostically and return its safe segments."""
+    if not isinstance(rel_path, str) or not rel_path:
+        raise ValueError("pack path must be a non-empty string")
+    if has_disallowed_control_or_bidi(rel_path):
+        raise ValueError("pack path contains disallowed control or BiDi character")
+    if "\\" in rel_path:
+        raise ValueError(f"pack path must use forward slashes only: {rel_path}")
+    if rel_path.startswith("/") or rel_path.endswith("/"):
+        raise ValueError(f"pack path must be relative without leading/trailing slash: {rel_path}")
+    if len(rel_path) >= 2 and rel_path[0].isascii() and rel_path[0].isalpha() and rel_path[1] == ":":
+        raise ValueError(f"pack path must not contain a drive prefix: {rel_path}")
+    segs = tuple(rel_path.split("/"))
+    for seg in segs:
+        if not _is_safe_leaf_segment(seg):
+            raise ValueError(f"pack path contains unsafe segment: {rel_path}")
+    return segs
 
 
 def is_permissive_license(raw_license: str) -> bool:
@@ -101,8 +310,10 @@ def probe_os_profile() -> dict[str, Any]:
         info["os_display"] = display
         info["os_version"] = f"{ver.major}.{ver.minor}.{ver.build}"
     else:
-        info["os_display"] = f"{system} {platform.release()}".strip()
-        info["os_version"] = platform.release()
+        rel = platform.release()
+        short_rel = re.sub(r"^(\d+\.\d+\.\d+)\.\d+", r"\1", rel)
+        info["os_display"] = f"{system} {short_rel}".strip()
+        info["os_version"] = rel
     return info
 
 
@@ -110,7 +321,8 @@ def probe_cpu_profile() -> dict[str, Any]:
     """Capture CPU model name and logical count without WMI."""
     logical_cpus = os.cpu_count() or 0
     model_name = ""
-    if platform.system() == "Windows":
+    system = platform.system()
+    if system == "Windows":
         try:
             import winreg  # pylint: disable=import-outside-toplevel
 
@@ -121,6 +333,21 @@ def probe_cpu_profile() -> dict[str, Any]:
                 val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
                 model_name = str(val).strip()
         except OSError:
+            model_name = ""
+    elif system == "Darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                model_name = proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
             model_name = ""
     elif Path("/proc/cpuinfo").is_file():
         try:
@@ -137,7 +364,8 @@ def probe_cpu_profile() -> dict[str, Any]:
 
 def probe_ram_mib() -> dict[str, int | None]:
     """Capture system RAM totals in MiB without WMI."""
-    if platform.system() == "Windows":
+    system = platform.system()
+    if system == "Windows":
         try:
             class MemoryStatusEx(ctypes.Structure):
                 _fields_ = [
@@ -164,6 +392,26 @@ def probe_ram_mib() -> dict[str, int | None]:
                     "ram_avail_mib": avail_mib,
                 }
         except (OSError, AttributeError):
+            pass
+    elif system == "Darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip().isdigit():
+                total_mib = int(proc.stdout.strip()) // (1024 * 1024)
+                return {
+                    "ram_total_mib": total_mib,
+                    "ram_used_mib": None,
+                    "ram_avail_mib": None,
+                }
+        except (OSError, subprocess.SubprocessError, ValueError):
             pass
     elif Path("/proc/meminfo").is_file():
         try:
@@ -204,7 +452,9 @@ def probe_power_plan() -> str:
         if proc.returncode == 0:
             match = re.search(r"\(([^()]+)\)\s*$", proc.stdout.strip())
             if match:
-                return match.group(1).strip()
+                plan = match.group(1).strip()
+                if plan and find_host_path_violation(plan) is None:
+                    return plan
     except (OSError, subprocess.SubprocessError):
         pass
     return "unknown"
@@ -332,6 +582,7 @@ def probe_git_provenance(repo_root: Path) -> dict[str, Any]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -343,6 +594,7 @@ def probe_git_provenance(repo_root: Path) -> dict[str, Any]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -354,6 +606,7 @@ def probe_git_provenance(repo_root: Path) -> dict[str, Any]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -387,19 +640,24 @@ def probe_engine_version(inference_bin: Path) -> str:
             timeout=10,
             check=False,
         )
+        if proc.returncode != 0:
+            return "unknown"
         raw = (proc.stdout or proc.stderr or "").strip()
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         for ln in lines:
-            if ln.lower().startswith("version:"):
+            if ln.lower().startswith("version:") and find_host_path_violation(ln) is None:
                 return ln
-        return lines[0] if lines else "unknown"
+        for ln in lines:
+            if find_host_path_violation(ln) is None:
+                return ln
+        return "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
 
 
 def _collect_sensitive_tokens() -> list[str]:
     tokens: list[str] = []
-    for env_key in ("USERNAME", "USER", "COMPUTERNAME", "USERDOMAIN"):
+    for env_key in ("USERNAME", "USER", "LOGNAME", "COMPUTERNAME", "USERDOMAIN"):
         val = os.environ.get(env_key, "").strip()
         if len(val) >= 3:
             tokens.append(val)
@@ -439,10 +697,9 @@ def _scan_pii_str(
     key_name: str = "",
 ) -> list[str]:
     violations: list[str] = []
-    if _WIN_ABS_PATH_RE.search(text):
-        violations.append(f"{path}: contains Windows absolute drive path")
-    if _UNIX_HOME_RE.search(text):
-        violations.append(f"{path}: contains Unix user home path")
+    host_violation = find_host_path_violation(text)
+    if host_violation is not None:
+        violations.append(f"{path}: {host_violation}")
     if _UUID_RE.search(text):
         violations.append(f"{path}: contains UUID literal")
     if key_name not in _IPV4_VERSION_EXEMPT_KEYS:
@@ -474,8 +731,13 @@ def _scan_pii_node(
             violations.extend(
                 _scan_pii_node(val, sensitive_tokens, f"{path}.{key_str}", key_name=key_str)
             )
-    elif isinstance(node, list):
+    elif isinstance(node, (list, tuple)):
         for idx, item in enumerate(node):
+            violations.extend(
+                _scan_pii_node(item, sensitive_tokens, f"{path}[{idx}]", key_name=key_name)
+            )
+    elif isinstance(node, (set, frozenset)):
+        for idx, item in enumerate(sorted(node, key=str)):
             violations.extend(
                 _scan_pii_node(item, sensitive_tokens, f"{path}[{idx}]", key_name=key_name)
             )

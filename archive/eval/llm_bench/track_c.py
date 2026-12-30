@@ -106,7 +106,8 @@ def build_stage1b_sliding_window(
             break
     kept_rev.reverse()
     out = sep.join(kept_rev)
-    assert len(out.encode("utf-8")) <= max_bytes
+    if len(out.encode("utf-8")) > max_bytes:
+        raise RuntimeError("sliding window exceeded max_bytes invariant")
     return out
 
 
@@ -430,16 +431,17 @@ def load_completed_ndjson_state(
     if not path.is_file():
         return completed, persisted_replay
 
-    raw_lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    raw_lines = [ln.strip() for ln in path.read_bytes().splitlines() if ln.strip()]
     valid_lines: list[str] = []
     truncated_tail = False
-    for idx, line in enumerate(raw_lines):
+    for idx, raw_line in enumerate(raw_lines):
         is_last = idx == len(raw_lines) - 1
         try:
+            line = raw_line.decode("utf-8")
             rec = json.loads(line)
             if not isinstance(rec, dict):
                 raise ValueError("NDJSON record must be a JSON object")
-        except (json.JSONDecodeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             if is_last and recover_truncated_tail:
                 truncated_tail = True
                 break

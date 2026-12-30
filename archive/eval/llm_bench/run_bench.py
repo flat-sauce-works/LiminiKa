@@ -17,6 +17,9 @@ from diag import run_inv09_kl_diag, run_lacuna_unobserved_diag
 from env_probe import (
     audit_pii_free,
     build_host_axis_fields,
+    extract_safe_basename,
+    find_host_path_violation,
+    has_disallowed_control_or_bidi,
     is_permissive_license,
     probe_engine_version,
     probe_git_provenance,
@@ -43,6 +46,7 @@ from stats import (
     aggregate_track_a_records,
     aggregate_track_b_sessions,
     assert_uniform_evaluation_tier,
+    classify_error_code,
     latin_square_stage_order,
     mcnemar_exact_two_sided,
 )
@@ -117,12 +121,16 @@ def resolve_driver_bin(
     if cli_driver_bin is not None:
         if not cli_driver_bin.strip():
             raise ValueError("--driver-bin must not be empty")
+        if has_disallowed_control_or_bidi(cli_driver_bin):
+            raise ValueError("--driver-bin contains disallowed control or BiDi characters")
         cand = Path(cli_driver_bin)
         return cand if cand.is_absolute() else (base_dir / cand).resolve()
     if "LMNK_DRIVER_BIN" in env_map:
         raw_env = env_map["LMNK_DRIVER_BIN"]
         if not raw_env.strip():
             raise ValueError("LMNK_DRIVER_BIN must not be empty")
+        if has_disallowed_control_or_bidi(raw_env):
+            raise ValueError("LMNK_DRIVER_BIN contains disallowed control or BiDi characters")
         cand = Path(raw_env)
         return cand if cand.is_absolute() else (base_dir / cand).resolve()
     _, default_drv = default_bin_paths(platform)
@@ -249,14 +257,29 @@ def plan_server_phases(
     return phases, ctx_by_track
 
 
+def _parse_csv_filter(raw: str | None, flag_name: str) -> set[str] | None:
+    if raw is None:
+        return None
+    items = {part.strip() for part in raw.split(",") if part.strip()}
+    if not items:
+        raise ValueError(f"{flag_name} must contain at least one non-empty item")
+    return items
+
+
 def validate_cli_combinations(args: argparse.Namespace) -> None:
     """Fail closed on contradictory or incomplete CLI flag combinations before GPU launch."""
     if args.model_path and args.models:
         raise ValueError("--model-path and --models cannot be combined")
     if args.resume and not args.run_id:
         raise ValueError("--resume requires an explicit --run-id")
+    if args.run_id is not None:
+        if extract_safe_basename(args.run_id) != args.run_id or "/" in args.run_id or "\\" in args.run_id:
+            raise ValueError("--run-id must be a single safe filename segment without separators")
     if args.ctx_size is not None and args.ctx_size <= 0:
         raise ValueError("--ctx-size must be > 0")
+    _parse_csv_filter(args.models, "--models")
+    _parse_csv_filter(args.topics, "--topics")
+    _parse_csv_filter(args.langs, "--langs")
 
 
 def compute_timeout_contract(turn_timeout_sec: float) -> tuple[int, int, float]:
@@ -282,16 +305,24 @@ def _validate_acquisition_manifest(
 
     models: list[dict[str, Any]] = []
     if explicit_model_path is not None:
+        explicit_name = extract_safe_basename(str(explicit_model_path))
+        if explicit_name is None:
+            raise ValueError("explicit --model-path must terminate in a valid filename")
         if not explicit_model_path.is_file():
-            raise FileNotFoundError(f"explicit model file missing: {explicit_model_path.name}")
+            raise FileNotFoundError(f"explicit model file missing: {explicit_name}")
         matched = None
         for entry in data.get("models", []):
-            if Path(entry["path"]).name == explicit_model_path.name:
+            entry_name = extract_safe_basename(str(entry.get("path", "")))
+            if entry_name is None:
+                raise ValueError(
+                    f"invalid model path in acquisition manifest for `{entry.get('model_id', 'unknown')}`"
+                )
+            if entry_name == explicit_name:
                 matched = entry
                 break
         if matched is None:
             raise ValueError(
-                f"explicit model `{explicit_model_path.name}` is not registered in "
+                f"explicit model `{explicit_name}` is not registered in "
                 "acquisition_manifest.json (permissive license provenance required)"
             )
         if not is_permissive_license(matched.get("license", "")):
@@ -309,9 +340,12 @@ def _validate_acquisition_manifest(
             continue
         if not is_permissive_license(entry.get("license", "")):
             raise ValueError(f"model `{mid}` license is not in Positive-Only allowlist")
-        full = models_dir / Path(entry["path"]).name
+        entry_name = extract_safe_basename(str(entry.get("path", "")))
+        if entry_name is None:
+            raise ValueError(f"invalid model path in acquisition manifest for `{mid}`")
+        full = models_dir / entry_name
         if not full.is_file():
-            raise FileNotFoundError(f"model file missing in resolved models_dir: {full.name}")
+            raise FileNotFoundError(f"model file missing in resolved models_dir: {entry_name}")
         copy_entry = dict(entry)
         copy_entry["_resolved_file"] = full
         models.append(copy_entry)
@@ -406,10 +440,11 @@ def _run_warmup(
     )
     reply = driver.send_command(warm_cmd)
     _safe_reset_and_erase(driver)
+    raw_err = reply.get("error")
     return {
         "ok": bool(reply.get("ok")),
         "elapsed_ms": (reply.get("telemetry") or {}).get("elapsed_ms"),
-        "error": reply.get("error"),
+        "error": classify_error_code(raw_err, reply.get("error_kind")) if raw_err is not None else None,
     }
 
 
@@ -891,8 +926,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
         raise RuntimeError("eval mode requires a clean git working tree (git status must be empty)")
 
     driver_bin = resolve_driver_bin(args.driver_bin, repo_root, cwd=Path.cwd())
+    driver_name = extract_safe_basename(str(driver_bin)) or "<driver_bin>"
     if not driver_bin.is_file():
-        raise FileNotFoundError(f"shadow_llama_bench binary missing: {driver_bin.name}")
+        raise FileNotFoundError(f"shadow_llama_bench binary missing: {driver_name}")
 
     # Single Rust SSOT environment resolution (forward CLI flags verbatim; no Python path logic).
     resolved_env = invoke_driver_resolve_env(
@@ -908,18 +944,20 @@ def run_benchmark(args: argparse.Namespace) -> int:
     inference_bin = eff_paths["inference_bin"]
     models_dir = eff_paths["models_dir"]
     explicit_model_path = eff_paths["model_path"]
-    assert inference_bin is not None
+    if inference_bin is None:
+        raise RuntimeError("resolved inference_bin must not be None")
 
+    inference_name = extract_safe_basename(str(inference_bin)) or "<inference_bin>"
     if not inference_bin.is_file():
-        raise FileNotFoundError(f"llama-server binary missing: {inference_bin.name}")
+        raise FileNotFoundError(f"llama-server binary missing: {inference_name}")
 
     acq_path = repo_root / args.acquisition_manifest
     pack_manifest_path = repo_root / args.pack_manifest
     track_c_spec_path = repo_root / args.track_c_manifest
 
-    selected_models = set(args.models.split(",")) if args.models else None
-    selected_topics = set(args.topics.split(",")) if args.topics else None
-    selected_langs = set(args.langs.split(",")) if args.langs else None
+    selected_models = _parse_csv_filter(args.models, "--models")
+    selected_topics = _parse_csv_filter(args.topics, "--topics")
+    selected_langs = _parse_csv_filter(args.langs, "--langs")
 
     engine_meta, models = _validate_acquisition_manifest(
         acq_path, models_dir, explicit_model_path, selected_models
@@ -945,9 +983,15 @@ def run_benchmark(args: argparse.Namespace) -> int:
     host_env = probe_host_environment()
     engine_version_live = probe_engine_version(inference_bin)
     driver_sha256 = sha256_file(driver_bin)
+
+    def _safe_provenance_rel_path(raw_p: str, fallback: str) -> str:
+        if find_host_path_violation(raw_p) is None and not raw_p.startswith(("/", "\\")):
+            return raw_p.replace("\\", "/")
+        return extract_safe_basename(raw_p) or fallback
+
     binary_digests = [
         {
-            "path": item["path"],
+            "path": _safe_provenance_rel_path(str(item.get("path", "")), "<binary>"),
             "size_bytes": item["size_bytes"],
             "sha256": item["sha256"],
         }
@@ -958,11 +1002,26 @@ def run_benchmark(args: argparse.Namespace) -> int:
         "release_tag": engine_meta["release_tag"],
         "license": engine_meta["license"],
         "version_output_live": engine_version_live,
-        "driver_binary_name": driver_bin.name,
+        "driver_binary_name": driver_name,
         "driver_sha256": driver_sha256,
         "extracted_binaries": binary_digests,
     }
     redacted_env_view = resolved_env["redacted_view"]
+    try:
+        safe_manifest_label = pack_manifest_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        safe_manifest_label = extract_safe_basename(args.pack_manifest) or "manifest.json"
+    pack_provenance = (
+        {
+            "suite_id": suite["suite_id"],
+            "manifest_path": safe_manifest_label,
+            "manifest_sha256": suite["manifest_sha256"],
+            "pack_digests": suite["pack_digests"],
+            "pack_bytes": suite["pack_bytes"],
+        }
+        if suite is not None
+        else None
+    )
 
     # Preflight PII audit BEFORE launching GPU workloads so leaks fail fast.
     preflight_hits = audit_pii_free(
@@ -970,6 +1029,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "host_environment": host_env,
             "environment_resolution": redacted_env_view,
             "engine_provenance": engine_provenance,
+            "pack_provenance": pack_provenance,
         }
     )
     if preflight_hits:
@@ -1196,7 +1256,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 "base_model": model_entry["base_model"],
                 "revision": model_entry["revision"],
                 "license": model_entry["license"],
-                "model_filename": model_file.name,
+                "model_filename": extract_safe_basename(str(model_file)) or "<model>",
                 "size_bytes": model_entry["size_bytes"],
                 "sha256": model_entry["sha256"],
             },
@@ -1243,17 +1303,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         "host_environment": host_env,
         "environment_resolution": redacted_env_view,
         "engine_provenance": engine_provenance,
-        "pack_provenance": (
-            {
-                "suite_id": suite["suite_id"],
-                "manifest_path": args.pack_manifest,
-                "manifest_sha256": suite["manifest_sha256"],
-                "pack_digests": suite["pack_digests"],
-                "pack_bytes": suite["pack_bytes"],
-            }
-            if suite is not None
-            else None
-        ),
+        "pack_provenance": pack_provenance,
         "decoding_config": {
             "dialect": "openai_chat",
             "temperature_milli": args.temperature_milli,
@@ -1293,7 +1343,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 "total_wall_time_sec": summary_payload["total_wall_time_sec"],
                 "pii_violations": 0,
             },
-            ensure_ascii=False,
+            ensure_ascii=True,
         )
     )
     return 0

@@ -1079,7 +1079,9 @@ class TrackCAndDiagTests(unittest.TestCase):
 
             # Simulate crash leaving a truncated partial trailing JSON line and verify --resume.
             lines = p_ret.read_text(encoding="utf-8").splitlines()
-            p_ret.write_text("\n".join(lines[:50]) + "\n{\"turn_index\":51,\"partial", encoding="utf-8")
+            p_ret.write_bytes(
+                ("\n".join(lines[:50]) + "\n{\"turn_index\":51,\"partial").encode("utf-8")
+            )
             mock_state["live_turns"] = 0
             res_resumed = run_track_c_stage(
                 tier_name="tier1_100t",
@@ -1525,6 +1527,372 @@ class TrackCAndDiagTests(unittest.TestCase):
         finally:
             drv.close()
         self.assertLessEqual(len(drv.recent_stderr()), 64)
+
+
+class CrossOsPathAndPiiTests(unittest.TestCase):
+    """Anti-false-green regression tests for OS-independent path parsing, PII audit, and probes."""
+
+    def test_extract_safe_basename_cross_os_exhaustive_and_pathlib_independent(self) -> None:
+        import ast
+        import inspect
+        import os
+        from unittest import mock
+
+        import env_probe
+        import runtime_client
+        from env_probe import extract_safe_basename
+
+        positive_cases = [
+            (r"C:\Users\aliceuser\models\demo.gguf", "demo.gguf"),
+            ("/home/aliceuser/models/demo.gguf", "demo.gguf"),
+            ("/Users/aliceuser/models/demo.gguf", "demo.gguf"),
+            ("/root/demo.gguf", "demo.gguf"),
+            (r"D:\shared/models\sub/demo.gguf", "demo.gguf"),
+            (r"\\?\C:\Users\aliceuser\models\demo.gguf", "demo.gguf"),
+            (r"\\?\UNC\fileserver\share\dir\demo.gguf", "demo.gguf"),
+            ("C:demo.gguf", "demo.gguf"),
+            (r"C:sub\demo.gguf", "demo.gguf"),
+            (r"\\fileserver\share\dir\demo.gguf", "demo.gguf"),
+            (r"\\fileserver\share\demo.gguf", "demo.gguf"),
+            ("//fileserver/share/demo.gguf", "demo.gguf"),
+            (r"C:\\Users\\aliceuser\\models\\demo.gguf", "demo.gguf"),
+            ("apps/liminika/models/demo.gguf", "demo.gguf"),
+            (r"apps\liminika\models\demo.gguf", "demo.gguf"),
+            (r"C:\Users\aliceuser\models\My Model (Q4).gguf", "My Model (Q4).gguf"),
+            ("demo.gguf", "demo.gguf"),
+        ]
+        negative_cases = [
+            r"\\fileserver\share",
+            "\\\\fileserver\\share\\",
+            r"\\fileserver\share\\",
+            r"\\fileserver",
+            r"\\?\UNC\fileserver\share",
+            "\\\\?\\UNC\\fileserver\\share\\",
+            "//fileserver/share",
+            r"\\.\pipe\secret",
+            r"\\.\C:\Users\aliceuser\demo.gguf",
+            r"\\?\C:",
+            "\\\\?\\C:\\",
+            r"\\?\C:demo.gguf",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\demo.gguf",
+            "C:\\Users\\aliceuser\\",
+            r"C:\Users\aliceuser\\",
+            "/home/aliceuser/",
+            "/Users/aliceuser/",
+            "/root/",
+            r"C:\Users\aliceuser",
+            r"C:Users\aliceuser",
+            "/home/aliceuser",
+            "/Users/aliceuser",
+            "/root",
+            "~aliceuser",
+            "C:",
+            "C:\\",
+            "C:/",
+            "/",
+            ".",
+            "..",
+            r"C:\Users\aliceuser\..",
+            "../demo.gguf",
+            "a/../b.gguf",
+            "",
+            "   ",
+            "demo\x00.gguf",
+            "demo\n.gguf",
+            "demo\r.gguf",
+            "demo\u202e.gguf",
+            "\ufeffdemo.gguf",
+            "file:///home/aliceuser/demo.gguf",
+            "file://fileserver/share",
+            r"C:\Users\aliceuser\CON.gguf",
+            "/tmp/NUL.txt",
+            "COM1",
+            "demo.gguf.",
+            "demo.gguf ",
+            r"\/fileserver/share/demo.gguf",
+            r"/\fileserver\share\demo.gguf",
+            "C::demo.gguf",
+        ]
+
+        # Runtime structural proof: neither extract_safe_basename nor sanitize_server_props may
+        # invoke pathlib.Path or os.path (preventing Windows-only false green on POSIX CI).
+        def _forbid(*_a: object, **_kw: object) -> object:
+            raise AssertionError("must not depend on host OS pathlib.Path or os.path")
+
+        with (
+            mock.patch.object(env_probe, "Path", side_effect=_forbid),
+            mock.patch.object(runtime_client, "Path", side_effect=_forbid),
+            mock.patch.object(os.path, "basename", side_effect=_forbid),
+            mock.patch.object(os.path, "dirname", side_effect=_forbid),
+            mock.patch.object(os.path, "split", side_effect=_forbid),
+            mock.patch.object(os.path, "normpath", side_effect=_forbid),
+        ):
+            for raw, expected in positive_cases:
+                self.assertEqual(extract_safe_basename(raw), expected, raw)
+            for bad in negative_cases:
+                self.assertIsNone(extract_safe_basename(bad), repr(bad))
+            props = sanitize_server_props(
+                {
+                    "total_slots": 1,
+                    "model_alias": r"C:\Users\aliceuser\models\demo.gguf",
+                    "model_path": r"\\?\C:\Users\aliceuser\models\demo.gguf",
+                    "build_info": "b13729",
+                }
+            )
+            self.assertEqual(props["model_filename"], "demo.gguf")
+            self.assertEqual(props["model_alias"], "demo.gguf")
+
+        # AST structural proof: zero Path / os.path references inside extract_safe_basename or
+        # sanitize_server_props.
+        for fn in (extract_safe_basename, sanitize_server_props):
+            tree = ast.parse(inspect.getsource(fn))
+            names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+            attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+            self.assertNotIn("Path", names, fn.__name__)
+            self.assertNotIn("os", names, fn.__name__)
+            self.assertNotIn("basename", attrs, fn.__name__)
+
+    def test_pii_audit_and_props_sanitization_comprehensive_3os(self) -> None:
+        leak_vectors = {
+            "win_abs": r"C:\Users\aliceuser\models\demo.gguf",
+            "win_verbatim": r"\\?\C:\Users\aliceuser\models\demo.gguf",
+            "win_verbatim_unc": r"\\?\UNC\fileserver\share\demo.gguf",
+            "win_device": r"\\.\pipe\secret",
+            "unc_bs": r"\\fileserver\share\demo.gguf",
+            "unc_fs": "//fileserver/share/demo.gguf",
+            "win_drive_rel": "C:rel",
+            "win_drive_file": "C:demo.gguf",
+            "win_mixed": r"D:\shared/models\demo.gguf",
+            "win_double_bs": r"C:\\Users\\aliceuser\\demo.gguf",
+            "unc_double_bs": r"\\\\fileserver\\share\\demo.gguf",
+            "win_root_rel": r"\Users\aliceuser\demo.gguf",
+            "unix_home": "/home/aliceuser/demo.gguf",
+            "unix_users_mixed": "/users/aliceuser/demo.gguf",
+            "unix_home_upper": "/HOME/aliceuser/demo.gguf",
+            "unix_root": "/root/secret.gguf",
+            "tilde_self": "~/models/demo.gguf",
+            "tilde_user": "~aliceuser/models/demo.gguf",
+            "file_uri_unix": "file:///tmp/demo.gguf",
+            "file_uri_unc": "FILE://fileserver/share/demo.gguf",
+        }
+        for label, vector in leak_vectors.items():
+            hits = audit_pii_free({"field": vector})
+            self.assertGreaterEqual(len(hits), 1, f"missed PII vector {label}: {vector!r}")
+
+        # Containers (dict keys, tuples, sets) must all be scanned.
+        self.assertGreaterEqual(len(audit_pii_free({r"\\fileserver\share\x": 1})), 1)
+        self.assertGreaterEqual(len(audit_pii_free({"items": ("ok", "file:///etc/hosts")})), 1)
+        self.assertGreaterEqual(len(audit_pii_free({"items": {"ok", "C:rel"}})), 1)
+
+        # Negative controls: clean portable strings & 4-part version keys must not false-positive.
+        clean = {
+            "os_display": "Linux 5.15.167.4-microsoft-standard-WSL2",
+            "os_version": "10.0.26100.1",
+            "driver_version": "560.94.1.2",
+            "python_version": "3.12.9.0",
+            "version_output_live": "version: 13729 (a7309679f)",
+            "build_info": "b13729-1.2.3.4",
+            "host": "127.0.0.1",
+            "url": "https://example.com/path/to/spec",
+            "license": "MIT OR Apache-2.0",
+            "model_filename": "demo.gguf",
+            "label": "TrackA:apple_en_forward:anchor:apple",
+        }
+        self.assertEqual(audit_pii_free(clean, ["aliceuser", "AliceHost"]), [])
+
+        # Unknown /props keys, path-bearing nested fields, and trailing-slash/UNC model_path
+        # must never leak usernames, hostnames, or share names.
+        hostile_props = {
+            "total_slots": 1,
+            "model_alias": "C:\\Users\\aliceuser\\",
+            "model_path": r"\\fileserver\share",
+            "build_info": r"built at C:\Users\aliceuser\llama.cpp",
+            "chat_template_file": "/home/aliceuser/template.jinja",
+            "unknown_future_field": r"C:\Users\aliceuser\secret",
+            "modalities": {
+                "vision": False,
+                "audio": False,
+                "leaked_path": "/home/aliceuser/mmproj.gguf",
+                r"C:\Users\aliceuser\key": True,
+            },
+            "chat_template_caps": {
+                "supports_tools": True,
+                "nested": {"bad": "file:///Users/aliceuser/tpl"},
+            },
+            "default_generation_settings": {
+                "n_ctx": 8192,
+                "params": {
+                    "n_predict": 160,
+                    "temperature": 0.0,
+                    "seed": 42,
+                    "extra_secret": "/home/aliceuser/s",
+                },
+            },
+        }
+        sanitized = sanitize_server_props(hostile_props)
+        self.assertEqual(sanitized["total_slots"], 1)
+        self.assertNotIn("model_alias", sanitized)
+        self.assertNotIn("model_filename", sanitized)
+        self.assertNotIn("build_info", sanitized)
+        self.assertNotIn("chat_template_file", sanitized)
+        self.assertNotIn("unknown_future_field", sanitized)
+        self.assertEqual(sanitized["modalities"], {"vision": False, "audio": False})
+        self.assertEqual(sanitized["chat_template_caps"], {"supports_tools": True, "nested": {}})
+        self.assertEqual(sanitized["default_generation_settings"]["n_ctx"], 8192)
+        self.assertEqual(
+            audit_pii_free(sanitized, ["aliceuser", "fileserver", "share"]),
+            [],
+        )
+
+    def test_manifest_pack_path_guards_and_cross_os_probes(self) -> None:
+        import json
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        import env_probe
+        from env_probe import (
+            probe_cpu_profile,
+            probe_engine_version,
+            probe_os_profile,
+            probe_power_plan,
+            probe_ram_mib,
+            validate_safe_relative_pack_path,
+        )
+        from run_bench import (
+            _validate_acquisition_manifest,
+            parse_args,
+            validate_cli_combinations,
+        )
+        from runtime_client import LlamaServerHandle
+
+        # 1. Acquisition manifest accepts Windows-style, POSIX-style, and mixed model paths
+        #    identically across OSes, and fails closed on traversal/directory/UNC entries.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            model_file = models_dir / "demo.gguf"
+            model_file.write_bytes(b"GGUF")
+
+            for manifest_rel in (
+                r"apps\liminika\models\demo.gguf",
+                "apps/liminika/models/demo.gguf",
+                r"apps\liminika/models\demo.gguf",
+            ):
+                mpath = root / "acq.json"
+                mpath.write_bytes(
+                    json.dumps(
+                        {
+                            "engine": {"repo": "ggml-org/llama.cpp", "license": "MIT"},
+                            "models": [
+                                {
+                                    "model_id": "demo",
+                                    "path": manifest_rel,
+                                    "license": "MIT",
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+                )
+                _eng, found = _validate_acquisition_manifest(mpath, models_dir, None, None)
+                self.assertEqual(found[0]["_resolved_file"], model_file)
+                _eng2, found2 = _validate_acquisition_manifest(mpath, None, model_file, None)
+                self.assertEqual(found2[0]["_resolved_file"], model_file)
+
+            for bad_rel in (r"C:\Users\aliceuser\\", r"\\fileserver\share", "../evil.gguf"):
+                mpath = root / "acq_bad.json"
+                mpath.write_bytes(
+                    json.dumps(
+                        {
+                            "engine": {"repo": "ggml-org/llama.cpp", "license": "MIT"},
+                            "models": [{"model_id": "bad", "path": bad_rel, "license": "MIT"}],
+                        }
+                    ).encode("utf-8")
+                )
+                with self.assertRaises(ValueError):
+                    _validate_acquisition_manifest(mpath, models_dir, None, None)
+
+        # 2. Pack relative path validator rejects OS-specific separators, absolutes, and traversal.
+        self.assertEqual(validate_safe_relative_pack_path("en/apple_anchor.txt"), ("en", "apple_anchor.txt"))
+        for bad_pack in (r"en\apple.txt", "/etc/passwd", r"C:\a.txt", "../a.txt", "en/CON.txt"):
+            with self.assertRaises(ValueError):
+                validate_safe_relative_pack_path(bad_pack)
+
+        # 3. CLI --run-id traversal/separator guard and blank CSV filter guard.
+        for bad_run_id in ("../escape", "a/b", r"a\b", r"C:\bad", "CON", "   "):
+            with self.assertRaises(ValueError):
+                validate_cli_combinations(parse_args(["--run-id", bad_run_id]))
+        with self.assertRaises(ValueError):
+            validate_cli_combinations(parse_args(["--models", " , "]))
+
+        # 4. probe_engine_version fails closed on non-zero exit or leaked host path in output.
+        fail_proc = subprocess.CompletedProcess(
+            args=["llama-server", "--version"],
+            returncode=127,
+            stdout="",
+            stderr="/home/aliceuser/llama-server: error while loading shared libraries",
+        )
+        with mock.patch.object(env_probe.subprocess, "run", return_value=fail_proc):
+            self.assertEqual(probe_engine_version(Path("llama-server")), "unknown")
+
+        leak_proc = subprocess.CompletedProcess(
+            args=["llama-server", "--version"],
+            returncode=0,
+            stdout=r"C:\Users\aliceuser\llama-server build",
+            stderr="",
+        )
+        with mock.patch.object(env_probe.subprocess, "run", return_value=leak_proc):
+            self.assertEqual(probe_engine_version(Path("llama-server")), "unknown")
+
+        # 5. Cross-OS mocked platform.system() / release() (WSL2 4-part kernel & macOS).
+        with (
+            mock.patch.object(env_probe.platform, "system", return_value="Linux"),
+            mock.patch.object(
+                env_probe.platform, "release", return_value="5.15.167.4-microsoft-standard-WSL2"
+            ),
+            mock.patch.object(env_probe.platform, "machine", return_value="x86_64"),
+        ):
+            prof = probe_os_profile()
+            self.assertEqual(prof["os_version"], "5.15.167.4-microsoft-standard-WSL2")
+            self.assertEqual(audit_pii_free({"os": prof, "environment": prof["os_display"]}), [])
+            self.assertEqual(probe_power_plan(), "not_applicable")
+
+        sysctl_cpu = subprocess.CompletedProcess(
+            args=["sysctl"], returncode=0, stdout="Apple M3 Pro\n", stderr=""
+        )
+        sysctl_ram = subprocess.CompletedProcess(
+            args=["sysctl"], returncode=0, stdout=str(36 * 1024 * 1024 * 1024) + "\n", stderr=""
+        )
+        with mock.patch.object(env_probe.platform, "system", return_value="Darwin"):
+            self.assertEqual(probe_power_plan(), "not_applicable")
+            with mock.patch.object(env_probe.subprocess, "run", return_value=sysctl_cpu):
+                self.assertEqual(probe_cpu_profile()["model"], "Apple M3 Pro")
+            with mock.patch.object(env_probe.subprocess, "run", return_value=sysctl_ram):
+                self.assertEqual(probe_ram_mib()["ram_total_mib"], 36 * 1024)
+
+        # 6. LlamaServerHandle.start() cleans up log handle and slot_save_dir on Popen failure.
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "srv.log"
+            srv = LlamaServerHandle(Path("missing-bin"), Path("m.gguf"), "demo", log_path)
+            created_dirs: list[Path] = []
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def _track_mkdtemp(*a: object, **kw: object) -> str:
+                d = orig_mkdtemp(*a, **kw)
+                created_dirs.append(Path(d))
+                return d
+
+            with (
+                mock.patch("runtime_client.tempfile.mkdtemp", side_effect=_track_mkdtemp),
+                mock.patch("runtime_client.subprocess.Popen", side_effect=FileNotFoundError("no bin")),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    srv.start()
+            self.assertIsNone(srv._log_fh)
+            self.assertIsNone(srv.slot_save_dir)
+            self.assertEqual(len(created_dirs), 1)
+            self.assertFalse(created_dirs[0].exists())
 
 
 if __name__ == "__main__":
