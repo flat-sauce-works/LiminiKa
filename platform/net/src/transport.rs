@@ -1113,7 +1113,7 @@ impl TcpLoopbackConnector {
     ///
     /// Uses an independent bounded `config.turn_deadline_ms` ceiling (never inheriting an
     /// exhausted primary turn deadline) so post-turn local state erasure still runs even when
-    /// primary inference timed out, while clamping `connect_timeout_ms` to `turn_deadline_ms`.
+    /// the primary exchange timed out, while clamping `connect_timeout_ms` to `turn_deadline_ms`.
     ///
     /// # Errors
     /// Returns [`NetError::EgressDenied`] if the permit carries a zero `topology_crc32`,
@@ -1311,26 +1311,24 @@ mod tests {
         let addr = endpoint_to_socket_addr(listener.local_endpoint());
 
         let expected_reject = concat!(
-            "HTTP/1.1 401 Unauthorized\r\n",
-            "Content-Type: text/plain; charset=utf-8\r\n",
-            "Content-Length: 0\r\n",
-            "Connection: close\r\n",
-            "X-Content-Type-Options: nosniff\r\n",
-            "Cache-Control: no-store\r\n\r\n",
+            "REJECT-FRAME-401\r\n",
+            "Meta-Length: 0\r\n",
+            "Close-Mode: immediate\r\n",
+            "Boundary-Policy: strict-no-store\r\n",
+            "Padding: 0123456789abcdef0123456789abcdef\r\n\r\n",
         );
 
-        // 1. Pre-body rejection on an accepted connection with a 4 KiB unread POST body sitting in
-        //    the server receive buffer: a strict 32-byte chunked reader must receive every header
+        // 1. Pre-body rejection on an accepted connection with a 4 KiB unread payload sitting in
+        //    the server receive buffer: a strict 32-byte chunked reader must receive every frame
         //    byte cleanly up to EOF without hitting Windows Winsock WSAECONNRESET truncation.
         let mut client = TcpStream::connect(addr).expect("connect client");
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("read timeout");
-        let mut req =
-            b"POST /v1/shadow/step HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\n"
-                .to_vec();
+        let req_hdr = b"FRAME-REQ 0x0001\r\nBody-Bytes: 4096\r\n\r\n";
+        let mut req = req_hdr.to_vec();
         req.extend_from_slice(&[b'X'; 4096]);
-        client.write_all(&req).expect("write headers + unread body");
+        client.write_all(&req).expect("write frame + unread body");
         client.flush().expect("flush client");
 
         let mut accepted = match accept_until_event(&listener) {
@@ -1338,13 +1336,13 @@ mod tests {
             other => panic!("expected Accepted, got {other:?}"),
         };
         assert!(accepted.begin_request().expect("begin_request"));
-        // Read strictly the header block (leaving all 4,096 body bytes unread in kernel buffer).
-        let mut hdr = [0u8; 74];
-        accepted.read_exact(&mut hdr).expect("read headers only");
+        // Read strictly the header prefix (leaving all 4,096 body bytes unread in kernel buffer).
+        let mut hdr = vec![0u8; req_hdr.len()];
+        accepted.read_exact(&mut hdr).expect("read header prefix");
         accepted
             .write_all(expected_reject.as_bytes())
-            .expect("write 401 reject");
-        accepted.flush().expect("flush 401 reject");
+            .expect("write reject frame");
+        accepted.flush().expect("flush reject frame");
 
         let closer = thread::spawn(move || {
             drop(accepted);
@@ -1366,8 +1364,8 @@ mod tests {
         closer.join().expect("join closer");
         assert_eq!(received, expected_reject.as_bytes());
 
-        // 2. Non-blocking 503 saturation response with an unread client request body also delivers
-        //    complete headers cleanly to a 32-byte reader without blocking the accept loop.
+        // 2. Non-blocking saturation response with an unread client request body also delivers
+        //    complete frame bytes cleanly to a 32-byte reader without blocking the accept loop.
         let _holder = TcpStream::connect(addr).expect("connect holder");
         let held = match accept_until_event(&listener) {
             LoopbackAcceptEvent::Accepted(c) => c,
@@ -1378,7 +1376,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("sat read timeout");
         sat_client
-            .write_all(b"POST /busy HTTP/1.1\r\nContent-Length: 256\r\n\r\n")
+            .write_all(b"FRAME-REQ 0x0002\r\nBody-Bytes: 256\r\n\r\n")
             .expect("write sat header");
         sat_client.write_all(&[b'B'; 256]).expect("write sat body");
         sat_client.flush().expect("flush sat");
@@ -1388,11 +1386,10 @@ mod tests {
             other => panic!("expected Saturated, got {other:?}"),
         };
         let expected_503 = concat!(
-            "HTTP/1.1 503 Service Unavailable\r\n",
-            "X-Content-Type-Options: nosniff\r\n",
-            "Cache-Control: no-store\r\n",
-            "Content-Length: 0\r\n",
-            "Connection: close\r\n\r\n",
+            "SATURATED-FRAME-503\r\n",
+            "Boundary-Policy: strict-no-store\r\n",
+            "Meta-Length: 0\r\n",
+            "Close-Mode: immediate\r\n\r\n",
         );
         sat_stream.try_write_nonblocking_and_close(expected_503.as_bytes());
 

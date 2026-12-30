@@ -127,6 +127,12 @@ pub const FIX_EXCLUDED_DIRS: &[&str] = words! {
     ".antigravity", ".gemini", ".idx", ".vscode", ".idea",
 };
 
+/// Canonical LiminiKa binary container and sealed-frame extensions (all non-`.lmnk` binary
+/// formats) enforced as a single source of truth across `.gitignore`, `.gitattributes` (`binary`),
+/// [`BINARY_OR_NON_LF_EXTS`], and [`FORBIDDEN_REPO_EXTENSIONS`].
+pub const LIMINIKA_BINARY_CONTAINER_EXTS: &[&str] =
+    &["lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmsr", "lmsn"];
+
 /// Binary or platform-CRLF extensions skipped during LF and text scans.
 pub const BINARY_OR_NON_LF_EXTS: &[&str] = words! {
     "lmnkb", "lmnkc", "lmnkl", "lmnkp", "lmsr", "lmsn", "safetensors", "gguf", "bin", "spv",

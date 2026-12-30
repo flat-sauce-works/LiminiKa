@@ -13,10 +13,10 @@ use crate::envelope::{
     ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, COMPANION_FORBIDDEN_EXACT_WORDS,
     CONSTITUTIONAL_BANNED_VOCAB, COPYLEFT_FORBIDDEN_TOKENS, CrateSpec, EXCISION_MAP_REL_PATH,
     FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS,
-    NONDETERMINISTIC_API_IDENTS, NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS,
-    NORMALIZED_FORBIDDEN_WORDS, PROD_PANIC_MACROS, PROD_PANIC_METHODS,
-    PUBLIC_DOC_EXCLAMATION_ALLOWLIST, PUBLIC_DOC_FORBIDDEN_TOKENS, PUBLIC_DOC_HYPE_WORDS,
-    REQUIRED_GITIGNORE_PATTERNS, WORKSPACE_CRATES, WorkspaceTier,
+    LIMINIKA_BINARY_CONTAINER_EXTS, NONDETERMINISTIC_API_IDENTS, NORMALIZED_FORBIDDEN_COMPOUNDS,
+    NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, PROD_PANIC_MACROS,
+    PROD_PANIC_METHODS, PUBLIC_DOC_EXCLAMATION_ALLOWLIST, PUBLIC_DOC_FORBIDDEN_TOKENS,
+    PUBLIC_DOC_HYPE_WORDS, REQUIRED_GITIGNORE_PATTERNS, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::gates::constitution::scan_disallowed_allow_or_expect_parsed;
 use crate::gates::purity::check_file_basic_hygiene;
@@ -466,8 +466,9 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<St
 }
 
 /// Pure validator verifying every required `.gitignore` protection pattern in
-/// [`REQUIRED_GITIGNORE_PATTERNS`] is present as an active non-comment line and is never negated
-/// by an exact `!<pattern>` rule (while preserving legitimate unrelated negations such as
+/// [`REQUIRED_GITIGNORE_PATTERNS`] plus every `*.<ext>` derived from the single-SSOT
+/// [`LIMINIKA_BINARY_CONTAINER_EXTS`] is present as an active non-comment line and is never
+/// negated by an exact `!<pattern>` rule (while preserving legitimate unrelated negations such as
 /// `!.env.example` or `!apps/liminika/models/.gitkeep`).
 pub fn audit_gitignore_required_patterns(raw: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -479,8 +480,15 @@ pub fn audit_gitignore_required_patterns(raw: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    for &pattern in REQUIRED_GITIGNORE_PATTERNS {
-        if !active_lines.contains(pattern) {
+    let mut required: Vec<String> = REQUIRED_GITIGNORE_PATTERNS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for &ext in LIMINIKA_BINARY_CONTAINER_EXTS {
+        required.push(format!("*.{ext}"));
+    }
+    for pattern in &required {
+        if !active_lines.contains(pattern.as_str()) {
             violations.push(format!(
                 "Gitignore gate: `.gitignore` is missing required ignore pattern `{pattern}`"
             ));
@@ -489,6 +497,41 @@ pub fn audit_gitignore_required_patterns(raw: &str) -> Vec<String> {
         if active_lines.contains(negated.as_str()) {
             violations.push(format!(
                 "Gitignore gate: `.gitignore` must not negate required ignore pattern `{negated}`"
+            ));
+        }
+    }
+    violations
+}
+
+/// Pure validator verifying `.gitattributes` uses pure LF and marks every extension in the
+/// single-SSOT [`LIMINIKA_BINARY_CONTAINER_EXTS`] strictly as `binary` (and never `text`).
+pub fn audit_gitattributes_required_binary_patterns(raw: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    if raw.contains('\r') {
+        violations
+            .push("Gitattributes gate: `.gitattributes` must use pure LF line endings".to_string());
+    }
+    let mut attrs_by_glob: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for line in raw.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        if let Some(glob) = parts.next() {
+            attrs_by_glob.entry(glob).or_default().extend(parts);
+        }
+    }
+    for &ext in LIMINIKA_BINARY_CONTAINER_EXTS {
+        let glob = format!("*.{ext}");
+        let attrs = attrs_by_glob.get(glob.as_str());
+        let has_binary = attrs.is_some_and(|list| list.contains(&"binary"));
+        let has_text = attrs.is_some_and(|list| {
+            list.iter()
+                .any(|a| *a == "text" || a.starts_with("text=") || a.starts_with("eol="))
+        });
+        if !has_binary || has_text {
+            violations.push(format!(
+                "Gitattributes gate: `.gitattributes` must mark `{glob}` strictly as `binary`"
             ));
         }
     }
@@ -542,6 +585,17 @@ pub fn check_gitignore_required_patterns(repo_root: &Path) -> Vec<String> {
     match fs::read_to_string(&path) {
         Ok(raw) => audit_gitignore_required_patterns(&raw),
         Err(e) => vec![format!("Gitignore gate: failed to read `.gitignore`: {e}")],
+    }
+}
+
+/// Verifies that the workspace `.gitattributes` marks every binary container extension as `binary`.
+pub fn check_gitattributes_required_binary_patterns(repo_root: &Path) -> Vec<String> {
+    let path = repo_root.join(".gitattributes");
+    match fs::read_to_string(&path) {
+        Ok(raw) => audit_gitattributes_required_binary_patterns(&raw),
+        Err(e) => vec![format!(
+            "Gitattributes gate: failed to read `.gitattributes`: {e}"
+        )],
     }
 }
 
@@ -907,27 +961,74 @@ mod tests {
     }
 
     #[test]
-    fn positive_and_negative_controls_for_gitignore_required_patterns() {
+    fn positive_and_negative_controls_for_gitignore_and_gitattributes_ssot() {
+        use crate::envelope::{
+            ALLOWED_REPO_EXTENSIONS, BINARY_OR_NON_LF_EXTS, FORBIDDEN_REPO_EXTENSIONS,
+        };
+
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root");
+        // Single-SSOT cross-table consistency for all LiminiKa binary container extensions.
+        for &ext in LIMINIKA_BINARY_CONTAINER_EXTS {
+            assert!(
+                BINARY_OR_NON_LF_EXTS.contains(&ext),
+                "LIMINIKA_BINARY_CONTAINER_EXTS `{ext}` missing from BINARY_OR_NON_LF_EXTS"
+            );
+            assert!(
+                FORBIDDEN_REPO_EXTENSIONS.contains(&ext),
+                "LIMINIKA_BINARY_CONTAINER_EXTS `{ext}` missing from FORBIDDEN_REPO_EXTENSIONS"
+            );
+            assert!(
+                !ALLOWED_REPO_EXTENSIONS.contains(&ext),
+                "LIMINIKA_BINARY_CONTAINER_EXTS `{ext}` must not appear in ALLOWED_REPO_EXTENSIONS"
+            );
+        }
+
         let live_hits = check_gitignore_required_patterns(root);
         assert!(
             live_hits.is_empty(),
             "live .gitignore failed required patterns gate: {live_hits:?}"
+        );
+        let live_attr_hits = check_gitattributes_required_binary_patterns(root);
+        assert!(
+            live_attr_hits.is_empty(),
+            "live .gitattributes failed binary container SSOT gate: {live_attr_hits:?}"
         );
 
         let missing_hits = audit_gitignore_required_patterns("target/\n# __pycache__/\n");
         assert!(missing_hits.iter().any(|m| m.contains("__pycache__/")));
         assert!(missing_hits.iter().any(|m| m.contains("fuzz/Cargo.lock")));
         assert!(missing_hits.iter().any(|m| m.contains(".scratch/")));
+        assert!(missing_hits.iter().any(|m| m.contains("*.lmnkb")));
+        assert!(missing_hits.iter().any(|m| m.contains("lmnk.conf")));
 
         let mut negated_raw = REQUIRED_GITIGNORE_PATTERNS.join("\n");
-        negated_raw.push_str("\n!.env.example\n!fuzz/Cargo.lock\n!*.ndjson\n");
+        for &ext in LIMINIKA_BINARY_CONTAINER_EXTS {
+            negated_raw.push_str(&format!("\n*.{ext}"));
+        }
+        negated_raw.push_str("\n!.env.example\n!fuzz/Cargo.lock\n!*.ndjson\n!*.lmnkb\n");
         let neg_hits = audit_gitignore_required_patterns(&negated_raw);
         assert!(neg_hits.iter().any(|m| m.contains("!fuzz/Cargo.lock")));
         assert!(neg_hits.iter().any(|m| m.contains("!*.ndjson")));
+        assert!(neg_hits.iter().any(|m| m.contains("!*.lmnkb")));
         assert!(!neg_hits.iter().any(|m| m.contains(".env.example")));
+
+        // Mutation control for `.gitattributes`: missing `*.lmnkb binary` or marking as `text`
+        // must fail closed.
+        let attr_missing =
+            "*.lmnkc binary\n*.lmnkl binary\n*.lmnkp binary\n*.lmsr binary\n*.lmsn binary\n";
+        let attr_missing_hits = audit_gitattributes_required_binary_patterns(attr_missing);
+        assert!(
+            attr_missing_hits.iter().any(|m| m.contains("*.lmnkb")),
+            "missing *.lmnkb binary must fail closed, got {attr_missing_hits:?}"
+        );
+        let attr_text_mut = format!("{attr_missing}*.lmnkb text eol=lf\n");
+        let attr_text_hits = audit_gitattributes_required_binary_patterns(&attr_text_mut);
+        assert!(
+            attr_text_hits.iter().any(|m| m.contains("*.lmnkb")),
+            "*.lmnkb marked text must fail closed, got {attr_text_hits:?}"
+        );
     }
 
     #[test]

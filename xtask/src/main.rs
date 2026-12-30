@@ -94,7 +94,7 @@ fn print_help() {
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy & rustdoc for `x86_64-unknown-linux-gnu`.\n\
-           --check-toolchains   Print active `+stable` version and run 5-step locked MSRV checks\n\
+           --check-toolchains   Print active `+stable` version and run locked MSRV & wasm32 checks\n\
                                 (MSRV read dynamically from root `Cargo.toml`; opt-in only).\n\
            --update-stable      Only with `--check-toolchains`: run `rustup update stable` first\n\
                                 (never bare `rustup update`, preserving pinned MSRV/Miri).\n\
@@ -411,6 +411,10 @@ fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
         (
             "liminika-kit minimal",
             step("-p liminika-kit --no-default-features --all-targets"),
+        ),
+        (
+            "liminika-kit native (0 serve/LLM)",
+            step("-p liminika-kit --no-default-features --features native --all-targets"),
         ),
         (
             "liminika-kit serve (0 LLM)",
@@ -1110,7 +1114,11 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         );
 
         let steps = build_msrv_check_steps("1.100.0");
-        assert_eq!(steps.len(), 8);
+        assert_eq!(steps.len(), 9);
+        assert!(steps.iter().any(|(_, argv)| {
+            argv.windows(3)
+                .any(|w| w == ["--no-default-features", "--features", "native"])
+        }));
         for (label, argv) in &steps {
             assert_eq!(argv[0], "+1.100.0", "step `{label}` must target +1.100.0");
             assert!(
@@ -1127,7 +1135,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
             .iter()
             .filter(|c| c.wasm_compatible)
             .count();
-        let actual_wasm: usize = steps[6..8]
+        let actual_wasm: usize = steps[7..9]
             .iter()
             .map(|(_, argv)| argv.iter().filter(|a| a.as_str() == "-p").count())
             .sum();

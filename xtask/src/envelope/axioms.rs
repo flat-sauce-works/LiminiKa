@@ -339,6 +339,21 @@ pub const EA04_CANONICAL_SCRUB_PRIMITIVES: (&str, &[&str]) = (
     ],
 );
 
+/// Trusted workspace RAII byte-scrubbing guard structs (`(file_rel, type_name)`) whose own
+/// production `impl Drop` definitions are unconditionally audited by Axiom EA-04-3 (non-vacuous
+/// scrub callee + by-value `black_box` DSE rejection) and recognized inside `VerifiedWrapper`
+/// fields alongside `Zeroizing`.
+pub const EA04_TRUSTED_SCRUB_GUARDS: &[(&str, &str)] = &[
+    (
+        "substrate/abstraction/liminal/src/axiom.rs",
+        "ScrubBytesGuard",
+    ),
+    (
+        "substrate/interpretation/codec/src/state_store.rs",
+        "ScrubVecGuard",
+    ),
+];
+
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
 /// (empty `Drop` or `.clear()`-only fails closed under Axiom EA-04-3).
 pub const EA04_SCRUB_CALLEE_NAMES: &[&str] = &[
@@ -361,6 +376,7 @@ pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
     "substrate/interpretation/runtime/src/",
     "adapters/llm/src/",
     "adapters/shadow/src/",
+    "apps/liminika/cli/src/",
     "apps/liminika/kit/src/",
     "apps/liminika/llama/src/",
 ];

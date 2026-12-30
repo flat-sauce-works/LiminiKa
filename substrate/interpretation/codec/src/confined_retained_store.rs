@@ -194,6 +194,7 @@ pub struct ConfinedRetainedStore {
     total_nodes_stored: usize,
     total_records_appended: u64,
     broadcast_locked: bool,
+    purged: bool,
 }
 
 impl ConfinedRetainedStore {
@@ -201,12 +202,16 @@ impl ConfinedRetainedStore {
     /// space_binding_blake3)`.
     ///
     /// # Errors
-    /// Returns [`RetainedStoreError::LimitExceeded`] if `config` fails validation.
+    /// Returns [`RetainedStoreError::SpaceBindingMismatch`] if `space_binding_blake3` is all-zero,
+    /// or [`RetainedStoreError::LimitExceeded`] if `config` fails validation.
     pub fn new(
         domain_tag: u64,
         space_binding_blake3: [u8; 32],
         config: RetainedStoreConfig,
     ) -> Result<Self, RetainedStoreError> {
+        if space_binding_blake3 == [0u8; 32] {
+            return Err(RetainedStoreError::SpaceBindingMismatch);
+        }
         config.validate()?;
         Ok(Self {
             domain_tag,
@@ -221,6 +226,7 @@ impl ConfinedRetainedStore {
             total_nodes_stored: 0,
             total_records_appended: 0,
             broadcast_locked: false,
+            purged: false,
         })
     }
 
@@ -229,6 +235,25 @@ impl ConfinedRetainedStore {
     #[must_use]
     pub const fn is_broadcast_locked(&self) -> bool {
         self.broadcast_locked
+    }
+
+    /// Returns `true` after Depth-3 persistent purge has erased RAM key-binding material and
+    /// retired this store instance from further sealing or expansion.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_purged(&self) -> bool {
+        self.purged
+    }
+
+    #[inline]
+    fn ensure_operational(&self) -> Result<(), RetainedStoreError> {
+        if self.broadcast_locked {
+            return Err(RetainedStoreError::BroadcastLockoutActive);
+        }
+        if self.purged || self.space_binding_blake3 == [0u8; 32] {
+            return Err(RetainedStoreError::SpaceBindingMismatch);
+        }
+        Ok(())
     }
 
     /// Returns total persisted confined `LMSN` nodes currently tracked.
@@ -262,7 +287,7 @@ impl ConfinedRetainedStore {
     /// broadcast-locked).
     #[must_use]
     pub fn max_active_depth(&self) -> u8 {
-        if self.broadcast_locked {
+        if self.broadcast_locked || self.purged {
             return 0;
         }
         for d in (0..self.frontier.len()).rev() {
@@ -274,11 +299,11 @@ impl ConfinedRetainedStore {
     }
 
     /// Returns the `index`-th tracked frontier node digest at `depth` (`None` when
-    /// broadcast-locked or out of bounds).
+    /// broadcast-locked, purged, or out of bounds).
     #[inline]
     #[must_use]
     pub fn frontier_digest_at(&self, depth: u8, index: usize) -> Option<RetainedNodeDigest> {
-        if self.broadcast_locked {
+        if self.broadcast_locked || self.purged {
             return None;
         }
         self.frontier
@@ -287,23 +312,23 @@ impl ConfinedRetainedStore {
             .map(|r| RetainedNodeDigest(r.node_blake3))
     }
 
-    /// Returns the count of tracked cold leaf nodes (`0` when broadcast-locked).
+    /// Returns the count of tracked cold leaf nodes (`0` when broadcast-locked or purged).
     #[inline(always)]
     #[must_use]
     pub fn leaf_count(&self) -> usize {
-        if self.broadcast_locked {
+        if self.broadcast_locked || self.purged {
             0
         } else {
             self.leaf_index.len()
         }
     }
 
-    /// Returns the `index`-th tracked cold leaf BLAKE3 digest (`None` when broadcast-locked or out
-    /// of bounds).
+    /// Returns the `index`-th tracked cold leaf BLAKE3 digest (`None` when broadcast-locked,
+    /// purged, or out of bounds).
     #[inline(always)]
     #[must_use]
     pub fn leaf_digest_at(&self, index: usize) -> Option<RetainedNodeDigest> {
-        if self.broadcast_locked {
+        if self.broadcast_locked || self.purged {
             return None;
         }
         self.leaf_index
@@ -327,9 +352,7 @@ impl ConfinedRetainedStore {
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<usize, RetainedStoreError> {
-        if self.broadcast_locked {
-            return Err(RetainedStoreError::BroadcastLockoutActive);
-        }
+        self.ensure_operational()?;
         let max_stream_bytes = LMSN_MAX_BUCKET_BYTES.saturating_sub(4 + LMSN_INNER_HEADER_BYTES);
         let next_frame_bytes = encoded_record_frame_bytes(input.payload.len())
             .ok_or(RetainedStoreError::LimitExceeded)?;
@@ -409,9 +432,7 @@ impl ConfinedRetainedStore {
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<usize, RetainedStoreError> {
-        if self.broadcast_locked {
-            return Err(RetainedStoreError::BroadcastLockoutActive);
-        }
+        self.ensure_operational()?;
         if self.active_leaf.is_empty() {
             return Ok(0);
         }
@@ -500,6 +521,12 @@ impl ConfinedRetainedStore {
         let leaf_record_count = borrowed.0.len() as u32;
         drop(borrowed);
         let leaf_digest = compute_opaque_payload_digest(digest_port, &leaf_sealed)?;
+        if staging.frontier[0]
+            .iter()
+            .any(|existing| existing.node_blake3 == leaf_digest)
+        {
+            return Err(RetainedStoreError::MalformedPayload);
+        }
         let leaf_ref = RetainedNodeRef {
             depth: 0,
             min_epoch,
@@ -551,6 +578,12 @@ impl ConfinedRetainedStore {
             );
             let sealed = seal_confined_retained_node(&seal_in, kek, aead, nonce_source)?;
             let node_blake3 = compute_opaque_payload_digest(digest_port, &sealed)?;
+            if staging.frontier[depth + 1]
+                .iter()
+                .any(|existing| existing.node_blake3 == node_blake3)
+            {
+                return Err(RetainedStoreError::MalformedPayload);
+            }
             let parent_ref = RetainedNodeRef {
                 depth: next_depth,
                 min_epoch: p_min_epoch,
@@ -664,9 +697,7 @@ impl ConfinedRetainedStore {
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
     ) -> Result<ConfinedRollupInspection, RetainedStoreError> {
-        if self.broadcast_locked {
-            return Err(RetainedStoreError::BroadcastLockoutActive);
-        }
+        self.ensure_operational()?;
         let key = confined_retained_blob_key(node_digest);
         let Some(raw_bytes) = store.get_blob(&key, LMSN_MAX_SEAL_BYTES)? else {
             return Err(RetainedStoreError::MissingNode);
@@ -767,9 +798,7 @@ impl ConfinedRetainedStore {
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
     ) -> Result<ConfinedExpansionBatch, RetainedStoreError> {
-        if self.broadcast_locked {
-            return Err(RetainedStoreError::BroadcastLockoutActive);
-        }
+        self.ensure_operational()?;
         if target_digests.len() > self.config.max_expand_nodes_per_turn {
             return Err(RetainedStoreError::LimitExceeded);
         }
@@ -953,9 +982,7 @@ impl ConfinedRetainedStore {
         scope_key: u64,
         generation: u64,
     ) -> Result<(), RetainedStoreError> {
-        if self.broadcast_locked {
-            return Err(RetainedStoreError::BroadcastLockoutActive);
-        }
+        self.ensure_operational()?;
         if scope_key != 0 {
             let before = self.scope_watermarks.get(&scope_key).copied();
             self.scope_watermarks
@@ -985,9 +1012,7 @@ impl ConfinedRetainedStore {
         aead: &dyn AeadCipherPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<(), RetainedStoreError> {
-        if self.broadcast_locked {
-            return Err(RetainedStoreError::BroadcastLockoutActive);
-        }
+        self.ensure_operational()?;
         let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
         let mut merged = self.scope_watermarks.clone();
         if let Some(existing_raw) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? {
@@ -1038,9 +1063,7 @@ impl ConfinedRetainedStore {
         kek: &SlotKek,
         aead: &dyn AeadCipherPort,
     ) -> Result<usize, RetainedStoreError> {
-        if self.broadcast_locked {
-            return Err(RetainedStoreError::BroadcastLockoutActive);
-        }
+        self.ensure_operational()?;
         let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
         let Some(raw) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? else {
             return Ok(0);
@@ -1101,6 +1124,7 @@ impl ConfinedRetainedStore {
             }
         }
         self.persisted_blob_keys = remaining_keys;
+        self.purged = true;
         self.zero_scrub_ram_only();
         match first_err {
             Some(err) => Err(err),

@@ -78,8 +78,8 @@ pub const DOMAIN_SEAL_PAYLOAD_AAD: &[u8] = b"LMNK-V1-SEAL-AAD\0";
 ///
 /// Uses fixed `u64` little-endian length prefixes (`0` unchecked truncation) and strictly excludes
 /// host paths, `state_rel`, `topology_crc32`, and wall-clock timestamps so moving state
-/// directories or editing unrelated public blueprint nodes never invalidates sealed long-term
-/// memory.
+/// directories or editing unrelated public blueprint nodes never invalidates sealed persistent
+/// state.
 #[must_use]
 pub fn compute_space_binding_blake3(
     digest_port: &dyn DigestPort,

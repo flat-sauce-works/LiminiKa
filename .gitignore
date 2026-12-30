@@ -193,10 +193,12 @@ datasets/*
 !datasets/.gitkeep
 
 # -----------------------------------------------------------------------------
-# LiminiKa Runtime State & Binary Containers (Universal 4-Extension Model)
+# LiminiKa Runtime State & Binary Containers (Text .lmnk + 6 Binary Extensions)
 # -----------------------------------------------------------------------------
 # Tracked: *.lmnk (portable declarative boundary blueprint, UTF-8 text)
-# Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package), *.lmsr (Level-2 replay), *.lmsn (confined retained node)
+# Ignored: *.lmnkb (base artifact/retained), *.lmnkl (local state), *.lmnkc (cache), *.lmnkp (package), *.lmsr (Level-2 replay), *.lmsn (confined retained node)
+*.lmnkb
+*.lmnkb.*
 *.lmnkl
 *.lmnkl.*
 *.lmnkc
@@ -230,6 +232,7 @@ datasets/*
 .env
 .env.*
 !.env.example
+lmnk.conf
 # Local and test Ed25519 signing seeds and PKCS#12 stores (keep test keys inside /.scratch/; *.pub is tracked)
 *.pem
 *.p12

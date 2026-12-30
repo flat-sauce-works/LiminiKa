@@ -27,15 +27,15 @@ pub use crate::retained_checkpoint::{
     RetainedNodeHeader, decode_public_retained_node_lmnkb, encode_public_retained_node_lmnkb,
 };
 use crate::retained_checkpoint::{
-    decode_public_watermark_checkpoint_lmnkb, encode_public_watermark_checkpoint_lmnkb,
-    is_blob_absent, merge_watermarks_monotonic, public_retained_watermark_key,
+    decode_public_watermark_checkpoint_for_merge, decode_public_watermark_checkpoint_lmnkb,
+    encode_public_watermark_checkpoint_lmnkb, is_blob_absent, merge_watermarks_monotonic,
+    public_retained_watermark_key,
 };
 use crate::retained_seal::{
     MAX_RECORDS_PER_RETAINED_NODE, MAX_RETAINED_STORE_DEPTH, OpaqueRetainedRecord,
     RETAINED_RECORD_HEADER_BYTES, RetainedRecordKind, RetainedRecordMeta, RetainedStoreError,
     compute_opaque_payload_digest, validate_distinct_nonzero_digests,
 };
-use crate::trace_codec::RejectAllSignatureVerifier;
 
 /// Open extension section ID `0x0500`: `40 B` `align(8)` folded retained node header in `.lmnkb`.
 pub const SECTION_RETAINED_NODE_HEADER: u16 = 0x0500;
@@ -156,6 +156,35 @@ impl RetainedNodeRef {
         node_blake3: [0u8; 32],
         record_count: 0,
     };
+}
+
+/// Paired signing key and signature verifier context required for authenticated writes on
+/// [`PublicRetainedStore`].
+///
+/// Bundling both ports makes it unrepresentable at compile time to sign newly flushed nodes or
+/// watermark checkpoints without also strictly verifying any existing persisted watermark
+/// checkpoint before merging.
+#[derive(Clone, Copy)]
+pub struct PublicRetainedSigner<'a> {
+    /// Private signing key authenticating newly encoded `.lmnkb` nodes and watermark checkpoints.
+    pub signing_key: &'a dyn SigningKeyPort,
+    /// Signature verifier validating the signer's key and verifying existing persisted checkpoints.
+    pub sig_verifier: &'a dyn SignatureVerifierPort,
+}
+
+impl<'a> PublicRetainedSigner<'a> {
+    /// Constructs a paired signing/verification context for [`PublicRetainedStore`] writes.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(
+        signing_key: &'a dyn SigningKeyPort,
+        sig_verifier: &'a dyn SignatureVerifierPort,
+    ) -> Self {
+        Self {
+            signing_key,
+            sig_verifier,
+        }
+    }
 }
 
 /// Borrowed input describing one opaque record appended to a retained store.
@@ -447,18 +476,44 @@ impl PublicRetainedStore {
         &self.leaf_index
     }
 
+    /// Returns the highest revoked generation for `scope_key` when `scope_key` is currently masked
+    /// by a [`RetainedRecordKind::RevocationTombstone`] watermark (`None` when unscoped, unknown,
+    /// or superseded by a strictly newer constraint generation).
+    #[must_use]
+    pub fn scope_revoked_up_to(&self, scope_key: u64) -> Option<u64> {
+        if scope_key == 0 {
+            return None;
+        }
+        self.scope_watermarks
+            .get(&scope_key)
+            .and_then(|wm| wm.revoked.then_some(wm.latest_generation))
+    }
+
+    /// Returns `true` when `generation` for `scope_key` is neither revoked nor superseded by the
+    /// store's current monotonic watermark state (`scope_key == 0` is always unscoped and allowed).
+    #[must_use]
+    pub fn scope_allows_constraint(&self, scope_key: u64, generation: u64) -> bool {
+        if scope_key == 0 {
+            return true;
+        }
+        self.scope_watermarks
+            .get(&scope_key)
+            .is_none_or(|wm| wm.allows_constraint(generation))
+    }
+
     /// Atomically appends one public opaque record, flushing the active leaf into `.lmnkb`
     /// storage and performing deterministic `4^d` rollups whenever `leaf_record_capacity` is
     /// reached (`INV-11`: zero in-memory state mutation on any encoding, cap, or storage failure).
     ///
     /// # Errors
-    /// Returns [`RetainedStoreError`] on digest, encoding, node-cap, or storage failure.
+    /// Returns [`RetainedStoreError`] on digest, encoding, duplicate-frontier, node-cap, or
+    /// storage failure.
     pub fn append_record(
         &mut self,
         input: RetainedRecordInput<'_>,
         store: &dyn LocalBlobStore,
         digest_port: &dyn DigestPort,
-        signing_key: Option<&dyn SigningKeyPort>,
+        signer: Option<PublicRetainedSigner<'_>>,
     ) -> Result<Vec<RetainedNodeRef>, RetainedStoreError> {
         let max_stream_bytes = PUBLIC_RETAINED_LEAF_MAX_BYTES.saturating_sub(4_096);
         let next_frame_bytes = encoded_record_frame_bytes(input.payload.len())
@@ -500,8 +555,7 @@ impl PublicRetainedStore {
                 .checked_add(next_frame_bytes)
                 .is_none_or(|sum| sum > max_stream_bytes);
             if overflows_turn_cap || overflows_leaf_cap {
-                persisted_pre =
-                    self.stage_and_commit_flush(None, store, digest_port, signing_key)?;
+                persisted_pre = self.stage_and_commit_flush(None, store, digest_port, signer)?;
             }
         }
 
@@ -515,7 +569,7 @@ impl PublicRetainedStore {
         }
 
         let persisted_now =
-            self.stage_and_commit_flush(Some(&next_record), store, digest_port, signing_key)?;
+            self.stage_and_commit_flush(Some(&next_record), store, digest_port, signer)?;
         self.total_records_appended = self.total_records_appended.saturating_add(1);
         persisted_pre.extend(persisted_now);
         Ok(persisted_pre)
@@ -525,17 +579,18 @@ impl PublicRetainedStore {
     /// and executes deterministic `4^d` rollups across saturated levels (`INV-11`).
     ///
     /// # Errors
-    /// Returns [`RetainedStoreError`] on ceiling, encoding, or [`LocalBlobStore`] error.
+    /// Returns [`RetainedStoreError`] on ceiling, encoding, duplicate-frontier, or
+    /// [`LocalBlobStore`] error.
     pub fn flush_active_leaf(
         &mut self,
         store: &dyn LocalBlobStore,
         digest_port: &dyn DigestPort,
-        signing_key: Option<&dyn SigningKeyPort>,
+        signer: Option<PublicRetainedSigner<'_>>,
     ) -> Result<Vec<RetainedNodeRef>, RetainedStoreError> {
         if self.active_leaf.is_empty() {
             return Ok(Vec::new());
         }
-        self.stage_and_commit_flush(None, store, digest_port, signing_key)
+        self.stage_and_commit_flush(None, store, digest_port, signer)
     }
 
     fn stage_and_commit_flush(
@@ -543,8 +598,9 @@ impl PublicRetainedStore {
         extra_record: Option<&OpaqueRetainedRecord>,
         store: &dyn LocalBlobStore,
         digest_port: &dyn DigestPort,
-        signing_key: Option<&dyn SigningKeyPort>,
+        signer: Option<PublicRetainedSigner<'_>>,
     ) -> Result<Vec<RetainedNodeRef>, RetainedStoreError> {
+        let signing_key = signer.map(|ctx| ctx.signing_key);
         let mut borrowed: Vec<(RetainedRecordMeta, &[u8])> =
             Vec::with_capacity(self.active_leaf.len() + usize::from(extra_record.is_some()));
         let mut min_epoch = u64::MAX;
@@ -588,6 +644,12 @@ impl PublicRetainedStore {
         };
         let (leaf_bytes, leaf_digest) =
             encode_public_retained_node_lmnkb(&leaf_in, digest_port, signing_key)?;
+        if next_frontier[0]
+            .iter()
+            .any(|existing| existing.node_blake3 == leaf_digest)
+        {
+            return Err(RetainedStoreError::MalformedPayload);
+        }
         let leaf_ref = RetainedNodeRef {
             depth: 0,
             min_epoch,
@@ -646,6 +708,12 @@ impl PublicRetainedStore {
             };
             let (bytes, digest) =
                 encode_public_retained_node_lmnkb(&enc_in, digest_port, signing_key)?;
+            if next_frontier[depth + 1]
+                .iter()
+                .any(|existing| existing.node_blake3 == digest)
+            {
+                return Err(RetainedStoreError::MalformedPayload);
+            }
             let parent_ref = RetainedNodeRef {
                 depth: next_depth,
                 min_epoch: p_min_epoch,
@@ -670,12 +738,11 @@ impl PublicRetainedStore {
                 if let Some(existing_raw) =
                     store.get_blob(&wm_key, PUBLIC_RETAINED_LEAF_MAX_BYTES as u64)?
                 {
-                    let existing_wm = decode_public_watermark_checkpoint_lmnkb(
+                    let existing_wm = decode_public_watermark_checkpoint_for_merge(
                         &existing_raw,
                         self.domain_tag,
-                        &BaseArtifactPolicy::RequireContentHash,
                         digest_port,
-                        &RejectAllSignatureVerifier,
+                        signer,
                     )?;
                     merge_watermarks_monotonic(&mut staged_watermarks, &existing_wm);
                 }
@@ -756,19 +823,18 @@ impl PublicRetainedStore {
         &mut self,
         store: &dyn LocalBlobStore,
         digest_port: &dyn DigestPort,
-        signing_key: Option<&dyn SigningKeyPort>,
+        signer: Option<PublicRetainedSigner<'_>>,
     ) -> Result<(), RetainedStoreError> {
         let wm_key = public_retained_watermark_key(self.domain_tag);
         let mut merged = self.scope_watermarks.clone();
         if let Some(existing_raw) =
             store.get_blob(&wm_key, PUBLIC_RETAINED_LEAF_MAX_BYTES as u64)?
         {
-            let existing_wm = decode_public_watermark_checkpoint_lmnkb(
+            let existing_wm = decode_public_watermark_checkpoint_for_merge(
                 &existing_raw,
                 self.domain_tag,
-                &BaseArtifactPolicy::RequireContentHash,
                 digest_port,
-                &RejectAllSignatureVerifier,
+                signer,
             )?;
             merge_watermarks_monotonic(&mut merged, &existing_wm);
         }
@@ -783,7 +849,7 @@ impl PublicRetainedStore {
             &self.producer_tag,
             &merged,
             digest_port,
-            signing_key,
+            signer.map(|ctx| ctx.signing_key),
         )?;
         store.put_blob(&wm_key, &bytes)?;
         self.scope_watermarks = merged;

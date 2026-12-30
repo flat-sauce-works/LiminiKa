@@ -50,8 +50,8 @@ use self::excisions::check_excision_tombstones;
 pub use self::excisions::query_why_locus;
 use self::integrity_audit::{
     check_citation_cff_schema, check_code_integrity_hygiene, check_frozen_archive_integrity,
-    check_gitignore_required_patterns, check_isolated_crate_hygiene,
-    check_public_docs_terminology_and_tone,
+    check_gitattributes_required_binary_patterns, check_gitignore_required_patterns,
+    check_isolated_crate_hygiene, check_public_docs_terminology_and_tone,
 };
 pub use self::passport::check_single_crate;
 use self::passport::check_workspace_passports;
@@ -82,6 +82,7 @@ pub fn run_checks_with_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     violations.extend(check_frozen_archive_integrity(repo_root));
     violations.extend(check_citation_cff_schema(repo_root));
     violations.extend(check_gitignore_required_patterns(repo_root));
+    violations.extend(check_gitattributes_required_binary_patterns(repo_root));
     violations.extend(check_unsafe_constitution(repo_root, tree));
     violations.extend(check_confinement_constitution(repo_root, tree));
     violations.extend(check_public_error_enums_default_enforcement(

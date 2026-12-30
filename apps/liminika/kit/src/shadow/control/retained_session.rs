@@ -28,9 +28,9 @@ use std::fmt;
 use liminika_runtime::{
     AeadCipherPort, BaseArtifactPolicy, BroadcastProfile, ConfinedExpansionBatch,
     ConfinedRetainedStore, DigestPort, LocalBlobStore, OpaqueRetainedRecord,
-    PublicRetainedExpansion, PublicRetainedStore, RETAINED_STORE_WIDTH, RetainedNodeDigest,
-    RetainedNodeRef, RetainedRecordInput, RetainedRecordKind, RetainedStoreError,
-    SignatureVerifierPort, SigningKeyPort, SlotKek, SpaceId, TempNonceSource,
+    PublicRetainedExpansion, PublicRetainedSigner, PublicRetainedStore, RETAINED_STORE_WIDTH,
+    RetainedNodeDigest, RetainedNodeRef, RetainedRecordInput, RetainedRecordKind,
+    RetainedStoreError, SignatureVerifierPort, SlotKek, SpaceId, TempNonceSource,
 };
 use liminika_shadow::{
     ConfinedContinuationPlan, ConfinedFoldLog, ConfinedSectorTree, ContextProvider, LocalFrameSpec,
@@ -355,11 +355,11 @@ impl ShadowRetainedSession {
         input: RetainedRecordInput<'_>,
         store: &dyn LocalBlobStore,
         digest_port: &dyn DigestPort,
-        signing_key: Option<&dyn SigningKeyPort>,
+        signer: Option<PublicRetainedSigner<'_>>,
     ) -> Result<Vec<RetainedNodeRef>, KitError> {
-        let persisted =
-            self.public_retained
-                .append_record(input, store, digest_port, signing_key)?;
+        let persisted = self
+            .public_retained
+            .append_record(input, store, digest_port, signer)?;
         for node_ref in &persisted {
             let _ = self
                 .board
@@ -418,11 +418,11 @@ impl ShadowRetainedSession {
         &mut self,
         store: &dyn LocalBlobStore,
         digest_port: &dyn DigestPort,
-        signing_key: Option<&dyn SigningKeyPort>,
+        signer: Option<PublicRetainedSigner<'_>>,
     ) -> Result<Vec<RetainedNodeRef>, KitError> {
         let persisted = self
             .public_retained
-            .flush_active_leaf(store, digest_port, signing_key)?;
+            .flush_active_leaf(store, digest_port, signer)?;
         for node_ref in &persisted {
             let _ = self
                 .board

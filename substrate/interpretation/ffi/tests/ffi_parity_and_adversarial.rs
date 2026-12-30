@@ -669,7 +669,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     let mut old_ver = buf;
     old_ver[4..8].copy_from_slice(&0x0000_0700u32.to_le_bytes());
     assert_eq!(
-        // SAFETY: Valid slice with legacy v0.7/v0.8 version.
+        // SAFETY: Valid slice with unsupported container version.
         unsafe { lmnk_container_verify(old_ver.as_ptr(), written, &mut rep) },
         LMNK_ERR_VERSION_MISMATCH
     );

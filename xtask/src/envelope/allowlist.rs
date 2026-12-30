@@ -49,16 +49,13 @@ pub enum NecessityProof {
     },
 }
 
-/// Required `.gitignore` patterns enforced fail-closed to prevent leaking local agent workspaces,
-/// unpinned fuzz lockfiles, runtime containers, secret keys, Python bytecode, or scratch logs.
+/// Required non-container `.gitignore` patterns enforced fail-closed alongside
+/// `LIMINIKA_BINARY_CONTAINER_EXTS` (`*.<ext>`) to prevent leaking local agent workspaces,
+/// local config overrides, unpinned fuzz lockfiles, secret keys, Python bytecode, or scratch logs.
 pub const REQUIRED_GITIGNORE_PATTERNS: &[&str] = &[
     ".agent/",
     "fuzz/Cargo.lock",
-    "*.lmnkl",
-    "*.lmnkc",
-    "*.lmnkp",
-    "*.lmsr",
-    "*.lmsn",
+    "lmnk.conf",
     "*.corrupt",
     "*.key",
     "*.pem",
