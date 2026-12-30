@@ -8,7 +8,6 @@ from __future__ import annotations
 import ctypes
 import datetime
 import hashlib
-import locale
 import os
 import platform
 import re
@@ -16,7 +15,7 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 # Positive-Only permissive license allowlist (never list disallowed licenses).
 ALLOWED_PERMISSIVE_LICENSES: frozenset[str] = frozenset(
@@ -436,73 +435,16 @@ def probe_ram_mib() -> dict[str, int | None]:
     return {"ram_total_mib": None, "ram_used_mib": None, "ram_avail_mib": None}
 
 
-_UTF8_ENCODING_ALIASES: frozenset[str] = frozenset({"utf-8", "utf8", "utf_8"})
-
-
-def _normalize_console_encoding_candidates(encodings: Sequence[str]) -> tuple[str, ...]:
-    """Deduplicate non-UTF-8 candidate codec names preserving first-seen order."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw_enc in encodings:
-        enc = str(raw_enc).strip()
-        if not enc:
-            continue
-        low = enc.lower()
-        if low in _UTF8_ENCODING_ALIASES or low in seen:
-            continue
-        seen.add(low)
-        out.append(enc)
-    return tuple(out)
-
-
-def _default_console_fallback_encodings() -> tuple[str, ...]:
-    """Return host-derived non-UTF-8 console fallback encodings without locale hardcoding."""
-    raw: list[str] = []
-    if sys.platform == "win32":
-        try:
-            cp = int(ctypes.windll.kernel32.GetConsoleOutputCP())
-            if cp > 0 and cp != 65001:
-                raw.append(f"cp{cp}")
-        except (OSError, AttributeError, ValueError):
-            pass
-        raw.extend(("oem", "mbcs"))
-    get_enc = getattr(locale, "getencoding", None)
-    try:
-        host_enc = get_enc() if callable(get_enc) else locale.getpreferredencoding(False)
-        if isinstance(host_enc, str) and host_enc.strip():
-            raw.append(host_enc)
-    except Exception:
-        pass
-    return _normalize_console_encoding_candidates(raw)
-
-
-def decode_console_bytes(
-    raw: bytes,
-    *,
-    fallback_encodings: Sequence[str] | None = None,
-) -> str:
-    """Decode CLI stdout bytes via strict UTF-8, host/injected codepages, then UTF-8 replace."""
-    if not raw:
-        return ""
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    candidates = (
-        _default_console_fallback_encodings()
-        if fallback_encodings is None
-        else _normalize_console_encoding_candidates(fallback_encodings)
-    )
-    for enc in candidates:
-        try:
-            return raw.decode(enc)
-        except (LookupError, UnicodeDecodeError):
-            continue
-    return raw.decode("utf-8", errors="replace")
+_WINDOWS_POWER_SCHEME_GUIDS: dict[str, str] = {
+    "381b4222-f694-41f0-9685-ff5bb260df2e": "balanced",
+    "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c": "high_performance",
+    "a1841308-3541-4fab-bc81-f71556f20b4a": "power_saver",
+    "e9a42b02-d5df-448d-aa00-03f14749eb61": "ultimate_performance",
+}
 
 
 def probe_power_plan() -> str:
-    """Capture active Windows power plan display name without scheme GUIDs."""
+    """Classify active Windows power plan from pure ASCII powercfg GUID without display names."""
     if platform.system() != "Windows":
         return "not_applicable"
     try:
@@ -513,18 +455,16 @@ def probe_power_plan() -> str:
             check=False,
         )
         if proc.returncode == 0:
-            raw_out = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout).encode("utf-8")
-            decoded = decode_console_bytes(raw_out).strip()
-            match = re.search(r"\(([^()]+)\)\s*$", decoded)
+            raw_out = proc.stdout
+            if isinstance(raw_out, bytes):
+                ascii_out = raw_out.decode("ascii", errors="ignore")
+            elif isinstance(raw_out, str):
+                ascii_out = raw_out.encode("ascii", errors="ignore").decode("ascii")
+            else:
+                ascii_out = ""
+            match = _UUID_RE.search(ascii_out)
             if match:
-                plan = match.group(1).strip()
-                if (
-                    plan
-                    and "\ufffd" not in plan
-                    and not has_disallowed_control_or_bidi(plan)
-                    and find_host_path_violation(plan) is None
-                ):
-                    return plan
+                return _WINDOWS_POWER_SCHEME_GUIDS.get(match.group(0).lower(), "custom")
     except (OSError, subprocess.SubprocessError):
         pass
     return "unknown"

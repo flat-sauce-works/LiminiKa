@@ -502,7 +502,7 @@ class PackAndProvenanceTests(unittest.TestCase):
         clean_payload = {
             "host": "127.0.0.1",
             "model_filename": "demo.gguf",
-            "power_plan": "Balanced",
+            "power_plan": "balanced",
             "device_mem_free_mib": 9000,
         }
         isolated_env = {
