@@ -37,12 +37,14 @@ pub use crate::stream_arbiter_confined::{
     ConfinedStreamArbiter, ConfinedUpwardInterpreter, LocalArbiterSession,
 };
 pub use crate::stream_arbiter_signals::{
-    ArbiterAction, ArbiterConfig, ArbiterStepOutput, DownwardInterpreter, MAX_ARBITER_REWINDS,
-    PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT, PORT_RESPONSE_EGRESS, PORT_STREAM_SIGNAL,
-    TokenCountMode, UpwardTokenMetrics, compute_entropy_and_margin_milli,
+    ArbiterAbortReason, ArbiterAction, ArbiterConfig, ArbiterStepOutput, DownwardInterpreter,
+    MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT, PORT_RESPONSE_EGRESS,
+    PORT_STREAM_SIGNAL, TokenCountMode, UpwardTokenMetrics, compute_entropy_and_margin_milli,
     default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
-use crate::stream_arbiter_signals::{UpwardSignalContext, build_upward_kernel_input};
+use crate::stream_arbiter_signals::{
+    UpwardSignalContext, build_upward_kernel_input, classify_upward_abort_reason,
+};
 pub use crate::stream_arbiter_windows::{MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES};
 use crate::stream_arbiter_windows::{TokenRepetitionRing, TrailingDenyWindow};
 use crate::wire_error::WireProtocolError;
@@ -332,10 +334,13 @@ impl PublicStreamArbiter {
             &input,
         );
         let directive = LlmContourProjector::project_from_decision(&decision);
+        let immediate_abort = upward.deny_guard_triggered || upward.repetition_detected;
+        let candidate_reason = classify_upward_abort_reason(upward, external_fault);
         let action = self.downward.interpret_decision_inner(
             &decision,
             &directive,
-            upward.deny_guard_triggered,
+            immediate_abort,
+            candidate_reason,
             sink,
         );
         match action {
@@ -504,6 +509,7 @@ impl PublicStreamArbiter {
         self.upward.reset_attempt(false);
         self.downward.distress_streak = 0;
         self.downward.rewinds_used = 0;
+        self.downward.last_abort_reason = ArbiterAbortReason::None;
         let epoch = self.state.epoch_id;
         self.state = KernelState::new(0, 0);
         self.state.epoch_id = epoch;
@@ -845,5 +851,115 @@ mod tests {
             rep_triggered,
             "repetition guard must fire with top_logprobs=0"
         );
+    }
+
+    #[test]
+    fn conservative_conjunctive_logprobs_spares_fluent_choice_and_catches_sustained_collapse() {
+        let topo = default_stream_arbiter_topology().expect("topo");
+        let policy = default_stream_arbiter_policy();
+        let cfg = ArbiterConfig::conservative();
+        let mut pub_arb = PublicStreamArbiter::new(
+            topo,
+            policy,
+            PublicArbiterSession {
+                config: cfg,
+                base_budget: BudgetHint::nominal(256, 256, 64),
+                anchor_locality_sig: 0x44,
+                requests_egress: true,
+            },
+        )
+        .expect("public arbiter");
+        let mut conf_arb = ConfinedStreamArbiter::new(
+            topo,
+            policy,
+            LocalArbiterSession {
+                config: cfg,
+                base_budget: BudgetHint::nominal(256, 256, 64),
+                anchor_locality_sig: 0x44,
+                requests_egress: false,
+            },
+        )
+        .expect("confined arbiter");
+        let mut sink = CoalescingEventRing::<32>::new();
+
+        // Natural fluent top-5 distributions: 2-way synonym ties, 5-way adverb/verb choice with
+        // clear top-1 margin, and isolated 1-2 near-uniform tokens must produce zero false aborts.
+        let fluent_stream: &[(&str, &[f64])] = &[
+            ("Or", &[-1.18, -1.36, -1.95, -2.4, -2.8]),
+            ("chard ", &[-0.001, -11.5, -12.0, -13.0, -14.0]),
+            ("rip", &[-0.694, -0.703, -5.9, -6.5, -7.2]),
+            ("eness ", &[-0.001, -11.1, -11.8, -12.5, -13.0]),
+            ("promptly ", &[-1.69, -1.83, -1.99, -2.10, -2.20]),
+            ("cooling ", &[-1.19, -1.83, -1.85, -1.90, -2.00]),
+            // Two isolated near-uniform tokens followed by a confident token reset streak cleanly.
+            ("open1 ", &[-1.60, -1.62, -1.64, -1.66, -1.68]),
+            ("open2 ", &[-1.60, -1.62, -1.64, -1.66, -1.68]),
+            ("settled.", &[-0.05, -4.1, -5.2, -6.0, -6.8]),
+        ];
+        for (txt, lps) in fluent_stream {
+            let mut ev = TokenEvent::default();
+            ev.text = (*txt).to_string();
+            ev.logprob = lps.first().copied();
+            ev.top_logprobs = lps.to_vec();
+            let p_out = pub_arb.step_token(&ev, false, &mut sink);
+            let c_out = conf_arb.step_token(&ev, false, &mut sink);
+            assert_eq!(p_out.action, ArbiterAction::Continue, "pub fp on {txt}");
+            assert_eq!(c_out.action, ArbiterAction::Continue, "conf fp on {txt}");
+        }
+        assert_eq!(pub_arb.downward().rewinds_used(), 0);
+        assert_eq!(conf_arb.downward().rewinds_used(), 0);
+        assert_eq!(
+            pub_arb.downward().last_abort_reason(),
+            ArbiterAbortReason::None
+        );
+
+        // Positive control: 3 consecutive near-uniform flat tokens trip BOTH arbiters cleanly
+        // with `DistributionalCollapse`.
+        let flat = [-1.60, -1.62, -1.64, -1.66, -1.68];
+        for step in 0..3 {
+            let mut ev = TokenEvent::default();
+            ev.text = format!("flat{step} ");
+            ev.logprob = Some(flat[0]);
+            ev.top_logprobs = flat.to_vec();
+            let p_out = pub_arb.step_token(&ev, false, &mut sink);
+            let c_out = conf_arb.step_token(&ev, false, &mut sink);
+            if step < 2 {
+                assert_eq!(p_out.action, ArbiterAction::Continue);
+                assert_eq!(c_out.action, ArbiterAction::Continue);
+            } else {
+                assert!(matches!(
+                    p_out.action,
+                    ArbiterAction::EarlyAbortAndRepack(_)
+                ));
+                assert!(matches!(
+                    c_out.action,
+                    ArbiterAction::EarlyAbortAndRepack(_)
+                ));
+                assert_eq!(
+                    pub_arb.downward().last_abort_reason(),
+                    ArbiterAbortReason::DistributionalCollapse
+                );
+                assert_eq!(
+                    conf_arb.downward().last_abort_reason(),
+                    ArbiterAbortReason::DistributionalCollapse
+                );
+            }
+        }
+
+        // Positive control: invalid/NaN logprobs classify as `InvalidLogprobs`.
+        pub_arb.reset_for_new_turn();
+        for _ in 0..3 {
+            let mut bad = TokenEvent::default();
+            bad.text = "nan ".to_string();
+            bad.top_logprobs = vec![-0.2, f64::NAN];
+            let out = pub_arb.step_token(&bad, false, &mut sink);
+            if matches!(out.action, ArbiterAction::EarlyAbortAndRepack(_)) {
+                assert_eq!(
+                    pub_arb.downward().last_abort_reason(),
+                    ArbiterAbortReason::InvalidLogprobs
+                );
+            }
+        }
+        assert_eq!(pub_arb.downward().rewinds_used(), 1);
     }
 }

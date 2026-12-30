@@ -33,8 +33,9 @@ pub use liminika_llm::{http, json_stream, stream_arbiter, wire, wire_error};
 
 pub use self::client::{
     CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, LoopbackAttemptPermit,
-    MAX_TRANSIENT_RETRIES, PublicArbitratedTurnInput, PublicRewindContext, PublicTurnResult,
-    SidecarClientConfig, SsePostParams, StreamTransport, TransportObservation, TransportTurnTiming,
+    MAX_TRANSIENT_RETRIES, PublicArbitratedTurnInput, PublicRewindContext,
+    PublicTurnFailureTelemetry, PublicTurnResult, SidecarClientConfig, SsePostParams,
+    StreamTransport, TransportObservation, TransportTurnTiming,
 };
 pub use self::error::{HttpError, JsonError, LlamaClientError, WireProtocolError};
 pub use self::kv_prefix::PublicStablePrefixHint;
@@ -53,7 +54,7 @@ pub use liminika_llm::json_stream::{
     ServerTimings, TokenEvent, parse_sse_json_event,
 };
 pub use liminika_llm::stream_arbiter::{
-    ArbiterAction, ArbiterConfig, ArbiterStepOutput, ConfinedStreamArbiter,
+    ArbiterAbortReason, ArbiterAction, ArbiterConfig, ArbiterStepOutput, ConfinedStreamArbiter,
     ConfinedUpwardInterpreter, DownwardInterpreter, LocalArbiterSession, MAX_ARBITER_REWINDS,
     MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES, PORT_GROUNDED_ANCHOR, PORT_GUARD_CONSTRAINT,
     PORT_RESPONSE_EGRESS, PORT_STREAM_SIGNAL, PublicArbiterSession, PublicStreamArbiter,

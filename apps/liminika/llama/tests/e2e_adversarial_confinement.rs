@@ -382,10 +382,13 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
 
     let gb_attempt1 = concat!(
         "HTTP/1.1 200 OK\r\n\r\n",
-        "data: {\"content\":\"uncertain \",\"stop\":false,\"completion_probabilities\":",
+        "data: {\"content\":\"uncertain1 \",\"stop\":false,\"completion_probabilities\":",
         "[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
         "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
-        "data: {\"content\":\"uncertain \",\"stop\":false,\"completion_probabilities\":",
+        "data: {\"content\":\"uncertain2 \",\"stop\":false,\"completion_probabilities\":",
+        "[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
+        "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
+        "data: {\"content\":\"uncertain3 \",\"stop\":false,\"completion_probabilities\":",
         "[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
         "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
     )

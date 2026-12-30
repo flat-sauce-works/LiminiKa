@@ -11,6 +11,7 @@ use liminika_llm::diagnostics::{
 use liminika_llm::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
 use liminika_llm::json_stream::{FinishReason, ServerTimings, TokenEvent};
 use liminika_llm::packer::{BudgetHint, PackCandidate, PublicPackedContext};
+use liminika_llm::stream_arbiter::ArbiterAbortReason;
 use liminika_llm::wire::{ConfinedOutboundBearerToken, PublicCompletionRequest};
 use liminika_llm::wire_error::WireDialect;
 use liminika_platform_net::LoopbackEndpoint;
@@ -270,6 +271,34 @@ pub struct PublicTurnResult {
     pub transport: TransportObservation,
 }
 
+/// Strictly `Copy`, zero-`String`, zero-secret partial cost and cause summary recorded on
+/// [`crate::client::LlamaSidecarClient`] whenever a public turn fails (`FailClosedAborted`,
+/// `TurnDeadlineExceeded`, `ContextOverflow`, `RetryBudgetExhausted`, or transport/wire failure).
+///
+/// Enables honest latency and rewind accounting on failed turns without enlarging
+/// [`LlamaClientError`] or violating `EA-04` / `INV-09`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublicTurnFailureTelemetry {
+    /// Total HTTP attempts dispatched before the turn failed.
+    pub attempts: u8,
+    /// Number of bounded stream-arbiter rewinds initiated before failing closed.
+    pub rewinds_performed: u8,
+    /// Count of early-aborted or fail-closed streaming attempts executed on this turn.
+    pub aborted_attempts: u8,
+    /// Cumulative wall-clock milliseconds spent across aborted streaming attempts.
+    pub aborted_elapsed_ms: u32,
+    /// Count of failed transient HTTP `429` / `503` retry attempts before failing.
+    pub transient_retry_count: u8,
+    /// Cumulative wall-clock milliseconds spent across failed transient HTTP `429` / `503` retries.
+    pub transient_retry_elapsed_ms: u32,
+    /// Combined wall-clock milliseconds spent across all attempts on this failed logical turn.
+    pub total_elapsed_ms: u32,
+    /// Static `Copy` arbiter abort cause code (`ArbiterAbortReason::None` for non-arbiter errors).
+    pub abort_reason: ArbiterAbortReason,
+    /// `true` when `cache_prompt: false` was enforced on the outgoing request.
+    pub cache_prompt_forced_off: bool,
+}
+
 /// Configuration for [`crate::client::LlamaSidecarClient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SidecarClientConfig {
@@ -313,6 +342,7 @@ pub(crate) struct PublicSessionState {
     pub(crate) latency_filter: LatencyPressureFilter,
     pub(crate) kv_prefix: PublicKvPrefixState,
     pub(crate) turn_epoch: u32,
+    pub(crate) last_public_failure: Option<PublicTurnFailureTelemetry>,
 }
 
 impl PublicSessionState {
@@ -322,6 +352,7 @@ impl PublicSessionState {
             latency_filter: LatencyPressureFilter::new(latency_config),
             kv_prefix: PublicKvPrefixState::new(),
             turn_epoch: 0,
+            last_public_failure: None,
         }
     }
 }

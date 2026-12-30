@@ -72,8 +72,9 @@ use crate::json_stream::TokenEvent;
 use crate::packer::{BudgetHint, PackCandidate, PackPriority, ScopedPackOutcome, pack_for_scope};
 use crate::sketcher::StreamSketcher;
 use crate::stream_arbiter_signals::{
-    ArbiterAction, ArbiterConfig, ArbiterStepOutput, DownwardInterpreter, TokenCountMode,
-    UpwardSignalContext, UpwardTokenMetrics, build_upward_kernel_input,
+    ArbiterAbortReason, ArbiterAction, ArbiterConfig, ArbiterStepOutput, DownwardInterpreter,
+    TokenCountMode, UpwardSignalContext, UpwardTokenMetrics, build_upward_kernel_input,
+    classify_upward_abort_reason,
 };
 use crate::stream_arbiter_windows::{TokenRepetitionRing, TrailingDenyWindow};
 use crate::wire_error::WireProtocolError;
@@ -343,10 +344,13 @@ impl ConfinedStreamArbiter {
             &input,
         );
         let directive = LlmContourProjector::project_from_decision(&decision);
+        let immediate_abort = upward.deny_guard_triggered || upward.repetition_detected;
+        let candidate_reason = classify_upward_abort_reason(upward, external_fault);
         let action = self.downward.interpret_decision_inner(
             &decision,
             &directive,
-            upward.deny_guard_triggered,
+            immediate_abort,
+            candidate_reason,
             sink,
         );
         match action {
@@ -459,6 +463,7 @@ impl ConfinedStreamArbiter {
         self.upward.reset_attempt(false);
         self.downward.distress_streak = 0;
         self.downward.rewinds_used = 0;
+        self.downward.last_abort_reason = ArbiterAbortReason::None;
         let epoch = self.state.epoch_id;
         self.state = KernelState::new(0, 0);
         self.state.epoch_id = epoch;

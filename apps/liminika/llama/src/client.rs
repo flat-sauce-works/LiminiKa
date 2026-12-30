@@ -31,8 +31,8 @@ use crate::loopback_target_to_endpoint;
 use crate::runtime_telemetry::latency_sample_to_axis_reading;
 pub use crate::session::{
     CompletionResumeMode, LoopbackAttemptPermit, MAX_TRANSIENT_RETRIES, PublicArbitratedTurnInput,
-    PublicRewindContext, PublicTurnResult, SidecarClientConfig, SsePostParams, StreamTransport,
-    TransportObservation, TransportTurnTiming,
+    PublicRewindContext, PublicTurnFailureTelemetry, PublicTurnResult, SidecarClientConfig,
+    SsePostParams, StreamTransport, TransportObservation, TransportTurnTiming,
 };
 use crate::session::{ConfinedSessionState, PublicSessionState};
 
@@ -222,18 +222,35 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         self.public_session.kv_prefix.active_slot_id()
     }
 
-    /// Explicitly invalidates tracked public 1-slot `StablePrefix` KV reuse state.
+    /// Returns the strictly `Copy` partial cost and cause summary from the most recent failed
+    /// public turn (`None` when the latest public turn succeeded or after session reset).
+    ///
+    /// Physically isolated inside `public_session` (`INV-09` 0-bit non-interference with confined
+    /// turns).
+    #[inline]
+    #[must_use]
+    pub const fn last_public_failure_telemetry(&self) -> Option<PublicTurnFailureTelemetry> {
+        self.public_session.last_public_failure
+    }
+
+    /// Explicitly invalidates tracked public 1-slot `StablePrefix` KV reuse state and latches
+    /// server slots dirty fail-closed until physically erased or overwritten cleanly.
     #[inline]
     pub fn invalidate_public_prefix_cache(&mut self) {
         self.public_session.kv_prefix.invalidate();
     }
 
     /// Atomically resets all public-zone per-session carryover (public latency pressure filter,
-    /// `StablePrefix` KV cache tracker, and public event epoch) between independent sessions
-    /// without ever touching confined KV taint latches or confined telemetry (`INV-09`).
+    /// tracked `StablePrefix` digest, failure telemetry, and public event epoch) between
+    /// independent sessions without ever touching confined KV taint latches or confined telemetry
+    /// (`INV-09`), while preserving the fail-closed dirty-slot latch when the server was already
+    /// used without a physical `/slots/{id}?action=erase`.
     #[inline]
     pub fn reset_public_session(&mut self) {
+        let mut next_kv = self.public_session.kv_prefix;
+        next_kv.reset_for_session_boundary();
         self.public_session = PublicSessionState::new(self.config.latency_config);
+        self.public_session.kv_prefix = next_kv;
     }
 
     /// Sends a strictly public `POST /slots/{slot_id}?action=erase` command gated by an affine
@@ -257,7 +274,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             return Err(LlamaClientError::FailClosedAborted);
         }
         let endpoint = loopback_target_to_endpoint(target)?;
-        self.public_session.kv_prefix.invalidate();
+        self.public_session
+            .kv_prefix
+            .invalidate_for_slot(Some(slot_id));
         let epoch = self.next_epoch_for_scope(PackScope::PublicOnly);
         match self.transport.post_public_slot_erase(
             endpoint,
@@ -266,6 +285,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             permit,
         ) {
             Ok(status) if (200..=299).contains(&status) => {
+                self.public_session.kv_prefix.mark_slot_erased(slot_id);
                 sink.record(
                     SanitizedEvent::new(
                         self.config.space_id_raw,
@@ -372,7 +392,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         permit: EgressPermit,
         sink: &mut S,
     ) -> Result<PublicTurnResult, LlamaClientError> {
+        self.public_session.last_public_failure = None;
         if !permit.is_public_only() {
+            self.public_session.last_public_failure = Some(PublicTurnFailureTelemetry {
+                abort_reason: liminika_llm::stream_arbiter::ArbiterAbortReason::PermitDenied,
+                ..PublicTurnFailureTelemetry::default()
+            });
             return Err(LlamaClientError::FailClosedAborted);
         }
         let endpoint = loopback_target_to_endpoint(request.target)?;
@@ -385,12 +410,15 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         let effective_req = prepared.request;
         let force_no_cache = prepared.force_no_cache;
         let commit_plan = prepared.commit_plan;
+        let cache_prompt_forced_off = force_no_cache || !effective_req.cache_prompt;
         let permit_slot = LoopbackAttemptPermit::Public(permit);
         let outcome = if self.auth_token.is_some() {
             let wire_body = match effective_req.encode_confined_wire_body(force_no_cache) {
                 Ok(b) => b,
                 Err(err) => {
-                    self.public_session.kv_prefix.invalidate();
+                    self.public_session
+                        .kv_prefix
+                        .invalidate_for_slot(effective_req.slot_id);
                     return Err(LlamaClientError::from(err));
                 }
             };
@@ -399,6 +427,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 OutboundPayload::Confined(&wire_body),
                 permit_slot,
                 effective_req.dialect,
+                cache_prompt_forced_off,
                 sink,
             );
             drop(wire_body);
@@ -407,7 +436,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             let body = match effective_req.encode_json_body(force_no_cache) {
                 Ok(b) => b,
                 Err(err) => {
-                    self.public_session.kv_prefix.invalidate();
+                    self.public_session
+                        .kv_prefix
+                        .invalidate_for_slot(effective_req.slot_id);
                     return Err(LlamaClientError::from(err));
                 }
             };
@@ -416,6 +447,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 OutboundPayload::Plain(&body),
                 permit_slot,
                 effective_req.dialect,
+                cache_prompt_forced_off,
                 sink,
             )
         };
@@ -432,7 +464,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         ) = match outcome {
             Ok(v) => v,
             Err(err) => {
-                self.public_session.kv_prefix.invalidate();
+                self.public_session
+                    .kv_prefix
+                    .invalidate_for_slot(effective_req.slot_id);
                 return Err(err);
             }
         };
@@ -636,6 +670,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         payload: OutboundPayload<'_>,
         permit: LoopbackAttemptPermit,
         dialect: WireDialect,
+        cache_prompt_forced_off: bool,
         sink: &mut S,
     ) -> Result<PublicRetryCapture, LlamaClientError> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
@@ -651,6 +686,15 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     let rem = total.saturating_sub(spent_turn_ms);
                     if rem == 0 {
                         let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                        self.public_session.last_public_failure =
+                            Some(PublicTurnFailureTelemetry {
+                                attempts: attempt,
+                                transient_retry_count,
+                                transient_retry_elapsed_ms,
+                                total_elapsed_ms: transient_retry_elapsed_ms,
+                                cache_prompt_forced_off,
+                                ..PublicTurnFailureTelemetry::default()
+                            });
                         return Err(LlamaClientError::TurnDeadlineExceeded);
                     }
                     Some(rem)
@@ -669,6 +713,16 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     if is_latency_fault(&err) {
                         let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                     }
+                    self.public_session.last_public_failure = Some(PublicTurnFailureTelemetry {
+                        attempts: attempt.saturating_sub(1),
+                        transient_retry_count,
+                        transient_retry_elapsed_ms,
+                        total_elapsed_ms: transient_retry_elapsed_ms,
+                        abort_reason:
+                            liminika_llm::stream_arbiter::ArbiterAbortReason::PermitDenied,
+                        cache_prompt_forced_off,
+                        ..PublicTurnFailureTelemetry::default()
+                    });
                     return Err(err);
                 }
             };
@@ -720,15 +774,33 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                         transient_retry_elapsed_ms.saturating_add(failed_ms);
                     if attempt > max_retries {
                         let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                        self.public_session.last_public_failure =
+                            Some(PublicTurnFailureTelemetry {
+                                attempts: attempt,
+                                transient_retry_count,
+                                transient_retry_elapsed_ms,
+                                total_elapsed_ms: transient_retry_elapsed_ms,
+                                cache_prompt_forced_off,
+                                ..PublicTurnFailureTelemetry::default()
+                            });
                         return Err(LlamaClientError::RetryBudgetExhausted {
                             last_status: status,
                         });
                     }
                 }
                 Err(err) => {
+                    let failed_ms = self.transport.last_attempt_elapsed_ms();
                     if is_latency_fault(&err) {
                         let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                     }
+                    self.public_session.last_public_failure = Some(PublicTurnFailureTelemetry {
+                        attempts: attempt,
+                        transient_retry_count,
+                        transient_retry_elapsed_ms,
+                        total_elapsed_ms: transient_retry_elapsed_ms.saturating_add(failed_ms),
+                        cache_prompt_forced_off,
+                        ..PublicTurnFailureTelemetry::default()
+                    });
                     return Err(err);
                 }
             }

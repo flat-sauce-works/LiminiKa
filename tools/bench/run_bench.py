@@ -195,6 +195,78 @@ def select_effective_env_paths(
     }
 
 
+def _validate_output_target_safe(candidate_root: Path, repo_root: Path) -> Path:
+    """Reject tracked repository zones, repo root, and bare filesystem roots fail-closed."""
+    resolved_repo = repo_root.resolve()
+    resolved_cand = candidate_root.resolve()
+    if resolved_cand == resolved_cand.parent:
+        raise ValueError("output directory cannot be a bare filesystem root")
+    try:
+        rel = resolved_cand.relative_to(resolved_repo)
+    except ValueError:
+        return resolved_cand
+    parts = rel.parts
+    if len(parts) < 2 or parts[0] != ".scratch":
+        raise ValueError(
+            "output directory inside repository is restricted strictly to .scratch/<subdir>"
+        )
+    return resolved_cand
+
+
+def resolve_output_dir(
+    cli_output_dir: str | None,
+    resolved_env: Mapping[str, Any],
+    repo_root: Path,
+    mode: str,
+    run_id: str,
+    *,
+    resume: bool = False,
+    cwd: Path | None = None,
+) -> tuple[Path, str]:
+    """Resolve benchmark output directory via strict 3-tier precedence with overwrite guard.
+
+    Precedence:
+      1. Explicit `--output-dir <path>` -> `<output_dir>/{mode}/{run_id}` (`origin = "cli"`)
+      2. Explicit `data_dir` from Rust `--resolve-env` (`origin != "os_default"`)
+         -> `<data_dir>/bench/{mode}/{run_id}` (`origin = "env_data_dir"`)
+      3. Default -> `<repo_root>/.scratch/bench/{mode}/{run_id}`
+         (`origin = "repo_scratch_default"`)
+    """
+    base_cwd = Path.cwd() if cwd is None else cwd
+    if cli_output_dir is not None:
+        if not cli_output_dir.strip():
+            raise ValueError("--output-dir must not be empty")
+        if has_disallowed_control_or_bidi(cli_output_dir):
+            raise ValueError("--output-dir contains disallowed control or BiDi characters")
+        raw_cand = Path(cli_output_dir)
+        cand_root = raw_cand if raw_cand.is_absolute() else (base_cwd / raw_cand)
+        safe_root = _validate_output_target_safe(cand_root, repo_root)
+        origin = "cli"
+    else:
+        view = resolved_env.get("redacted_view") or {}
+        data_slot = view.get("data_dir") or {}
+        data_origin = data_slot.get("origin")
+        raw_data_dir = (resolved_env.get("resolved_paths") or {}).get("data_dir")
+        if data_origin and data_origin != "os_default" and raw_data_dir:
+            raw_str = str(raw_data_dir)
+            if has_disallowed_control_or_bidi(raw_str):
+                raise ValueError("resolved data_dir contains disallowed control or BiDi characters")
+            safe_root = _validate_output_target_safe(Path(raw_str) / "bench", repo_root)
+            origin = "env_data_dir"
+        else:
+            safe_root = _validate_output_target_safe(repo_root / ".scratch" / "bench", repo_root)
+            origin = "repo_scratch_default"
+
+    out_dir = (safe_root / mode / run_id).resolve()
+    _validate_output_target_safe(out_dir, repo_root)
+    if not resume and out_dir.exists():
+        if out_dir.is_file() or any(out_dir.iterdir()):
+            raise FileExistsError(
+                f"refusing to overwrite existing non-empty run directory without --resume: {run_id}"
+            )
+    return out_dir, origin
+
+
 def resolve_track_ctx_size(
     track_kind: str,
     cli_ctx_size: int | None,
@@ -487,7 +559,7 @@ def _execute_turn_non_crashing(
     turn_cmd: dict[str, Any],
     timeout_sec: float,
     configure_payload: dict[str, Any] | None = None,
-) -> tuple[str, dict[str, Any] | None, str | None, str | None, bool, int | None]:
+) -> dict[str, Any]:
     try:
         reply = driver.send_command(turn_cmd, timeout_sec=timeout_sec)
     except (TimeoutError, RuntimeError, OSError, json.JSONDecodeError) as exc:
@@ -503,12 +575,43 @@ def _execute_turn_non_crashing(
             kind = "driver_os_error"
         else:
             kind = "driver_runtime_error"
-        return "", None, f"{type(exc).__name__}:{exc}", kind, restarted, None
-    if not reply.get("ok"):
-        return "", None, str(reply.get("error") or "turn_failed"), reply.get("error_kind"), False, None
+        return {
+            "text": "",
+            "telemetry": None,
+            "partial_telemetry": None,
+            "error": f"{type(exc).__name__}:{exc}",
+            "error_kind": kind,
+            "abort_reason": None,
+            "restarted": restarted,
+            "top_logprobs_effective": None,
+        }
     raw_eff_lp = reply.get("top_logprobs")
     eff_lp = raw_eff_lp if isinstance(raw_eff_lp, int) else None
-    return str(reply.get("text", "")), reply.get("telemetry"), None, None, False, eff_lp
+    if not reply.get("ok"):
+        raw_partial = reply.get("partial_telemetry")
+        partial = raw_partial if isinstance(raw_partial, dict) else None
+        raw_reason = reply.get("abort_reason")
+        reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
+        return {
+            "text": "",
+            "telemetry": None,
+            "partial_telemetry": partial,
+            "error": str(reply.get("error") or "turn_failed"),
+            "error_kind": reply.get("error_kind"),
+            "abort_reason": reason,
+            "restarted": False,
+            "top_logprobs_effective": eff_lp,
+        }
+    return {
+        "text": str(reply.get("text", "")),
+        "telemetry": reply.get("telemetry"),
+        "partial_telemetry": None,
+        "error": None,
+        "error_kind": None,
+        "abort_reason": None,
+        "restarted": False,
+        "top_logprobs_effective": eff_lp,
+    }
 
 
 def _run_track_a_for_model(
@@ -574,9 +677,14 @@ def _run_track_a_for_model(
                 top_logprobs=arbiter_top_logprobs if use_arb else 0,
             )
 
-            text, telemetry, error, error_kind, _restarted, eff_lp = _execute_turn_non_crashing(
-                driver, cmd, turn_timeout_sec, configure_payload
-            )
+            turn_out = _execute_turn_non_crashing(driver, cmd, turn_timeout_sec, configure_payload)
+            text = turn_out["text"]
+            telemetry = turn_out["telemetry"]
+            partial_telemetry = turn_out["partial_telemetry"]
+            error = turn_out["error"]
+            error_kind = turn_out["error_kind"]
+            abort_reason = turn_out["abort_reason"]
+            eff_lp = turn_out["top_logprobs_effective"]
             srv_trunc = bool((telemetry or {}).get("server_truncated") is True)
             grade = grade_response(
                 text,
@@ -609,8 +717,10 @@ def _run_track_a_for_model(
                     "response_text": text,
                     "error": error,
                     "error_kind": error_kind,
+                    "abort_reason": abort_reason,
                     "grade": grade.to_dict(),
                     "telemetry": telemetry,
+                    "partial_telemetry": partial_telemetry,
                 }
             )
     return records
@@ -695,9 +805,17 @@ def _run_track_b_for_model(
                     top_logprobs=arbiter_top_logprobs if use_arb else 0,
                 )
 
-                text, telemetry, error, error_kind, restarted, eff_lp = _execute_turn_non_crashing(
+                turn_out = _execute_turn_non_crashing(
                     driver, cmd, turn_timeout_sec, configure_payload
                 )
+                text = turn_out["text"]
+                telemetry = turn_out["telemetry"]
+                partial_telemetry = turn_out["partial_telemetry"]
+                error = turn_out["error"]
+                error_kind = turn_out["error_kind"]
+                abort_reason = turn_out["abort_reason"]
+                restarted = turn_out["restarted"]
+                eff_lp = turn_out["top_logprobs_effective"]
                 if restarted:
                     committed_turns = 0
                 if telemetry is not None:
@@ -728,8 +846,10 @@ def _run_track_b_for_model(
                         "response_text": text,
                         "error": error,
                         "error_kind": error_kind,
+                        "abort_reason": abort_reason,
                         "grade": grade.to_dict(),
                         "telemetry": telemetry,
+                        "partial_telemetry": partial_telemetry,
                     }
                 )
 
@@ -849,6 +969,8 @@ def _collect_failure_diagnostics(
                     "stage": rec["stage"],
                     "error": rec["error"],
                     "error_kind": rec.get("error_kind"),
+                    "abort_reason": rec.get("abort_reason"),
+                    "partial_telemetry": rec.get("partial_telemetry"),
                     "grade": rec["grade"],
                     "finish_reason": (rec.get("telemetry") or {}).get("finish_reason"),
                     "mediate_friction_q7": (rec.get("telemetry") or {}).get("mediate_friction_q7"),
@@ -870,6 +992,8 @@ def _collect_failure_diagnostics(
                             "flipped": turn["flipped"],
                             "error": turn["error"],
                             "error_kind": turn.get("error_kind"),
+                            "abort_reason": turn.get("abort_reason"),
+                            "partial_telemetry": turn.get("partial_telemetry"),
                             "grade": turn["grade"],
                             "kv_prefix_reused": (turn.get("telemetry") or {}).get("kv_prefix_reused"),
                             "cache_prompt_forced_off": (turn.get("telemetry") or {}).get(
@@ -997,7 +1121,15 @@ def run_benchmark(args: argparse.Namespace) -> int:
     )
 
     run_id = args.run_id or utc_run_id(args.mode)
-    out_dir = repo_root / ".scratch" / "bench" / args.mode / run_id
+    out_dir, output_root_origin = resolve_output_dir(
+        args.output_dir,
+        resolved_env,
+        repo_root,
+        args.mode,
+        run_id,
+        resume=bool(args.resume),
+        cwd=Path.cwd(),
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     host_env = probe_host_environment()
@@ -1313,6 +1445,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         "mode": args.mode,
         "track": args.track,
         "evaluation_tier": args.evaluation_tier,
+        "output_root_origin": output_root_origin,
         "started_utc": started_utc,
         "finished_utc": utc_now_iso(),
         "total_wall_time_sec": round(time.monotonic() - wall_start, 3),
@@ -1355,13 +1488,19 @@ def run_benchmark(args: argparse.Namespace) -> int:
     if all_ndjson:
         _write_ndjson_lf(out_dir / "unified_telemetry.ndjson", all_ndjson)
 
+    try:
+        out_dir_label = out_dir.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        out_dir_label = f"<{output_root_origin}>/{args.mode}/{run_id}"
+
     print(
         json.dumps(
             {
                 "ok": True,
                 "run_id": run_id,
                 "mode": args.mode,
-                "out_dir_rel": f".scratch/bench/{args.mode}/{run_id}",
+                "output_root_origin": output_root_origin,
+                "out_dir_rel": out_dir_label,
                 "models_completed": list(summary_models.keys()),
                 "total_wall_time_sec": summary_payload["total_wall_time_sec"],
                 "pii_violations": 0,
@@ -1388,6 +1527,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--arbiter-top-logprobs", type=int, choices=(0, 5), default=5)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--run-id", default=None)
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Explicit output root directory (overrides LMNK_DATA_DIR and .scratch/bench).",
+    )
     parser.add_argument("--models", default=None, help="Comma-separated model_id filter.")
     parser.add_argument("--topics", default=None, help="Comma-separated topic_id filter.")
     parser.add_argument("--langs", default=None, help="Comma-separated lang filter (ja,en).")

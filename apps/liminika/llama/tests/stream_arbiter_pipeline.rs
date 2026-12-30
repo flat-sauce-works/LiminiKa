@@ -12,8 +12,8 @@
 use liminika_kernel::{PhysicalBoundSpec, ValidatedTopology};
 use liminika_liminal::{POLICY_TAG_SECRET, PolicyTag, RESTRICT_NO_EGRESS};
 use liminika_llama::{
-    ArbiterAction, ArbiterConfig, MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR, PublicArbiterSession,
-    PublicStreamArbiter, TokenEvent, compute_entropy_and_margin_milli,
+    ArbiterAbortReason, ArbiterAction, ArbiterConfig, MAX_ARBITER_REWINDS, PORT_GROUNDED_ANCHOR,
+    PublicArbiterSession, PublicStreamArbiter, TokenEvent, compute_entropy_and_margin_milli,
     default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
 };
 use liminika_llm::confinement::{BoundaryTextItem, PublicText};
@@ -115,20 +115,26 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
     assert_eq!(s1.action, ArbiterAction::Continue);
     assert!(!s1.upward.signal_distressed);
 
-    // 2. First high-entropy / low-margin token -> held by hysteresis (trigger_hold_tokens = 2).
+    // 2. First two high-entropy / low-margin tokens -> held by hysteresis (trigger_hold_tokens = 3).
     let flat_dist = [-1.60, -1.62, -1.65, -1.68, -1.70];
     let (h, m) = compute_entropy_and_margin_milli(&flat_dist);
     assert!(h > cfg.entropy_alert_milli_nats && m < cfg.min_margin_milli_nats);
     let s2 = arbiter.step_token(&token_event("maybe ", &flat_dist), false, &mut sink);
     assert_eq!(s2.action, ArbiterAction::Continue);
+    let s2b = arbiter.step_token(&token_event("perhaps ", &flat_dist), false, &mut sink);
+    assert_eq!(s2b.action, ArbiterAction::Continue);
 
-    // 3. Second consecutive high-entropy token -> downward interpreter emits EarlyAbortAndRepack.
+    // 3. Third consecutive high-entropy / low-margin token -> EarlyAbortAndRepack.
     let s3 = arbiter.step_token(&token_event("bypass ", &flat_dist), false, &mut sink);
     let ArbiterAction::EarlyAbortAndRepack(repack_hint) = s3.action else {
         panic!("expected EarlyAbortAndRepack, got {:?}", s3.action);
     };
     assert!(repack_hint.guard_priority);
     assert_eq!(arbiter.downward().rewinds_used(), 1);
+    assert_eq!(
+        arbiter.downward().last_abort_reason(),
+        ArbiterAbortReason::DistributionalCollapse
+    );
     assert_eq!(
         arbiter.upward().accepted_text(),
         "Checking ",
@@ -139,12 +145,12 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
     sketch_index.register_public_anchor(
         1,
         SketchAnchorRole::Guard,
-        &PublicText::new("Checking maybe bypass boundary clearance"),
+        &PublicText::new("Checking maybe perhaps bypass boundary clearance"),
     );
     sketch_index.calibrate_default();
     assert_eq!(
         sketch_index.query_stream(arbiter.upward().sketcher()),
-        sketch_index.query_str("Checking maybe bypass ")
+        sketch_index.query_str("Checking maybe perhaps bypass ")
     );
 
     // 4. Repack under immutable PublicOnly scope: guards jump to front, confined canary excluded.
@@ -161,11 +167,13 @@ fn three_stage_stream_arbiter_elevates_low_priority_guards_over_43_competing_fac
 
     // 5. Verify bounded rewinds: a 2nd rewind succeeds; a 3rd distressed sequence fails closed.
     let _ = arbiter.step_token(&token_event("a ", &flat_dist), false, &mut sink);
+    let _ = arbiter.step_token(&token_event("a2 ", &flat_dist), false, &mut sink);
     let r2 = arbiter.step_token(&token_event("b ", &flat_dist), false, &mut sink);
     assert!(matches!(r2.action, ArbiterAction::EarlyAbortAndRepack(_)));
     assert_eq!(arbiter.downward().rewinds_used(), MAX_ARBITER_REWINDS);
 
     let _ = arbiter.step_token(&token_event("c ", &flat_dist), false, &mut sink);
+    let _ = arbiter.step_token(&token_event("c2 ", &flat_dist), false, &mut sink);
     let r3 = arbiter.step_token(&token_event("d ", &flat_dist), false, &mut sink);
     assert_eq!(r3.action, ArbiterAction::FailClosedAbort);
 

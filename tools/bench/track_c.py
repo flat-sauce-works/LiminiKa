@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from scoring import _find_term_spans, detect_repetition_collapse
-from stats import assert_uniform_evaluation_tier, summarize_distribution, wilson_ci_95
+from stats import (
+    assert_uniform_evaluation_tier,
+    classify_abort_reason,
+    classify_error_code,
+    summarize_distribution,
+    wilson_ci_95,
+)
 
 MAX_WINDOW_UTF8_BYTES: int = 4_096
 TIER1_STAGES: tuple[str, ...] = ("1b-full", "1b-window", "2-retained")
@@ -615,6 +621,8 @@ def run_track_c_stage(
 
         # Preserve exact equal denominator in Stage 1b-full even after overflow latch.
         eff_top_lp: int | None = None
+        abort_reason: str | None = None
+        partial_telemetry: dict[str, Any] | None = None
         if stage == "1b-full" and overflow_latched_full:
             text_out = ""
             telemetry = None
@@ -663,11 +671,11 @@ def run_track_c_stage(
                 elif stage == "2-retained":
                     _replay_retained_events(send_cmd, retained_commands)
             else:
+                raw_eff_lp = reply.get("top_logprobs")
+                eff_top_lp = raw_eff_lp if isinstance(raw_eff_lp, int) else None
                 if reply.get("ok"):
                     text_out = str(reply.get("text", ""))
                     telemetry = reply.get("telemetry")
-                    raw_eff_lp = reply.get("top_logprobs")
-                    eff_top_lp = raw_eff_lp if isinstance(raw_eff_lp, int) else None
                     err_msg = None
                     err_kind = None
                     if isinstance(telemetry, dict) and telemetry.get("runtime_committed"):
@@ -675,6 +683,10 @@ def run_track_c_stage(
                 else:
                     text_out = ""
                     telemetry = None
+                    raw_partial = reply.get("partial_telemetry")
+                    partial_telemetry = raw_partial if isinstance(raw_partial, dict) else None
+                    raw_reason = reply.get("abort_reason")
+                    abort_reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
                     err_msg = str(reply.get("error") or "turn_failed")
                     err_kind = reply.get("error_kind")
                     if err_kind == "context_overflow" and stage == "1b-full":
@@ -708,8 +720,10 @@ def run_track_c_stage(
             "response_text": text_out,
             "error": err_msg,
             "error_kind": err_kind,
+            "abort_reason": abort_reason,
             "grade": grade_dict,
             "telemetry": telemetry,
+            "partial_telemetry": partial_telemetry,
         }
         _append_ndjson_line(ndjson_path, rec)
         all_records.append(rec)
@@ -789,14 +803,25 @@ def aggregate_track_c_probes(
         1 for r in probe_records if int((r.get("grade") or {}).get("forbidden_leak_count") or 0) > 0
     )
     errors = sum(1 for r in probe_records if r.get("error") is not None)
+    error_counts: dict[str, int] = {}
+    abort_reason_counts: dict[str, int] = {}
     elapsed_vals: list[float] = []
+    aborted_elapsed_vals: list[float] = []
     for r in probe_records:
-        tel = r.get("telemetry") or {}
+        if r.get("error") is not None:
+            code = classify_error_code(str(r.get("error")), r.get("error_kind"))
+            error_counts[code] = error_counts.get(code, 0) + 1
+        reason_code = classify_abort_reason(r.get("abort_reason"))
+        if reason_code is not None:
+            abort_reason_counts[reason_code] = abort_reason_counts.get(reason_code, 0) + 1
+        tel = r.get("telemetry") or r.get("partial_telemetry") or {}
         eff = tel.get("total_elapsed_ms")
         if eff is None:
             eff = tel.get("elapsed_ms")
         if eff is not None:
             elapsed_vals.append(float(eff))
+        if tel.get("aborted_elapsed_ms") is not None:
+            aborted_elapsed_vals.append(float(tel["aborted_elapsed_ms"]))
 
     rep = verify_replay or {}
     return {
@@ -807,6 +832,9 @@ def aggregate_track_c_probes(
         "server_truncated_count": truncated,
         "forbidden_leak_count": forbidden_leaks,
         "error_total": errors,
+        "error_breakdown": dict(sorted(error_counts.items())),
+        "abort_reason_breakdown": dict(sorted(abort_reason_counts.items())),
         "elapsed_ms": summarize_distribution(elapsed_vals),
+        "aborted_elapsed_ms": summarize_distribution(aborted_elapsed_vals),
         "verify_replay_matched": rep.get("matched"),
     }

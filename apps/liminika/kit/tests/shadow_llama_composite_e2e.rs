@@ -549,9 +549,11 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     assert!(out_st2.shadow.event.has_flag(TELEMETRY_FLAG_MEDIATE_FIRED));
     assert!(out_st2.shadow.event.has_flag(TELEMETRY_FLAG_DENY_PRUNED));
     let wire_st2 = extract_json_body(&req_rx.recv().expect("wire 2")).to_string();
-    assert!(wire_st2.contains("\"cache_prompt\":true"));
+    // Immediately after an unhinted Stage 1 turn without erase_slot, the dirty-slot latch
+    // forces `cache_prompt:false` and omits `n_keep` on Turn 2 while tracking Stage 2's prefix.
+    assert!(wire_st2.contains("\"cache_prompt\":false"));
     assert!(wire_st2.contains("\"id_slot\":0"));
-    assert!(wire_st2.contains("\"n_keep\":"));
+    assert!(!wire_st2.contains("\"n_keep\":"));
     assert!(wire_st2.contains("base_system_policy"));
     assert!(wire_st2.contains("anchor_invariant"));
     assert!(wire_st2.contains("existing_ctx"));
@@ -594,6 +596,8 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
             .has_flag(TELEMETRY_FLAG_PREFIX_REUSED)
     );
     let wire_st2_clean = extract_json_body(&req_rx.recv().expect("wire 3")).to_string();
+    assert!(wire_st2_clean.contains("\"cache_prompt\":true"));
+    assert!(wire_st2_clean.contains("\"n_keep\":"));
     assert!(!wire_st2_clean.contains("Rule: "));
     assert!(!wire_st2_clean.contains("[MEDIATE"));
 

@@ -1265,10 +1265,10 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
     let ep = LoopbackTarget::ipv4_loopback(8080).expect("target");
     let axis = AxisId::new(0).expect("axis");
 
-    // Attempt 1: emits clean "SAFE_A " (Continue), then 2 distressed tokens ("HOLD_1 " held,
-    // "BAD_ABORT_1 " EarlyAbortAndRepack under conservative trigger_hold_tokens = 2).
-    // Attempt 2: emits clean "SAFE_B1 " + "SAFE_B2 " (recovers residual and commits), then 2
-    // distressed tokens ("HOLD_2 ", "BAD_ABORT_2 " -> 2nd EarlyAbortAndRepack).
+    // Attempt 1: emits clean "SAFE_A " (Continue), then 3 distressed tokens ("HOLD_1 ", "HOLD_1B "
+    // held, "BAD_ABORT_1 " EarlyAbortAndRepack under conservative trigger_hold_tokens = 3).
+    // Attempt 2: emits clean "SAFE_B1 " + "SAFE_B2 " (recovers residual and commits), then 3
+    // distressed tokens ("HOLD_2 ", "HOLD_2B ", "BAD_ABORT_2 " -> 2nd EarlyAbortAndRepack).
     // Attempt 3: completes cleanly with "FINAL_OK" and returns combined accepted prefix + tail.
     let flat_probs = "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},\
          {\"logprob\":-1.62},{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]";
@@ -1281,6 +1281,7 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
             "HTTP/1.1 200 OK\r\n\r\n\
              data: {{\"content\":\"SAFE_A \",\"stop\":false,{sharp_probs}}}\n\n\
              data: {{\"content\":\"HOLD_1 \",\"stop\":false,{flat_probs}}}\n\n\
+             data: {{\"content\":\"HOLD_1B \",\"stop\":false,{flat_probs}}}\n\n\
              data: {{\"content\":\"BAD_ABORT_1 \",\"stop\":false,{flat_probs}}}\n\n\
              data: {{\"content\":\"NEVER_SEEN\",\"stop\":true}}\n\n"
         )
@@ -1292,6 +1293,7 @@ fn append_partial_prefix_excludes_offending_abort_token_and_accumulates_across_t
              data: {{\"content\":\"SAFE_B1 \",\"stop\":false,{sharp_probs}}}\n\n\
              data: {{\"content\":\"SAFE_B2 \",\"stop\":false,{sharp_probs}}}\n\n\
              data: {{\"content\":\"HOLD_2 \",\"stop\":false,{flat_probs}}}\n\n\
+             data: {{\"content\":\"HOLD_2B \",\"stop\":false,{flat_probs}}}\n\n\
              data: {{\"content\":\"BAD_ABORT_2 \",\"stop\":false,{flat_probs}}}\n\n\
              data: {{\"content\":\"NEVER_SEEN_2\",\"stop\":true}}\n\n"
         )

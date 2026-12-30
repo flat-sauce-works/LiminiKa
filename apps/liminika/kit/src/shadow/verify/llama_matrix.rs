@@ -56,8 +56,9 @@ fn check_token_event_scrub(hits: &mut VerifyHitCounts) -> Result<(), VerifyViola
 /// - Stage `1..=5` wire JSON differentiation (`stop`, `grammar`, `seed`, `packed_context`,
 ///   ASCII + Japanese `Deny` excision with residual verification, `partition == None` projection,
 ///   Stage `4` `sector_prior_hit`, and chunked `timings: null` resilience);
-/// - Cold-cache unresolved `id_slot: -1` public prefix rejection (asserting `prefix_hint.is_some()`
-///   and wire `"cache_prompt":true` before confirming `active_public_prefix_digest().is_none()`);
+/// - Post-invalidation unresolved `id_slot: -1` public prefix rejection (asserting
+///   `prefix_hint.is_some()` and wire `"cache_prompt":false` from the fail-closed dirty-slot latch
+///   before confirming `active_public_prefix_digest().is_none()`);
 /// - Confined `/slots/1?action=erase` HTTP `404` and `405` fail-closed KV taint latching.
 ///
 /// # Errors
@@ -231,8 +232,9 @@ pub fn verify_llama_bridge_static_matrix(
         return Err(det_err(7, 1, 288));
     }
 
-    // 8. Cold-cache public unresolved `id_slot: -1` fails closed on prefix commit:
-    // explicitly clear prior slot state first so `commit_on_success` is armed on send.
+    // 8. Post-invalidation unresolved `id_slot: -1` fails closed on both wire caching and commit:
+    // invalidating prior slot state latches dirty so the next turn forces `cache_prompt:false`,
+    // and unresolved `id_slot: -1` refuses to commit any active prefix digest.
     client.invalidate_public_prefix_cache();
     let mut in_unres = template;
     in_unres.ablation_stage = Some(ShadowAblationStage::FramePartition);
@@ -249,7 +251,7 @@ pub fn verify_llama_bridge_static_matrix(
         .unwrap_or("");
     if out_unres.inference.text != "unres"
         || out_unres.prefix_hint.is_none()
-        || !last_unres_body.contains("\"cache_prompt\":true")
+        || !last_unres_body.contains("\"cache_prompt\":false")
         || client.active_public_prefix_digest().is_some()
     {
         return Err(conf_err(8, 1, 364));
@@ -508,7 +510,7 @@ fn verify_openai_chat_mild_latency_and_pareto_winner(
         || !o3_sw.inference.cache_prompt_forced_off
         || o3_sw.inference.kv_prefix_reused
         || !client.transport().last_public_cache_false
-        || client.active_public_prefix_digest().is_some()
+        || client.active_public_prefix_digest().is_none()
     {
         return Err(conf_err(14, 1, 386));
     }
@@ -517,6 +519,7 @@ fn verify_openai_chat_mild_latency_and_pareto_winner(
         .map_err(|()| det_err(14, 1, 308))?
         .map_err(|_| det_err(14, 1, 309))?;
     if o3_neg1.inference.text != "chat-unres-neg1"
+        || !o3_neg1.inference.cache_prompt_forced_off
         || o3_neg1.inference.kv_prefix_reused
         || client.active_public_prefix_digest().is_some()
     {
@@ -578,8 +581,8 @@ fn verify_stage_wire_bodies(bodies: &[String]) -> Result<(), VerifyViolation> {
     if bodies.len() != 9 {
         return Err(det_err(0, 1, 290));
     }
-    let (w1, w2, w3, w3n, w4, w5) = (
-        &bodies[0], &bodies[1], &bodies[3], &bodies[4], &bodies[5], &bodies[7],
+    let (w1, w2, w2_reuse, w3, w3n, w4, w5) = (
+        &bodies[0], &bodies[1], &bodies[2], &bodies[3], &bodies[4], &bodies[5], &bodies[7],
     );
     if !w1.contains("\"cache_prompt\":false")
         || w1.contains("\"n_keep\"")
@@ -591,8 +594,10 @@ fn verify_stage_wire_bodies(bodies: &[String]) -> Result<(), VerifyViolation> {
     {
         return Err(det_err(1, 1, 291));
     }
-    if !w2.contains("\"cache_prompt\":true")
-        || !w2.contains("\"n_keep\":")
+    if !w2.contains("\"cache_prompt\":false")
+        || w2.contains("\"n_keep\":")
+        || !w2_reuse.contains("\"cache_prompt\":true")
+        || !w2_reuse.contains("\"n_keep\":")
         || w2.matches("forbidden_secret").count() != 1
         || w2.matches(JP_DENY_WORD).count() != 1
         || !w2.contains(JP_DENY_RESIDUAL)

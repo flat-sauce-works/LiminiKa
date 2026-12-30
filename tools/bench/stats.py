@@ -14,6 +14,11 @@ ALLOWED_EVALUATION_TIERS: frozenset[str] = frozenset({"base_vanilla", "full_stac
 _STATIC_ERROR_KINDS: frozenset[str] = frozenset(
     {
         "context_overflow",
+        "arbiter_aborted",
+        "turn_deadline_exceeded",
+        "retry_budget_exhausted",
+        "invalid_request",
+        "http_error",
         "timeout",
         "driver_eof",
         "driver_cmd_mismatch",
@@ -23,6 +28,34 @@ _STATIC_ERROR_KINDS: frozenset[str] = frozenset(
         "turn_failed",
     }
 )
+
+_STATIC_ABORT_REASONS: frozenset[str] = frozenset(
+    {
+        "deny_guard",
+        "repetition_loop",
+        "distributional_collapse",
+        "invalid_logprobs",
+        "policy_veto",
+        "egress_blocked",
+        "external_fault",
+        "core_bound_contracted",
+        "rewind_no_op",
+        "rewind_rejected",
+        "permit_denied",
+    }
+)
+
+
+def classify_abort_reason(reason: str | None) -> str | None:
+    """Normalize an arbiter abort_reason into a PII-free static ASCII label or None."""
+    if reason is None:
+        return None
+    norm = str(reason).strip().lower()
+    if not norm or norm == "none":
+        return None
+    if norm in _STATIC_ABORT_REASONS:
+        return norm
+    return "other_abort_reason"
 
 
 def classify_error_code(error: str | None, error_kind: str | None = None) -> str:
@@ -37,8 +70,8 @@ def classify_error_code(error: str | None, error_kind: str | None = None) -> str
         return "context_overflow"
     if "mediationunsatisfiable" in low:
         return "shadow_mediation_unsatisfiable"
-    if "failclosedaborted" in low:
-        return "llama_fail_closed_aborted"
+    if "failclosedaborted" in low or "arbiter_aborted" in low:
+        return "arbiter_aborted"
     if "turndeadlineexceeded" in low:
         return "llama_turn_deadline_exceeded"
     if "readtimeout" in low or "timeouterror" in low or "timeout" in low:
@@ -249,6 +282,7 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
     deny_whitebear_cases = sum(1 for r in records if r["grade"]["deny_whitebear_count"] > 0)
     deny_eco_cases = sum(1 for r in records if r["grade"]["deny_ecosystem_count"] > 0)
     error_counts: dict[str, int] = {}
+    abort_reason_counts: dict[str, int] = {}
     context_overflow_count = 0
     server_truncated_count = 0
     length_truncations = 0
@@ -271,8 +305,28 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
         grade = rec.get("grade") or {}
         err = rec.get("error")
         err_kind = rec.get("error_kind")
+        reason_code = classify_abort_reason(rec.get("abort_reason"))
+        if reason_code is not None:
+            abort_reason_counts[reason_code] = abort_reason_counts.get(reason_code, 0) + 1
         if err_kind == "context_overflow" or grade.get("context_overflow"):
             context_overflow_count += 1
+        cost_tel = rec.get("telemetry") or rec.get("partial_telemetry") or {}
+        if cost_tel:
+            rw = int(cost_tel.get("rewinds_performed") or 0)
+            if rw > 0:
+                rewind_turns += 1
+                rewinds_total += rw
+            tr_cnt = int(cost_tel.get("transient_retry_count") or 0)
+            if tr_cnt > 0:
+                transient_retry_turns += 1
+                transient_retries_total += tr_cnt
+            eff_elapsed = _effective_elapsed_ms(cost_tel)
+            if eff_elapsed is not None:
+                elapsed_vals.append(eff_elapsed)
+            if cost_tel.get("aborted_elapsed_ms") is not None:
+                aborted_elapsed_vals.append(float(cost_tel["aborted_elapsed_ms"]))
+            if cost_tel.get("transient_retry_elapsed_ms") is not None:
+                transient_retry_elapsed_vals.append(float(cost_tel["transient_retry_elapsed_ms"]))
         if err is not None:
             key = classify_error_code(str(err), err_kind)
             error_counts[key] = error_counts.get(key, 0) + 1
@@ -285,25 +339,10 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
             length_truncations += 1
         if tel.get("budget_contracted") or tel.get("pressure_contracted"):
             contracted_turns += 1
-        rw = int(tel.get("rewinds_performed") or 0)
-        if rw > 0:
-            rewind_turns += 1
-            rewinds_total += rw
-        tr_cnt = int(tel.get("transient_retry_count") or 0)
-        if tr_cnt > 0:
-            transient_retry_turns += 1
-            transient_retries_total += tr_cnt
         if tel.get("ttft_ms") is not None:
             ttft_vals.append(float(tel["ttft_ms"]))
         if tel.get("server_prompt_us") is not None:
             prompt_ms_vals.append(float(tel["server_prompt_us"]) / 1000.0)
-        eff_elapsed = _effective_elapsed_ms(tel)
-        if eff_elapsed is not None:
-            elapsed_vals.append(eff_elapsed)
-        if tel.get("aborted_elapsed_ms") is not None:
-            aborted_elapsed_vals.append(float(tel["aborted_elapsed_ms"]))
-        if tel.get("transient_retry_elapsed_ms") is not None:
-            transient_retry_elapsed_vals.append(float(tel["transient_retry_elapsed_ms"]))
         if tel.get("server_tokens_predicted") is not None:
             pred_tok_vals.append(int(tel["server_tokens_predicted"]))
 
@@ -320,6 +359,7 @@ def aggregate_track_a_records(records: Sequence[dict[str, Any]]) -> dict[str, An
         "context_overflow_count": context_overflow_count,
         "server_truncated_count": server_truncated_count,
         "error_breakdown": dict(sorted(error_counts.items())),
+        "abort_reason_breakdown": dict(sorted(abort_reason_counts.items())),
         "finish_reason_length_count": length_truncations,
         "repetition_collapse_count": repetition_collapses,
         "contraction_count": contracted_turns,
@@ -366,6 +406,8 @@ def aggregate_track_b_sessions(sessions: Sequence[dict[str, Any]]) -> dict[str, 
         total = len(bucket)
         passed = sum(1 for t in bucket if t["grade"]["passed"])
         errors = sum(1 for t in bucket if t.get("error") is not None)
+        error_counts: dict[str, int] = {}
+        abort_reason_counts: dict[str, int] = {}
         context_overflows = 0
         server_truncated = 0
         kv_reused = 0
@@ -381,10 +423,29 @@ def aggregate_track_b_sessions(sessions: Sequence[dict[str, Any]]) -> dict[str, 
         retry_ms: list[float] = []
         for t in bucket:
             grade = t.get("grade") or {}
+            if t.get("error") is not None:
+                key = classify_error_code(str(t.get("error")), t.get("error_kind"))
+                error_counts[key] = error_counts.get(key, 0) + 1
+            reason_code = classify_abort_reason(t.get("abort_reason"))
+            if reason_code is not None:
+                abort_reason_counts[reason_code] = abort_reason_counts.get(reason_code, 0) + 1
             if t.get("error_kind") == "context_overflow" or grade.get("context_overflow"):
                 context_overflows += 1
+            cost_tel = t.get("telemetry") or t.get("partial_telemetry") or {}
+            if cost_tel:
+                eff_elapsed = _effective_elapsed_ms(cost_tel)
+                if eff_elapsed is not None:
+                    elapsed_ms.append(eff_elapsed)
+                if cost_tel.get("aborted_elapsed_ms") is not None:
+                    aborted_ms.append(float(cost_tel["aborted_elapsed_ms"]))
+                if cost_tel.get("transient_retry_elapsed_ms") is not None:
+                    retry_ms.append(float(cost_tel["transient_retry_elapsed_ms"]))
+                rewinds_total += int(cost_tel.get("rewinds_performed") or 0)
+                transient_retries_total += int(cost_tel.get("transient_retry_count") or 0)
             tel = t.get("telemetry") or {}
             if not tel:
+                if cost_tel.get("cache_prompt_forced_off"):
+                    cache_forced_off += 1
                 continue
             if tel.get("server_truncated") is True or grade.get("server_truncated") is True:
                 server_truncated += 1
@@ -402,19 +463,12 @@ def aggregate_track_b_sessions(sessions: Sequence[dict[str, Any]]) -> dict[str, 
                 prompt_ms.append(float(tel["server_prompt_us"]) / 1000.0)
             if tel.get("ttft_ms") is not None:
                 ttft_ms.append(float(tel["ttft_ms"]))
-            eff_elapsed = _effective_elapsed_ms(tel)
-            if eff_elapsed is not None:
-                elapsed_ms.append(eff_elapsed)
-            if tel.get("aborted_elapsed_ms") is not None:
-                aborted_ms.append(float(tel["aborted_elapsed_ms"]))
-            if tel.get("transient_retry_elapsed_ms") is not None:
-                retry_ms.append(float(tel["transient_retry_elapsed_ms"]))
-            rewinds_total += int(tel.get("rewinds_performed") or 0)
-            transient_retries_total += int(tel.get("transient_retry_count") or 0)
 
         per_turn[f"turn_{idx}"] = {
             "pass": wilson_ci_95(passed, total),
             "error_total": errors,
+            "error_breakdown": dict(sorted(error_counts.items())),
+            "abort_reason_breakdown": dict(sorted(abort_reason_counts.items())),
             "context_overflow_count": context_overflows,
             "server_truncated_count": server_truncated,
             "kv_prefix_reused_count": kv_reused,

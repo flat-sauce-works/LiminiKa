@@ -54,8 +54,8 @@ use liminika_kit::{
 use liminika_llama::{
     ArbiterConfig, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget,
     MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES, PublicArbiterSession, PublicStreamArbiter,
-    SidecarClientConfig, StopSequences, TcpLoopbackTransport, WireDialect,
-    default_stream_arbiter_policy, default_stream_arbiter_topology,
+    PublicTurnFailureTelemetry, SidecarClientConfig, StopSequences, TcpLoopbackTransport,
+    WireDialect, default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText};
 use liminika_llm::diagnostics::{CoalescingEventRing, LatencyPressureConfig};
@@ -460,13 +460,58 @@ impl<'a> JsonParser<'a> {
 
 enum DriverErr {
     Plain(String),
-    ContextOverflow { status: u16, msg: String },
+    TurnFailed {
+        error_kind: &'static str,
+        http_status: Option<u16>,
+        top_logprobs: Option<u8>,
+        partial: Option<PublicTurnFailureTelemetry>,
+        msg: String,
+    },
 }
 
 impl From<String> for DriverErr {
     fn from(msg: String) -> Self {
         Self::Plain(msg)
     }
+}
+
+fn classify_kit_error_kind(err: &KitError) -> (&'static str, Option<u16>) {
+    match err {
+        KitError::Llama(LlamaClientError::ContextOverflow { status }) => {
+            ("context_overflow", Some(*status))
+        }
+        KitError::Llama(LlamaClientError::FailClosedAborted) => ("arbiter_aborted", None),
+        KitError::Llama(LlamaClientError::TurnDeadlineExceeded) => ("turn_deadline_exceeded", None),
+        KitError::Llama(LlamaClientError::ReadTimeout) => ("timeout", None),
+        KitError::Llama(LlamaClientError::RetryBudgetExhausted { last_status }) => {
+            ("retry_budget_exhausted", Some(*last_status))
+        }
+        KitError::Llama(LlamaClientError::InvalidRequest) => ("invalid_request", None),
+        KitError::Llama(LlamaClientError::Http(_)) => ("http_error", None),
+        _ => ("turn_failed", None),
+    }
+}
+
+fn format_partial_telemetry_json(partial: Option<PublicTurnFailureTelemetry>) -> String {
+    let Some(p) = partial else {
+        return "null".to_string();
+    };
+    format!(
+        concat!(
+            "{{\"attempts\":{},\"rewinds_performed\":{},\"aborted_attempts\":{},",
+            "\"aborted_elapsed_ms\":{},\"transient_retry_count\":{},",
+            "\"transient_retry_elapsed_ms\":{},\"total_elapsed_ms\":{},",
+            "\"cache_prompt_forced_off\":{}}}"
+        ),
+        p.attempts,
+        p.rewinds_performed,
+        p.aborted_attempts,
+        p.aborted_elapsed_ms,
+        p.transient_retry_count,
+        p.transient_retry_elapsed_ms,
+        p.total_elapsed_ms,
+        p.cache_prompt_forced_off,
+    )
 }
 
 struct DriverSession {
@@ -870,14 +915,16 @@ impl DriverSession {
             },
             &mut self.llm_sink,
         )
-        .map_err(|e| match e {
-            KitError::Llama(LlamaClientError::ContextOverflow { status }) => {
-                DriverErr::ContextOverflow {
-                    status,
-                    msg: format!("{e:?}"),
-                }
+        .map_err(|e| {
+            let (error_kind, http_status) = classify_kit_error_kind(&e);
+            let partial = self.client.last_public_failure_telemetry();
+            DriverErr::TurnFailed {
+                error_kind,
+                http_status,
+                top_logprobs: Some(effective_top_logprobs),
+                partial,
+                msg: format!("{e:?}"),
             }
-            other => DriverErr::Plain(format!("{other:?}")),
         })?;
 
         let replay_rep = if verify_now {
@@ -980,14 +1027,15 @@ impl DriverSession {
             },
             &mut self.llm_sink,
         )
-        .map_err(|e| match e {
-            KitError::Llama(LlamaClientError::ContextOverflow { status }) => {
-                DriverErr::ContextOverflow {
-                    status,
-                    msg: format!("{e:?}"),
-                }
+        .map_err(|e| {
+            let (error_kind, http_status) = classify_kit_error_kind(&e);
+            DriverErr::TurnFailed {
+                error_kind,
+                http_status,
+                top_logprobs: None,
+                partial: None,
+                msg: format!("{e:?}"),
             }
-            other => DriverErr::Plain(format!("{other:?}")),
         })?;
         let slot_erased = !turn_res.kv_tainted_by_confined;
         let elapsed_ms = turn_res.elapsed_ms;
@@ -1543,15 +1591,39 @@ fn dispatch_line(line: &str, session: &mut Option<DriverSession>) -> (String, bo
     };
     match res {
         Ok(out) => (out, false),
-        Err(DriverErr::ContextOverflow { status, msg }) => (
-            format!(
-                "{{\"ok\":false,\"cmd\":\"{}\",\"error_kind\":\"context_overflow\",\
-                 \"http_status\":{status},\"error\":\"{}\"}}",
+        Err(DriverErr::TurnFailed {
+            error_kind,
+            http_status,
+            top_logprobs,
+            partial,
+            msg,
+        }) => {
+            let mut out = format!(
+                "{{\"ok\":false,\"cmd\":\"{}\",\"error_kind\":\"{}\"",
                 escape_json(cmd),
-                escape_json(&msg)
-            ),
-            false,
-        ),
+                error_kind,
+            );
+            if let Some(st) = http_status {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!(",\"http_status\":{st}"));
+            }
+            if let Some(lp) = top_logprobs {
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!(",\"top_logprobs\":{lp}"));
+            }
+            let reason_json = partial
+                .and_then(|p| p.abort_reason.as_ascii_label())
+                .map_or_else(|| "null".to_string(), |lbl| format!("\"{lbl}\""));
+            let partial_json = format_partial_telemetry_json(partial);
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    ",\"abort_reason\":{reason_json},\"partial_telemetry\":{partial_json},\
+                     \"error\":\"{}\"}}",
+                    escape_json(&msg)
+                ),
+            );
+            (out, false)
+        }
         Err(DriverErr::Plain(err)) => (
             format!(
                 "{{\"ok\":false,\"cmd\":\"{}\",\"error\":\"{}\"}}",
@@ -1777,5 +1849,40 @@ mod tests {
             .parse_root_object()
             .expect("parse bad");
         assert!(parse_turn_use_arbiter(&bad_val).is_err());
+    }
+
+    #[test]
+    fn failure_telemetry_formatter_and_error_kind_classifier_emit_static_ascii() {
+        assert_eq!(
+            classify_kit_error_kind(&KitError::Llama(LlamaClientError::FailClosedAborted)),
+            ("arbiter_aborted", None)
+        );
+        assert_eq!(
+            classify_kit_error_kind(&KitError::Llama(LlamaClientError::ContextOverflow {
+                status: 400
+            })),
+            ("context_overflow", Some(400))
+        );
+        assert_eq!(
+            classify_kit_error_kind(&KitError::Llama(LlamaClientError::TurnDeadlineExceeded)),
+            ("turn_deadline_exceeded", None)
+        );
+        assert_eq!(format_partial_telemetry_json(None), "null");
+        let partial = PublicTurnFailureTelemetry {
+            attempts: 3,
+            rewinds_performed: 2,
+            aborted_attempts: 3,
+            aborted_elapsed_ms: 420,
+            transient_retry_count: 1,
+            transient_retry_elapsed_ms: 35,
+            total_elapsed_ms: 455,
+            abort_reason: liminika_llama::ArbiterAbortReason::DenyGuard,
+            cache_prompt_forced_off: true,
+        };
+        let encoded = format_partial_telemetry_json(Some(partial));
+        assert!(encoded.contains("\"rewinds_performed\":2"));
+        assert!(encoded.contains("\"aborted_elapsed_ms\":420"));
+        assert!(encoded.contains("\"total_elapsed_ms\":455"));
+        assert!(encoded.contains("\"cache_prompt_forced_off\":true"));
     }
 }

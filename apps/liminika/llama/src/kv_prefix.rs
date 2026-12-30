@@ -70,6 +70,54 @@ pub(crate) struct PreparedPublicPrefixRequest {
     pub(crate) commit_plan: PublicPrefixCommitPlan,
 }
 
+/// Fail-closed server-side dirty-slot latch tracking whether server KV slots may hold stale
+/// unverified prefixes after an error, mid-stream abort, unhinted turn, confined turn, or
+/// client-only session reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DirtySlotLatch {
+    /// No server slot is known to contain an unverified prefix.
+    #[default]
+    Clean,
+    /// Specific slot `s` may retain stale pre-failure KV tokens until overwritten with
+    /// `cache_prompt: false` or physically erased via `POST /slots/{s}?action=erase` (`2xx`).
+    DirtySlot(u32),
+    /// Any server slot may retain stale KV tokens, except `erased_slot` if that specific slot
+    /// has just been confirmed erased (`2xx`).
+    DirtyAny { erased_slot: Option<u32> },
+}
+
+impl DirtySlotLatch {
+    #[inline]
+    const fn is_slot_dirty(self, slot_id: u32) -> bool {
+        match self {
+            Self::Clean => false,
+            Self::DirtySlot(s) => s == slot_id,
+            Self::DirtyAny { erased_slot } => !matches!(erased_slot, Some(e) if e == slot_id),
+        }
+    }
+
+    #[inline]
+    fn latch_slot(&mut self, slot: Option<u32>) {
+        *self = match (*self, slot) {
+            (Self::Clean, Some(s)) => Self::DirtySlot(s),
+            (Self::DirtySlot(prev), Some(s)) if prev == s => Self::DirtySlot(s),
+            _ => Self::DirtyAny { erased_slot: None },
+        };
+    }
+
+    #[inline]
+    fn mark_erased(&mut self, slot_id: u32) {
+        *self = match *self {
+            Self::Clean => Self::Clean,
+            Self::DirtySlot(s) if s == slot_id => Self::Clean,
+            Self::DirtySlot(other) => Self::DirtySlot(other),
+            Self::DirtyAny { .. } => Self::DirtyAny {
+                erased_slot: Some(slot_id),
+            },
+        };
+    }
+}
+
 /// Client-side state machine governing Public-only 1-slot `StablePrefix` KV sharing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PublicKvPrefixState {
@@ -77,6 +125,7 @@ pub(crate) struct PublicKvPrefixState {
     active_slot_id: Option<u32>,
     active_digest: Option<u64>,
     active_n_keep: u32,
+    dirty: DirtySlotLatch,
 }
 
 impl PublicKvPrefixState {
@@ -87,6 +136,7 @@ impl PublicKvPrefixState {
             active_slot_id: None,
             active_digest: None,
             active_n_keep: 0,
+            dirty: DirtySlotLatch::Clean,
         }
     }
 
@@ -100,14 +150,61 @@ impl PublicKvPrefixState {
         self.active_slot_id
     }
 
-    /// Immediately clears all public prefix tracking state (mandatory on every confined turn,
-    /// mismatch reset, or server slot mismatch).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn is_slot_dirty(&self, slot_id: u32) -> bool {
+        self.dirty.is_slot_dirty(slot_id)
+    }
+
+    /// Immediately clears all public prefix tracking state and latches all server slots dirty
+    /// fail-closed (mandatory on every confined turn, unhinted turn, or generic invalidation).
     #[inline]
     pub(crate) fn invalidate(&mut self) {
         self.active_dialect = None;
         self.active_slot_id = None;
         self.active_digest = None;
         self.active_n_keep = 0;
+        self.dirty = DirtySlotLatch::DirtyAny { erased_slot: None };
+    }
+
+    /// Clears tracked public prefix state and latches `slot` (or previously active slot) dirty
+    /// fail-closed so the next public turn targeting that slot forces `cache_prompt: false`.
+    #[inline]
+    pub(crate) fn invalidate_for_slot(&mut self, slot: Option<u32>) {
+        let target = self.active_slot_id.or(slot);
+        self.active_dialect = None;
+        self.active_slot_id = None;
+        self.active_digest = None;
+        self.active_n_keep = 0;
+        self.dirty.latch_slot(target);
+    }
+
+    /// Clears client-side tracked digest across a RAM-only session reset while preserving any
+    /// dirty-slot latch when the server has already been touched without a physical slot erase.
+    #[inline]
+    pub(crate) fn reset_for_session_boundary(&mut self) {
+        let prev_slot = self.active_slot_id;
+        let had_active = self.active_digest.is_some() || prev_slot.is_some();
+        self.active_dialect = None;
+        self.active_slot_id = None;
+        self.active_digest = None;
+        self.active_n_keep = 0;
+        if had_active {
+            self.dirty.latch_slot(prev_slot);
+        }
+    }
+
+    /// Records that `POST /slots/{slot_id}?action=erase` succeeded with HTTP `2xx`, clearing
+    /// dirty state strictly for `slot_id`.
+    #[inline]
+    pub(crate) fn mark_slot_erased(&mut self, slot_id: u32) {
+        if self.active_slot_id == Some(slot_id) {
+            self.active_dialect = None;
+            self.active_slot_id = None;
+            self.active_digest = None;
+            self.active_n_keep = 0;
+        }
+        self.dirty.mark_erased(slot_id);
     }
 
     /// Derives the outgoing request parameters (`id_slot`, `cache_prompt`, `n_keep`) for a public
@@ -161,6 +258,24 @@ impl PublicKvPrefixState {
             });
         }
 
+        if self.dirty.is_slot_dirty(normalized_hint.shared_slot_id) {
+            // Post-failure / post-invalidation dirty slot: force `cache_prompt: false` so server
+            // cannot reuse stale pre-failure KV tokens on T+1, and track `normalized_hint` on
+            // clean completion so T+2 matches B or forces a fresh reset on C != B.
+            self.invalidate_for_slot(Some(normalized_hint.shared_slot_id));
+            req.slot_id = Some(normalized_hint.shared_slot_id);
+            req.cache_prompt = false;
+            req.n_keep = None;
+            return Ok(PreparedPublicPrefixRequest {
+                request: req,
+                force_no_cache: true,
+                commit_plan: PublicPrefixCommitPlan {
+                    hint: Some(normalized_hint),
+                    planned_reuse: false,
+                },
+            });
+        }
+
         match (self.active_dialect, self.active_digest, self.active_slot_id) {
             (Some(prev_dial), Some(prev_d), Some(prev_s))
                 if prev_dial == base.dialect
@@ -181,8 +296,10 @@ impl PublicKvPrefixState {
                 })
             }
             (_, Some(_), _) => {
-                // Mismatched dialect, digest, n_keep, or shared slot: reset slot reuse fail-closed.
-                self.invalidate();
+                // Mismatched dialect, digest, n_keep, or shared slot: reset slot reuse fail-closed
+                // on this turn (`cache_prompt: false`), and commit `normalized_hint` only if this
+                // turn succeeds cleanly so T+2 never treats a populated slot as cold.
+                self.invalidate_for_slot(Some(normalized_hint.shared_slot_id));
                 req.slot_id = Some(normalized_hint.shared_slot_id);
                 req.cache_prompt = false;
                 req.n_keep = None;
@@ -190,13 +307,13 @@ impl PublicKvPrefixState {
                     request: req,
                     force_no_cache: true,
                     commit_plan: PublicPrefixCommitPlan {
-                        hint: None,
+                        hint: Some(normalized_hint),
                         planned_reuse: false,
                     },
                 })
             }
             (_, None, _) => {
-                // Cold slot: prime `id_slot` and `cache_prompt: true` (plus `n_keep` on native).
+                // Clean cold slot: prime `id_slot` and `cache_prompt: true` (plus `n_keep` on native).
                 req.slot_id = Some(normalized_hint.shared_slot_id);
                 req.cache_prompt = true;
                 req.n_keep = effective_n_keep;
@@ -260,6 +377,7 @@ impl PublicKvPrefixState {
         self.active_slot_id = Some(h.shared_slot_id);
         self.active_digest = Some(h.stable_prefix_digest);
         self.active_n_keep = h.n_keep;
+        self.dirty = DirtySlotLatch::Clean;
         if !plan.planned_reuse {
             return false;
         }
@@ -442,6 +560,8 @@ mod tests {
             PublicText::new("local"),
             PublicText::new("prompt"),
         );
+        // After step 5f (`hint = None`) latched dirty, physical slot erase clears slot 0.
+        st.mark_slot_erased(0);
         let p6a = st
             .prepare_public_request(&oai, Some(hint_a), false)
             .expect("oai prime");
@@ -580,5 +700,113 @@ mod tests {
                 .err(),
             Some(LlamaClientError::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn dirty_slot_latch_blocks_t1_and_t2_stale_reuse_across_failure_mismatch_and_reset() {
+        let hint_a = PublicStablePrefixHint::new(0x1111_AAAA, 32, 0).expect("hint a");
+        let hint_b = PublicStablePrefixHint::new(0x2222_BBBB, 32, 0).expect("hint b");
+        let hint_c = PublicStablePrefixHint::new(0x3333_CCCC, 32, 0).expect("hint c");
+        let oai = PublicCompletionRequest::new(
+            LoopbackTarget::ipv4_loopback(8080).expect("target"),
+            WireDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            PublicText::new("prompt"),
+        );
+        let mut st = PublicKvPrefixState::new();
+
+        // T0: Prime Prefix A cleanly on slot 0.
+        let t0 = st
+            .prepare_public_request(&oai, Some(hint_a), false)
+            .expect("t0");
+        assert!(!t0.force_no_cache);
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            t0.commit_plan,
+            None,
+            true,
+            Some(0),
+            false,
+        ));
+        assert_eq!(st.active_digest(), Some(hint_a.stable_prefix_digest));
+
+        // Simulated mid-turn failure (e.g. FailClosedAborted) invalidates and latches slot 0 dirty.
+        st.invalidate_for_slot(Some(0));
+        assert_eq!(st.active_digest(), None);
+        assert!(st.is_slot_dirty(0));
+        assert!(!st.is_slot_dirty(1));
+
+        // T+1 (Prefix B after failure): MUST force cache_prompt=false so stale A is never reused.
+        let t1 = st
+            .prepare_public_request(&oai, Some(hint_b), false)
+            .expect("t1");
+        assert!(t1.force_no_cache);
+        assert!(!t1.request.cache_prompt);
+        assert_eq!(t1.request.n_keep, None);
+        assert!(!t1.commit_plan.planned_reuse);
+
+        // If T+1 ALSO fails (never committed, invalidate called again), T+2 STILL forces no-cache.
+        st.invalidate_for_slot(Some(0));
+        assert!(st.is_slot_dirty(0));
+        let t1_retry = st
+            .prepare_public_request(&oai, Some(hint_b), false)
+            .expect("t1 retry");
+        assert!(t1_retry.force_no_cache);
+        assert!(!t1_retry.request.cache_prompt);
+
+        // When T+1 succeeds, slot 0 now holds B cleanly; active digest tracks B and dirty clears.
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            t1_retry.commit_plan,
+            None,
+            true,
+            Some(0),
+            false,
+        ));
+        assert!(!st.is_slot_dirty(0));
+        assert_eq!(st.active_digest(), Some(hint_b.stable_prefix_digest));
+
+        // T+2a (same Prefix B): safe reuse of B (NOT stale A).
+        let t2_same = st
+            .prepare_public_request(&oai, Some(hint_b), false)
+            .expect("t2 same");
+        assert!(!t2_same.force_no_cache);
+        assert!(t2_same.request.cache_prompt);
+        assert!(t2_same.commit_plan.planned_reuse);
+
+        // T+2b (different Prefix C): mismatch forces cache_prompt=false so B is never leaked into C.
+        let t2_diff = st
+            .prepare_public_request(&oai, Some(hint_c), false)
+            .expect("t2 diff");
+        assert!(t2_diff.force_no_cache);
+        assert!(!t2_diff.request.cache_prompt);
+        assert!(!t2_diff.commit_plan.planned_reuse);
+
+        // Commit C, then RAM-only session reset WITHOUT erase_slot MUST keep slot 0 dirty.
+        assert!(!st.commit_public_turn(
+            WireDialect::OpenAiChatCompletions,
+            t2_diff.commit_plan,
+            None,
+            true,
+            Some(0),
+            false,
+        ));
+        st.reset_for_session_boundary();
+        assert_eq!(st.active_digest(), None);
+        assert!(st.is_slot_dirty(0));
+
+        // Erasing wrong slot 1 leaves slot 0 dirty; erasing slot 0 clears slot 0 cleanly.
+        st.mark_slot_erased(1);
+        assert!(st.is_slot_dirty(0));
+        st.mark_slot_erased(0);
+        assert!(!st.is_slot_dirty(0));
+
+        // Generic invalidate() latches DirtyAny; erasing slot 0 clears ONLY slot 0.
+        st.invalidate();
+        assert!(st.is_slot_dirty(0));
+        assert!(st.is_slot_dirty(2));
+        st.mark_slot_erased(0);
+        assert!(!st.is_slot_dirty(0));
+        assert!(st.is_slot_dirty(2));
     }
 }

@@ -1163,6 +1163,13 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         ScriptedTcpReply::instant(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
         // 8. Public slot erase when `--slots` enabled -> HTTP 200 OK.
         ScriptedTcpReply::instant(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
+        // 9. NativeCompletion after physical slot erase -> clean prime with `"n_keep"` restored.
+        ScriptedTcpReply::instant(native_sse_body(
+            Some(0),
+            &["post-erase"],
+            false,
+            Some("\"timings\":{\"cache_n\":0,\"prompt_n\":14,\"predicted_n\":1}"),
+        )),
     ];
 
     let server = ScriptedLoopbackServer::spawn(replies);
@@ -1267,9 +1274,10 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     .expect("turn 3b prefix switch");
     assert!(out3b.inference.cache_prompt_forced_off);
     assert!(!out3b.inference.kv_prefix_reused);
-    assert_eq!(client.active_public_prefix_digest(), None);
+    assert!(client.active_public_prefix_digest().is_some());
 
-    // 3c. Unresolved `id_slot: -1` -> fail-closed invalidates active prefix tracker.
+    // 3c. Returning to Prefix A after Prefix B forces cache_prompt:false, and unresolved
+    //     `id_slot: -1` fail-closed invalidates active prefix tracker and latches slot dirty.
     let out3c = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -1280,6 +1288,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &mut llm_sink,
     )
     .expect("turn 3c unresolved slot");
+    assert!(out3c.inference.cache_prompt_forced_off);
     assert!(!out3c.inference.kv_prefix_reused);
     assert_eq!(client.active_public_prefix_digest(), None);
 
@@ -1297,7 +1306,8 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     assert_eq!(out4.inference.attempts, 2);
     assert_eq!(out4.inference.text, "recovered");
 
-    // 5. Mid-stream EOF -> fail-closed error + invalidates board/client prefix tracking.
+    // 5. Mid-stream EOF -> fail-closed error, records honest failure telemetry, and latches
+    //    slot 0 dirty so the next turn forces `cache_prompt: false`.
     let err5 = execute_shadow_llama_public_turn(
         &mut board,
         &mut client,
@@ -1310,6 +1320,14 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     .expect_err("mid-stream EOF must fail closed");
     assert!(matches!(err5, KitError::Llama(_)));
     assert_eq!(client.active_public_prefix_digest(), None);
+    let fail_tel = client
+        .last_public_failure_telemetry()
+        .expect("failed public turn must record partial failure telemetry");
+    assert_eq!(fail_tel.attempts, 1);
+    assert_eq!(
+        fail_tel.abort_reason,
+        liminika_llama::ArbiterAbortReason::None
+    );
 
     // 6. NativeCompletion: Japanese particle preservation + nested CJK Deny + GuidedPrefill + Length.
     let jp_deny = "\u{79D8}\u{5BC6}\u{306E}\u{9375}";
@@ -1373,7 +1391,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         }))
     ));
 
-    // 8. Public slot erase -> 200 OK.
+    // 8. Public slot erase -> 200 OK clears dirty-slot latch for slot 0.
     let status8 = erase_shadow_llama_public_kv_slot(
         &mut board,
         &mut client,
@@ -1387,16 +1405,33 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
     assert_eq!(status8, 200);
     assert_eq!(client.active_public_prefix_digest(), None);
 
+    // 9. NativeCompletion after physical slot erase primes cleanly with `"cache_prompt":true`
+    //    and `"n_keep"`.
+    let out9 = execute_shadow_llama_public_turn(
+        &mut board,
+        &mut client,
+        &in6,
+        &NullContextProvider,
+        mint.mint_public(),
+        mint.topology_crc32,
+        &mut llm_sink,
+    )
+    .expect("native turn 9 after erase");
+    assert!(!out9.inference.cache_prompt_forced_off);
+    assert!(client.active_public_prefix_digest().is_some());
+
     let captured = server.finish();
-    assert_eq!(captured.len(), 11);
+    assert_eq!(captured.len(), 12);
     assert!(captured[3].body.contains("\"cache_prompt\":false"));
-    // Verify NativeCompletion wire body preserved Japanese particle `\u{306E}` in benign phrase
-    // while excising nested CJK `Deny` phrase and keeping `"n_keep"` and `"Answer: "`.
-    let native_body = &captured[8].body;
-    assert!(native_body.contains("\u{4ECA}\u{65E5}\u{306E}\u{5929}\u{6C17}"));
-    assert!(!native_body.contains("\u{79D8}\u{5BC6}\u{79D8}\u{5BC6}"));
-    assert!(native_body.contains("\"n_keep\":"));
-    assert!(native_body.contains("Answer: "));
+    assert!(captured[4].body.contains("\"cache_prompt\":false"));
+    // Turn 6 ran immediately after Turn 5 mid-stream EOF -> dirty slot forced cache_prompt:false
+    // and omitted `n_keep`, while preserving Japanese particle `\u{306E}` and excising nested CJK.
+    let native_post_eof_body = &captured[8].body;
+    assert!(native_post_eof_body.contains("\"cache_prompt\":false"));
+    assert!(!native_post_eof_body.contains("\"n_keep\":"));
+    assert!(native_post_eof_body.contains("\u{4ECA}\u{65E5}\u{306E}\u{5929}\u{6C17}"));
+    assert!(!native_post_eof_body.contains("\u{79D8}\u{5BC6}\u{79D8}\u{5BC6}"));
+    assert!(native_post_eof_body.contains("Answer: "));
     assert_eq!(
         captured[9].request_line,
         "POST /slots/0?action=erase HTTP/1.1"
@@ -1405,6 +1440,12 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         captured[10].request_line,
         "POST /slots/0?action=erase HTTP/1.1"
     );
+    // Turn 9 ran after physical slot erase 200 OK -> clean prime emits `"cache_prompt":true`
+    // and `"n_keep":`.
+    let native_post_erase_body = &captured[11].body;
+    assert!(native_post_erase_body.contains("\"cache_prompt\":true"));
+    assert!(native_post_erase_body.contains("\"n_keep\":"));
+    assert!(native_post_erase_body.contains("Answer: "));
 }
 
 #[test]
