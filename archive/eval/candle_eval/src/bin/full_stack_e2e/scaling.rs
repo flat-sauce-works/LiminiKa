@@ -109,7 +109,7 @@ pub(crate) fn verify_cross_model_fingerprint_gate(
 pub(crate) struct ScaleStageReport {
     pub spaces: usize,
     pub lru_cap: usize,
-    pub vram: DeviceMemSample,
+    pub device_mem: DeviceMemSample,
     pub gpu_delta_vs_1_mib: i64,
     pub resident_slots: usize,
     pub peak_resident_slots: usize,
@@ -148,7 +148,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
     work_dir: &Path,
 ) -> Result<(Vec<ScaleStageReport>, Proof3LatencyReport), Box<dyn std::error::Error>> {
     println!("\n========================================================================");
-    println!("[PROOF 2] Space Scaling (1 -> 16 -> 256) GPU VRAM Delta / CPU RAM / SSD");
+    println!("[PROOF 2] Space Scaling (1 -> 16 -> 256) GPU device_mem Delta / CPU RAM / SSD");
     println!("========================================================================");
 
     let lru_cap = 4usize;
@@ -180,9 +180,9 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             },
         )?;
 
-        let pre_vram = sample_device_mem_metrics();
+        let pre_device_mem = sample_device_mem_metrics();
         let telemetry = LiveHostTelemetry {
-            device_mem_load_q15: pre_vram.load_q15,
+            device_mem_load_q15: pre_device_mem.load_q15,
             latency_load_q15: 4_000,
         };
         for idx in 0..n_spaces {
@@ -191,7 +191,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             let mut budget = StepBudget::new(3);
             let step = runtime.step_space(StepRequest {
                 focus_id: sid,
-                base_input: &calm_kernel_input(qsig, pre_vram.load_q15),
+                base_input: &calm_kernel_input(qsig, pre_device_mem.load_q15),
                 query_sig: qsig,
                 telemetry: &telemetry,
                 hop_budget: &mut budget,
@@ -214,7 +214,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             &LlmTurnInput {
                 prompt_text: live_prompt.to_string(),
                 pooled_q: q,
-                device_mem_load_q15: pre_vram.load_q15,
+                device_mem_load_q15: pre_device_mem.load_q15,
                 latency_load_q15: 4_000,
                 reads_secret: false,
                 requests_egress: false,
@@ -227,9 +227,9 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
         let _gen = backend.generate_greedy(&chat, 0, None, Some(base_calibration), 32, false)?;
         backend.clear_kv_cache();
 
-        let vram = sample_device_mem_metrics();
-        let base_med = *base_gpu_med.get_or_insert(vram.gpu_used_median_mib);
-        let gpu_delta_vs_1_mib = (vram.gpu_used_median_mib as i64) - (base_med as i64);
+        let device_mem = sample_device_mem_metrics();
+        let base_med = *base_gpu_med.get_or_insert(device_mem.gpu_used_median_mib);
+        let gpu_delta_vs_1_mib = (device_mem.gpu_used_median_mib as i64) - (base_med as i64);
         let (ssd_lmnkc_count, ssd_lmnkc_bytes) = dir_total_bytes_with_ext(&cache_dir, "lmnkc");
         let (ssd_lmnkl_count, ssd_lmnkl_bytes) = dir_total_bytes_with_ext(&state_dir, "lmnkl");
         let stats = runtime.llm_cache().stats();
@@ -237,7 +237,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
         let rep = ScaleStageReport {
             spaces: n_spaces,
             lru_cap,
-            vram,
+            device_mem,
             gpu_delta_vs_1_mib,
             resident_slots: runtime.llm_cache().resident_count(),
             peak_resident_slots: stats.peak_resident_slots,
@@ -251,14 +251,14 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
             disk_loads: stats.disk_loads,
         };
         println!(
-            "  [Scale N={:>3}] PID_VRAM={} | GPU_med={} MiB (range {}..{}, delta_vs_1={:+} MiB) | \
-             RAM_slots={}/{} (peak={}) RAM={:.1} KiB (slot_VRAM_delta={} B) | \
+            "  [Scale N={:>3}] PID_device_mem={} | GPU_med={} MiB (range {}..{}, delta_vs_1={:+} MiB) | \
+             RAM_slots={}/{} (peak={}) RAM={:.1} KiB (slot_device_mem_delta={} B) | \
              SSD: {} .lmnkc ({:.2} MiB) + {} .lmnkl ({:.1} KiB) | evict={} loads={}",
             rep.spaces,
-            rep.vram.pid_summary(),
-            rep.vram.gpu_used_median_mib,
-            rep.vram.gpu_used_min_mib,
-            rep.vram.gpu_used_max_mib,
+            rep.device_mem.pid_summary(),
+            rep.device_mem.gpu_used_median_mib,
+            rep.device_mem.gpu_used_min_mib,
+            rep.device_mem.gpu_used_max_mib,
             rep.gpu_delta_vs_1_mib,
             rep.resident_slots,
             rep.lru_cap,

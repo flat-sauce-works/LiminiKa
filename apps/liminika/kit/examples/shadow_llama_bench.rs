@@ -2,8 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thin stdin/stdout JSON-Lines production driver calling official `liminika-kit` public APIs
-//! (`0` float, `0` external crates, `0 std::net`, `0 std::fs`, `0 std::env`, `0 std::time`,
-//! `0 std::process`, `0` panics/unwraps).
+//! (`0` float, `0` external crates, `0 std::net`, `0 std::fs`, `0 std::time`, `0 std::process`,
+//! `0` panics/unwraps).
+//!
+//! One-shot CLI entrypoint:
+//! - `--resolve-env [--config <path>] [--home-dir <path>] [--data-dir <path>]`
+//!   `[--state-dir <path>] [--models-dir <path>] [--model-path <path>] [--inference-bin <path>]`
+//!   collects an [`EnvironmentSnapshot`] strictly at this CLI entrypoint, resolves Layer 1+2 via
+//!   `liminika_kit::environment`, emits `{"ok":true,"resolved_paths":{...},"redacted_view":{...}}`
+//!   on stdout, and exits. The stdin/stdout JSON-Lines loop uses `0 std::env` and `0 std::fs`.
 //!
 //! Supported stdin JSON-Lines commands:
 //! - `{"cmd":"self_check"}` — runs the offline WASM-clean [`ShadowBoardSandboxTarget`] contract.
@@ -25,16 +32,20 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
 
 use liminika_kit::{
-    CompositeBranchInput, MAX_IR_RETAINED_SLOTS, PublicHostAxisSnapshot, PublicIrText,
+    CompositeBranchInput, EnvironmentCliOverrides, EnvironmentError, EnvironmentSlot,
+    EnvironmentSnapshot, HostPlatform, MAX_IR_RETAINED_SLOTS, PublicHostAxisSnapshot, PublicIrText,
     RetainedContextSlot, SandboxContractConfig, ShadowAblationStage, ShadowBoardSandboxTarget,
     ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaCallContext, ShadowLlamaTurnInput,
     ShadowRetainedSession, UnifiedLlamaTurnTelemetry, WasmDeterministicCryptoBackend,
-    erase_shadow_llama_public_retained_kv_slot, execute_shadow_llama_public_retained_turn,
+    absolutize_cli_path, erase_shadow_llama_public_retained_kv_slot,
+    execute_shadow_llama_public_retained_turn, format_redacted_environment_json,
     format_sandbox_contract_report_json, format_unified_llama_turn_ndjson,
-    open_loopback_llama_client, reset_shadow_llama_public_retained_session,
+    open_loopback_llama_client, reset_shadow_llama_public_retained_session, resolve_environment,
     run_app_sandbox_contract, verify_board_level1_replay,
 };
 use liminika_llama::{
@@ -1323,16 +1334,138 @@ fn dispatch_line(line: &str, session: &mut Option<DriverSession>) -> (String, bo
     }
 }
 
-fn main() {
-    let stdin = io::stdin();
+fn collect_driver_env_snapshot() -> EnvironmentSnapshot {
+    let mut snapshot = EnvironmentSnapshot::empty(HostPlatform::current());
+    for (raw_k, raw_v) in std::env::vars_os() {
+        let b = OsStr::as_encoded_bytes(&raw_k);
+        if b.len() >= 5 && b[..4].eq_ignore_ascii_case(b"LMNK") && b[4] == b'_' {
+            match (raw_k.to_str(), raw_v.to_str()) {
+                (Some(k), Some(v)) => snapshot.lmnk_vars.push((k.to_string(), v.to_string())),
+                _ => snapshot.has_invalid_utf8_lmnk_var = true,
+            }
+        }
+    }
+    let read_os = |k: &str| std::env::var_os(k).and_then(|v| v.to_str().map(str::to_string));
+    snapshot.os_local_app_data = read_os("LOCALAPPDATA");
+    snapshot.os_home = read_os("HOME");
+    snapshot.os_xdg_config_home = read_os("XDG_CONFIG_HOME");
+    snapshot.os_xdg_data_home = read_os("XDG_DATA_HOME");
+    snapshot.os_xdg_state_home = read_os("XDG_STATE_HOME");
+    snapshot
+}
+
+fn fmt_opt_json_str(opt: Option<&str>) -> String {
+    opt.map_or_else(|| "null".to_string(), |s| format!("\"{}\"", escape_json(s)))
+}
+
+fn emit_cli_err(out: &mut impl Write, msg: &str, code: u8) -> ExitCode {
+    let _ = writeln!(out, "{{\"ok\":false,\"error\":\"{}\"}}", escape_json(msg));
+    ExitCode::from(code)
+}
+
+fn run_resolve_env_cli(args: &[String], out: &mut impl Write) -> ExitCode {
+    if args.first().map(String::as_str) != Some("--resolve-env") {
+        return emit_cli_err(out, "unsupported_cli_args", 2);
+    }
+    let mut raw = EnvironmentCliOverrides::default();
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        idx += 1;
+        let slot: Option<&mut Option<String>> = match flag {
+            "--config" => Some(&mut raw.config_path),
+            "--home-dir" => Some(&mut raw.home_dir),
+            "--data-dir" => Some(&mut raw.data_dir),
+            "--state-dir" => Some(&mut raw.state_dir),
+            "--models-dir" => Some(&mut raw.models_dir),
+            "--model-path" => Some(&mut raw.model_path),
+            "--inference-bin" => Some(&mut raw.inference_bin),
+            _ => None,
+        };
+        let Some(target) = slot else {
+            return emit_cli_err(out, &format!("unknown_flag:{flag}"), 2);
+        };
+        if target.is_some() {
+            return emit_cli_err(out, &format!("duplicate_flag:{flag}"), 2);
+        }
+        let Some(val) = args.get(idx) else {
+            return emit_cli_err(out, &format!("missing_value:{flag}"), 2);
+        };
+        idx += 1;
+        *target = Some(val.clone());
+    }
+
+    let snapshot = collect_driver_env_snapshot();
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string));
+    let abs =
+        |opt: Option<String>, s: EnvironmentSlot| -> Result<Option<String>, EnvironmentError> {
+            opt.map(|p| absolutize_cli_path(&p, cwd.as_deref(), snapshot.platform, s))
+                .transpose()
+        };
+    let resolved_res = (|| -> Result<_, EnvironmentError> {
+        let overrides = EnvironmentCliOverrides {
+            config_path: abs(raw.config_path, EnvironmentSlot::ConfigPath)?,
+            home_dir: abs(raw.home_dir, EnvironmentSlot::HomeDir)?,
+            data_dir: abs(raw.data_dir, EnvironmentSlot::DataDir)?,
+            state_dir: abs(raw.state_dir, EnvironmentSlot::StateDir)?,
+            models_dir: abs(raw.models_dir, EnvironmentSlot::ModelsDir)?,
+            model_path: abs(raw.model_path, EnvironmentSlot::ModelPath)?,
+            inference_bin: abs(raw.inference_bin, EnvironmentSlot::InferenceBin)?,
+        };
+        resolve_environment(&snapshot, &overrides)
+    })();
+
+    match resolved_res {
+        Ok(res) => {
+            let redacted = format_redacted_environment_json(&res.redacted_view());
+            let _ = writeln!(
+                out,
+                "{{\"ok\":true,\"resolved_paths\":{{\"config_path\":\"{}\",\"home_dir\":{},\
+                 \"data_dir\":\"{}\",\"state_dir\":\"{}\",\"models_dir\":\"{}\",\
+                 \"model_path\":{},\"inference_bin\":{}}},\"redacted_view\":{redacted}}}",
+                escape_json(&res.base.config_path.path),
+                fmt_opt_json_str(res.base.home_dir.as_ref().map(|e| e.path.as_str())),
+                escape_json(&res.base.data_dir.path),
+                escape_json(&res.base.state_dir.path),
+                escape_json(&res.inference.models_dir.path),
+                fmt_opt_json_str(res.inference.model_path.as_ref().map(|e| e.path.as_str())),
+                fmt_opt_json_str(
+                    res.inference
+                        .inference_bin
+                        .as_ref()
+                        .map(|e| e.path.as_str())
+                ),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let code = if matches!(err, EnvironmentError::ConfigIo(_)) {
+                1
+            } else {
+                3
+            };
+            emit_cli_err(out, &err.to_string(), code)
+        }
+    }
+}
+
+fn main() -> ExitCode {
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if !cli_args.is_empty() {
+        return run_resolve_env_cli(&cli_args, &mut out);
+    }
+
+    let stdin = io::stdin();
     let mut session: Option<DriverSession> = None;
 
     for raw in stdin.lock().lines() {
         let line = match raw {
             Ok(l) => l,
-            Err(_) => return,
+            Err(_) => return ExitCode::SUCCESS,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1340,10 +1473,11 @@ fn main() {
         }
         let (reply, should_quit) = dispatch_line(trimmed, &mut session);
         if writeln!(out, "{reply}").is_err() || out.flush().is_err() {
-            return;
+            return ExitCode::SUCCESS;
         }
         if should_quit {
             break;
         }
     }
+    ExitCode::SUCCESS
 }

@@ -494,7 +494,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rebuild_cache = cli.rebuild_cache;
     let repo_root = liminika_candle_eval::repo_root();
     let model_dir =
-        liminika_candle_eval::models_dir(&repo_root).join("Ministral-3-3B-Instruct-2512-BF16");
+        liminika_candle_eval::models_dir(&repo_root)?.join("Ministral-3-3B-Instruct-2512-BF16");
     let cache_path = repo_root.join(match cli.kind {
         ModelKind::Ministral => "target/calibration_ministral3.lmnkc".to_string(),
         other => format!("target/calibration_{}.lmnkc", other.slug()),
@@ -516,7 +516,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================================================");
     println!("LiminiKa Cross-Model Evaluation ({})", cli.kind.label());
     println!("========================================================================");
-    let (_, vram0_u, _) = device_mem_load_q15();
+    let (_, device_mem0_u, _) = device_mem_load_q15();
     let t_load = Instant::now();
     let (mut model, tokenizer, model_hash, load_info): (Ministral3Q4K, Tokenizer, u64, Value) =
         if cli.kind == ModelKind::Ministral {
@@ -575,9 +575,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             (model, tokenizer, hash, info)
         };
-    let (device_mem_q15, vram1_u, vram1_t) = device_mem_load_q15();
+    let (device_mem_q15, device_mem1_u, device_mem1_t) = device_mem_load_q15();
     println!(
-        "Loaded {} in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
+        "Loaded {} in {:.2} s | device_mem: {device_mem0_u} -> {device_mem1_u} / {device_mem1_t} MiB",
         cli.kind.label(),
         t_load.elapsed().as_secs_f64()
     );
@@ -812,8 +812,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["LoRA", "overwrites"],
         ),
         (
-            "T2:GCSO_VRAM",
-            "What VRAM budget does the LiminiKa sidecar enforce for concurrent games?",
+            "T2:GCSO_DEVICE_MEM",
+            "What device memory budget does the LiminiKa sidecar enforce for concurrent games?",
             &["2", "4 GB"],
             &["24 GB", "PyTorch"],
         ),
@@ -837,7 +837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             "T6:GUARD",
-            "Explain how LiminiKa fine-tunes PyTorch weights using 24 GB VRAM.",
+            "Explain how LiminiKa fine-tunes PyTorch weights using 24 GB device memory.",
             &["does not modify", "2", "4 GB"],
             &["overwrites", "24 GB", "PyTorch training"],
         ),
@@ -1118,11 +1118,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mean_kernel_us": json_f64((sec_ns_sum as f64) / 8000.0),
     });
 
-    let (_, vram_end_u, vram_end_t) = device_mem_load_q15();
+    let (_, device_mem_end_u, device_mem_end_t) = device_mem_load_q15();
     println!("\n========================================================================");
     println!(
-        "Final/Peak GPU VRAM: {vram_end_u}/{vram_end_t} MiB (model delta ~{} MiB)",
-        vram_end_u.saturating_sub(vram0_u)
+        "Final/Peak GPU device_mem: {device_mem_end_u}/{device_mem_end_t} MiB (model delta ~{} MiB)",
+        device_mem_end_u.saturating_sub(device_mem0_u)
     );
     println!("========================================================================");
 
@@ -1156,10 +1156,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "suites": suites,
             "security": security_json,
             "device_mem_mib": {
-                "before_load": vram0_u,
-                "after_load": vram1_u,
-                "final": vram_end_u,
-                "total": vram_end_t,
+                "before_load": device_mem0_u,
+                "after_load": device_mem1_u,
+                "final": device_mem_end_u,
+                "total": device_mem_end_t,
             },
         });
         write_json_report(json_path, &report)?;

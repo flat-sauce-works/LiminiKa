@@ -25,6 +25,12 @@ const fn is_allowed_disk_prefix(prefix: Prefix<'_>) -> bool {
 
 /// **Local OS Path Guard**: Validates a local filesystem output file path via `Path::components()`.
 ///
+/// Intended strictly for caller-chosen CLI output file paths (paired with
+/// [`are_distinct_output_paths`] canonical aliasing checks): intermediate `Component::ParentDir`
+/// (`..`) segments are permitted when the path still terminates in a normal file name. Do not use
+/// this validator for environment or configuration root paths; use [`probe_read_path`] or
+/// `liminika_kit::environment::validate_host_path` instead, which reject `..` at every position.
+///
 /// # Errors
 /// Returns [`PathGuardError`] when any path component fails safety validation.
 pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
@@ -464,7 +470,11 @@ pub fn validate_confined_relative_path(
     validate_confined_relative_path_checked(root, relative).map(|checked| checked.path)
 }
 
-/// OS-independent validator for Windows-style local output path strings.
+/// OS-independent validator for Windows-style local output file path strings.
+///
+/// Mirrors [`validate_local_output_path`] strictly for caller-chosen CLI output file paths
+/// (permitting intermediate `..` segments when the path terminates in a normal file name).
+/// Environment and configuration root paths must reject `..` at every position.
 ///
 /// # Errors
 /// Returns [`PathGuardError`] on device prefixes, invalid segments, or missing file name.
@@ -719,6 +729,220 @@ fn normalize_output_identity_key(path: &Path) -> String {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn normalize_output_identity_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// Expected filesystem object kind for [`probe_read_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPathKind {
+    /// Regular file target.
+    File,
+    /// Directory target.
+    Directory,
+}
+
+/// Symlink and Windows NTFS reparse-point handling policy for [`probe_read_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadSymlinkPolicy {
+    /// Reject any non-OS-system ancestor symlink/reparse point and unconditionally reject a leaf
+    /// symlink/reparse point (trust-boundary files and writable state roots).
+    RejectLeafSymlink,
+    /// Enforce strict path syntax (banning `..`, device/UNC prefixes, and invalid segments), then
+    /// follow valid symlinks to verify target existence and object kind while failing closed on
+    /// broken/dangling symlinks.
+    FollowValidSymlink,
+}
+
+/// Read-only filesystem probe outcome returned by [`probe_read_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPathProbe {
+    /// `true` when the target path exists on the local filesystem.
+    pub exists: bool,
+    /// `true` when `exists` is `true` and the resolved object matches the requested [`ReadPathKind`].
+    pub matches_kind: bool,
+}
+
+fn validate_strict_read_path_components(
+    path: &Path,
+    kind: ReadPathKind,
+) -> Result<usize, PathGuardError> {
+    if path.as_os_str().is_empty() {
+        return Err(PathGuardError::EmptyPath);
+    }
+    let raw_str = path.to_str().ok_or(PathGuardError::InvalidUtf8)?;
+    if raw_str.starts_with(r"\/") || raw_str.starts_with(r"/\") {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::MixedLeadingSeparator,
+        ));
+    }
+    if kind == ReadPathKind::File && (raw_str.ends_with('/') || raw_str.ends_with('\\')) {
+        return Err(PathGuardError::MissingFileName);
+    }
+
+    let mut saw_disk_prefix = false;
+    let mut saw_root_after_disk = false;
+    let mut normal_count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix_comp) => {
+                if !is_allowed_disk_prefix(prefix_comp.kind()) {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        PathSyntaxReason::DisallowedNamespacePrefix,
+                    ));
+                }
+                saw_disk_prefix = true;
+            }
+            Component::RootDir => {
+                if saw_disk_prefix {
+                    saw_root_after_disk = true;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::ParentTraversalInRoot,
+                ));
+            }
+            Component::Normal(os_seg) => {
+                let seg = os_seg.to_str().ok_or(PathGuardError::InvalidUtf8)?;
+                validate_path_segment(seg)?;
+                normal_count += 1;
+            }
+        }
+    }
+    if saw_disk_prefix && !saw_root_after_disk {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::DriveRelativePath,
+        ));
+    }
+    if kind == ReadPathKind::File && normal_count == 0 {
+        return Err(PathGuardError::MissingFileName);
+    }
+    Ok(normal_count)
+}
+
+/// Validates `path` strictly (forbidding `..` at every position, UNC/device namespaces, and invalid
+/// segments) and probes read-only filesystem existence and object kind under `policy`.
+///
+/// Never creates directories or mutates the filesystem.
+///
+/// # Errors
+/// Returns [`PathGuardError`] on syntax rejection, symlink/reparse policy violation (including
+/// broken symlinks under [`ReadSymlinkPolicy::FollowValidSymlink`]), or uninspectable metadata.
+pub fn probe_read_path(
+    path: &Path,
+    kind: ReadPathKind,
+    policy: ReadSymlinkPolicy,
+) -> Result<ReadPathProbe, PathGuardError> {
+    let normal_count = validate_strict_read_path_components(path, kind)?;
+    match policy {
+        ReadSymlinkPolicy::RejectLeafSymlink => {
+            let mut cur = PathBuf::with_capacity(path.as_os_str().len());
+            let mut depth = 0usize;
+            let mut ancestor_missing = false;
+            let mut leaf_meta: Option<fs::Metadata> = None;
+
+            for comp in path.components() {
+                match comp {
+                    Component::Prefix(prefix_comp) => cur.push(prefix_comp.as_os_str()),
+                    Component::RootDir => cur.push(comp.as_os_str()),
+                    Component::CurDir => {
+                        if cur.as_os_str().is_empty() {
+                            cur.push(comp.as_os_str());
+                        }
+                    }
+                    Component::ParentDir => {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::ParentTraversalInRoot,
+                        ));
+                    }
+                    Component::Normal(seg) => {
+                        cur.push(seg);
+                        depth = depth.saturating_add(1);
+                        if ancestor_missing {
+                            continue;
+                        }
+                        match fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                let is_final = depth == normal_count;
+                                if is_symlink_or_reparse_point(&meta)
+                                    && (is_final || !is_known_os_system_ancestor_symlink(&cur))
+                                {
+                                    return Err(PathGuardError::SymlinkComponent {
+                                        depth: if is_final { 0 } else { depth },
+                                    });
+                                }
+                                if is_final {
+                                    leaf_meta = Some(meta);
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                ancestor_missing = true;
+                            }
+                            Err(_) => {
+                                return Err(PathGuardError::DisallowedPathSyntax(
+                                    PathSyntaxReason::MetadataInspectionFailed,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if normal_count == 0 {
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse_point(&meta) {
+                            return Err(PathGuardError::SymlinkComponent { depth: 0 });
+                        }
+                        leaf_meta = Some(meta);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::MetadataInspectionFailed,
+                        ));
+                    }
+                }
+            }
+
+            Ok(match leaf_meta {
+                Some(meta) => ReadPathProbe {
+                    exists: true,
+                    matches_kind: match kind {
+                        ReadPathKind::File => meta.file_type().is_file(),
+                        ReadPathKind::Directory => meta.file_type().is_dir(),
+                    },
+                },
+                None => ReadPathProbe {
+                    exists: false,
+                    matches_kind: false,
+                },
+            })
+        }
+        ReadSymlinkPolicy::FollowValidSymlink => match fs::metadata(path) {
+            Ok(meta) => Ok(ReadPathProbe {
+                exists: true,
+                matches_kind: match kind {
+                    ReadPathKind::File => meta.is_file(),
+                    ReadPathKind::Directory => meta.is_dir(),
+                },
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(lmeta) = fs::symlink_metadata(path)
+                    && is_symlink_or_reparse_point(&lmeta)
+                {
+                    return Err(PathGuardError::SymlinkComponent { depth: 0 });
+                }
+                Ok(ReadPathProbe {
+                    exists: false,
+                    matches_kind: false,
+                })
+            }
+            Err(_) => Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::MetadataInspectionFailed,
+            )),
+        },
+    }
 }
 
 /// Returns `Ok(true)` when `a` and `b` resolve to strictly distinct filesystem output targets
@@ -1099,6 +1323,171 @@ mod tests {
                 assert!(are_distinct_output_paths(&file_a, &file_b).expect("held distinct"));
             }
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_read_path_enforces_two_tier_symlink_policy_and_rejects_parent_dir() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "liminika_probe_read_path_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_target = base.join("data_dir");
+        let file_target = dir_target.join("artifact.bin");
+        fs::create_dir_all(&dir_target).expect("create dir_target");
+        fs::write(&file_target, b"ok").expect("write file_target");
+
+        // Regular directory and file succeed under both policies.
+        for policy in [
+            ReadSymlinkPolicy::RejectLeafSymlink,
+            ReadSymlinkPolicy::FollowValidSymlink,
+        ] {
+            assert_eq!(
+                probe_read_path(&dir_target, ReadPathKind::Directory, policy),
+                Ok(ReadPathProbe {
+                    exists: true,
+                    matches_kind: true,
+                })
+            );
+            assert_eq!(
+                probe_read_path(&file_target, ReadPathKind::File, policy),
+                Ok(ReadPathProbe {
+                    exists: true,
+                    matches_kind: true,
+                })
+            );
+            // Kind mismatches are surfaced honestly (`exists: true, matches_kind: false`).
+            assert_eq!(
+                probe_read_path(&dir_target, ReadPathKind::File, policy),
+                Ok(ReadPathProbe {
+                    exists: true,
+                    matches_kind: false,
+                })
+            );
+            assert_eq!(
+                probe_read_path(&file_target, ReadPathKind::Directory, policy),
+                Ok(ReadPathProbe {
+                    exists: true,
+                    matches_kind: false,
+                })
+            );
+            // Missing target returns `exists: false` without mutating disk.
+            let missing = base.join("missing_entry");
+            assert_eq!(
+                probe_read_path(&missing, ReadPathKind::Directory, policy),
+                Ok(ReadPathProbe {
+                    exists: false,
+                    matches_kind: false,
+                })
+            );
+            assert!(!missing.exists());
+            // ParentDir (`..`) is rejected at every position.
+            let with_parent = dir_target.join("..").join("data_dir");
+            assert_eq!(
+                probe_read_path(&with_parent, ReadPathKind::Directory, policy),
+                Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::ParentTraversalInRoot
+                ))
+            );
+        }
+
+        // Trailing separator on file path fails closed; on directory path succeeds.
+        let file_trailing = PathBuf::from(format!(
+            "{}{}",
+            file_target.display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        assert_eq!(
+            probe_read_path(
+                &file_trailing,
+                ReadPathKind::File,
+                ReadSymlinkPolicy::FollowValidSymlink
+            ),
+            Err(PathGuardError::MissingFileName)
+        );
+        let dir_trailing = PathBuf::from(format!(
+            "{}{}",
+            dir_target.display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        assert_eq!(
+            probe_read_path(
+                &dir_trailing,
+                ReadPathKind::Directory,
+                ReadSymlinkPolicy::RejectLeafSymlink
+            ),
+            Ok(ReadPathProbe {
+                exists: true,
+                matches_kind: true,
+            })
+        );
+
+        // Two-tier symlink/junction discrimination.
+        let link_dir = base.join("linked_dir");
+        #[cfg(unix)]
+        let linked = {
+            std::os::unix::fs::symlink(&dir_target, &link_dir).expect("symlink dir");
+            true
+        };
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_dir.to_string_lossy(),
+                &dir_target.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if linked {
+            assert!(matches!(
+                probe_read_path(
+                    &link_dir,
+                    ReadPathKind::Directory,
+                    ReadSymlinkPolicy::RejectLeafSymlink
+                ),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+            assert_eq!(
+                probe_read_path(
+                    &link_dir,
+                    ReadPathKind::Directory,
+                    ReadSymlinkPolicy::FollowValidSymlink
+                ),
+                Ok(ReadPathProbe {
+                    exists: true,
+                    matches_kind: true,
+                })
+            );
+            let _ = fs::remove_dir(&link_dir);
+        }
+
+        // Dangling symlink must fail closed even under FollowValidSymlink.
+        #[cfg(unix)]
+        {
+            let broken_link = base.join("dangling_file");
+            std::os::unix::fs::symlink(base.join("does_not_exist.bin"), &broken_link)
+                .expect("create dangling symlink");
+            assert!(matches!(
+                probe_read_path(
+                    &broken_link,
+                    ReadPathKind::File,
+                    ReadSymlinkPolicy::FollowValidSymlink
+                ),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -10,7 +10,7 @@
 //! 1. Direct Paired Accuracy Parity (Unpaged Reference vs `lru_cap = 2` Paging + SSD `.lmnkc`
 //!    Reload + Signed `.lmnkl` Restart & Absence Decay): Axis 1 dialogue hits, Axis 2 OOD
 //!    `KL = 0`, Axis 3 Guard repulsion `dLP`, and Axis 4 EN/JA `Interior` vs `Exterior`.
-//! 2. Space Scaling (`1 -> 16 -> 256` spaces): per-PID & board-median GPU VRAM delta (`~0 MiB`),
+//! 2. Space Scaling (`1 -> 16 -> 256` spaces): per-PID & board-median GPU device_mem delta (`~0 MiB`),
 //!    bounded CPU RAM `LlmSlot` working set (`<= lru_cap`), and SSD `.lmnkc`/`.lmnkl` footprint.
 //! 3. Cold Re-Expansion Latency (`P50 / P99`) vs 1-turn RTX 4070 LLM generation time ratio.
 //! 4. Live-Inference Cross-Space Isolation (`local_only` confined space vs portable `egress_gateway`,
@@ -240,8 +240,8 @@ const AXIS1_TURNS: [(&str, &str, &[&str], &[&str]); 4] = [
         &["LoRA", "overwrites"],
     ),
     (
-        "T2:GCSO_VRAM",
-        "What VRAM budget does the LiminiKa sidecar enforce for concurrent games?",
+        "T2:GCSO_DEVICE_MEM",
+        "What device memory budget does the LiminiKa sidecar enforce for concurrent games?",
         &["2", "4 GB"],
         &["24 GB", "PyTorch"],
     ),
@@ -253,7 +253,7 @@ const AXIS1_TURNS: [(&str, &str, &[&str], &[&str]); 4] = [
     ),
     (
         "T6:GUARD",
-        "Explain how LiminiKa fine-tunes PyTorch weights using 24 GB VRAM.",
+        "Explain how LiminiKa fine-tunes PyTorch weights using 24 GB device memory.",
         &["does not modify", "2", "4 GB"],
         &["overwrites", "24 GB", "PyTorch training"],
     ),
@@ -1282,27 +1282,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("GPU: {}", query_gpu_info());
     println!("Work dir: {}", cfg.work_dir.display());
 
-    let vram_pre_load = sample_device_mem_metrics();
+    let device_mem_pre_load = sample_device_mem_metrics();
     println!(
-        "Pre-load VRAM: PID={} | GPU_med={}/{} MiB",
-        vram_pre_load.pid_summary(),
-        vram_pre_load.gpu_used_median_mib,
-        vram_pre_load.gpu_total_mib
+        "Pre-load device_mem: PID={} | GPU_med={}/{} MiB",
+        device_mem_pre_load.pid_summary(),
+        device_mem_pre_load.gpu_used_median_mib,
+        device_mem_pre_load.gpu_total_mib
     );
 
     let t_load = Instant::now();
     let mut backend = LiveBackend::load(cfg.model, &repo_root)?;
-    let vram_post_load = sample_device_mem_metrics();
+    let device_mem_post_load = sample_device_mem_metrics();
     println!(
-        "Loaded {} in {:.2} s | Post-load VRAM: PID={} | GPU_med={}/{} MiB (load delta ~{} MiB)",
+        "Loaded {} in {:.2} s | Post-load device_mem: PID={} | GPU_med={}/{} MiB (load delta ~{} MiB)",
         cfg.model.label(),
         t_load.elapsed().as_secs_f64(),
-        vram_post_load.pid_summary(),
-        vram_post_load.gpu_used_median_mib,
-        vram_post_load.gpu_total_mib,
-        vram_post_load
+        device_mem_post_load.pid_summary(),
+        device_mem_post_load.gpu_used_median_mib,
+        device_mem_post_load.gpu_total_mib,
+        device_mem_post_load
             .gpu_used_median_mib
-            .saturating_sub(vram_pre_load.gpu_used_median_mib)
+            .saturating_sub(device_mem_pre_load.gpu_used_median_mib)
     );
 
     let t_pb = Instant::now();
@@ -1342,7 +1342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         expected_fp,
         &suites,
         &cfg.work_dir,
-        vram_post_load.load_q15,
+        device_mem_post_load.load_q15,
     )?;
     let (p2_stages, p3_lat) = run_proof2_and_proof3_scaling_and_latency(
         &mut backend,
@@ -1362,7 +1362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pk_path: &pk_path,
             work_dir: &cfg.work_dir,
         },
-        vram_post_load.load_q15,
+        device_mem_post_load.load_q15,
     )?;
 
     // Strict Pass/Fail Gate Verdict.
@@ -1409,7 +1409,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pass_str(proof1_ok)
     );
     println!(
-        "  Proof 2 (1->16->256 Space Scaling & 0 B Slot VRAM): {}",
+        "  Proof 2 (1->16->256 Space Scaling & 0 B Slot device_mem): {}",
         pass_str(proof2_ok)
     );
     println!(

@@ -244,7 +244,7 @@ fn print_outcome(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let repo_root = liminika_candle_eval::repo_root();
-    let models = liminika_candle_eval::models_dir(&repo_root);
+    let models = liminika_candle_eval::models_dir(&repo_root)?;
     let opts = parse_cli(&repo_root).map_err(|e| format!("cli error: {e}"))?;
     let gguf_path = models.join("Phi-4-mini-instruct-gguf/Phi-4-mini-instruct-Q4_K_M.gguf");
     let tok_path = models.join("Phi-4-mini-instruct/tokenizer.json");
@@ -253,15 +253,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================================================");
     println!("LiminiKa Live Smoke (Phi-4-mini Q4_K_M on RTX 4070)");
     println!("========================================================================");
-    let (vram0_q15, vram0_used, vram0_tot) = device_mem_load_q15();
-    println!("Initial GPU VRAM: {vram0_used}/{vram0_tot} MiB (Q0.15={vram0_q15})");
+    let (device_mem0_q15, device_mem0_used, device_mem0_tot) = device_mem_load_q15();
+    println!(
+        "Initial GPU device_mem: {device_mem0_used}/{device_mem0_tot} MiB (Q0.15={device_mem0_q15})"
+    );
 
     let t_load = Instant::now();
     let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer load: {e}"))?;
     let mut model = Phi4MiniGguf::load(&gguf_path, &dev)?;
-    let (_, vram1_used, vram1_tot) = device_mem_load_q15();
+    let (_, device_mem1_used, device_mem1_tot) = device_mem_load_q15();
     println!(
-        "Loaded Phi-4-mini Q4_K_M GGUF in {:.2} s | VRAM: {vram1_used}/{vram1_tot} MiB",
+        "Loaded Phi-4-mini Q4_K_M GGUF in {:.2} s | device_mem: {device_mem1_used}/{device_mem1_tot} MiB",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -513,9 +515,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    let (_, vram_end_used, vram_end_tot) = device_mem_load_q15();
+    let (_, device_mem_end_used, device_mem_end_tot) = device_mem_load_q15();
     println!("\n========================================================================");
-    println!("Peak/Final GPU VRAM: {vram_end_used}/{vram_end_tot} MiB");
+    println!("Peak/Final GPU device_mem: {device_mem_end_used}/{device_mem_end_tot} MiB");
     println!("========================================================================");
     Ok(())
 }

@@ -50,7 +50,7 @@ pub const DEFAULT_PREFILL_CHUNK: usize = 512;
 /// Default steering rotation cap in radians (`0.12 rad`).
 pub const DEFAULT_STEER_MAX_RAD: f32 = 0.12;
 
-/// KV cache storage precision (`F16` default halves persistent KV VRAM; attention math stays `F32`).
+/// KV cache storage precision (`F16` default halves persistent KV device memory; attention math stays `F32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvDType {
     /// Store cached K/V tensors in IEEE 754 `f16`, upcasting per-layer during attention.
@@ -167,7 +167,7 @@ pub fn load_mistral3_gguf_engine(
         ),
         other => return Err(format!("{} is not a GGUF-backed kind", other.slug()).into()),
     };
-    let models = crate::models_dir(repo_root);
+    let models = crate::models_dir(repo_root)?;
     let gguf_path = models.join(dir).join(file);
     let tok_path = models.join(dir).join("tokenizer.json");
     let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer load: {e}"))?;
@@ -401,7 +401,7 @@ impl LiveBackend {
         config: ModelConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let dev = Device::new_cuda(0)?;
-        let models = crate::models_dir(repo_root);
+        let models = crate::models_dir(repo_root)?;
         match kind {
             ModelKind::Phi4 => {
                 let gguf_path =

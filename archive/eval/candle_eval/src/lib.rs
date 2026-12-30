@@ -10,7 +10,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource, SigningKeyPair};
 use liminika_platform_fs::{
@@ -50,16 +51,45 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Resolves the local model weights directory (`LMNK_MODELS_DIR` env override or
-/// `<repo_root>/apps/liminika/models`).
-#[must_use]
-pub fn models_dir(root: &Path) -> PathBuf {
-    if let Some(env_dir) = std::env::var_os("LMNK_MODELS_DIR")
-        && !env_dir.is_empty()
-    {
-        return PathBuf::from(env_dir);
+/// Resolves the local model weights directory from an optional `LMNK_MODELS_DIR` value
+/// (`None` falls back to `<repo_root>/apps/liminika/models`; explicit empty, blank, non-UTF-8,
+/// relative, or `..`-containing values fail closed to match `liminika-kit::environment`).
+///
+/// # Errors
+/// Returns a sanitized error message when `raw_env` is present but empty, blank, non-UTF-8,
+/// relative, or contains parent directory traversal (`..`).
+pub fn resolve_models_dir_from_raw(
+    root: &Path,
+    raw_env: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let Some(env_dir) = raw_env else {
+        return Ok(root.join("apps/liminika/models"));
+    };
+    let text = env_dir
+        .to_str()
+        .ok_or_else(|| "LMNK_MODELS_DIR is not valid UTF-8".to_string())?;
+    if text.trim().is_empty() {
+        return Err("LMNK_MODELS_DIR must not be empty".to_string());
     }
-    root.join("apps/liminika/models")
+    let path = Path::new(text);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("LMNK_MODELS_DIR must not contain parent traversal".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("LMNK_MODELS_DIR must be an absolute path".to_string());
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolves the local model weights directory (`LMNK_MODELS_DIR` env override or
+/// `<repo_root>/apps/liminika/models`), failing closed on explicit empty, blank, non-UTF-8,
+/// relative, or `..`-containing overrides.
+///
+/// # Errors
+/// Returns an error if `LMNK_MODELS_DIR` is set to an invalid value.
+pub fn models_dir(root: &Path) -> Result<PathBuf, String> {
+    let env_dir = std::env::var_os("LMNK_MODELS_DIR");
+    resolve_models_dir_from_raw(root, env_dir.as_deref())
 }
 
 /// Opens a raw disk-backed [`FsSlotStore`] over `platform/{fs,crypto,process}`.
@@ -163,4 +193,28 @@ pub fn load_verifying_key_file(path: &Path) -> Result<VerifyingPublicKey, String
         .map_err(|_| "verifying key must be 32 bytes".to_string())?;
     VerifyingPublicKey::from_bytes_with_port(arr, &AuditedCryptoProvider::new())
         .map_err(|e| format!("invalid verifying key: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_models_dir_fails_closed_on_empty_blank_relative_or_parent_traversal() {
+        let root = repo_root();
+        assert_eq!(
+            resolve_models_dir_from_raw(&root, None).expect("default fallback"),
+            root.join("apps/liminika/models")
+        );
+        assert!(resolve_models_dir_from_raw(&root, Some(OsStr::new(""))).is_err());
+        assert!(resolve_models_dir_from_raw(&root, Some(OsStr::new("   "))).is_err());
+        assert!(resolve_models_dir_from_raw(&root, Some(OsStr::new("relative/models"))).is_err());
+        let parent_abs = root.join("sub").join("..").join("models");
+        assert!(resolve_models_dir_from_raw(&root, Some(parent_abs.as_os_str())).is_err());
+        let valid_abs = root.join("apps/liminika/models");
+        assert_eq!(
+            resolve_models_dir_from_raw(&root, Some(valid_abs.as_os_str())).expect("valid abs"),
+            valid_abs
+        );
+    }
 }

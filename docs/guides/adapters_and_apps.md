@@ -84,7 +84,28 @@ If a future app or adapter requires heavy third-party runtimes (e.g., ML inferen
 
 ---
 
-## 3. Native C11 / C++20 Integrations (`substrate/interpretation/ffi` + `ffi/`)
+## 3. Portable Environment & `lmnk.conf` Resolution (`liminika-kit::environment` / `liminika env`)
+
+Application shells and external harnesses share one fail-closed, single-pass environment resolver in `apps/liminika/kit/src/environment.rs` (`0 std::env`, `0 std::fs`, WASM-compatible under `--no-default-features`; read-only filesystem probing delegates to `platform/fs` under `feature = "native"`). Environment variable collection stays strictly at thin binary entrypoints (`liminika env` in `apps/liminika/cli/src/main.rs` and `shadow_llama_bench --resolve-env`).
+
+| Layer | `LMNK_*` Env Var | `lmnk.conf` Key | CLI Flag | Struct Field | Symlink Policy |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Layer 1 (Domain-Neutral) | `LMNK_CONFIG` | *(forbidden)* | `--config` | `config_path` | Strict no-symlink |
+| Layer 1 (Domain-Neutral) | `LMNK_HOME` | `home_dir` | `--home-dir` | `home_dir` (`Option`) | Strict no-symlink |
+| Layer 1 (Domain-Neutral) | `LMNK_DATA_DIR` | `data_dir` | `--data-dir` | `data_dir` | Syntax-strict, valid symlink ok |
+| Layer 1 (Domain-Neutral) | `LMNK_STATE_DIR` | `state_dir` | `--state-dir` | `state_dir` | Strict no-symlink |
+| Layer 2 (`feature = "llama"`) | `LMNK_MODELS_DIR` | `models_dir` | `--models-dir` | `models_dir` | Syntax-strict, valid symlink ok |
+| Layer 2 (`feature = "llama"`) | `LMNK_MODEL_PATH` | `model_path` | `--model-path` | `model_path` (`Option`) | Syntax-strict, valid symlink ok |
+| Layer 2 (`feature = "llama"`) | `LMNK_INFERENCE_BIN` | `inference_bin` | `--inference-bin` | `inference_bin` (`Option`) | Strict no-symlink |
+
+**Core contract**:
+- **Single-pass precedence & `LMNK_HOME` isolation**: `config_path` resolves first (`Cli > Env > DerivedFromHome(Cli|Env home_dir)/lmnk.conf > OsDefault`), preventing `LMNK_HOME` workspaces from reading ambient OS-default configs. `lmnk.conf` (`<= 64 KiB`, UTF-8 no BOM, LF/CRLF, line-start `#` comments, raw literal `key = value`, mandatory `format_version = 1`) is parsed once across all feature profiles so one config file works identically for `liminika env` and inference-enabled tools while rejecting typos, duplicates, `config_path`, and empty or relative values fail-closed.
+- **Read-only probing & two-tier symlink policy**: Resolution never creates directories. Explicitly specified paths (`Cli`/`Env`/`Config`) must exist and match their expected file/directory kind; derived or OS-default paths report `exists: false` when absent. `model_path` and `models_dir` stay strictly independent with zero silent fallback.
+- **Secret-key rejection & PII-zero diagnostics**: Any `LMNK_*` variable or `lmnk.conf` key matching secret-bearing suffixes (`_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_BEARER`, `_CREDENTIAL`, `_KEK`, `_DEK`, `_PRIVKEY`, `_PASSPHRASE`) fails closed (without colliding with `LMNK_DIFF_SEED`), while non-secret unknown `LMNK_*` variables are surfaced by name only in `unknown_env_keys`. `liminika env [--config <path>] [--home-dir <path>] [--json]` emits strictly `RedactedEnvironmentView` (zero host path strings and zero unkeyed path hashes).
+
+---
+
+## 4. Native C11 / C++20 Integrations (`substrate/interpretation/ffi` + `ffi/`)
 
 For C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include the umbrella header [`ffi/include/liminika/liminika.h`](../../ffi/include/liminika/liminika.h):
 
@@ -94,7 +115,7 @@ For C, C++, Python `ctypes`, C# `P/Invoke`, or embedded hosts that cannot call R
 
 ---
 
-## 4. Related Documents
+## 5. Related Documents
 
 - [Architecture Overview](./architecture.md) | [Design Rationale](./design_rationale.md) | [Shadow Guide](./shadow.md) | [Live Workspace Map](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map](../maps/VERIFICATION_MAP.md) | [Topological Excision Map](../maps/EXCISION_MAP.md) | [Boundary Cell Map](../maps/BOUNDARY_CELL_MAP.md) | [Allowlist & Exception Map](../maps/ALLOWLIST_MAP.md)
 - [Declarative `.lmnk` Specification](../specs/lmnk_spec.md)
