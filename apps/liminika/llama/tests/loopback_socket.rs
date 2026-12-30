@@ -139,6 +139,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
             );
             let _ = s.write_all(flat.as_bytes());
             let _ = s.write_all(flat.as_bytes());
+            let _ = s.write_all(flat.as_bytes());
             let _ = s.flush();
             thread::sleep(Duration::from_millis(20));
             let _ = s.write_all(b"data: {\"content\":\"late\",\"stop\":true}\n\n");
@@ -474,6 +475,9 @@ fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invali
                 "data: {\"content\":\"HOLD_TOK \",\"stop\":false,\"id_slot\":0,",
                 "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
                 "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
+                "data: {\"content\":\"HOLD_TOK2 \",\"stop\":false,\"id_slot\":0,",
+                "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
+                "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
                 "data: {\"content\":\"OFFENDING_BAD\",\"stop\":false,\"id_slot\":0,",
                 "\"completion_probabilities\":[{\"probs\":[{\"logprob\":-1.6},{\"logprob\":-1.62},",
                 "{\"logprob\":-1.64},{\"logprob\":-1.66},{\"logprob\":-1.68}]}]}\n\n",
@@ -538,22 +542,26 @@ fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invali
     assert!(wire2.contains("\"cache_prompt\":true"));
     assert!(wire2.contains("\"n_keep\":40"));
 
-    // 3. Mismatched digest B -> safe reset (`cache_prompt:false`, no `n_keep`, state cleared).
+    // 3. Mismatched digest B -> safe reset (`cache_prompt:false`, no `n_keep`), then tracks B
+    //    on clean completion so T+2 reuses B cleanly or forces a fresh reset on C != B.
     let r3 = client
         .run_public_turn_with_prefix(&req, Some(hint_b), mint_test_public_permit(), &mut sink)
         .expect("turn 3");
     assert!(!r3.kv_prefix_reused);
     assert!(r3.cache_prompt_forced_off);
-    assert_eq!(client.active_public_prefix_digest(), None);
+    assert_eq!(
+        client.active_public_prefix_digest(),
+        Some(hint_b.stable_prefix_digest)
+    );
     let wire3 = req_rx.recv().expect("wire 3");
     assert!(wire3.contains("\"cache_prompt\":false"));
     assert!(!wire3.contains("\"n_keep\""));
 
-    // 4. Cold prime digest B -> state latched to B.
+    // 4. Repeat digest B -> reuses B cleanly now that Turn 3 replaced slot 0 with B.
     let r4 = client
         .run_public_turn_with_prefix(&req, Some(hint_b), mint_test_public_permit(), &mut sink)
         .expect("turn 4");
-    assert!(!r4.kv_prefix_reused);
+    assert!(r4.kv_prefix_reused);
     assert_eq!(
         client.active_public_prefix_digest(),
         Some(hint_b.stable_prefix_digest)
@@ -583,12 +591,15 @@ fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invali
     let wire6 = req_rx.recv().expect("wire 6");
     assert!(wire6.starts_with("POST /slots/1?action=erase HTTP/1.1\r\n"));
 
-    // 7. Public turn with digest B after Confined -> MUST NOT reuse pre-confined KV state.
+    // 7. Public turn with digest B after Confined -> MUST force cache_prompt:false and NOT reuse
+    //    pre-confined KV state.
     let r5 = client
         .run_public_turn_with_prefix(&req, Some(hint_b), mint_test_public_permit(), &mut sink)
         .expect("turn 5");
     assert!(!r5.kv_prefix_reused);
-    let _wire7 = req_rx.recv().expect("wire 7");
+    assert!(r5.cache_prompt_forced_off);
+    let wire7 = req_rx.recv().expect("wire 7");
+    assert!(wire7.contains("\"cache_prompt\":false"));
 
     // 8-9. Arbitrated rewind with GuidedPrefill + StablePrefix: preserves approved prefix,
     // never re-injects OFFENDING_BAD, and does not duplicate GuidedPrefill.

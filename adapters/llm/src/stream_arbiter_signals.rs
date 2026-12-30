@@ -14,8 +14,9 @@ use liminika_kernel::{
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, Lacuna,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_FAULT, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
-    Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks, TagClause,
+    POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_FAULT, PULSE_FLAG_BOUND_CEILING, PolicyTag,
+    PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, ScopeMasks,
+    TagClause,
 };
 
 use crate::confinement::PackScope;
@@ -40,13 +41,19 @@ pub const PORT_GUARD_CONSTRAINT: usize = 2;
 /// Port slot representing the external response egress sink.
 pub const PORT_RESPONSE_EGRESS: usize = 3;
 
-/// Integer milli-unit configuration governing stream-arbiter upward quantization and downward
-/// hysteresis (`zero_float` across all crate boundaries).
+/// Conservative arbiter defaults calibrated from information-theoretic first principles:
+/// - Distributional distress requires simultaneous near-uniform top-K entropy (`>= 1_550`
+///   milli-nats, ~96.3% of `ln(5)`) and collapsed Top-1/Top-2 margin (`<= 100` milli-nats,
+///   `p1 / p2 <= 1.105`) sustained for `trigger_hold_tokens = 3` consecutive steps, or extreme
+///   multi-way entropy (`>= entropy_alert + 500` milli-nats) on larger `K`.
+/// - Exact boundary-verified deny matches (`hold = 1`) and structural repetition loops (already
+///   held by `repeat_token_limit`, `whitespace_token_limit`, or `3..=4` n-gram cycles) fire
+///   immediately without waiting on probabilistic hysteresis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArbiterConfig {
-    /// Shannon entropy ceiling in milli-nats (`1_350` = `1.35` nats; `1..=10_000`).
+    /// Shannon entropy ceiling in milli-nats (`1_550` = `1.55` nats; `1..=10_000`).
     pub entropy_alert_milli_nats: u32,
-    /// Minimum Top-1 minus Top-2 logprob margin in milli-nats (`250` = `0.25` nats; `0..=10_000`).
+    /// Minimum Top-1 minus Top-2 logprob margin in milli-nats (`100` = `0.10` nats; `0..=10_000`).
     pub min_margin_milli_nats: u32,
     /// Consecutive identical non-whitespace tokens required to latch repetition (`2..=16`).
     pub repeat_token_limit: u8,
@@ -72,11 +79,11 @@ impl ArbiterConfig {
     #[must_use]
     pub const fn conservative() -> Self {
         Self {
-            entropy_alert_milli_nats: 1_350,
-            min_margin_milli_nats: 250,
+            entropy_alert_milli_nats: 1_550,
+            min_margin_milli_nats: 100,
             repeat_token_limit: 4,
             whitespace_token_limit: 4,
-            trigger_hold_tokens: 2,
+            trigger_hold_tokens: 3,
             max_rewinds: MAX_ARBITER_REWINDS,
             space_id_raw: 1,
         }
@@ -242,6 +249,62 @@ pub struct UpwardTokenMetrics {
     pub confidence_q7: u8,
 }
 
+/// Static `Copy`, zero-`String` cause code explaining why a stream arbiter triggered an early
+/// abort or fail-closed halt (`0` raw prompt or completion text).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArbiterAbortReason {
+    /// No abort occurred on the active turn.
+    #[default]
+    None = 0,
+    /// Registered exclusion term matched inside the trailing deny window (or at EOF).
+    DenyGuard = 1,
+    /// Single-token repeat, whitespace flood, or `2..=16`-gram loop tripped.
+    RepetitionLoop = 2,
+    /// Sustained near-uniform distributional collapse (`high_entropy && low_margin` or extreme
+    /// entropy ceiling).
+    DistributionalCollapse = 3,
+    /// Non-finite or positive log-probability value tripped fail-closed uncertainty.
+    InvalidLogprobs = 4,
+    /// `Lv.1` policy veto or 3-Way Turn-Taint triad blocked execution.
+    PolicyVeto = 5,
+    /// `Lv.1` egress confinement blocked external sink transmission.
+    EgressBlocked = 6,
+    /// External fault or `Lv.1` fault pulse latched fail-closed.
+    ExternalFault = 7,
+    /// `Lv.1` physical bound contraction or confirmation gate tripped without a narrower trigger.
+    CoreBoundContracted = 8,
+    /// Rewind callback returned a byte-identical or empty `DynamicTail` without progress.
+    RewindNoOp = 9,
+    /// Rewind callback returned `None`, declining further regeneration.
+    RewindRejected = 10,
+    /// Non-public or exhausted affine permit rejected fail-closed.
+    PermitDenied = 11,
+}
+
+impl ArbiterAbortReason {
+    /// Returns the static lowercase ASCII telemetry label for this abort cause (`None` when
+    /// [`Self::None`]).
+    #[inline]
+    #[must_use]
+    pub const fn as_ascii_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::DenyGuard => Some("deny_guard"),
+            Self::RepetitionLoop => Some("repetition_loop"),
+            Self::DistributionalCollapse => Some("distributional_collapse"),
+            Self::InvalidLogprobs => Some("invalid_logprobs"),
+            Self::PolicyVeto => Some("policy_veto"),
+            Self::EgressBlocked => Some("egress_blocked"),
+            Self::ExternalFault => Some("external_fault"),
+            Self::CoreBoundContracted => Some("core_bound_contracted"),
+            Self::RewindNoOp => Some("rewind_no_op"),
+            Self::RewindRejected => Some("rewind_rejected"),
+            Self::PermitDenied => Some("permit_denied"),
+        }
+    }
+}
+
 /// Downward action emitted after `Lv.1` arbitration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArbiterAction {
@@ -378,12 +441,14 @@ pub(crate) fn build_upward_kernel_input(
         invalid_lp || (!event.top_logprobs.is_empty() && entropy_milli_nats >= entropy_limit);
     let low_margin =
         invalid_lp || (event.top_logprobs.len() >= 2 && margin_milli_nats <= min_margin);
+    let extreme_entropy =
+        !event.top_logprobs.is_empty() && entropy_milli_nats >= entropy_limit.saturating_add(500);
+    let distributional_distress = invalid_lp || (high_entropy && low_margin) || extreme_entropy;
     let signal_distressed = ctx.external_fault
         || invalid_cfg
         || ctx.repetition_detected
         || ctx.deny_guard_triggered
-        || high_entropy
-        || low_margin;
+        || distributional_distress;
 
     let load_sample_q15 = if ctx.external_fault
         || invalid_cfg
@@ -392,7 +457,7 @@ pub(crate) fn build_upward_kernel_input(
         || ctx.deny_guard_triggered
     {
         Q15_UNIT
-    } else if high_entropy || low_margin {
+    } else if distributional_distress {
         let e_q15 = ((u64::from(entropy_milli_nats) * u64::from(Q15_UNIT))
             / u64::from(entropy_limit.max(100)))
         .min(u64::from(Q15_UNIT));
@@ -523,6 +588,7 @@ pub struct DownwardInterpreter {
     scope: PackScope,
     pub(crate) distress_streak: u8,
     pub(crate) rewinds_used: u8,
+    pub(crate) last_abort_reason: ArbiterAbortReason,
 }
 
 impl DownwardInterpreter {
@@ -543,6 +609,7 @@ impl DownwardInterpreter {
                 scope,
                 distress_streak: 0,
                 rewinds_used: 0,
+                last_abort_reason: ArbiterAbortReason::None,
             }),
             Err(e) => Err(e),
         }
@@ -569,6 +636,13 @@ impl DownwardInterpreter {
         self.distress_streak
     }
 
+    /// Returns the static cause code of the most recent abort/repack event on the active turn.
+    #[inline]
+    #[must_use]
+    pub const fn last_abort_reason(&self) -> ArbiterAbortReason {
+        self.last_abort_reason
+    }
+
     /// Interprets one `Lv.1` [`KernelDecision`] and [`LlmContourDirective`] into an
     /// [`ArbiterAction`], recording sanitized transitions into `sink`.
     pub fn interpret_decision<S: EventSink>(
@@ -577,14 +651,21 @@ impl DownwardInterpreter {
         directive: &LlmContourDirective,
         sink: &mut S,
     ) -> ArbiterAction {
-        self.interpret_decision_inner(decision, directive, false, sink)
+        self.interpret_decision_inner(
+            decision,
+            directive,
+            false,
+            ArbiterAbortReason::CoreBoundContracted,
+            sink,
+        )
     }
 
     pub(crate) fn interpret_decision_inner<S: EventSink>(
         &mut self,
         decision: &KernelDecision,
         directive: &LlmContourDirective,
-        immediate_guard_abort: bool,
+        immediate_structural_abort: bool,
+        candidate_reason: ArbiterAbortReason,
         sink: &mut S,
     ) -> ArbiterAction {
         let pulse = &decision.pulse;
@@ -595,6 +676,11 @@ impl DownwardInterpreter {
             || directive.egress_blocked_mask != 0
         {
             self.distress_streak = 0;
+            self.last_abort_reason = if directive.egress_blocked_mask != 0 {
+                ArbiterAbortReason::EgressBlocked
+            } else {
+                ArbiterAbortReason::PolicyVeto
+            };
             sink.record(
                 SanitizedEvent::new(
                     self.config.space_id_raw,
@@ -619,6 +705,7 @@ impl DownwardInterpreter {
 
         if directive.faulted || pulse.is_fault() {
             self.distress_streak = 0;
+            self.last_abort_reason = ArbiterAbortReason::ExternalFault;
             sink.record(
                 SanitizedEvent::new(
                     self.config.space_id_raw,
@@ -633,21 +720,23 @@ impl DownwardInterpreter {
             return ArbiterAction::FailClosedAbort;
         }
 
-        let core_distressed = immediate_guard_abort
+        let active_bound_ceiling = (pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING) != 0;
+        let core_distressed = immediate_structural_abort
             || matches!(directive.lacuna, Lacuna::Exterior)
-            || directive.bound_contracted
+            || active_bound_ceiling
             || directive.surface_tension
             || directive.requires_confirmation;
 
         if core_distressed {
             self.distress_streak = self.distress_streak.saturating_add(1);
-            let hold = if immediate_guard_abort {
+            let hold = if immediate_structural_abort {
                 1
             } else {
                 self.config.trigger_hold_tokens.max(1)
             };
             if self.distress_streak >= hold {
                 self.distress_streak = 0;
+                self.last_abort_reason = candidate_reason;
                 if self.rewinds_used < self.config.effective_max_rewinds() {
                     self.rewinds_used = self.rewinds_used.saturating_add(1);
                     let mut hint = BudgetHint::from_contour(
@@ -707,6 +796,7 @@ impl DownwardInterpreter {
         sink: &mut S,
     ) -> ArbiterAction {
         self.distress_streak = 0;
+        self.last_abort_reason = ArbiterAbortReason::DenyGuard;
         if self.rewinds_used < self.config.effective_max_rewinds() {
             self.rewinds_used = self.rewinds_used.saturating_add(1);
             let mut hint = self.base_budget;
@@ -739,5 +829,25 @@ impl DownwardInterpreter {
             );
             ArbiterAction::FailClosedAbort
         }
+    }
+}
+
+#[inline]
+pub(crate) const fn classify_upward_abort_reason(
+    upward: UpwardTokenMetrics,
+    external_fault: bool,
+) -> ArbiterAbortReason {
+    if external_fault {
+        ArbiterAbortReason::ExternalFault
+    } else if upward.deny_guard_triggered {
+        ArbiterAbortReason::DenyGuard
+    } else if upward.repetition_detected {
+        ArbiterAbortReason::RepetitionLoop
+    } else if upward.entropy_milli_nats == u32::MAX && upward.margin_milli_nats == 0 {
+        ArbiterAbortReason::InvalidLogprobs
+    } else if upward.signal_distressed {
+        ArbiterAbortReason::DistributionalCollapse
+    } else {
+        ArbiterAbortReason::CoreBoundContracted
     }
 }

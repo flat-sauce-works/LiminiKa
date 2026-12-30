@@ -435,6 +435,22 @@ def probe_ram_mib() -> dict[str, int | None]:
     return {"ram_total_mib": None, "ram_used_mib": None, "ram_avail_mib": None}
 
 
+def decode_console_bytes(raw: bytes) -> str:
+    """Decode CLI stdout bytes preferring strict UTF-8 before legacy OS console codepages."""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in ("mbcs", "cp932", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def probe_power_plan() -> str:
     """Capture active Windows power plan display name without scheme GUIDs."""
     if platform.system() != "Windows":
@@ -443,17 +459,20 @@ def probe_power_plan() -> str:
         proc = subprocess.run(
             ["powercfg", "/getactivescheme"],
             capture_output=True,
-            text=True,
-            encoding="mbcs",
-            errors="replace",
             timeout=5,
             check=False,
         )
         if proc.returncode == 0:
-            match = re.search(r"\(([^()]+)\)\s*$", proc.stdout.strip())
+            raw_out = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout).encode("utf-8")
+            decoded = decode_console_bytes(raw_out).strip()
+            match = re.search(r"\(([^()]+)\)\s*$", decoded)
             if match:
                 plan = match.group(1).strip()
-                if plan and find_host_path_violation(plan) is None:
+                if (
+                    plan
+                    and not has_disallowed_control_or_bidi(plan)
+                    and find_host_path_violation(plan) is None
+                ):
                     return plan
     except (OSError, subprocess.SubprocessError):
         pass

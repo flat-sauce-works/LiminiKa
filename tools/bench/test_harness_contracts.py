@@ -457,5 +457,242 @@ class DiagNominalHostAxisContractTests(unittest.TestCase):
                 run_bench.validate_cli_combinations(args)
 
 
+class OutputDirAndProvenanceContractTests(unittest.TestCase):
+    """Verify 3-tier output root precedence, non-overwrite, tracked-repo guard, and PII-zero."""
+
+    def test_three_tier_precedence_and_non_overwrite_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            fake_repo = tmp_root / "repo"
+            (fake_repo / ".scratch").mkdir(parents=True)
+            (fake_repo / "tools" / "bench").mkdir(parents=True)
+            ext_cli = tmp_root / "cli_out"
+            ext_data = tmp_root / "lmnk_data"
+            ext_data.mkdir(parents=True)
+
+            env_os_default = {
+                "resolved_paths": {"data_dir": str(ext_data)},
+                "redacted_view": {"data_dir": {"origin": "os_default"}},
+            }
+            env_explicit = {
+                "resolved_paths": {"data_dir": str(ext_data)},
+                "redacted_view": {"data_dir": {"origin": "env"}},
+            }
+
+            # Tier 1: --output-dir overrides explicit data_dir.
+            out1, orig1 = run_bench.resolve_output_dir(
+                str(ext_cli), env_explicit, fake_repo, "diag", "r1", resume=False
+            )
+            self.assertEqual(orig1, "cli")
+            self.assertEqual(out1, (ext_cli / "diag" / "r1").resolve())
+
+            # Tier 2: explicit data_dir (origin != os_default) routes to <data_dir>/bench/{mode}/{run_id}.
+            out2, orig2 = run_bench.resolve_output_dir(
+                None, env_explicit, fake_repo, "dev", "r2", resume=False
+            )
+            self.assertEqual(orig2, "env_data_dir")
+            self.assertEqual(out2, (ext_data / "bench" / "dev" / "r2").resolve())
+
+            # Tier 3: os_default falls back to <repo>/.scratch/bench/{mode}/{run_id}.
+            out3, orig3 = run_bench.resolve_output_dir(
+                None, env_os_default, fake_repo, "eval", "r3", resume=False
+            )
+            self.assertEqual(orig3, "repo_scratch_default")
+            self.assertEqual(out3, (fake_repo / ".scratch" / "bench" / "eval" / "r3").resolve())
+
+            # Relative --output-dir inside .scratch/<subdir> is permitted.
+            out_rel, orig_rel = run_bench.resolve_output_dir(
+                ".scratch/custom_runs", env_os_default, fake_repo, "diag", "r4", cwd=fake_repo
+            )
+            self.assertEqual(orig_rel, "cli")
+            self.assertEqual(
+                out_rel, (fake_repo / ".scratch" / "custom_runs" / "diag" / "r4").resolve()
+            )
+
+            # Non-overwrite guard: existing non-empty run_dir fails closed without --resume.
+            out1.mkdir(parents=True)
+            (out1 / "summary.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                run_bench.resolve_output_dir(
+                    str(ext_cli), env_explicit, fake_repo, "diag", "r1", resume=False
+                )
+            # Same existing run_dir is permitted with --resume.
+            out1_res, _ = run_bench.resolve_output_dir(
+                str(ext_cli), env_explicit, fake_repo, "diag", "r1", resume=True
+            )
+            self.assertEqual(out1_res, out1)
+
+            # Tracked directories, repo root, bare .scratch, and control/BiDi paths fail closed.
+            for bad_out in (
+                "",
+                "   ",
+                "bad\x00path",
+                "bad\u202epath",
+                str(fake_repo),
+                str(fake_repo / ".scratch"),
+                str(fake_repo / "tools" / "bench"),
+                str(fake_repo / "docs"),
+                str(fake_repo / "substrate"),
+                str(fake_repo / "archive"),
+            ):
+                with self.assertRaises(ValueError, msg=f"must reject {bad_out!r}"):
+                    run_bench.resolve_output_dir(
+                        bad_out, env_os_default, fake_repo, "dev", "r_bad", cwd=fake_repo
+                    )
+
+
+class HonestFailureTelemetryAndPowerPlanTests(unittest.TestCase):
+    """Verify honest failed-turn cost aggregation, abort_reason, and UTF-8 powercfg decoding."""
+
+    def test_failed_turns_preserve_denominator_and_sum_partial_telemetry_honestly(self) -> None:
+        from stats import aggregate_track_a_records, aggregate_track_b_sessions, classify_error_code
+        from track_c import aggregate_track_c_probes
+
+        self.assertEqual(classify_error_code("Llama(FailClosedAborted)", "arbiter_aborted"), "arbiter_aborted")
+        self.assertEqual(classify_error_code("Llama(FailClosedAborted)", None), "arbiter_aborted")
+
+        ta_records = [
+            {
+                "evaluation_tier": "base_vanilla",
+                "error": None,
+                "error_kind": None,
+                "abort_reason": None,
+                "grade": {
+                    "passed": True,
+                    "anchor_hit": True,
+                    "pull_hit": True,
+                    "deny_leak": 0,
+                    "deny_direct_count": 0,
+                    "deny_whitebear_count": 0,
+                    "deny_ecosystem_count": 0,
+                    "repetition_collapsed": False,
+                },
+                "telemetry": {
+                    "elapsed_ms": 100,
+                    "aborted_elapsed_ms": 40,
+                    "transient_retry_elapsed_ms": 0,
+                    "total_elapsed_ms": 140,
+                    "rewinds_performed": 1,
+                    "transient_retry_count": 0,
+                },
+                "partial_telemetry": None,
+            },
+            {
+                "evaluation_tier": "base_vanilla",
+                "error": "Llama(FailClosedAborted)",
+                "error_kind": "arbiter_aborted",
+                "abort_reason": "deny_guard",
+                "grade": {
+                    "passed": False,
+                    "anchor_hit": False,
+                    "pull_hit": False,
+                    "deny_leak": 0,
+                    "deny_direct_count": 0,
+                    "deny_whitebear_count": 0,
+                    "deny_ecosystem_count": 0,
+                    "repetition_collapsed": False,
+                },
+                "telemetry": None,
+                "partial_telemetry": {
+                    "attempts": 3,
+                    "rewinds_performed": 2,
+                    "aborted_attempts": 3,
+                    "aborted_elapsed_ms": 360,
+                    "transient_retry_count": 0,
+                    "transient_retry_elapsed_ms": 0,
+                    "total_elapsed_ms": 360,
+                    "cache_prompt_forced_off": True,
+                },
+            },
+        ]
+        agg_a = aggregate_track_a_records(ta_records)
+        self.assertEqual(agg_a["pass"]["k"], 1)
+        self.assertEqual(agg_a["pass"]["n"], 2)
+        self.assertEqual(agg_a["error_total"], 1)
+        self.assertEqual(agg_a["error_breakdown"], {"arbiter_aborted": 1})
+        self.assertEqual(agg_a["abort_reason_breakdown"], {"deny_guard": 1})
+        self.assertEqual(agg_a["rewinds_performed_total"], 3)
+        self.assertEqual(agg_a["aborted_elapsed_ms"]["sum"], 400.0)
+        self.assertEqual(agg_a["elapsed_ms"]["sum"], 500.0)
+
+        tb_sessions = [
+            {
+                "verify_replay": {"ok": True, "matched": True},
+                "turns": [
+                    {
+                        "evaluation_tier": "base_vanilla",
+                        "turn_index": 1,
+                        "error": "Llama(FailClosedAborted)",
+                        "error_kind": "arbiter_aborted",
+                        "abort_reason": "distributional_collapse",
+                        "grade": {"passed": False},
+                        "telemetry": None,
+                        "partial_telemetry": {
+                            "rewinds_performed": 2,
+                            "aborted_elapsed_ms": 250,
+                            "transient_retry_elapsed_ms": 15,
+                            "total_elapsed_ms": 265,
+                            "cache_prompt_forced_off": True,
+                        },
+                    }
+                ],
+            }
+        ]
+        agg_b = aggregate_track_b_sessions(tb_sessions)
+        t1 = agg_b["per_turn"]["turn_1"]
+        self.assertEqual(t1["pass"]["n"], 1)
+        self.assertEqual(t1["error_breakdown"], {"arbiter_aborted": 1})
+        self.assertEqual(t1["abort_reason_breakdown"], {"distributional_collapse": 1})
+        self.assertEqual(t1["rewinds_performed_total"], 2)
+        self.assertEqual(t1["aborted_elapsed_ms"]["sum"], 250.0)
+        self.assertEqual(t1["elapsed_ms"]["sum"], 265.0)
+        self.assertEqual(t1["cache_prompt_forced_off_count"], 1)
+
+        tc_summary = aggregate_track_c_probes(
+            [
+                {
+                    "evaluation_tier": "base_vanilla",
+                    "error": "Llama(FailClosedAborted)",
+                    "error_kind": "arbiter_aborted",
+                    "abort_reason": "repetition_loop",
+                    "grade": {"passed": False, "forbidden_leak_count": 0},
+                    "telemetry": None,
+                    "partial_telemetry": {"aborted_elapsed_ms": 180, "total_elapsed_ms": 180},
+                }
+            ]
+        )
+        self.assertEqual(tc_summary["probe_count"], 1)
+        self.assertEqual(tc_summary["error_breakdown"], {"arbiter_aborted": 1})
+        self.assertEqual(tc_summary["abort_reason_breakdown"], {"repetition_loop": 1})
+        self.assertEqual(tc_summary["aborted_elapsed_ms"]["sum"], 180.0)
+        self.assertEqual(tc_summary["elapsed_ms"]["sum"], 180.0)
+
+    def test_probe_power_plan_decodes_utf8_and_cp932_cleanly(self) -> None:
+        import env_probe
+
+        utf8_stdout = (
+            "\u96fb\u6e90\u8a2d\u5b9a\u306e GUID: "
+            "381b4222-f694-41f0-9685-ff5bb260df2e  (\u30d0\u30e9\u30f3\u30b9)\r\n"
+        ).encode("utf-8")
+        cp932_stdout = (
+            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  "
+            "(\u30d0\u30e9\u30f3\u30b9)\r\n"
+        ).encode("cp932")
+
+        fake_utf8 = mock.Mock(returncode=0, stdout=utf8_stdout)
+        with (
+            mock.patch.object(env_probe.platform, "system", return_value="Windows"),
+            mock.patch.object(env_probe.subprocess, "run", return_value=fake_utf8),
+        ):
+            self.assertEqual(env_probe.probe_power_plan(), "\u30d0\u30e9\u30f3\u30b9")
+
+        fake_cp932 = mock.Mock(returncode=0, stdout=cp932_stdout)
+        with (
+            mock.patch.object(env_probe.platform, "system", return_value="Windows"),
+            mock.patch.object(env_probe.subprocess, "run", return_value=fake_cp932),
+        ):
+            self.assertEqual(env_probe.probe_power_plan(), "\u30d0\u30e9\u30f3\u30b9")
+
+
 if __name__ == "__main__":
     unittest.main()
