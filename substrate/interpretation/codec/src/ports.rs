@@ -1539,7 +1539,7 @@ mod tests {
             assert_eq!(
                 EgressPermit::from_action_clearance(
                     forged_action
-                        .expect("internal memory action clearance exists without egress sink"),
+                        .expect("confined local action clearance exists without egress sink"),
                     0x5678,
                     true,
                 )
@@ -1549,7 +1549,7 @@ mod tests {
             assert_eq!(
                 VerifiedLaunchPermit::from_commit_clearance(
                     forged_commit
-                        .expect("internal memory commit clearance exists without egress sink"),
+                        .expect("confined local commit clearance exists without egress sink"),
                     0x1234,
                     7,
                 )

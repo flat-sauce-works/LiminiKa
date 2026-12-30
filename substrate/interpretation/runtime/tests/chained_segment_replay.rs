@@ -8,14 +8,14 @@
 
 use liminika_core::{CoreCryptoError, DigestPort, HashScheme, compute_crc32_ieee};
 use liminika_kernel::{
-    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
-    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec,
+    PortSpec, ResidualPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
-    PORT_OBS_FLAG_VETOED, PolicyTag, RESTRICT_LOCAL_ONLY, ScopeFrame, ScopeMasks, ShadowStatus,
-    TemporalKind,
+    Clearance, Commit, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PORT_OBS_FLAG_VETOED, PolicyTag, PortObservation,
+    Q7_MAX, RESTRICT_LOCAL_ONLY, ScopeFrame, ScopeMasks, ShadowStatus, TemporalKind,
 };
 use liminika_runtime::{
     BaseArtifactPolicy, DEFAULT_LRU_CAPACITY, DecayUnitSec, GraphBlueprint,
@@ -828,4 +828,158 @@ fn chained_10240_turn_replay_with_0x0405_retained_refs_and_step_5000_two_level_d
     .expect("replay sat");
     assert!(sat_rep.retained_ref_overflow_detected);
     assert!(!sat_rep.deterministic_match);
+}
+
+fn mint_commit_clearance_for_replay(
+    target_epoch: LogicalEpoch,
+) -> Clearance<Commit, liminika_kernel::JunctionMatchInfo> {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.lane_count = 1;
+    topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.lanes[0] = LaneSpec::new(0b11, 0b10, 64, LANE_FLAG_BYPASS_OK);
+    topo.recompute_masks();
+    let policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
+        contact_lens: ContactLens::open(0x5566_7788, 0),
+        junction_policy: JunctionPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+    };
+    let mut st = KernelState::new(0, 0);
+    st.epoch_id = LogicalEpoch::new(target_epoch.raw().saturating_sub(1));
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b11,
+        read: 0b11,
+        write: 0,
+    });
+    for obs in inp.observations.iter_mut().take(2) {
+        *obs = PortObservation {
+            locality_sig: 0x5566_7788,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+    }
+    step_kernel(&topo, &policy, &mut st, &inp)
+        .take_commit_clearance()
+        .expect("authentic Lv.1 Commit clearance")
+}
+
+#[test]
+fn commit_topology_mutation_clears_public_retained_ref_ring_for_post_mutation_replay() {
+    let bp_a = build_multi_space_blueprint(2, true);
+    let bp_b = build_multi_space_blueprint(3, false);
+    let origin = WallClockSec::new(1_770_050_000);
+    let tel = StaticTelemetrySource::new([2_000, 2_000]);
+    let digest = DeterministicDigestPort;
+    let domain = 0x8000_0055u64;
+
+    let mut rt = Runtime::new(
+        &bp_a,
+        Box::new(NoopStateStore::new()),
+        DEFAULT_LRU_CAPACITY,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt");
+
+    // 1. Run 3 public steps on topology A and record a 0x0405 retained ref at step_index == 2.
+    for s in 0..3u64 {
+        let inp = make_exterior_input(0x1000_0000 + s as u32, 20, false);
+        let mut hb = StepBudget::new(4);
+        let _ = rt
+            .step_shadow_public(
+                ShadowStepRequest {
+                    branches: [
+                        Some(ShadowBranchRequest {
+                            focus_id: SpaceId(0),
+                            base_input: &inp,
+                            query_sig: 0x1000_0000 + s as u32,
+                            cost: 10,
+                            branch_tag: 1,
+                            masked: false,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    required_mask: 0,
+                    telemetry: &tel,
+                    hop_budget: &mut hb,
+                    now_unix_sec: origin.saturating_add_sec(s + 1),
+                },
+                None,
+            )
+            .expect("pre-mutation step");
+    }
+    assert!(rt.record_public_retained_ref(domain, [0xAAu8; 32]));
+    assert_eq!(rt.public_retained_ref_ring().len(), 1);
+
+    // 2. Replace topology via commit_topology_mutation: segment chain AND 0x0405 ring MUST reset.
+    rt.commit_topology_mutation(
+        mint_commit_clearance_for_replay(LogicalEpoch::new(1)),
+        &bp_b,
+        DecayUnitSec::DISABLED,
+        None,
+    )
+    .expect("commit_topology_mutation");
+    assert!(rt.public_retained_ref_ring().is_empty());
+    assert_eq!(rt.public_retained_ref_ring().overflow_count(), 0);
+
+    // 3. Execute fresh post-mutation public step (step_index resets to 0) + record_public_retained_ref
+    //    + drain + Level-1 replay MUST all succeed without monotonicity failure or chain breakage.
+    let inp_post = make_exterior_input(0x2000_0001, 20, false);
+    let mut hb_post = StepBudget::new(4);
+    let _ = rt
+        .step_shadow_public(
+            ShadowStepRequest {
+                branches: [
+                    Some(ShadowBranchRequest {
+                        focus_id: SpaceId(0),
+                        base_input: &inp_post,
+                        query_sig: 0x2000_0001,
+                        cost: 10,
+                        branch_tag: 1,
+                        masked: false,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+                required_mask: 0,
+                telemetry: &tel,
+                hop_budget: &mut hb_post,
+                now_unix_sec: origin.saturating_add_sec(10),
+            },
+            None,
+        )
+        .expect("post-mutation step");
+    assert!(
+        rt.record_public_retained_ref(domain, [0xBBu8; 32]),
+        "post-mutation record_public_retained_ref must accept step_index 0 cleanly"
+    );
+    assert_eq!(rt.public_retained_ref_ring().len(), 1);
+
+    let drained = rt
+        .drain_public_trace_segment(&digest, None)
+        .expect("drain post-mutation segment");
+    assert_eq!(drained.chain.segment_index, 0);
+    assert_eq!(drained.chain.prev_segment_blake3, [0u8; 32]);
+    assert_eq!(drained.retained_refs_drained, 1);
+
+    let report = replay_level1_segments(
+        &bp_b,
+        &[drained.container_bytes.as_slice()],
+        DEFAULT_LRU_CAPACITY,
+        &digest,
+    )
+    .expect("post-mutation replay must succeed cleanly");
+    assert!(report.deterministic_match);
+    assert!(!report.retained_ref_overflow_detected);
+    assert_eq!(report.total_steps_replayed, 1);
+    assert_eq!(report.retained_refs_verified, 1);
 }

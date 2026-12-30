@@ -9,7 +9,7 @@
 //! - `0` external dependencies.
 //! - `0` `std::fs`, `0` `std::process`, `0` `std::env`.
 //! - `0` `Rank 0` imports (`Law R2 = 0`).
-//! - `0` domain/protocol/LLM vocabulary (pure byte-stream loopback realization).
+//! - `0` domain or application-protocol vocabulary (pure byte-stream loopback realization).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

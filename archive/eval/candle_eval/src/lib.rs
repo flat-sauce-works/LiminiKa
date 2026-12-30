@@ -51,45 +51,63 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Resolves the local model weights directory from an optional `LMNK_MODELS_DIR` value
-/// (`None` falls back to `<repo_root>/apps/liminika/models`; explicit empty, blank, non-UTF-8,
-/// relative, or `..`-containing values fail closed to match `liminika-kit::environment`).
-///
-/// # Errors
-/// Returns a sanitized error message when `raw_env` is present but empty, blank, non-UTF-8,
-/// relative, or contains parent directory traversal (`..`).
-pub fn resolve_models_dir_from_raw(
-    root: &Path,
-    raw_env: Option<&OsStr>,
-) -> Result<PathBuf, String> {
-    let Some(env_dir) = raw_env else {
-        return Ok(root.join("apps/liminika/models"));
-    };
-    let text = env_dir
+fn validate_abs_env_path(var_name: &str, raw: &OsStr) -> Result<PathBuf, String> {
+    let text = raw
         .to_str()
-        .ok_or_else(|| "LMNK_MODELS_DIR is not valid UTF-8".to_string())?;
+        .ok_or_else(|| format!("{var_name} is not valid UTF-8"))?;
     if text.trim().is_empty() {
-        return Err("LMNK_MODELS_DIR must not be empty".to_string());
+        return Err(format!("{var_name} must not be empty"));
     }
     let path = Path::new(text);
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err("LMNK_MODELS_DIR must not contain parent traversal".to_string());
+        return Err(format!("{var_name} must not contain parent traversal"));
     }
     if !path.is_absolute() {
-        return Err("LMNK_MODELS_DIR must be an absolute path".to_string());
+        return Err(format!("{var_name} must be an absolute path"));
     }
     Ok(path.to_path_buf())
 }
 
-/// Resolves the local model weights directory (`LMNK_MODELS_DIR` env override or
+/// Resolves the local model weights directory from optional `LMNK_MODELS_DIR` and `LMNK_HOME`
+/// values using precedence `LMNK_MODELS_DIR` > `LMNK_HOME` (`<home>/models`) >
+/// `<repo_root>/apps/liminika/models`. Explicit empty, blank, non-UTF-8, relative, or
+/// `..`-containing values on either variable fail closed to match `liminika-kit::environment`.
+///
+/// # Errors
+/// Returns a sanitized error message when either present override is empty, blank, non-UTF-8,
+/// relative, or contains parent directory traversal (`..`).
+pub fn resolve_models_dir_from_raw(
+    root: &Path,
+    raw_models_dir: Option<&OsStr>,
+    raw_home_dir: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let validated_models = match raw_models_dir {
+        Some(raw) => Some(validate_abs_env_path("LMNK_MODELS_DIR", raw)?),
+        None => None,
+    };
+    let validated_home = match raw_home_dir {
+        Some(raw) => Some(validate_abs_env_path("LMNK_HOME", raw)?),
+        None => None,
+    };
+    if let Some(models) = validated_models {
+        return Ok(models);
+    }
+    if let Some(home) = validated_home {
+        return Ok(home.join("models"));
+    }
+    Ok(root.join("apps/liminika/models"))
+}
+
+/// Resolves the local model weights directory (`LMNK_MODELS_DIR` > `LMNK_HOME/models` >
 /// `<repo_root>/apps/liminika/models`), failing closed on explicit empty, blank, non-UTF-8,
 /// relative, or `..`-containing overrides.
 ///
 /// # Errors
-/// Returns an error if `LMNK_MODELS_DIR` is set to an invalid value.
+/// Returns an error if `LMNK_MODELS_DIR` or `LMNK_HOME` is set to an invalid value.
 pub fn models_dir(root: &Path) -> Result<PathBuf, String> {
-    let env_dir = std::env::var_os("LMNK_MODELS_DIR");
-    resolve_models_dir_from_raw(root, env_dir.as_deref())
+    let env_models = std::env::var_os("LMNK_MODELS_DIR");
+    let env_home = std::env::var_os("LMNK_HOME");
+    resolve_models_dir_from_raw(root, env_models.as_deref(), env_home.as_deref())
 }
 
 /// Opens a raw disk-backed [`FsSlotStore`] over `platform/{fs,crypto,process}`.
@@ -200,21 +218,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_models_dir_fails_closed_on_empty_blank_relative_or_parent_traversal() {
+    fn resolve_models_dir_enforces_precedence_and_fails_closed_on_invalid_inputs() {
         let root = repo_root();
         assert_eq!(
-            resolve_models_dir_from_raw(&root, None).expect("default fallback"),
+            resolve_models_dir_from_raw(&root, None, None).expect("default fallback"),
             root.join("apps/liminika/models")
         );
-        assert!(resolve_models_dir_from_raw(&root, Some(OsStr::new(""))).is_err());
-        assert!(resolve_models_dir_from_raw(&root, Some(OsStr::new("   "))).is_err());
-        assert!(resolve_models_dir_from_raw(&root, Some(OsStr::new("relative/models"))).is_err());
-        let parent_abs = root.join("sub").join("..").join("models");
-        assert!(resolve_models_dir_from_raw(&root, Some(parent_abs.as_os_str())).is_err());
+        let valid_home = root.join("isolated_home");
+        assert_eq!(
+            resolve_models_dir_from_raw(&root, None, Some(valid_home.as_os_str()))
+                .expect("LMNK_HOME fallback"),
+            valid_home.join("models")
+        );
         let valid_abs = root.join("apps/liminika/models");
         assert_eq!(
-            resolve_models_dir_from_raw(&root, Some(valid_abs.as_os_str())).expect("valid abs"),
+            resolve_models_dir_from_raw(
+                &root,
+                Some(valid_abs.as_os_str()),
+                Some(valid_home.as_os_str())
+            )
+            .expect("LMNK_MODELS_DIR beats LMNK_HOME"),
             valid_abs
         );
+        let parent_abs = root.join("sub").join("..").join("models");
+        for bad in [
+            OsStr::new(""),
+            OsStr::new("   "),
+            OsStr::new("relative/models"),
+            parent_abs.as_os_str(),
+        ] {
+            assert!(resolve_models_dir_from_raw(&root, Some(bad), None).is_err());
+            assert!(resolve_models_dir_from_raw(&root, None, Some(bad)).is_err());
+            assert!(
+                resolve_models_dir_from_raw(&root, Some(valid_abs.as_os_str()), Some(bad)).is_err()
+            );
+        }
     }
 }

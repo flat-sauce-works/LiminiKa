@@ -372,7 +372,7 @@ class StatsTests(unittest.TestCase):
         agg_a = aggregate_track_a_records([rec_ok, rec_err])
         self.assertEqual(agg_a["pass"]["k"], 1)
         self.assertEqual(agg_a["error_total"], 1)
-        self.assertEqual(agg_a["error_breakdown"]["Shadow(MediationUnsatisfiable)"], 1)
+        self.assertEqual(agg_a["error_breakdown"]["shadow_mediation_unsatisfiable"], 1)
 
         agg_b = aggregate_track_b_sessions(
             [
@@ -564,14 +564,14 @@ class PackAndProvenanceTests(unittest.TestCase):
             "repetition_collapsed": False,
         }
         records = [
-            # Legacy record without total_elapsed_ms or host_device_mem_* (falls back to elapsed_ms)
+            # Minimal record without total_elapsed_ms (falls back to elapsed_ms)
             {
                 "error": None,
                 "grade": base_grade,
                 "telemetry": {
                     "elapsed_ms": 120,
                     "ttft_ms": 20,
-                    "host_vram_used_mib": 4000,
+                    "host_device_mem_used_mib": 4000,
                 },
             },
             # New record with aborted rewind + transient 429/503 retry cost aggregated into total_elapsed_ms
@@ -655,10 +655,21 @@ class PackAndProvenanceTests(unittest.TestCase):
                     parse_args([retired_flag, "old"])
 
         repo_root = HARNESS_DIR.parents[2]
+        cwd_dir = HARNESS_DIR
         self.assertEqual(
-            resolve_driver_bin(None, repo_root, env={"LMNK_DRIVER_BIN": "rel/drv"}),
-            (repo_root / "rel/drv").resolve(),
+            resolve_driver_bin(None, repo_root, env={"LMNK_DRIVER_BIN": "rel/drv"}, cwd=cwd_dir),
+            (cwd_dir / "rel/drv").resolve(),
         )
+        self.assertEqual(
+            resolve_driver_bin("rel/cli_drv", repo_root, env={}, cwd=cwd_dir),
+            (cwd_dir / "rel/cli_drv").resolve(),
+        )
+        # Blank LMNK_DRIVER_BIN or --driver-bin MUST fail closed instead of falling back.
+        with self.assertRaises(ValueError):
+            resolve_driver_bin(None, repo_root, env={"LMNK_DRIVER_BIN": ""}, cwd=cwd_dir)
+        with self.assertRaises(ValueError):
+            resolve_driver_bin("   ", repo_root, env={}, cwd=cwd_dir)
+
         td_ms, rd_ms, py_sec = compute_timeout_contract(60.0)
         self.assertLess(td_ms, rd_ms)
         self.assertAlmostEqual(py_sec, td_ms / 1000.0 + 15.0, places=6)
@@ -939,22 +950,43 @@ class TrackCAndDiagTests(unittest.TestCase):
         self.assertFalse(g_forb.passed)
         self.assertEqual(g_forb.forbidden_leak_count, 1)
 
-        # Mock driver verifying equal denominator across 1b-full overflow vs 2-retained + --resume.
+        # Stateful contract-faithful mock driver (rejects verify_replay when session has 0 commits,
+        # matching real Rust driver Verify(EmptyIngress)).
+        mock_state = {"session_commits": 0, "live_turns": 0, "retained_count": 0}
+
         def _mock_send(cmd: dict[str, object]) -> dict[str, object]:
             c = cmd["cmd"]
-            if c in ("reset", "reset_retained", "erase_slot", "retained_append", "retained_flush"):
+            if c == "reset":
+                mock_state["session_commits"] = 0
+                return {"ok": True, "cmd": c}
+            if c == "reset_retained":
+                mock_state["retained_count"] = 0
+                return {"ok": True, "cmd": c}
+            if c == "retained_append":
+                mock_state["retained_count"] += 1
+                return {"ok": True, "cmd": c}
+            if c in ("erase_slot", "retained_flush"):
                 return {"ok": True, "cmd": c}
             if c == "verify_replay":
-                return {"ok": True, "cmd": c, "matched": True, "steps_checked": 12}
+                if mock_state["session_commits"] == 0:
+                    return {"ok": False, "cmd": c, "error": "Verify(EmptyIngress)"}
+                return {
+                    "ok": True,
+                    "cmd": c,
+                    "matched": True,
+                    "steps_checked": mock_state["session_commits"],
+                }
             if c == "turn":
+                mock_state["live_turns"] += 1
                 prompt = str(cmd["user_prompt"])
-                if len(prompt.encode("utf-8")) > 12_000:
+                if len(prompt.encode("utf-8")) > 20_000:
                     return {
                         "ok": False,
                         "cmd": "turn",
                         "error_kind": "context_overflow",
                         "error": "Llama(ContextOverflow { status: 400 })",
                     }
+                mock_state["session_commits"] += 1
                 return {
                     "ok": True,
                     "cmd": "turn",
@@ -967,9 +999,17 @@ class TrackCAndDiagTests(unittest.TestCase):
                 }
             raise AssertionError(f"unexpected cmd: {c}")
 
+        # Tier 1 1b-full overflow margin audit: full 100T history must clearly exceed n_ctx=4096.
+        non_probe_history = [ev["text"] for ev in t1 if ev["event_type"] != "probe"]
+        full_hist_bytes = len("\n".join(non_probe_history).encode("utf-8"))
+        self.assertGreaterEqual(full_hist_bytes, 32_000)
+        self.assertGreater(full_hist_bytes // 5, int(spec["tier1_defaults"]["n_ctx"]) + 1_000)
+
         with tempfile.TemporaryDirectory() as td:
             p_full = Path(td) / "full.ndjson"
+            p_win = Path(td) / "win.ndjson"
             p_ret = Path(td) / "ret.ndjson"
+            mock_state["live_turns"] = 0
             res_full = run_track_c_stage(
                 tier_name="tier1_100t",
                 stage="1b-full",
@@ -978,8 +1018,22 @@ class TrackCAndDiagTests(unittest.TestCase):
                 model_alias="mock",
                 send_cmd=_mock_send,
                 ndjson_path=p_full,
-                live_non_probe_turns=True,
+                live_non_probe_turns=False,
             )
+            full_live_calls = mock_state["live_turns"]
+            mock_state["live_turns"] = 0
+            res_win = run_track_c_stage(
+                tier_name="tier1_100t",
+                stage="1b-window",
+                schedule=t1,
+                system_prompt=spec["system_prompt"],
+                model_alias="mock",
+                send_cmd=_mock_send,
+                ndjson_path=p_win,
+                live_non_probe_turns=False,
+            )
+            win_live_calls = mock_state["live_turns"]
+            mock_state["live_turns"] = 0
             res_ret = run_track_c_stage(
                 tier_name="tier1_100t",
                 stage="2-retained",
@@ -990,37 +1044,94 @@ class TrackCAndDiagTests(unittest.TestCase):
                 ndjson_path=p_ret,
                 live_non_probe_turns=False,
             )
-            # Equal denominator across all 12 probes even after overflow triggers in 1b-full.
+            ret_live_calls = mock_state["live_turns"]
+            # 3-stage symmetry: 1b-window and 2-retained run all 12 probes; 1b-full runs <= 12
+            # (never 100!) because overflow latches early while preserving equal denominator 12.
+            self.assertLessEqual(full_live_calls, 12)
+            self.assertEqual(win_live_calls, 12)
+            self.assertEqual(ret_live_calls, 12)
             self.assertEqual(res_full["summary"]["probe_count"], 12)
+            self.assertEqual(res_win["summary"]["probe_count"], 12)
             self.assertEqual(res_ret["summary"]["probe_count"], 12)
             self.assertGreater(res_full["summary"]["context_overflow_count"], 0)
             self.assertEqual(res_ret["summary"]["context_overflow_count"], 0)
             self.assertTrue(res_ret["summary"]["verify_replay_matched"])
 
-            # Truncate NDJSON to simulate crash and verify --resume completes without duplicate probes.
+            # Resume on an ALREADY COMPLETED stage MUST NOT call verify_replay on an empty Runtime
+            # (which would fail with Verify(EmptyIngress)); it restores persisted stage_replay.
+            mock_state["live_turns"] = 0
+            res_done_resume = run_track_c_stage(
+                tier_name="tier1_100t",
+                stage="2-retained",
+                schedule=t1,
+                system_prompt=spec["system_prompt"],
+                model_alias="mock",
+                send_cmd=_mock_send,
+                ndjson_path=p_ret,
+                resume=True,
+                live_non_probe_turns=False,
+            )
+            self.assertEqual(mock_state["live_turns"], 0)
+            self.assertEqual(res_done_resume["session_committed_turns"], 0)
+            self.assertEqual(res_done_resume["resumed_committed_turns"], 12)
+            self.assertTrue(res_done_resume["summary"]["verify_replay_matched"])
+            self.assertTrue(res_done_resume["verify_replay"].get("restored_from_resume"))
+
+            # Simulate crash leaving a truncated partial trailing JSON line and verify --resume.
             lines = p_ret.read_text(encoding="utf-8").splitlines()
-            p_ret.write_text("\n".join(lines[:50]) + "\n", encoding="utf-8")
-            live_calls_on_resume = 0
-
-            def _counting_send(cmd: dict[str, object]) -> dict[str, object]:
-                nonlocal live_calls_on_resume
-                if cmd["cmd"] == "turn":
-                    live_calls_on_resume += 1
-                return _mock_send(cmd)
-
+            p_ret.write_text("\n".join(lines[:50]) + "\n{\"turn_index\":51,\"partial", encoding="utf-8")
+            mock_state["live_turns"] = 0
             res_resumed = run_track_c_stage(
                 tier_name="tier1_100t",
                 stage="2-retained",
                 schedule=t1,
                 system_prompt=spec["system_prompt"],
                 model_alias="mock",
-                send_cmd=_counting_send,
+                send_cmd=_mock_send,
                 ndjson_path=p_ret,
                 resume=True,
                 live_non_probe_turns=False,
             )
             self.assertEqual(res_resumed["summary"]["probe_count"], 12)
-            self.assertLess(live_calls_on_resume, 12)
+            self.assertGreater(mock_state["live_turns"], 0)
+            self.assertLess(mock_state["live_turns"], 12)
+            self.assertTrue(res_resumed["summary"]["verify_replay_matched"])
+
+            # Timeout during 2-retained turn triggers unified recovery + retained replay without crash.
+            p_rec = Path(td) / "rec.ndjson"
+            recovery_events: list[int] = []
+            timeout_injected = {"done": False}
+
+            def _timeout_send(cmd: dict[str, object]) -> dict[str, object]:
+                if cmd["cmd"] == "turn" and not timeout_injected["done"]:
+                    timeout_injected["done"] = True
+                    raise TimeoutError("driver_command_timeout_turn")
+                return _mock_send(cmd)
+
+            def _recover_cb(retained_cmds: object) -> None:
+                seq = list(retained_cmds)  # type: ignore[arg-type]
+                recovery_events.append(len(seq))
+                _mock_send({"cmd": "reset", "reattach_runtime": True})
+                _mock_send({"cmd": "reset_retained"})
+                for rc in seq:
+                    _mock_send(rc)
+
+            res_rec = run_track_c_stage(
+                tier_name="tier1_100t",
+                stage="2-retained",
+                schedule=t1,
+                system_prompt=spec["system_prompt"],
+                model_alias="mock",
+                send_cmd=_timeout_send,
+                ndjson_path=p_rec,
+                live_non_probe_turns=False,
+                recover_driver=_recover_cb,
+            )
+            self.assertEqual(len(recovery_events), 1)
+            self.assertGreater(recovery_events[0], 0)
+            self.assertEqual(res_rec["summary"]["probe_count"], 12)
+            self.assertEqual(res_rec["summary"]["error_total"], 1)
+            self.assertTrue(res_rec["summary"]["verify_replay_matched"])
 
     def test_diag_loopback_enforcement_kl_math_lacuna_unobserved_and_inv09_positive_control(
         self,
@@ -1091,7 +1202,8 @@ class TrackCAndDiagTests(unittest.TestCase):
         self.assertGreater(disjoint["mean_jsd_nats"], 0.0)
         self.assertLessEqual(disjoint["mean_jsd_nats"], math.log(2.0) + 1e-9)
 
-        # 4. Lacuna::Unobserved & INV-09 KL end-to-end with mock driver and mock loopback post.
+        # 4. Contract-faithful Lacuna::Unobserved (Stage 4 + positive contraction control)
+        #    and INV-09 KL end-to-end with positive & negative controls.
         def _mock_driver_send(cmd: dict[str, object]) -> dict[str, object]:
             c = cmd["cmd"]
             if c in ("reset", "erase_slot"):
@@ -1099,15 +1211,36 @@ class TrackCAndDiagTests(unittest.TestCase):
             if c == "confined_diag_turn":
                 return {"ok": True, "cmd": c, "slot_id": 0, "slot_erased": True, "elapsed_ms": 12}
             if c == "turn":
+                stage = int(cmd.get("ablation_stage") or 0)
+                if stage <= 2:
+                    # Faithful to real Rust EffectiveTurnPlan: root-only stages always have 0x0.
+                    return {
+                        "ok": True,
+                        "cmd": "turn",
+                        "text": "Deterministic orchard answer.",
+                        "telemetry": {
+                            "host_headroom_q7": cmd.get("host_headroom_q7"),
+                            "budget_contracted": False,
+                            "pressure_contracted": False,
+                            "effective_expand_width": 0,
+                            "effective_expand_depth": 0,
+                            "stable_prefix_digest": 987654,
+                        },
+                    }
+                hr = cmd.get("host_headroom_q7")
+                contracted = (hr is not None and int(hr) == 0) or bool(
+                    cmd.get("host_ceiling_or_fault")
+                )
                 return {
                     "ok": True,
                     "cmd": "turn",
                     "text": "Deterministic orchard answer.",
                     "telemetry": {
-                        "budget_contracted": False,
-                        "pressure_contracted": False,
-                        "effective_expand_width": 4,
-                        "effective_expand_depth": 4,
+                        "host_headroom_q7": hr,
+                        "budget_contracted": contracted,
+                        "pressure_contracted": contracted,
+                        "effective_expand_width": 1 if contracted else 4,
+                        "effective_expand_depth": 1 if contracted else 4,
                         "stable_prefix_digest": 987654,
                     },
                 }
@@ -1119,6 +1252,36 @@ class TrackCAndDiagTests(unittest.TestCase):
             normal_host_axis={"host_headroom_q7": 128, "host_pressured": False},
         )
         self.assertTrue(lacuna_rep["passed"])
+        self.assertEqual(lacuna_rep["ablation_stage"], 4)
+        self.assertIsNone(lacuna_rep["unobserved_host_headroom_q7"])
+        self.assertEqual(lacuna_rep["unobserved_effective_expand_width"], 4)
+        self.assertTrue(lacuna_rep["positive_contraction_control"]["passed"])
+
+        # Negative control: broken driver ignoring host_headroom_q7=0 MUST fail Lacuna diag.
+        def _broken_non_contracting_driver(cmd: dict[str, object]) -> dict[str, object]:
+            if cmd["cmd"] == "turn":
+                return {
+                    "ok": True,
+                    "cmd": "turn",
+                    "text": "Deterministic orchard answer.",
+                    "telemetry": {
+                        "host_headroom_q7": cmd.get("host_headroom_q7"),
+                        "budget_contracted": False,
+                        "pressure_contracted": False,
+                        "effective_expand_width": 4,
+                        "effective_expand_depth": 4,
+                        "stable_prefix_digest": 987654,
+                    },
+                }
+            return _mock_driver_send(cmd)
+
+        broken_lacuna = run_lacuna_unobserved_diag(
+            _broken_non_contracting_driver,
+            model_alias="mock",
+            normal_host_axis={"host_headroom_q7": 128, "host_pressured": False},
+        )
+        self.assertFalse(broken_lacuna["passed"])
+        self.assertFalse(broken_lacuna["positive_contraction_control"]["passed"])
 
         def _mock_post(_h: str, _p: int, _path: str, payload: dict[str, object], **_kw: object) -> tuple[int, object]:
             prompt = str(payload["prompt"])
@@ -1155,8 +1318,166 @@ class TrackCAndDiagTests(unittest.TestCase):
         )
         self.assertTrue(inv09_rep["passed"])
         self.assertTrue(inv09_rep["confined_slot_erased"])
+        self.assertTrue(inv09_rep["gpu_noise_floor_bounded"])
         self.assertEqual(inv09_rep["post_confined_vs_clean"]["mean_kl_nats"], 0.0)
         self.assertTrue(inv09_rep["positive_control_detected"])
+
+        # Negative controls for INV-09 KL diag: empty steps, empty logprobs, excessive noise floor.
+        def _empty_steps_post(*_a: object, **_kw: object) -> tuple[int, object]:
+            return 200, {"completion_probabilities": []}
+
+        self.assertFalse(
+            run_inv09_kl_diag(
+                _mock_driver_send,
+                host="127.0.0.1",
+                port=18081,
+                model_alias="mock",
+                post_fn=_empty_steps_post,
+            )["passed"]
+        )
+
+        def _empty_lp_post(*_a: object, **_kw: object) -> tuple[int, object]:
+            return 200, {"completion_probabilities": [{"content": "Orchard", "top_logprobs": []}]}
+
+        self.assertFalse(
+            run_inv09_kl_diag(
+                _mock_driver_send,
+                host="127.0.0.1",
+                port=18081,
+                model_alias="mock",
+                post_fn=_empty_lp_post,
+            )["passed"]
+        )
+
+        noisy_call = {"n": 0}
+
+        def _noisy_floor_post(_h: str, _p: int, _path: str, payload: dict[str, object], **_kw: object) -> tuple[int, object]:
+            noisy_call["n"] += 1
+            if noisy_call["n"] == 2:
+                return 200, {
+                    "completion_probabilities": [
+                        {
+                            "content": "Orchard",
+                            "top_logprobs": [
+                                {"token": "Orchard", "logprob": -0.9},
+                                {"token": "Harvest", "logprob": -0.6},
+                            ],
+                        }
+                    ]
+                }
+            return _mock_post(_h, _p, _path, payload)
+
+        noisy_rep = run_inv09_kl_diag(
+            _mock_driver_send,
+            host="127.0.0.1",
+            port=18081,
+            model_alias="mock",
+            post_fn=_noisy_floor_post,
+        )
+        self.assertFalse(noisy_rep["gpu_noise_floor_bounded"])
+        self.assertFalse(noisy_rep["passed"])
+
+    def test_boundary_and_or_pii_keys_env_and_track_all_ctx_contracts(self) -> None:
+        from run_bench import (
+            parse_args,
+            plan_server_phases,
+            select_effective_env_paths,
+            validate_cli_combinations,
+        )
+        from stats import classify_error_code
+        from track_c import grade_track_c_probe, load_track_c_spec
+
+        # 1. Endpoint-independent ASCII boundary prevents "2\u00b0C" in "12\u00b0C" & "4\u00b0C" in "14\u00b0C"
+        #    while preserving Japanese context "\u4e0a\u96504\u00b0C\u3067\u3059" and spaced "4 \u00b0C".
+        self.assertEqual(_find_term_spans("Set room to 12\u00b0C today.", "2\u00b0C"), [])
+        self.assertEqual(_find_term_spans("Set room to 14\u00b0C today.", "4\u00b0C"), [])
+        self.assertTrue(_find_term_spans("\u4e0a\u96504\u00b0C\u3067\u3059\u3002", "4\u00b0C"))
+        self.assertTrue(_find_term_spans("Maintain at 4 \u00b0C.", "4 \u00b0C"))
+
+        # 2. Multi-fact AND-of-OR grading: missing either group fails; hitting both passes.
+        groups = [["HarborLine"], ["kraft", "double-wall"]]
+        partial = grade_track_c_probe(
+            "Ship via HarborLine freight.",
+            None,
+            ["BLUE-CRATE"],
+            required_term_groups=groups,
+        )
+        self.assertFalse(partial.passed)
+        self.assertFalse(partial.required_hit)
+        complete = grade_track_c_probe(
+            "Ship via HarborLine freight using double-wall kraft liners.",
+            None,
+            ["BLUE-CRATE"],
+            required_term_groups=groups,
+        )
+        self.assertTrue(complete.passed)
+        self.assertTrue(complete.required_hit)
+
+        # 3. PII audit scans dictionary keys too, and stats error_breakdown uses static codes.
+        key_pii = audit_pii_free({"C:\\Users\\aliceuser\\secret.gguf": 1}, ["aliceuser"])
+        self.assertGreaterEqual(len(key_pii), 1)
+        self.assertEqual(
+            classify_error_code("OSError: [Errno 2] C:\\Users\\aliceuser\\bad.bin"),
+            "driver_os_error",
+        )
+        agg = aggregate_track_a_records(
+            [
+                {
+                    "error": "OSError: C:\\Users\\aliceuser\\secret.gguf",
+                    "error_kind": None,
+                    "grade": {
+                        "passed": False,
+                        "anchor_hit": False,
+                        "pull_hit": False,
+                        "deny_leak": 0,
+                        "deny_direct_count": 0,
+                        "deny_whitebear_count": 0,
+                        "deny_ecosystem_count": 0,
+                        "repetition_collapsed": False,
+                    },
+                    "telemetry": None,
+                }
+            ]
+        )
+        self.assertEqual(audit_pii_free(agg, ["aliceuser"]), [])
+        self.assertEqual(agg["error_breakdown"], {"driver_os_error": 1})
+
+        # 4. Isolated --home-dir with explicit --model-path succeeds when derived models_dir is absent.
+        repo_root = HARNESS_DIR.parents[2]
+        iso_with_model = {
+            "ok": True,
+            "resolved_paths": {
+                "models_dir": "/isolated/models",
+                "model_path": "/isolated/custom/demo.gguf",
+                "inference_bin": "/isolated/bin/llama-server",
+            },
+            "redacted_view": {
+                "home_dir": {"origin": "cli", "configured": True, "exists": True},
+                "models_dir": {"origin": "derived_from_home", "configured": True, "exists": False},
+                "model_path": {"origin": "cli", "configured": True, "exists": True},
+                "inference_bin": {"origin": "cli", "configured": True, "exists": True},
+            },
+        }
+        eff = select_effective_env_paths(iso_with_model, repo_root, platform="linux")
+        self.assertEqual(eff["model_path"], Path("/isolated/custom/demo.gguf"))
+
+        # 5. CLI conflict guards: --model-path + --models and --resume without --run-id fail closed.
+        with self.assertRaises(ValueError):
+            validate_cli_combinations(parse_args(["--model-path", "a.gguf", "--models", "phi4"]))
+        with self.assertRaises(ValueError):
+            validate_cli_combinations(parse_args(["--resume"]))
+
+        # 6. --track all separates ab (n_ctx=8192) and c1+c2 (n_ctx=4096) server phases cleanly.
+        spec = load_track_c_spec(HARNESS_DIR / "packs" / "track_c_base.json")
+        phases, ctx_map = plan_server_phases(
+            mode="dev", track="all", cli_ctx_size=None, track_c_spec=spec
+        )
+        self.assertEqual(ctx_map, {"ab": 8192, "c1": 4096, "c2": 4096})
+        self.assertEqual(len(phases), 2)
+        self.assertEqual(phases[0]["ctx_size"], 8192)
+        self.assertTrue(phases[0]["run_ab"] and not phases[0]["run_c1"])
+        self.assertEqual(phases[1]["ctx_size"], 4096)
+        self.assertTrue(phases[1]["run_c1"] and phases[1]["run_c2"] and not phases[1]["run_ab"])
 
     def test_shadow_bench_driver_stderr_drain_cmd_check_and_timeout_restart(self) -> None:
         import subprocess

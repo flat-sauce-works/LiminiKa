@@ -65,6 +65,8 @@ pub struct ConfinedTurnResult {
     pub attempts: u8,
     /// Number of stream-arbiter rewinds performed (`0` for non-arbitrated confined turns).
     pub rewinds_performed: u8,
+    /// Total wall-clock elapsed milliseconds for the completing confined attempt (local-only).
+    pub elapsed_ms: u32,
     /// Latest confined-partition normalized latency pressure sample.
     pub latency_sample: LatencyPressureSample,
     /// Current state of the KV cache taint latch after this turn.
@@ -94,10 +96,12 @@ impl fmt::Debug for ConfinedTurnResult {
         write!(
             f,
             "ConfinedTurnResult {{ text: {:?}, attempts: {}, rewinds_performed: {}, \
-             latency_sample: {:?}, kv_tainted_by_confined: {}, cache_prompt_forced_off: {} }}",
+             elapsed_ms: {}, latency_sample: {:?}, kv_tainted_by_confined: {}, \
+             cache_prompt_forced_off: {} }}",
             REDACTED_LABEL,
             self.attempts,
             self.rewinds_performed,
+            self.elapsed_ms,
             self.latency_sample,
             self.kv_tainted_by_confined,
             self.cache_prompt_forced_off,
@@ -112,10 +116,17 @@ impl fmt::Display for ConfinedTurnResult {
 }
 
 /// Returns `true` when `err` represents a transport or server fault that should latch latency
-/// pressure contraction (`ContextOverflow` is a prompt-length rejection, not a latency fault).
+/// pressure contraction (excludes `ContextOverflow`, pre-I/O `InvalidRequest` /
+/// `ConfinedDialectUnsupported`, and semantic arbiter `FailClosedAborted`).
 #[inline]
 pub(crate) const fn is_latency_fault(err: &LlamaClientError) -> bool {
-    !matches!(err, LlamaClientError::ContextOverflow { .. })
+    !matches!(
+        err,
+        LlamaClientError::ContextOverflow { .. }
+            | LlamaClientError::InvalidRequest
+            | LlamaClientError::FailClosedAborted
+            | LlamaClientError::ConfinedDialectUnsupported
+    )
 }
 
 /// Draws the next affine single-attempt permit from `slot`, splitting a leaf retry permit while
@@ -480,6 +491,19 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         permit: LoopbackConfinedPermit,
         sink: &mut S,
     ) -> Result<ConfinedTurnResult, LlamaClientError> {
+        let res = self.run_confined_turn_inner(request, permit, sink);
+        // Clear cached transport timing on every exit (Ok or Err) so public callers reading
+        // `transport().last_attempt_elapsed_ms()` observe 0 bits of confined timing (`INV-09`).
+        self.transport.clear_last_attempt_elapsed_ms();
+        res
+    }
+
+    fn run_confined_turn_inner<S: EventSink>(
+        &mut self,
+        request: &LoopbackConfinedRequest,
+        permit: LoopbackConfinedPermit,
+        sink: &mut S,
+    ) -> Result<ConfinedTurnResult, LlamaClientError> {
         if request.dialect == WireDialect::OpenAiChatCompletions
             && !request.allow_unverified_openai_dialect
         {
@@ -569,6 +593,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             text,
             attempts,
             rewinds_performed: 0,
+            elapsed_ms: timing.elapsed_ms,
             latency_sample: sample,
             kv_tainted_by_confined: self.confined_session.kv_tainted_by_confined,
             cache_prompt_forced_off: true,

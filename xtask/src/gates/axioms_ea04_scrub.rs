@@ -7,7 +7,7 @@
 use crate::envelope::{
     CONFINED_SECRET_TYPE_SPECS, EA04_ALLOWED_SCALAR_LEAF_TYPES, EA04_CANONICAL_SCRUB_PRIMITIVES,
     EA04_PUBLIC_FN_PREFIXES, EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS, EA04_SCRUB_CALLEE_NAMES,
-    SecretScrubDuty,
+    EA04_TRUSTED_SCRUB_GUARDS, SecretScrubDuty,
 };
 use crate::gates::axioms_ea04::{
     WorkspaceTypeIndex, collect_type_idents_in_range, extract_field_type_refs,
@@ -294,12 +294,12 @@ fn scan_scrub_range_for_by_value_black_box(
 }
 
 /// Checks Stage (b) of Axiom EA-04-3 across all production `impl Drop` and `fn zero_scrub`/`scrub`
-/// bodies in `rel_path` to reject by-value or immutable `black_box(...)` DSE patterns (the
-/// canonical primitives file itself is verified by [`audit_axiom_ea04_3_scrub_primitives`]).
+/// bodies in `rel_path` to reject by-value or immutable `black_box(...)` DSE patterns.
+///
+/// Always audits every `impl Drop` block (including trusted scrub guards defined alongside the
+/// canonical primitives file) while delegating the canonical `scrub_*_in_place` free functions
+/// themselves to [`audit_axiom_ea04_3_scrub_primitives`].
 pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
-    if rel_path == EA04_CANONICAL_SCRUB_PRIMITIVES.0 {
-        return Vec::new();
-    }
     let mut violations = Vec::new();
     for imp in extract_prod_impl_blocks(ir, source) {
         if imp.trait_name.as_deref() == Some("Drop") {
@@ -313,6 +313,7 @@ pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &st
             );
         }
     }
+    let is_canon_file = rel_path == EA04_CANONICAL_SCRUB_PRIMITIVES.0;
     let n = ir.tokens.len();
     let mut i = 0usize;
     while i + 2 < n {
@@ -326,7 +327,11 @@ pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &st
             && ir.tokens[i + 1].kind == TokKind::Ident
         {
             let fn_name = ir.ident_text(ir.tokens[i + 1], source);
-            if matches!(fn_name, "zero_scrub" | "scrub") || fn_name.starts_with("scrub_") {
+            let is_canon_prim =
+                is_canon_file && EA04_CANONICAL_SCRUB_PRIMITIVES.1.contains(&fn_name);
+            if !is_canon_prim
+                && (matches!(fn_name, "zero_scrub" | "scrub") || fn_name.starts_with("scrub_"))
+            {
                 let mut k = i + 2;
                 while k < n
                     && ir.tokens[k].kind != TokKind::OpenBrace
@@ -358,6 +363,13 @@ pub fn audit_axiom_ea04_3_black_box_dse(source: &str, ir: &RustIr, rel_path: &st
     violations
 }
 
+fn is_trusted_scrub_guard_name(ty: &str) -> bool {
+    ty == "Zeroizing"
+        || EA04_TRUSTED_SCRUB_GUARDS
+            .iter()
+            .any(|&(_, name)| name == ty)
+}
+
 fn has_unguarded_array_field(ir: &RustIr, source: &str, def: &TypeDefSpan) -> Option<usize> {
     let (Some(bo), Some(bc)) = (def.body_open_tok, def.body_close_tok) else {
         return None;
@@ -373,10 +385,7 @@ fn has_unguarded_array_field(ir: &RustIr, source: &str, def: &TypeDefSpan) -> Op
             continue;
         }
         if ir.tokens[i].kind == TokKind::Ident
-            && matches!(
-                ir.ident_text(ir.tokens[i], source),
-                "Zeroizing" | "ScrubBytesGuard" | "ScrubVecGuard"
-            )
+            && is_trusted_scrub_guard_name(ir.ident_text(ir.tokens[i], source))
             && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::Punct(b'<'))
         {
             in_guarded_generic += 1;
@@ -400,7 +409,7 @@ fn has_unguarded_array_field(ir: &RustIr, source: &str, def: &TypeDefSpan) -> Op
 }
 
 fn is_known_scrubbed_field_type(ty: &str) -> bool {
-    matches!(ty, "Zeroizing" | "ScrubBytesGuard" | "ScrubVecGuard")
+    is_trusted_scrub_guard_name(ty)
         || CONFINED_SECRET_TYPE_SPECS.iter().any(|s| {
             s.type_name == ty
                 && matches!(
@@ -426,10 +435,10 @@ fn is_allowed_non_secret_wrapper_field(ty: &str, type_index: Option<&WorkspaceTy
         return true;
     }
     let Some(idx) = type_index else {
-        return true;
+        return false;
     };
     let Some(entries) = idx.get(ty) else {
-        return true;
+        return false;
     };
     entries.iter().all(|&(_, _, is_copy, _)| is_copy)
 }
@@ -877,5 +886,74 @@ mod tests {
             audit_axiom_ea04_4_public_isolation(pub_src, &RustIr::parse(pub_src), "a/src/p.rs");
         assert!(pub_hits.iter().any(|h| h.contains("local_plane")));
         assert!(pub_hits.iter().any(|h| h.contains("confined_zone")));
+
+        // 6. Positive-control mutation: unknown / external non-workspace field inside a
+        //    VerifiedWrapper MUST fail closed (never silently accepted on type_index miss).
+        let unk_src =
+            "pub struct BadUnknownWrap { ext: ExternalUnverifiedSecret, inner: ConfinedText }\n";
+        let unk_ir = RustIr::parse(unk_src);
+        let empty_idx: WorkspaceTypeIndex = BTreeMap::new();
+        let unk_hits = audit_axiom_ea04_3_drop_scrub(
+            unk_src,
+            &unk_ir,
+            "a/src/unk.rs",
+            &[],
+            &["BadUnknownWrap"],
+            Some(&empty_idx),
+        );
+        assert!(
+            unk_hits
+                .iter()
+                .any(|h| h.contains("ExternalUnverifiedSecret")),
+            "unknown field type must fail closed, got {unk_hits:?}"
+        );
+        let unk_none_hits = audit_axiom_ea04_3_drop_scrub(
+            unk_src,
+            &unk_ir,
+            "a/src/unk.rs",
+            &[],
+            &["BadUnknownWrap"],
+            None,
+        );
+        assert!(
+            unk_none_hits
+                .iter()
+                .any(|h| h.contains("ExternalUnverifiedSecret")),
+            "missing type_index must also fail closed on unknown field, got {unk_none_hits:?}"
+        );
+
+        // 7. Positive-control mutation: ScrubBytesGuard `impl Drop` omitting scrub callee or
+        //    passing by-value `black_box(self.0)` MUST fail closed even inside axiom.rs.
+        let bad_guard_vacuous = "pub struct ScrubBytesGuard<const N: usize>([u8; N]);\n\
+             impl<const N: usize> Drop for ScrubBytesGuard<N> { fn drop(&mut self) { self.0.fill(0); } }\n";
+        let vacuous_hits = audit_axiom_ea04_3_drop_scrub(
+            bad_guard_vacuous,
+            &RustIr::parse(bad_guard_vacuous),
+            "substrate/abstraction/liminal/src/axiom.rs",
+            &["ScrubBytesGuard"],
+            &[],
+            None,
+        );
+        assert!(
+            vacuous_hits
+                .iter()
+                .any(|h| h.contains("non-vacuous Drop scrub")),
+            "vacuous ScrubBytesGuard Drop must fail closed, got {vacuous_hits:?}"
+        );
+        let bad_guard_dse = "pub struct ScrubBytesGuard<const N: usize>([u8; N]);\n\
+             impl<const N: usize> Drop for ScrubBytesGuard<N> {\n\
+                 fn drop(&mut self) { let _ = core::hint::black_box(self.0); }\n\
+             }\n";
+        let guard_dse_hits = audit_axiom_ea04_3_black_box_dse(
+            bad_guard_dse,
+            &RustIr::parse(bad_guard_dse),
+            "substrate/abstraction/liminal/src/axiom.rs",
+        );
+        assert!(
+            guard_dse_hits
+                .iter()
+                .any(|h| h.contains("by-value black_box DSE")),
+            "by-value black_box inside ScrubBytesGuard Drop must fail closed, got {guard_dse_hits:?}"
+        );
     }
 }

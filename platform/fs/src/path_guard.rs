@@ -774,7 +774,13 @@ fn validate_strict_read_path_components(
             PathSyntaxReason::MixedLeadingSeparator,
         ));
     }
-    if kind == ReadPathKind::File && (raw_str.ends_with('/') || raw_str.ends_with('\\')) {
+    if kind == ReadPathKind::File
+        && (raw_str.ends_with('/')
+            || raw_str.ends_with('\\')
+            || raw_str == "."
+            || raw_str.ends_with("/.")
+            || raw_str.ends_with(r"\."))
+    {
         return Err(PathGuardError::MissingFileName);
     }
 
@@ -864,12 +870,18 @@ pub fn probe_read_path(
                         match fs::symlink_metadata(&cur) {
                             Ok(meta) => {
                                 let is_final = depth == normal_count;
-                                if is_symlink_or_reparse_point(&meta)
+                                let is_reparse = is_symlink_or_reparse_point(&meta);
+                                if is_reparse
                                     && (is_final || !is_known_os_system_ancestor_symlink(&cur))
                                 {
                                     return Err(PathGuardError::SymlinkComponent {
                                         depth: if is_final { 0 } else { depth },
                                     });
+                                }
+                                if !is_final && !is_reparse && !meta.file_type().is_dir() {
+                                    return Err(PathGuardError::DisallowedPathSyntax(
+                                        PathSyntaxReason::FileDirectoryCollision,
+                                    ));
                                 }
                                 if is_final {
                                     leaf_meta = Some(meta);
@@ -927,21 +939,88 @@ pub fn probe_read_path(
                     ReadPathKind::Directory => meta.is_dir(),
                 },
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Ok(lmeta) = fs::symlink_metadata(path)
-                    && is_symlink_or_reparse_point(&lmeta)
-                {
-                    return Err(PathGuardError::SymlinkComponent { depth: 0 });
-                }
-                Ok(ReadPathProbe {
-                    exists: false,
-                    matches_kind: false,
-                })
-            }
-            Err(_) => Err(PathGuardError::DisallowedPathSyntax(
-                PathSyntaxReason::MetadataInspectionFailed,
-            )),
+            Err(err) => classify_follow_metadata_failure(path, normal_count, err.kind()),
         },
+    }
+}
+
+fn classify_follow_metadata_failure(
+    path: &Path,
+    normal_count: usize,
+    root_err: std::io::ErrorKind,
+) -> Result<ReadPathProbe, PathGuardError> {
+    let mut cur = PathBuf::with_capacity(path.as_os_str().len());
+    let mut depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix_comp) => cur.push(prefix_comp.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    cur.push(comp.as_os_str());
+                }
+            }
+            Component::ParentDir => {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::ParentTraversalInRoot,
+                ));
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                depth = depth.saturating_add(1);
+                let is_final = depth == normal_count;
+                match fs::symlink_metadata(&cur) {
+                    Ok(lmeta) => {
+                        if is_symlink_or_reparse_point(&lmeta) {
+                            match fs::metadata(&cur) {
+                                Ok(tmeta) => {
+                                    if !is_final && !tmeta.is_dir() {
+                                        return Err(PathGuardError::DisallowedPathSyntax(
+                                            PathSyntaxReason::FileDirectoryCollision,
+                                        ));
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    return Err(PathGuardError::SymlinkComponent {
+                                        depth: if is_final { 0 } else { depth },
+                                    });
+                                }
+                                Err(_) => {
+                                    return Err(PathGuardError::DisallowedPathSyntax(
+                                        PathSyntaxReason::MetadataInspectionFailed,
+                                    ));
+                                }
+                            }
+                        } else if !is_final && !lmeta.file_type().is_dir() {
+                            return Err(PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::FileDirectoryCollision,
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(ReadPathProbe {
+                            exists: false,
+                            matches_kind: false,
+                        });
+                    }
+                    Err(_) => {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::MetadataInspectionFailed,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if root_err == std::io::ErrorKind::NotFound {
+        Ok(ReadPathProbe {
+            exists: false,
+            matches_kind: false,
+        })
+    } else {
+        Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::MetadataInspectionFailed,
+        ))
     }
 }
 
@@ -1067,25 +1146,30 @@ mod tests {
         assert!(validate_confined_relative_path(&real_with_sep, "spaces/root.lmnkl").is_ok());
 
         #[cfg(unix)]
-        let linked = {
+        {
             std::os::unix::fs::symlink(&real_dir, &link_root).expect("create test symlink root");
-            true
-        };
+        }
         #[cfg(windows)]
-        let linked = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link_root.to_string_lossy(),
-                &real_dir.to_string_lossy(),
-            ])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        #[cfg(not(any(unix, windows)))]
-        let linked = false;
+        {
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_root.to_string_lossy(),
+                    &real_dir.to_string_lossy(),
+                ])
+                .output()
+                .expect("run cmd mklink /J");
+            assert!(
+                out.status.success(),
+                "mklink /J must succeed on NTFS: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
 
-        if linked {
+        #[cfg(any(unix, windows))]
+        {
             let err = validate_confined_relative_path(&link_root, "spaces/root.lmnkl")
                 .expect_err("symlink or junction root must be rejected");
             assert!(matches!(err, PathGuardError::SymlinkComponent { .. }));
@@ -1428,28 +1512,33 @@ mod tests {
             })
         );
 
-        // Two-tier symlink/junction discrimination.
+        // Two-tier symlink/junction discrimination (unconditionally enforced on Unix & Windows).
         let link_dir = base.join("linked_dir");
         #[cfg(unix)]
-        let linked = {
+        {
             std::os::unix::fs::symlink(&dir_target, &link_dir).expect("symlink dir");
-            true
-        };
+        }
         #[cfg(windows)]
-        let linked = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link_dir.to_string_lossy(),
-                &dir_target.to_string_lossy(),
-            ])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        #[cfg(not(any(unix, windows)))]
-        let linked = false;
+        {
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_dir.to_string_lossy(),
+                    &dir_target.to_string_lossy(),
+                ])
+                .output()
+                .expect("run cmd mklink /J");
+            assert!(
+                out.status.success(),
+                "mklink /J must succeed on NTFS: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
 
-        if linked {
+        #[cfg(any(unix, windows))]
+        {
             assert!(matches!(
                 probe_read_path(
                     &link_dir,

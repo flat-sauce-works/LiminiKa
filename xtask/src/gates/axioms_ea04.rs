@@ -25,7 +25,8 @@ use crate::envelope::{
     CONFINED_SECRET_TYPE_SPECS, EA04_ALLOW_STR_ERROR_STRUCTS, EA04_ALLOWED_SCALAR_LEAF_TYPES,
     EA04_AUDITED_NON_CONFINED_ACCESSORS, EA04_CANONICAL_SCRUB_PRIMITIVES,
     EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES, EA04_MONITORED_ERROR_STRUCTS,
-    EA04_PUBLIC_ISOLATION_SRC_PREFIXES, MONITORED_ERROR_ENUMS, SecretScrubDuty, WORKSPACE_CRATES,
+    EA04_PUBLIC_ISOLATION_SRC_PREFIXES, EA04_TRUSTED_SCRUB_GUARDS, MONITORED_ERROR_ENUMS,
+    SecretScrubDuty, WORKSPACE_CRATES,
 };
 use crate::gates::axioms_ea04_scrub::{
     audit_axiom_ea04_3_black_box_dse, audit_axiom_ea04_3_drop_scrub,
@@ -73,6 +74,28 @@ pub(crate) fn collect_type_idents_in_range(
             continue;
         }
         let tok = ir.tokens[pos];
+        if tok.kind == TokKind::OpenBracket
+            && let Some(close_br) = tok.pair
+        {
+            let inner_end = close_br.min(end);
+            let mut scan = pos + 1;
+            let mut elem_end = inner_end;
+            while scan < inner_end {
+                match ir.tokens[scan].kind {
+                    TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                        scan = ir.tokens[scan].pair.map_or(scan + 1, |p| p + 1);
+                    }
+                    TokKind::Punct(b';') => {
+                        elem_end = scan;
+                        break;
+                    }
+                    _ => scan += 1,
+                }
+            }
+            collect_type_idents_in_range(ir, source, pos + 1, elem_end, out);
+            pos = inner_end + 1;
+            continue;
+        }
         if tok.kind == TokKind::Punct(b'\'')
             && pos + 1 < end
             && ir.tokens[pos + 1].kind == TokKind::Ident
@@ -803,7 +826,9 @@ fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceInd
                     let refs = extract_field_type_refs(&parsed.ir, &parsed.source, def);
                     if !def.is_enum
                         && def.is_unrestricted_pub
-                        && def.name.ends_with("Error")
+                        && (def.name.ends_with("Error")
+                            || def.name.ends_with("Reject")
+                            || def.name.ends_with("Failure"))
                         && !EA04_ALLOW_STR_ERROR_STRUCTS
                             .iter()
                             .any(|&(f, n)| f == rel && n == def.name)
@@ -992,6 +1017,11 @@ pub(crate) fn run_ea04_for_scope(
                     by_file.entry(f).or_default().1.push(spec.type_name);
                 }
             }
+        }
+    }
+    for &(guard_file, guard_ty) in EA04_TRUSTED_SCRUB_GUARDS {
+        if filter_src_prefix.is_none_or(|p| guard_file.starts_with(p)) {
+            by_file.entry(guard_file).or_default().0.push(guard_ty);
         }
     }
     for (rel, (drops, wrappers)) in by_file {

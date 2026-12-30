@@ -899,7 +899,7 @@ pub fn parse_and_verify_container_with_port<'a>(
 }
 
 /// Parses an untrusted `Unclassified<&[u8]>` `LMNK` binary container and verifies its `8 B`-
-/// enveloped content hash (`0xFF01`) and optional signature (`0xFF02`) fail-closed via
+/// framed content hash (`0xFF01`) and optional signature (`0xFF02`) fail-closed via
 /// `framing::classify_crypto_frame`, `digest_port`, and `sig_port`.
 ///
 /// # Errors
@@ -1193,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_v2_transcript_catches_profile_kind_and_cross_profile_sig_transplant() {
+    fn canonical_v1_transcript_catches_profile_kind_and_cross_profile_sig_transplant() {
         let stub = StubDigestAndSig;
         let signer = StubSigner([0x77u8; PUBLIC_KEY_BYTES]);
         let pk = VerifyingPublicKey::from_bytes_with_port(signer.0, &stub).expect("pk");

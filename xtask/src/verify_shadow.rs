@@ -189,7 +189,7 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
 
     run_step(
         results,
-        "shadow --release [4/6]: kit conformance + gateway + llama + retained E2E",
+        "shadow --release [4/6]: kit conformance + gateway + llama + retained + env E2E",
         || {
             run_cargo_line(
                 root,
@@ -198,9 +198,11 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
                  --test gateway_contract_and_tcp_e2e \
                  --test shadow_composite_gateway_e2e \
                  --test shadow_llama_composite_e2e \
+                 --test shadow_llama_retained_e2e \
                  --test app_sandbox_runtime_e2e \
                  --test retained_long_horizon_stress \
-                 --test integrity_verify_conformance",
+                 --test integrity_verify_conformance \
+                 --test environment_e2e",
                 &[],
             )
         },
@@ -208,12 +210,12 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
 
     run_step(
         results,
-        "shadow --release [5/6]: cli serve_e2e & env_resilience_e2e",
+        "shadow --release [5/6]: cli serve_e2e, env_resilience_e2e & env_cmd_e2e",
         || {
             run_cargo_line(
                 root,
                 "test --locked --release -p liminika-cli \
-                 --test serve_e2e --test env_resilience_e2e",
+                 --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e",
                 &[],
             )
         },

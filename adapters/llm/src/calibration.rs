@@ -644,21 +644,21 @@ mod tests {
     }
 
     #[test]
-    fn calibration_v2_rejects_legacy_v1_container_fail_closed() {
-        let (art, fp_v2) = sample_artifact();
-        let bytes_v2 = art.encode().unwrap();
-        let view = ContainerView::parse(&bytes_v2).unwrap();
+    fn calibration_v1_rejects_unsupported_schema_version_fail_closed() {
+        let (art, fp_v1) = sample_artifact();
+        let bytes_v1 = art.encode().unwrap();
+        let view = ContainerView::parse(&bytes_v1).unwrap();
 
-        // Build a valid legacy container (schema_version = 2).
-        let mut fp_v1 = fp_v2;
-        fp_v1.schema_version = 2;
-        let mut meta_v1 = view
+        // Build a container carrying an unsupported schema_version (2 != 1).
+        let mut fp_bad = fp_v1;
+        fp_bad.schema_version = 2;
+        let mut meta_bad = view
             .find_section(SECTION_CALIBRATION_META)
             .unwrap()
             .1
             .to_vec();
         // Patch schema_version (bytes 60..64 of meta section) to 2.
-        meta_v1[60..64].copy_from_slice(&2u32.to_le_bytes());
+        meta_bad[60..64].copy_from_slice(&2u32.to_le_bytes());
 
         let payloads: Vec<(u16, Vec<u8>)> = [
             SECTION_CALIBRATION_META,
@@ -671,7 +671,7 @@ mod tests {
         .iter()
         .map(|&k| {
             let p = if k == SECTION_CALIBRATION_META {
-                meta_v1.clone()
+                meta_bad.clone()
             } else {
                 view.find_section(k).unwrap().1.to_vec()
             };
@@ -686,25 +686,25 @@ mod tests {
                 payload: p,
             })
             .collect();
-        let mut out_v1 = vec![0u8; required_container_len(&inputs).unwrap()];
+        let mut out_bad = vec![0u8; required_container_len(&inputs).unwrap()];
         let n = encode_container(
             CONTAINER_PROFILE_CACHE,
             CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
-            fp_v1.crc32(),
+            fp_bad.crc32(),
             0,
             &inputs,
-            &mut out_v1,
+            &mut out_bad,
         )
         .unwrap();
 
-        // Reject under v2 expected fingerprint (FingerprintMismatch on header CRC32).
+        // Reject under v1 expected fingerprint (FingerprintMismatch on header CRC32).
         assert_eq!(
-            CalibrationProfile::decode(&out_v1[..n], &fp_v2),
+            CalibrationProfile::decode(&out_bad[..n], &fp_v1),
             Err(CalibrationError::FingerprintMismatch)
         );
-        // Even if caller passes a forged v1 fingerprint, schema_version != 2 fails closed.
+        // Even if caller passes a forged schema_version=2 fingerprint, schema_version != 1 fails closed.
         assert_eq!(
-            CalibrationProfile::decode(&out_v1[..n], &fp_v1),
+            CalibrationProfile::decode(&out_bad[..n], &fp_bad),
             Err(CalibrationError::SchemaMismatch)
         );
     }

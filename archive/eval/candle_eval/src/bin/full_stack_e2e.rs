@@ -1309,7 +1309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (base_calibration, expected_fp, was_warm) = backend.load_or_calibrate(cfg.rebuild_cache)?;
     let pb_bytes = base_calibration.encode()?;
     println!(
-        "Base Calibration v2 ({}): {} B | layer_mask=0x{:08X} | fp_crc32=0x{:08X} | time={:.2} ms",
+        "Base Calibration v1 ({}): {} B | layer_mask=0x{:08X} | fp_crc32=0x{:08X} | time={:.2} ms",
         if was_warm { "WARM" } else { "COLD" },
         pb_bytes.len(),
         base_calibration.layer_mask,

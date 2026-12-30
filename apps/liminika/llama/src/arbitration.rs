@@ -188,7 +188,6 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     Ok(b) => Some(b),
                     Err(err) => {
                         self.public_session.kv_prefix.invalidate();
-                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                         return Err(LlamaClientError::from(err));
                     }
                 }
@@ -198,7 +197,6 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     Ok(b) => Some(b),
                     Err(err) => {
                         self.public_session.kv_prefix.invalidate();
-                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                         return Err(LlamaClientError::from(err));
                     }
                 }
@@ -210,7 +208,6 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 (_, Some(c)) => OutboundPayload::Confined(c),
                 (None, None) => {
                     self.public_session.kv_prefix.invalidate();
-                    let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
                     return Err(LlamaClientError::InvalidRequest);
                 }
             };
@@ -254,10 +251,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
 
             if out.fail_closed {
                 self.public_session.kv_prefix.invalidate();
+                // Semantic arbiter abort is not a transport/server latency fault (`faulted = false`).
                 let _ = self.record_latency(
                     out.timing.ttft_ms,
                     out.timing.mean_itl_ms,
-                    true,
+                    false,
                     PackScope::PublicOnly,
                     sink,
                 );
@@ -315,7 +313,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     let _ = self.record_latency(
                         out.timing.ttft_ms,
                         out.timing.mean_itl_ms,
-                        true,
+                        false,
                         PackScope::PublicOnly,
                         sink,
                     );
@@ -332,7 +330,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     let _ = self.record_latency(
                         out.timing.ttft_ms,
                         out.timing.mean_itl_ms,
-                        true,
+                        false,
                         PackScope::PublicOnly,
                         sink,
                     );
@@ -358,7 +356,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                         let _ = self.record_latency(
                             out.timing.ttft_ms,
                             out.timing.mean_itl_ms,
-                            true,
+                            false,
                             PackScope::PublicOnly,
                             sink,
                         );

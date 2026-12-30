@@ -14,10 +14,13 @@ use crate::aead_seal::{
     compute_padded_bucket_len, generate_nonzero_nonce_24, open_padded_bucket_xchacha20,
     seal_prepared_bucket_xchacha20, unwrap_dek_xchacha20, wrap_dek_xchacha20,
 };
-use crate::base_artifact::{BaseArtifactPolicy, encode_lmnkb_with_port, verify_lmnkb_with_port};
+use crate::base_artifact::{
+    BaseArtifactError, BaseArtifactPolicy, encode_lmnkb_with_port, verify_lmnkb_with_port,
+};
 use crate::framing::{
     AeadCipherPort, DigestPort, SealFramePolicy, SignatureVerifierPort, classify_seal_frame,
 };
+use crate::integrity_codec::{IntegrityError, SignatureStatus, VerifyingPublicKey};
 use crate::ports::{
     CryptoError, LocalBlobStore, SigningKeyPort, SlotKek, TempNonceSource, ct_eq_32,
 };
@@ -31,11 +34,12 @@ use crate::retained_seal::{
     encode_opaque_records_stream, map_lmsn_framing_reject, validate_distinct_nonzero_digests,
 };
 use crate::retained_store::{
-    PUBLIC_RETAINED_LEAF_MAX_BYTES, RETAINED_NODE_HEADER_BYTES, RETAINED_NODE_SCHEMA_V1,
-    RETAINED_STORE_WIDTH, RetainedNodeRef, SECTION_RETAINED_NODE_HEADER, SECTION_RETAINED_RECORDS,
-    ScopeWatermark,
+    PUBLIC_RETAINED_LEAF_MAX_BYTES, PublicRetainedSigner, RETAINED_NODE_HEADER_BYTES,
+    RETAINED_NODE_SCHEMA_V1, RETAINED_STORE_WIDTH, RetainedNodeRef, SECTION_RETAINED_NODE_HEADER,
+    SECTION_RETAINED_RECORDS, ScopeWatermark,
 };
 use crate::state_store::{ScrubVecGuard, scrub_slot_in_place};
+use crate::trace_codec::RejectAllSignatureVerifier;
 
 /// Open extension section ID `0x0502`: authenticated `align(8)` public `ScopeWatermark`
 /// checkpoint payload inside `.lmnkb` (strictly disjoint from `0x0500`/`0x0501` node sections).
@@ -568,6 +572,72 @@ pub(crate) fn decode_public_watermark_checkpoint_lmnkb(
     decode_watermark_checkpoint(wm_slice)
 }
 
+/// Strictly verifies an existing persisted public `.lmnkb` (`0x0502`) watermark checkpoint prior
+/// to monotonic merge and re-emission.
+///
+/// - When `signer` is `Some(ctx)`: validates the signer's verifying key via `ctx.sig_verifier` and
+///   requires `BaseArtifactPolicy::RequireTrustedSigner`, failing closed on forged unsigned
+///   checkpoints or foreign-key signatures (prevents signature laundering).
+/// - When `signer` is `None`: verifies `BaseArtifactPolicy::RequireContentHash` and rejects any
+///   already-signed checkpoint (`SignatureStatus != Absent`) fail-closed to prevent unsigned
+///   downgrade of an authenticated checkpoint.
+pub(crate) fn decode_public_watermark_checkpoint_for_merge(
+    raw: &[u8],
+    expected_domain_tag: u64,
+    digest_port: &dyn DigestPort,
+    signer: Option<PublicRetainedSigner<'_>>,
+) -> Result<BTreeMap<u64, ScopeWatermark>, RetainedStoreError> {
+    if raw.len() > PUBLIC_RETAINED_LEAF_MAX_BYTES {
+        return Err(RetainedStoreError::LimitExceeded);
+    }
+    let verified = match signer {
+        Some(ctx) => {
+            let vk = VerifyingPublicKey::from_scheme_slice_with_port(
+                ctx.signing_key.scheme(),
+                ctx.signing_key.verifying_key_bytes(),
+                ctx.sig_verifier,
+            )
+            .map_err(BaseArtifactError::from)?;
+            verify_lmnkb_with_port(
+                Unclassified::new(raw),
+                &BaseArtifactPolicy::RequireTrustedSigner(vk),
+                None,
+                digest_port,
+                ctx.sig_verifier,
+            )?
+        }
+        None => {
+            let v = verify_lmnkb_with_port(
+                Unclassified::new(raw),
+                &BaseArtifactPolicy::RequireContentHash,
+                None,
+                digest_port,
+                &RejectAllSignatureVerifier,
+            )?;
+            if v.integrity_report.signature_status != SignatureStatus::Absent {
+                return Err(RetainedStoreError::BaseArtifact(
+                    BaseArtifactError::Integrity(IntegrityError::PolicyRequirementUnmet),
+                ));
+            }
+            v
+        }
+    };
+    if verified.header.domain_tag != expected_domain_tag {
+        return Err(RetainedStoreError::DomainTagMismatch);
+    }
+    if verified
+        .payload_section(SECTION_RETAINED_NODE_HEADER)
+        .is_some()
+        || verified.payload_section(SECTION_RETAINED_RECORDS).is_some()
+    {
+        return Err(RetainedStoreError::MalformedPayload);
+    }
+    let wm_slice = verified
+        .payload_section(SECTION_RETAINED_WATERMARKS)
+        .ok_or(RetainedStoreError::MalformedPayload)?;
+    decode_watermark_checkpoint(wm_slice)
+}
+
 /// Seals a confined `ScopeWatermark` checkpoint inside the existing orthogonal `LMSN` AEAD format
 /// (`inner_kind = 1` inside the encrypted 40 B inner header; zero outer-header metadata leak).
 pub(crate) fn seal_confined_watermark_checkpoint(
@@ -578,6 +648,9 @@ pub(crate) fn seal_confined_watermark_checkpoint(
     aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<Vec<u8>, RetainedStoreError> {
+    if *space_binding_blake3 == [0u8; 32] {
+        return Err(RetainedStoreError::SpaceBindingMismatch);
+    }
     let payload = ScrubVecGuard::new(encode_watermark_checkpoint(watermarks)?);
     let inner_len = LMSN_INNER_HEADER_BYTES
         .checked_add(payload.len())

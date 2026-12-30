@@ -632,7 +632,7 @@ impl LiveBackend {
         }
     }
 
-    /// Loads or cold-calibrates a real-GPU Calibration v2 `.lmnkc` artifact for this model.
+    /// Loads or cold-calibrates a real-GPU Calibration v1 `.lmnkc` artifact for this model.
     ///
     /// # Errors
     /// Returns an error if probing, baking, encoding, or writing cache files fails.

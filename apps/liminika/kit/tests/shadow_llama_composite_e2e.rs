@@ -1510,7 +1510,13 @@ fn real_tcp_retained_mediation_ir_and_public_stream_arbiter_greedy_rewind_e2e() 
         RetainedStoreConfig::default(),
     )
     .expect("store");
-    let mut session = ShadowRetainedSession::new(board, ret_store, None);
+    let conf_ret = liminika_runtime::ConfinedRetainedStore::new(
+        0x5245_5403,
+        [0x42u8; 32],
+        RetainedStoreConfig::default(),
+    )
+    .expect("confined store");
+    let mut session = ShadowRetainedSession::new(board, ret_store, Some(conf_ret));
     let mut arbiter = PublicStreamArbiter::new(
         default_stream_arbiter_topology().expect("topo"),
         default_stream_arbiter_policy(),
@@ -1697,7 +1703,13 @@ fn retained_autonomous_eval_tier_zero_logprobs_and_confined_retained_turn_e2e() 
         },
     )
     .expect("store");
-    let mut session = ShadowRetainedSession::new(board, ret_store, None);
+    let conf_ret = liminika_runtime::ConfinedRetainedStore::new(
+        0x5245_5403,
+        [0x42u8; 32],
+        RetainedStoreConfig::default(),
+    )
+    .expect("confined store");
+    let mut session = ShadowRetainedSession::new(board, ret_store, Some(conf_ret));
     let _ = session
         .append_public_retained_record(
             RetainedRecordInput {

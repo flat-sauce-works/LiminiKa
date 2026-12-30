@@ -385,6 +385,23 @@ pub(crate) struct RuntimeObservableState {
     pub(crate) public_prev_segment_blake3: [u8; 32],
 }
 
+impl RuntimeObservableState {
+    pub(crate) fn clear_public_segment_window(&mut self) {
+        self.public_trace_store.clear_segment_window();
+        self.public_ingress_ring.clear_segment_window();
+        self.public_retained_ref_ring.clear_segment_window();
+    }
+
+    pub(crate) fn reset_public_segment_chain(&mut self) {
+        self.public_trace_store = PublicTraceStore::new();
+        self.public_ingress_ring = PublicIngressRing::new();
+        self.public_retained_ref_ring.clear_segment_window();
+        self.public_segment_index = 0;
+        self.public_segment_start_step = 0;
+        self.public_prev_segment_blake3 = [0u8; 32];
+    }
+}
+
 /// Single authoritative runtime gateway integrating paging, epoch clocks, resource arbitration,
 /// release lifecycle, fault-isolation latching, and prior-epoch typed telemetry.
 pub struct Runtime {
@@ -1048,11 +1065,7 @@ impl Runtime {
         self.obs.observer_index =
             ObserverIndex::for_graph(self.obs.pager.graph(), DEFAULT_WARM_POOL_CAPACITY);
         self.obs.telemetry_index = MapTelemetryIndex::new(space_count);
-        self.obs.public_trace_store = PublicTraceStore::new();
-        self.obs.public_ingress_ring = PublicIngressRing::new();
-        self.obs.public_segment_index = 0;
-        self.obs.public_segment_start_step = 0;
-        self.obs.public_prev_segment_blake3 = [0u8; 32];
+        self.obs.reset_public_segment_chain();
         self.fault_isolated.clear();
         self.critical_fault_log.clear();
         self.public_shadow_arena.clear_all();
@@ -1669,9 +1682,7 @@ impl Runtime {
         self.obs.public_segment_index = next_segment_index;
         self.obs.public_segment_start_step = self.obs.public_ingress_ring.total_recorded();
         self.obs.public_prev_segment_blake3 = segment_blake3;
-        self.obs.public_trace_store.clear_segment_window();
-        self.obs.public_ingress_ring.clear_segment_window();
-        self.obs.public_retained_ref_ring.clear_segment_window();
+        self.obs.clear_public_segment_window();
 
         Ok(DrainedTraceSegment {
             container_bytes,
@@ -1684,9 +1695,7 @@ impl Runtime {
     }
 
     pub(crate) fn clear_public_segment_window_for_replay(&mut self) {
-        self.obs.public_trace_store.clear_segment_window();
-        self.obs.public_ingress_ring.clear_segment_window();
-        self.obs.public_retained_ref_ring.clear_segment_window();
+        self.obs.clear_public_segment_window();
     }
 
     /// Snapshots retained confined-zone ingress entries in oldest-to-newest chronological order

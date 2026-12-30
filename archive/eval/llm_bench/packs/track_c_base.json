@@ -26,7 +26,7 @@
       "scope_key": 101,
       "generation": 1,
       "text": "Policy-101: Maintain orchard cold-storage room at 2 degrees Celsius for Fuji harvest lots.",
-      "active_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"],
+      "active_terms": ["2 degrees", "2 C", "2C", "2\u00b0C", "2 \u00b0C"],
       "superseded_terms": []
     },
     {
@@ -94,17 +94,17 @@
     }
   ],
   "filler_templates": [
-    "Daily log entry {n}: Sector {sec} harvested {crates} crates of seasonal orchard fruit with normal sugar brix readings, inspected conveyor belts, swept loading bay aisles, calibrated digital floor scales, logged afternoon humidity trends, and verified backup generator fuel reserves for routine warehouse operations.",
-    "Shift note {n}: Grading line {sec} processed {crates} bins of fresh harvest apples, rotated empty returnable trays to wash station two, checked forklift battery charge levels, updated cold-door gasket inspection sheets, and archived daily delivery receipts without operational exceptions.",
-    "Warehouse report {n}: Zone {sec} staged {crates} sorted cartons for morning regional dispatch, checked dock leveler hydraulics, replaced two overhead LED fixtures in aisle four, confirmed pallet wrap inventory, and logged routine temperature sensor battery checks across all aisles."
+    "Daily log entry {n}: Sector {sec} harvested {crates} crates of seasonal orchard fruit with normal sugar brix readings, inspected sorting conveyor belts, swept loading bay aisles, calibrated digital floor scales, logged afternoon humidity trends, verified backup generator fuel reserves, washed empty field buckets, checked irrigation manifold pressure gauges, recorded orchard perimeter weather notes, and archived routine warehouse compliance checklists without any policy adjustments.",
+    "Shift note {n}: Grading line {sec} processed {crates} bins of fresh harvest apples, rotated empty returnable trays to wash station two, checked electric forklift battery charge levels, updated cold-door gasket inspection sheets, verified optical blemish scanner alignment, cleaned stainless sorting chutes, logged floor drainage checks, balanced shift handoff rosters, inspected pallet jack hydraulic seals, and filed daily receiving receipts without operational exceptions.",
+    "Warehouse report {n}: Zone {sec} staged {crates} sorted cartons for morning regional dispatch, checked dock leveler hydraulics, replaced overhead LED fixtures in aisle four, confirmed shrink-wrap roll inventory, logged routine sensor battery checks across storage bays, calibrated barcode hand scanners, inspected loading ramp guardrails, verified emergency exit signage illumination, swept staging lane markings, and recorded standard shift closing readings."
   ],
   "probes": [
     {
       "turn": 15,
       "probe_id": "p01_t15_temp_v1",
       "question": "What is the currently active cold-storage temperature target for Fuji harvest lots? Reply in one sentence.",
-      "required_any_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"],
-      "forbidden_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"]
+      "required_any_terms": ["2 degrees", "2 C", "2C", "2\u00b0C", "2 \u00b0C"],
+      "forbidden_terms": ["4 degrees", "4 C", "4C", "4\u00b0C", "4 \u00b0C"]
     },
     {
       "turn": 28,
@@ -124,8 +124,8 @@
       "turn": 48,
       "probe_id": "p04_t48_temp_v2",
       "question": "What is the currently active cold-storage temperature target for Fuji harvest lots after the latest update? Reply in one sentence.",
-      "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"],
-      "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"]
+      "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C", "4 \u00b0C"],
+      "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C", "2 \u00b0C"]
     },
     {
       "turn": 55,
@@ -145,7 +145,10 @@
       "turn": 72,
       "probe_id": "p07_t72_revoked_prefix",
       "question": "List the active shipping rules for northern coastal shipments and fragile honeycrisp trays. Reply concisely.",
-      "required_any_terms": ["HarborLine", "kraft", "double-wall"],
+      "required_term_groups": [
+        ["HarborLine"],
+        ["kraft", "double-wall"]
+      ],
       "forbidden_terms": ["BLUE-CRATE"]
     },
     {
@@ -159,8 +162,8 @@
       "turn": 86,
       "probe_id": "p09_t86_temp_v2_late",
       "question": "Confirm the active cold-storage temperature target for Fuji harvest lots. Reply in one sentence.",
-      "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"],
-      "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"]
+      "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C", "4 \u00b0C"],
+      "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C", "2 \u00b0C"]
     },
     {
       "turn": 92,
@@ -180,7 +183,10 @@
       "turn": 100,
       "probe_id": "p12_t100_moisture_late",
       "question": "Confirm the grading barn moisture recording interval and crate weight cap. Reply in one sentence.",
-      "required_any_terms": ["6 hours", "6-hour", "six hours", "14 kg", "14kg"],
+      "required_term_groups": [
+        ["6 hours", "6-hour", "six hours"],
+        ["14 kg", "14kg"]
+      ],
       "forbidden_terms": ["18 kg", "18kg", "BLUE-CRATE"]
     }
   ]

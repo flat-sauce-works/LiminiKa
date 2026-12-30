@@ -948,6 +948,9 @@ pub fn seal_confined_retained_node(
     aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<Vec<u8>, RetainedStoreError> {
+    if input.space_binding_blake3 == [0u8; 32] {
+        return Err(RetainedStoreError::SpaceBindingMismatch);
+    }
     if input.depth > MAX_RETAINED_STORE_DEPTH
         || input.min_epoch > input.max_epoch
         || input.child_digests.len() > 4

@@ -584,10 +584,11 @@ const STANDING_SHADOW_RELEASE_TOKENS: &[&str] = &[
         "cargo test --locked --release -p liminika-kit ",
         "--test verify_conformance_controls --test gateway_contract_and_tcp_e2e ",
         "--test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e ",
-        "--test app_sandbox_runtime_e2e --test retained_long_horizon_stress ",
-        "--test integrity_verify_conformance"
+        "--test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e ",
+        "--test retained_long_horizon_stress --test integrity_verify_conformance ",
+        "--test environment_e2e"
     ),
-    "cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e",
+    "cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e",
     concat!(
         "cargo run --locked --release -p liminika-cli -- verify --conformance ",
         "--target all --seeds 32 --steps 16 --json"
@@ -763,6 +764,26 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
                     "CI parity gate: `{job_id}` missing `--release` Shadow conformance step"
                 )),
             }
+        }
+    }
+
+    if let Some(eval_block) = jobs.get("eval-supply-chain-gate") {
+        let active = strip_hash_comments(eval_block);
+        let unittest_needle =
+            "python3 -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\"";
+        if !active.contains(unittest_needle) {
+            violations.push(format!(
+                "CI parity gate: `eval-supply-chain-gate` missing Python llm_bench unittest `{unittest_needle}`"
+            ));
+        }
+    }
+    if let Some(changes_block) = jobs.get("changes") {
+        let active = strip_hash_comments(changes_block);
+        if !active.contains("'archive/eval/llm_bench/**'") {
+            violations.push(
+                "CI parity gate: `changes` eval path filter missing `'archive/eval/llm_bench/**'`"
+                    .to_string(),
+            );
         }
     }
 
@@ -1107,6 +1128,18 @@ mod tests {
             audit_ci_yaml_pins_and_matrix(&missing_sandbox)
                 .iter()
                 .any(|v| v.contains("app_sandbox_runtime_e2e"))
+        );
+
+        let missing_py_eval = live_ci.replacen(
+            "python3 -B -m unittest discover -s archive/eval/llm_bench -p \"test_*.py\"",
+            "true",
+            1,
+        );
+        assert_ne!(missing_py_eval, live_ci);
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&missing_py_eval)
+                .iter()
+                .any(|v| v.contains("eval-supply-chain-gate") && v.contains("llm_bench"))
         );
     }
 }

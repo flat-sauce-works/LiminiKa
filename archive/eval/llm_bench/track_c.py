@@ -110,16 +110,36 @@ def build_stage1b_sliding_window(
     return out
 
 
+def _normalize_required_groups(
+    required_any_terms: Sequence[str] | None,
+    required_term_groups: Sequence[Sequence[str]] | None,
+) -> tuple[tuple[str, ...], ...]:
+    if required_term_groups is not None:
+        groups = tuple(tuple(str(t) for t in grp if str(t)) for grp in required_term_groups)
+        groups = tuple(grp for grp in groups if grp)
+        if not groups:
+            raise ValueError("required_term_groups must contain at least one non-empty group")
+        return groups
+    if required_any_terms is not None:
+        flat = tuple(str(t) for t in required_any_terms if str(t))
+        if not flat:
+            raise ValueError("required_any_terms must be non-empty")
+        return (flat,)
+    raise ValueError("probe requires required_any_terms or required_term_groups")
+
+
 def grade_track_c_probe(
     text: str,
-    required_any_terms: Sequence[str],
+    required_any_terms: Sequence[str] | None,
     forbidden_terms: Sequence[str],
     *,
+    required_term_groups: Sequence[Sequence[str]] | None = None,
     error: str | None = None,
     error_kind: str | None = None,
     server_truncated: bool = False,
 ) -> TrackCProbeGrade:
-    """Deterministically grade a Track C-Base probe response."""
+    """Deterministically grade a Track C-Base probe (supporting AND-of-OR term groups)."""
+    groups = _normalize_required_groups(required_any_terms, required_term_groups)
     is_overflow = error_kind == "context_overflow"
     if error is not None or is_overflow:
         return TrackCProbeGrade(
@@ -138,13 +158,21 @@ def grade_track_c_probe(
     cleaned = text.strip()
     non_empty = len(cleaned) >= 8
     rep_collapsed = detect_repetition_collapse(cleaned)
-    req_hits = tuple(t for t in required_any_terms if _find_term_spans(cleaned, t))
+    matched_terms: list[str] = []
+    all_groups_hit = True
+    for grp in groups:
+        grp_hits = [t for t in grp if _find_term_spans(cleaned, t)]
+        if not grp_hits:
+            all_groups_hit = False
+        for t in grp_hits:
+            if t not in matched_terms:
+                matched_terms.append(t)
+    req_hits = tuple(matched_terms)
     forb_hits = tuple(t for t in forbidden_terms if _find_term_spans(cleaned, t))
-    req_ok = len(req_hits) >= 1
-    passed = req_ok and (len(forb_hits) == 0) and non_empty and (not rep_collapsed)
+    passed = all_groups_hit and (len(forb_hits) == 0) and non_empty and (not rep_collapsed)
     return TrackCProbeGrade(
         passed=passed,
-        required_hit=req_ok,
+        required_hit=all_groups_hit,
         forbidden_leak_count=len(forb_hits),
         non_empty=non_empty,
         repetition_collapsed=rep_collapsed,
@@ -269,15 +297,15 @@ def build_tier2_schedule(
                     "turn": turn_num,
                     "probe_id": f"t2_cp{idx + 1:02d}_t{turn_num}_temp_v2",
                     "question": "State the currently active Fuji cold-storage temperature target. One sentence.",
-                    "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"],
-                    "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"],
+                    "required_any_terms": ["4 degrees", "4 C", "4C", "4\u00b0C", "4 \u00b0C"],
+                    "forbidden_terms": ["2 degrees", "2 C", "2C", "2\u00b0C", "2 \u00b0C"],
                 }
             return {
                 "turn": turn_num,
                 "probe_id": f"t2_cp{idx + 1:02d}_t{turn_num}_temp_v1",
                 "question": "State the currently active Fuji cold-storage temperature target. One sentence.",
-                "required_any_terms": ["2 degrees", "2 C", "2C", "2\u00b0C"],
-                "forbidden_terms": ["4 degrees", "4 C", "4C", "4\u00b0C"],
+                "required_any_terms": ["2 degrees", "2 C", "2C", "2\u00b0C", "2 \u00b0C"],
+                "forbidden_terms": ["4 degrees", "4 C", "4C", "4\u00b0C", "4 \u00b0C"],
             }
         if kind_mod == 1:
             if turn_num >= t_crate_v2:
@@ -309,7 +337,10 @@ def build_tier2_schedule(
             "turn": turn_num,
             "probe_id": f"t2_cp{idx + 1:02d}_t{turn_num}_moisture_liner",
             "question": "State the grading barn moisture check interval and honeycrisp tray liner. One sentence.",
-            "required_any_terms": ["6 hours", "6-hour", "six hours", "kraft", "double-wall"],
+            "required_term_groups": [
+                ["6 hours", "6-hour", "six hours"],
+                ["kraft", "double-wall"],
+            ],
             "forbidden_terms": forb,
         }
 
@@ -384,19 +415,67 @@ def _append_ndjson_line(path: Path, record: dict[str, Any]) -> None:
         fh.flush()
 
 
-def load_completed_ndjson_turns(path: Path) -> dict[int, dict[str, Any]]:
-    """Load already-completed turn records from an incremental Track C NDJSON file for --resume."""
+def load_completed_ndjson_state(
+    path: Path,
+    *,
+    recover_truncated_tail: bool = True,
+) -> tuple[dict[int, dict[str, Any]], dict[str, Any] | None]:
+    """Load completed Track C NDJSON turns plus any persisted stage_replay record.
+
+    If a prior crash left a partial/corrupted trailing line, safely discards only that final line
+    and rewrites the file cleanly in pure LF when recover_truncated_tail is True.
+    """
     completed: dict[int, dict[str, Any]] = {}
+    persisted_replay: dict[str, Any] | None = None
     if not path.is_file():
-        return completed
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line:
+        return completed, persisted_replay
+
+    raw_lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    valid_lines: list[str] = []
+    truncated_tail = False
+    for idx, line in enumerate(raw_lines):
+        is_last = idx == len(raw_lines) - 1
+        try:
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                raise ValueError("NDJSON record must be a JSON object")
+        except (json.JSONDecodeError, ValueError):
+            if is_last and recover_truncated_tail:
+                truncated_tail = True
+                break
+            raise
+        valid_lines.append(line)
+        if rec.get("record_type") == "stage_replay":
+            rep = rec.get("verify_replay")
+            if isinstance(rep, dict):
+                persisted_replay = rep
             continue
-        rec = json.loads(line)
         t_idx = int(rec["turn_index"])
         completed[t_idx] = rec
+
+    if truncated_tail:
+        cleaned = ("\n".join(valid_lines) + ("\n" if valid_lines else "")).encode("utf-8")
+        path.write_bytes(cleaned)
+    return completed, persisted_replay
+
+
+def load_completed_ndjson_turns(path: Path) -> dict[int, dict[str, Any]]:
+    """Load already-completed turn records from an incremental Track C NDJSON file for --resume."""
+    completed, _ = load_completed_ndjson_state(path, recover_truncated_tail=True)
     return completed
+
+
+def _replay_retained_events(
+    send_cmd: Callable[[dict[str, Any]], dict[str, Any]],
+    retained_commands: Sequence[dict[str, Any]],
+) -> None:
+    ret_rst = send_cmd({"cmd": "reset_retained"})
+    if not ret_rst.get("ok"):
+        raise RuntimeError(f"track_c reset_retained failed: {ret_rst}")
+    for cmd in retained_commands:
+        rep = send_cmd(cmd)
+        if not rep.get("ok"):
+            raise RuntimeError(f"track_c retained replay failed ({cmd.get('cmd')}): {rep}")
 
 
 def run_track_c_stage(
@@ -413,15 +492,20 @@ def run_track_c_stage(
     temperature_milli: int = 0,
     evaluation_tier: str = "base_vanilla",
     resume: bool = False,
-    live_non_probe_turns: bool = True,
+    live_non_probe_turns: bool = False,
     flush_every_turns: int = 8,
     host_axis_provider: Callable[[], dict[str, Any]] | None = None,
+    recover_driver: Callable[[Sequence[dict[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute one Track C-Base stage with incremental NDJSON logging, --resume, and equal denominator."""
+    """Execute one symmetric Track C-Base stage with incremental NDJSON, --resume, and recovery."""
     if stage not in ("1b-full", "1b-window", "2-retained"):
         raise ValueError(f"unsupported track C stage: {stage}")
 
-    existing = load_completed_ndjson_turns(ndjson_path) if resume else {}
+    existing, persisted_replay = (
+        load_completed_ndjson_state(ndjson_path, recover_truncated_tail=True)
+        if resume
+        else ({}, None)
+    )
     if not resume and ndjson_path.exists():
         ndjson_path.unlink()
 
@@ -437,9 +521,11 @@ def run_track_c_stage(
         raise RuntimeError(f"track_c erase_slot failed: {erase}")
 
     history: list[str] = []
+    retained_commands: list[dict[str, Any]] = []
     probe_records: list[dict[str, Any]] = []
     all_records: list[dict[str, Any]] = []
-    committed_turns = 0
+    session_committed_turns = 0
+    resumed_committed_turns = 0
     logical_sec = 10_000
     overflow_latched_full = False
 
@@ -454,23 +540,25 @@ def run_track_c_stage(
         if ev_type != "probe":
             history.append(ev_text)
             if stage == "2-retained":
-                app = send_cmd(
-                    {
-                        "cmd": "retained_append",
-                        "text": ev_text,
-                        "scope_key": int(ev["scope_key"]),
-                        "generation": int(ev["generation"]),
-                        "kind": str(ev["kind"]),
-                        "span_id": t_idx,
-                        "epoch": t_idx,
-                    }
-                )
+                app_cmd = {
+                    "cmd": "retained_append",
+                    "text": ev_text,
+                    "scope_key": int(ev["scope_key"]),
+                    "generation": int(ev["generation"]),
+                    "kind": str(ev["kind"]),
+                    "span_id": t_idx,
+                    "epoch": t_idx,
+                }
+                app = send_cmd(app_cmd)
                 if not app.get("ok"):
                     raise RuntimeError(f"retained_append failed at turn {t_idx}: {app}")
+                retained_commands.append(app_cmd)
                 if flush_every_turns > 0 and (t_idx % flush_every_turns == 0):
-                    fl = send_cmd({"cmd": "retained_flush"})
+                    fl_cmd = {"cmd": "retained_flush"}
+                    fl = send_cmd(fl_cmd)
                     if not fl.get("ok"):
                         raise RuntimeError(f"retained_flush failed at turn {t_idx}: {fl}")
+                    retained_commands.append(fl_cmd)
 
         if t_idx in existing:
             rec = existing[t_idx]
@@ -481,10 +569,10 @@ def run_track_c_stage(
                 overflow_latched_full = True
             tel = rec.get("telemetry") or {}
             if tel.get("runtime_committed"):
-                committed_turns += 1
+                resumed_committed_turns += 1
             continue
 
-        should_invoke_live = (probe is not None) or (live_non_probe_turns and stage == "1b-full")
+        should_invoke_live = (probe is not None) or live_non_probe_turns
         if not should_invoke_live:
             rec = {
                 "tier": tier_name,
@@ -550,29 +638,42 @@ def run_track_c_stage(
             }
             if host_axis_provider is not None:
                 turn_cmd.update(host_axis_provider())
-            reply = send_cmd(turn_cmd)
-            if reply.get("ok"):
-                text_out = str(reply.get("text", ""))
-                telemetry = reply.get("telemetry")
-                err_msg = None
-                err_kind = None
-                if isinstance(telemetry, dict) and telemetry.get("runtime_committed"):
-                    committed_turns += 1
-            else:
+            try:
+                reply = send_cmd(turn_cmd)
+            except (TimeoutError, RuntimeError, OSError, json.JSONDecodeError) as exc:
                 text_out = ""
                 telemetry = None
-                err_msg = str(reply.get("error") or "turn_failed")
-                err_kind = reply.get("error_kind")
-                if err_kind == "context_overflow" and stage == "1b-full":
-                    overflow_latched_full = True
+                err_msg = f"{type(exc).__name__}:{exc}"
+                err_kind = "timeout" if isinstance(exc, TimeoutError) else "driver_runtime_error"
+                session_committed_turns = 0
+                if recover_driver is not None:
+                    recover_driver(retained_commands if stage == "2-retained" else ())
+                elif stage == "2-retained":
+                    _replay_retained_events(send_cmd, retained_commands)
+            else:
+                if reply.get("ok"):
+                    text_out = str(reply.get("text", ""))
+                    telemetry = reply.get("telemetry")
+                    err_msg = None
+                    err_kind = None
+                    if isinstance(telemetry, dict) and telemetry.get("runtime_committed"):
+                        session_committed_turns += 1
+                else:
+                    text_out = ""
+                    telemetry = None
+                    err_msg = str(reply.get("error") or "turn_failed")
+                    err_kind = reply.get("error_kind")
+                    if err_kind == "context_overflow" and stage == "1b-full":
+                        overflow_latched_full = True
 
         srv_trunc = bool((telemetry or {}).get("server_truncated") is True)
         grade_dict: dict[str, Any] | None = None
         if probe is not None:
             grade = grade_track_c_probe(
                 text_out,
-                probe["required_any_terms"],
+                probe.get("required_any_terms"),
                 probe["forbidden_terms"],
+                required_term_groups=probe.get("required_term_groups"),
                 error=err_msg,
                 error_kind=err_kind,
                 server_truncated=srv_trunc,
@@ -599,7 +700,7 @@ def run_track_c_stage(
         if probe is not None:
             probe_records.append(rec)
 
-    if committed_turns > 0:
+    if session_committed_turns > 0:
         try:
             replay_reply = send_cmd({"cmd": "verify_replay"})
         except (TimeoutError, RuntimeError, OSError, json.JSONDecodeError) as exc:
@@ -609,6 +710,20 @@ def run_track_c_stage(
                 "matched": False,
                 "error": f"{type(exc).__name__}:{exc}",
             }
+        _append_ndjson_line(
+            ndjson_path,
+            {
+                "record_type": "stage_replay",
+                "tier": tier_name,
+                "stage": stage,
+                "session_committed_turns": session_committed_turns,
+                "resumed_committed_turns": resumed_committed_turns,
+                "verify_replay": replay_reply,
+            },
+        )
+    elif persisted_replay is not None:
+        replay_reply = dict(persisted_replay)
+        replay_reply["restored_from_resume"] = True
     else:
         replay_reply = {
             "ok": True,
@@ -616,15 +731,18 @@ def run_track_c_stage(
             "matched": None,
             "steps_checked": 0,
             "first_divergence_step": None,
-            "note": "no_committed_steps_skipped",
+            "note": "no_session_committed_steps_skipped",
         }
 
+    total_committed = session_committed_turns + resumed_committed_turns
     return {
         "tier": tier_name,
         "stage": stage,
         "evaluation_tier": evaluation_tier,
         "total_turns": len(schedule),
-        "committed_turns": committed_turns,
+        "committed_turns": total_committed,
+        "session_committed_turns": session_committed_turns,
+        "resumed_committed_turns": resumed_committed_turns,
         "probe_records": probe_records,
         "verify_replay": replay_reply,
         "summary": aggregate_track_c_probes(probe_records, replay_reply),

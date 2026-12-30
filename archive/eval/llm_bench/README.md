@@ -7,7 +7,7 @@ Zero-dependency CPython (`>= 3.10`) benchmark harness, off-path diagnostic runne
 - **Production Execution Only**: Never re-implements `Shadow` mediation, partitioning, tree search, stream arbitration, retained archive indexing, or KV tracking in Python; every turn invokes `shadow_llama_bench` over BOM-free UTF-8 JSON-Lines.
 - **Single Rust Environment SSOT**: Resolves `LMNK_*` environment variables and `lmnk.conf` strictly by invoking `shadow_llama_bench --resolve-env` (`--config`, `--home-dir`, `--models-dir`, `--model-path`, `--inference-bin`), using `resolved_paths` solely for local process/file opens and recording only `redacted_view` in `summary.json`. Repository-default fallbacks apply strictly when `origin == "os_default"` and `exists == false` (never escaping an explicit `LMNK_HOME`).
 - **Zero External Dependencies**: Uses strictly the Python standard library (`http.client`, `math`, `subprocess`, `json`, `unittest`) with `python -B` (`PYTHONDONTWRITEBYTECODE=1`).
-- **Mechanical Tier & Diagnostic Separation**: Enforces `EvaluationTier` (`base_vanilla` vs. `full_stack`) with fail-closed cross-tier merge rejection, keeps `Lacuna::Unobserved` and `INV-09` KL divergence probes off timed paths under `--mode diag`, and always launches `llama-server` with `--no-context-shift` and `--slots`.
+- **Mechanical Tier & Diagnostic Separation**: Enforces `EvaluationTier` (`base_vanilla` vs. `full_stack`) with fail-closed cross-tier merge rejection, keeps Stage 4 `Lacuna::Unobserved` (with positive pressure-contraction control) and `INV-09` KL divergence probes (bounded GPU noise floor `<= 1e-4` nats, non-vacuous `scored_steps == steps_compared`, and prefix-interference sensitivity control) off timed paths under `--mode diag`, always launches `llama-server` with `--no-context-shift` and `--slots`, separates per-track `n_ctx` (`8192` for `ab`/`diag`, `4096` from `track_c_base.json` for `c1`/`c2`, restarting server phases cleanly on `--track all`), runs symmetric 3-stage probe schedules in Track C Tier 1 with `--resume --run-id` and unified driver recovery, and normalizes `error_breakdown` into PII-free static codes while scanning both dictionary keys and values in `audit_pii_free`.
 - **Four-Tier Storage Separation**:
   - Local inference binaries and weights stay untracked in `.scratch/tools/` and `apps/liminika/models/` (or an isolated `LMNK_HOME` / `lmnk.conf` path).
   - Raw run logs, NDJSON telemetry, server logs, and diagnostic summaries stay untracked in `.scratch/llm_bench/{dev,eval,diag}/<run_id>/`.
@@ -28,7 +28,7 @@ Run off-path diagnostics (`Lacuna::Unobserved` + `INV-09` `KL = 0.000000` proof)
 python -B archive/eval/llm_bench/run_bench.py --mode diag
 ```
 
-Run Track A/B exploratory Dev benchmark (or `--track c1` / `--track c2` for long-horizon Track C-Base):
+Run Track A/B exploratory Dev benchmark (or `--track c1` / `--track c2` / `--track all` for Track C-Base; use `--resume --run-id <id>` to resume an interrupted Track C run):
 
 ```bash
 python -B archive/eval/llm_bench/run_bench.py --mode dev --track ab

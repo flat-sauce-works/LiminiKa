@@ -150,7 +150,7 @@ Four canonical `.lmnk 1.0` specifications live in [`examples/spec/`](../../examp
 
 ### CLI Workflow (`liminika-cli`)
 
-`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control. Every subcommand (`init`, `check`, `inspect`, `hash`, `keygen`, `pack`, `verify`, `serve`) supports deterministic exit codes (`0` success, `1` runtime/IO/parse/conformance error, `2` usage, `3` policy/confinement/integrity/simulation), and all subcommands (including `hash --json`) support host-path-free `--json` output:
+`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control. Every subcommand (`init`, `check`, `inspect`, `hash`, `keygen`, `pack`, `verify`, `serve`, `env`) supports deterministic exit codes (`0` success, `1` runtime/IO/parse/conformance error, `2` usage, `3` policy/confinement/integrity/simulation), and all subcommands (including `hash --json` and `env --json`) support host-path-free `--json` output:
 
 ```bash
 # 0. Scaffold a starter public + confined .lmnk 1.0 blueprint (requires --force to overwrite)

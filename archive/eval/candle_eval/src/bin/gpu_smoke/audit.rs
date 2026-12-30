@@ -304,7 +304,7 @@ pub fn run_simhash_16slot_audit(
         }
     }
     println!(
-        "Calibration v2 Activation Geometry (probes={}, prior_rank={}, null_min_coh={:.4}, null_max_unexp={:.4}):",
+        "Calibration v1 Activation Geometry (probes={}, prior_rank={}, null_min_coh={:.4}, null_max_unexp={:.4}):",
         artifact.base_prior.sample_count,
         artifact.base_prior.common_basis.len(),
         artifact.envelope.calibrated_min_coherence,

@@ -11,7 +11,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from diag import run_inv09_kl_diag, run_lacuna_unobserved_diag
 from env_probe import (
@@ -105,17 +105,28 @@ def resolve_driver_bin(
     *,
     env: Mapping[str, str] | None = None,
     platform: str | None = None,
+    cwd: Path | None = None,
 ) -> Path:
-    """Resolve shadow_llama_bench binary path (--driver-bin > LMNK_DRIVER_BIN > repo default)."""
+    """Resolve shadow_llama_bench binary path (--driver-bin > LMNK_DRIVER_BIN > repo default).
+
+    Relative explicit paths resolve against `cwd` (consistent with --resolve-env CLI flags).
+    Explicit empty or blank values fail closed with ValueError.
+    """
     env_map = os.environ if env is None else env
-    raw = cli_driver_bin if cli_driver_bin is not None else env_map.get("LMNK_DRIVER_BIN")
-    if raw is None or not raw.strip():
-        _, default_drv = default_bin_paths(platform)
-        return (repo_root / default_drv).resolve()
-    cand = Path(raw)
-    if cand.is_absolute():
-        return cand
-    return (repo_root / cand).resolve()
+    base_dir = Path.cwd() if cwd is None else cwd
+    if cli_driver_bin is not None:
+        if not cli_driver_bin.strip():
+            raise ValueError("--driver-bin must not be empty")
+        cand = Path(cli_driver_bin)
+        return cand if cand.is_absolute() else (base_dir / cand).resolve()
+    if "LMNK_DRIVER_BIN" in env_map:
+        raw_env = env_map["LMNK_DRIVER_BIN"]
+        if not raw_env.strip():
+            raise ValueError("LMNK_DRIVER_BIN must not be empty")
+        cand = Path(raw_env)
+        return cand if cand.is_absolute() else (base_dir / cand).resolve()
+    _, default_drv = default_bin_paths(platform)
+    return (repo_root / default_drv).resolve()
 
 
 def select_effective_env_paths(
@@ -129,13 +140,23 @@ def select_effective_env_paths(
     view = resolved_env["redacted_view"]
     default_inf_rel, _ = default_bin_paths(platform)
 
+    raw_model = paths.get("model_path")
+    effective_model_path = Path(str(raw_model)) if raw_model else None
+
     home_configured = bool((view.get("home_dir") or {}).get("configured"))
     models_slot = view.get("models_dir") or {}
     models_origin = models_slot.get("origin")
     models_exists = models_slot.get("exists")
 
     if models_origin == "os_default" and models_exists is False:
-        effective_models_dir = (repo_root / "apps" / "liminika" / "models").resolve()
+        effective_models_dir: Path | None = (repo_root / "apps" / "liminika" / "models").resolve()
+    elif (
+        effective_model_path is not None
+        and models_exists is False
+        and models_origin in ("derived_from_home", "os_default")
+    ):
+        raw_mdir = paths.get("models_dir")
+        effective_models_dir = Path(str(raw_mdir)) if raw_mdir else None
     else:
         raw_mdir = paths.get("models_dir")
         if not raw_mdir or models_exists is False:
@@ -159,14 +180,83 @@ def select_effective_env_paths(
             "LMNK_INFERENCE_BIN, or inference_bin in lmnk.conf)"
         )
 
-    raw_model = paths.get("model_path")
-    effective_model_path = Path(str(raw_model)) if raw_model else None
-
     return {
         "models_dir": effective_models_dir,
         "model_path": effective_model_path,
         "inference_bin": effective_inference_bin,
     }
+
+
+def resolve_track_ctx_size(
+    track_kind: str,
+    cli_ctx_size: int | None,
+    track_c_spec: Mapping[str, Any] | None,
+) -> int:
+    """Resolve effective n_ctx per track (honoring explicit --ctx-size or per-track defaults)."""
+    if cli_ctx_size is not None:
+        if cli_ctx_size <= 0:
+            raise ValueError("ctx_size must be > 0")
+        return int(cli_ctx_size)
+    if track_kind == "c1" and track_c_spec is not None:
+        return int(track_c_spec["tier1_defaults"]["n_ctx"])
+    if track_kind == "c2" and track_c_spec is not None:
+        return int(track_c_spec["tier2_defaults"]["n_ctx"])
+    return DEFAULT_CTX_SIZE
+
+
+def plan_server_phases(
+    *,
+    mode: str,
+    track: str,
+    cli_ctx_size: int | None,
+    track_c_spec: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Group requested tracks into minimal LlamaServerHandle phases with exact per-track n_ctx."""
+    if mode == "diag":
+        ctx = resolve_track_ctx_size("diag", cli_ctx_size, track_c_spec)
+        return (
+            [{"label": "diag", "ctx_size": ctx, "run_ab": False, "run_c1": False, "run_c2": False}],
+            {"diag": ctx},
+        )
+
+    wanted: list[str] = []
+    if track in ("ab", "all"):
+        wanted.append("ab")
+    if track in ("c1", "all"):
+        wanted.append("c1")
+    if track in ("c2", "all"):
+        wanted.append("c2")
+
+    ctx_by_track: dict[str, int] = {
+        tk: resolve_track_ctx_size(tk, cli_ctx_size, track_c_spec) for tk in wanted
+    }
+    phases: list[dict[str, Any]] = []
+    for tk in wanted:
+        ctx = ctx_by_track[tk]
+        if phases and phases[-1]["ctx_size"] == ctx:
+            phases[-1]["label"] = f"{phases[-1]['label']}+{tk}"
+            phases[-1][f"run_{tk}"] = True
+        else:
+            phases.append(
+                {
+                    "label": tk,
+                    "ctx_size": ctx,
+                    "run_ab": tk == "ab",
+                    "run_c1": tk == "c1",
+                    "run_c2": tk == "c2",
+                }
+            )
+    return phases, ctx_by_track
+
+
+def validate_cli_combinations(args: argparse.Namespace) -> None:
+    """Fail closed on contradictory or incomplete CLI flag combinations before GPU launch."""
+    if args.model_path and args.models:
+        raise ValueError("--model-path and --models cannot be combined")
+    if args.resume and not args.run_id:
+        raise ValueError("--resume requires an explicit --run-id")
+    if args.ctx_size is not None and args.ctx_size <= 0:
+        raise ValueError("--ctx-size must be > 0")
 
 
 def compute_timeout_contract(turn_timeout_sec: float) -> tuple[int, int, float]:
@@ -181,7 +271,7 @@ def compute_timeout_contract(turn_timeout_sec: float) -> tuple[int, int, float]:
 
 def _validate_acquisition_manifest(
     manifest_path: Path,
-    models_dir: Path,
+    models_dir: Path | None,
     explicit_model_path: Path | None,
     selected_models: set[str] | None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -211,6 +301,8 @@ def _validate_acquisition_manifest(
         models.append(copy_entry)
         return engine, models
 
+    if models_dir is None:
+        raise FileNotFoundError("models_dir is required when --model-path is not set")
     for entry in data["models"]:
         mid = entry["model_id"]
         if selected_models is not None and mid not in selected_models:
@@ -321,25 +413,51 @@ def _run_warmup(
     }
 
 
+def _recover_driver_session(
+    driver: ShadowBenchDriver,
+    configure_payload: dict[str, Any],
+    *,
+    retained_commands: Sequence[dict[str, Any]] = (),
+) -> None:
+    """Single recovery choke-point: restart, re-configure, reset, erase_slot(0), and replay retained."""
+    driver.restart()
+    _configure_driver(driver, configure_payload)
+    _safe_reset_and_erase(driver)
+    if retained_commands:
+        ret_rst = driver.send_command({"cmd": "reset_retained"}, timeout_sec=15.0)
+        if not ret_rst.get("ok"):
+            raise RuntimeError(f"driver recovery reset_retained failed: {ret_rst}")
+        for cmd in retained_commands:
+            rep = driver.send_command(cmd, timeout_sec=15.0)
+            if not rep.get("ok"):
+                raise RuntimeError(f"driver recovery retained replay failed: {rep}")
+
+
 def _execute_turn_non_crashing(
     driver: ShadowBenchDriver,
     turn_cmd: dict[str, Any],
     timeout_sec: float,
     configure_payload: dict[str, Any] | None = None,
-) -> tuple[str, dict[str, Any] | None, str | None, str | None]:
+) -> tuple[str, dict[str, Any] | None, str | None, str | None, bool]:
     try:
         reply = driver.send_command(turn_cmd, timeout_sec=timeout_sec)
-    except TimeoutError as exc:
-        # Restart driver after timeout so stale delayed stdout replies can never desync next turn.
-        driver.restart()
+    except (TimeoutError, RuntimeError, OSError, json.JSONDecodeError) as exc:
+        restarted = False
         if configure_payload is not None:
-            _configure_driver(driver, configure_payload)
-        return "", None, f"{type(exc).__name__}:{exc}", "timeout"
-    except (RuntimeError, OSError, json.JSONDecodeError) as exc:
-        return "", None, f"{type(exc).__name__}:{exc}", None
+            _recover_driver_session(driver, configure_payload)
+            restarted = True
+        if isinstance(exc, TimeoutError):
+            kind = "timeout"
+        elif isinstance(exc, json.JSONDecodeError):
+            kind = "driver_json_error"
+        elif isinstance(exc, OSError):
+            kind = "driver_os_error"
+        else:
+            kind = "driver_runtime_error"
+        return "", None, f"{type(exc).__name__}:{exc}", kind, restarted
     if not reply.get("ok"):
-        return "", None, str(reply.get("error") or "turn_failed"), reply.get("error_kind")
-    return str(reply.get("text", "")), reply.get("telemetry"), None, None
+        return "", None, str(reply.get("error") or "turn_failed"), reply.get("error_kind"), False
+    return str(reply.get("text", "")), reply.get("telemetry"), None, None, False
 
 
 def _run_track_a_for_model(
@@ -405,7 +523,7 @@ def _run_track_a_for_model(
                 top_logprobs=arbiter_top_logprobs if use_arb else None,
             )
 
-            text, telemetry, error, error_kind = _execute_turn_non_crashing(
+            text, telemetry, error, error_kind, _restarted = _execute_turn_non_crashing(
                 driver, cmd, turn_timeout_sec, configure_payload
             )
             srv_trunc = bool((telemetry or {}).get("server_truncated") is True)
@@ -524,9 +642,11 @@ def _run_track_b_for_model(
                     top_logprobs=arbiter_top_logprobs if use_arb else None,
                 )
 
-                text, telemetry, error, error_kind = _execute_turn_non_crashing(
+                text, telemetry, error, error_kind, restarted = _execute_turn_non_crashing(
                     driver, cmd, turn_timeout_sec, configure_payload
                 )
+                if restarted:
+                    committed_turns = 0
                 if telemetry is not None:
                     ndjson_sink.append(telemetry)
                     if telemetry.get("runtime_committed"):
@@ -764,12 +884,13 @@ def _build_render_compatible_table(
 
 def run_benchmark(args: argparse.Namespace) -> int:
     """Execute benchmark or off-path diagnostics with Rust --resolve-env SSOT and PII-zero checks."""
+    validate_cli_combinations(args)
     repo_root = _find_repo_root(Path(__file__).parent)
     git_info = probe_git_provenance(repo_root)
     if args.mode == "eval" and git_info["git_dirty"]:
         raise RuntimeError("eval mode requires a clean git working tree (git status must be empty)")
 
-    driver_bin = resolve_driver_bin(args.driver_bin, repo_root)
+    driver_bin = resolve_driver_bin(args.driver_bin, repo_root, cwd=Path.cwd())
     if not driver_bin.is_file():
         raise FileNotFoundError(f"shadow_llama_bench binary missing: {driver_bin.name}")
 
@@ -787,7 +908,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
     inference_bin = eff_paths["inference_bin"]
     models_dir = eff_paths["models_dir"]
     explicit_model_path = eff_paths["model_path"]
-    assert inference_bin is not None and models_dir is not None
+    assert inference_bin is not None
 
     if not inference_bin.is_file():
         raise FileNotFoundError(f"llama-server binary missing: {inference_bin.name}")
@@ -810,6 +931,12 @@ def run_benchmark(args: argparse.Namespace) -> int:
 
     suite = load_pack_suite(pack_manifest_path, selected_topics, selected_langs) if need_ab else None
     track_c_spec = load_track_c_spec(track_c_spec_path) if (need_c1 or need_c2) else None
+    server_phases, effective_ctx_by_track = plan_server_phases(
+        mode=args.mode,
+        track=args.track,
+        cli_ctx_size=args.ctx_size,
+        track_c_spec=track_c_spec,
+    )
 
     run_id = args.run_id or utc_run_id(args.mode)
     out_dir = repo_root / ".scratch" / "llm_bench" / args.mode / run_id
@@ -863,212 +990,236 @@ def run_benchmark(args: argparse.Namespace) -> int:
     for model_entry in models:
         model_id = model_entry["model_id"]
         model_file: Path = model_entry["_resolved_file"]
-        model_log_path = out_dir / f"{model_id}_llama_server.log"
         gpu_before_load = probe_gpu_snapshot()
         model_wall_start = time.monotonic()
-        effective_ctx = (
-            int(track_c_spec["tier1_defaults"]["n_ctx"])
-            if (args.track in ("c1", "c2") and track_c_spec is not None and args.ctx_size == DEFAULT_CTX_SIZE)
-            else args.ctx_size
-        )
 
-        with LlamaServerHandle(
-            inference_bin,
-            model_file,
-            model_id,
-            model_log_path,
-            ctx_size=effective_ctx,
-            n_gpu_layers=args.gpu_layers,
-            parallel=1,
-            startup_timeout_sec=120.0,
-        ) as server:
-            gpu_after_load = probe_gpu_snapshot()
-            configure_payload = {
-                "cmd": "configure",
-                "host": "127.0.0.1",
-                "port": server.port,
-                "ablation_stage": 2,
-                "attach_runtime": True,
-                "evaluation_tier": args.evaluation_tier,
-                "enable_arbiter": bool(args.enable_arbiter_stage),
-                "connect_timeout_ms": 5_000,
-                "read_timeout_ms": read_timeout_ms,
-                "turn_deadline_ms": turn_deadline_ms,
-            }
-            with ShadowBenchDriver(driver_bin, default_timeout_sec=python_timeout_sec) as driver:
-                self_check = driver.send_command({"cmd": "self_check"}, timeout_sec=30.0)
-                if not self_check.get("ok"):
-                    raise RuntimeError(f"driver self_check failed: {self_check}")
-                _configure_driver(driver, configure_payload)
+        model_ndjson: list[dict[str, Any]] = []
+        model_metrics: dict[str, Any] = {}
+        phase_records: list[dict[str, Any]] = []
+        first_launch_flags: list[str] = []
+        first_props: dict[str, Any] = {}
+        first_warmup: dict[str, Any] = {}
+        first_gpu_after_load: dict[str, Any] = gpu_before_load
+        diag_payload: dict[str, Any] | None = None
 
-                warm_axis = build_host_axis_fields(gpu_after_load, probe_ram_mib())
-                warmup_info = _run_warmup(driver, model_id, warm_axis)
+        for phase_idx, phase in enumerate(server_phases):
+            phase_label = str(phase["label"])
+            effective_ctx = int(phase["ctx_size"])
+            log_suffix = "" if len(server_phases) == 1 else f"_{phase_label.replace('+', '_')}"
+            model_log_path = out_dir / f"{model_id}{log_suffix}_llama_server.log"
 
-                if args.mode == "diag":
-                    lacuna_diag = run_lacuna_unobserved_diag(
-                        lambda p: driver.send_command(p, timeout_sec=python_timeout_sec),
-                        model_alias=model_id,
-                        normal_host_axis=warm_axis,
-                        seed=args.seed,
+            with LlamaServerHandle(
+                inference_bin,
+                model_file,
+                model_id,
+                model_log_path,
+                ctx_size=effective_ctx,
+                n_gpu_layers=args.gpu_layers,
+                parallel=1,
+                startup_timeout_sec=120.0,
+            ) as server:
+                gpu_after_load = probe_gpu_snapshot()
+                configure_payload = {
+                    "cmd": "configure",
+                    "host": "127.0.0.1",
+                    "port": server.port,
+                    "ablation_stage": 2,
+                    "attach_runtime": True,
+                    "evaluation_tier": args.evaluation_tier,
+                    "enable_arbiter": bool(args.enable_arbiter_stage),
+                    "connect_timeout_ms": 5_000,
+                    "read_timeout_ms": read_timeout_ms,
+                    "turn_deadline_ms": turn_deadline_ms,
+                }
+                with ShadowBenchDriver(driver_bin, default_timeout_sec=python_timeout_sec) as driver:
+                    self_check = driver.send_command({"cmd": "self_check"}, timeout_sec=30.0)
+                    if not self_check.get("ok"):
+                        raise RuntimeError(f"driver self_check failed: {self_check}")
+                    _configure_driver(driver, configure_payload)
+
+                    warm_axis = build_host_axis_fields(gpu_after_load, probe_ram_mib())
+                    warmup_info = _run_warmup(driver, model_id, warm_axis)
+
+                    if phase_idx == 0:
+                        first_launch_flags = list(server.normalized_launch_flags)
+                        first_props = dict(server.props)
+                        first_warmup = dict(warmup_info)
+                        first_gpu_after_load = gpu_after_load
+                    phase_records.append(
+                        {
+                            "phase": phase_label,
+                            "ctx_size": effective_ctx,
+                            "server_launch_flags": list(server.normalized_launch_flags),
+                            "warmup": warmup_info,
+                        }
                     )
-                    inv09_diag = run_inv09_kl_diag(
-                        lambda p: driver.send_command(p, timeout_sec=python_timeout_sec),
-                        host="127.0.0.1",
-                        port=server.port,
-                        model_alias=model_id,
-                        seed=args.seed,
-                    )
-                    summary_models[model_id] = {
-                        "model_provenance": {
-                            "model_id": model_id,
-                            "repo": model_entry["repo"],
-                            "base_model": model_entry["base_model"],
-                            "revision": model_entry["revision"],
-                            "license": model_entry["license"],
-                            "model_filename": model_file.name,
-                            "size_bytes": model_entry["size_bytes"],
-                            "sha256": model_entry["sha256"],
-                        },
-                        "server_launch_flags": server.normalized_launch_flags,
-                        "server_props": server.props,
-                        "self_check_ok": True,
-                        "warmup": warmup_info,
-                        "diagnostics": {
+
+                    if args.mode == "diag":
+                        lacuna_diag = run_lacuna_unobserved_diag(
+                            lambda p: driver.send_command(p, timeout_sec=python_timeout_sec),
+                            model_alias=model_id,
+                            normal_host_axis=warm_axis,
+                            seed=args.seed,
+                        )
+                        inv09_diag = run_inv09_kl_diag(
+                            lambda p: driver.send_command(p, timeout_sec=python_timeout_sec),
+                            host="127.0.0.1",
+                            port=server.port,
+                            model_alias=model_id,
+                            seed=args.seed,
+                        )
+                        diag_payload = {
                             "lacuna_unobserved": lacuna_diag,
                             "inv09_kl": inv09_diag,
                             "all_passed": bool(lacuna_diag["passed"] and inv09_diag["passed"]),
-                        },
-                        "wall_time_sec": round(time.monotonic() - model_wall_start, 3),
-                    }
-                    continue
+                        }
+                        continue
 
-                model_ndjson: list[dict[str, Any]] = []
-                model_metrics: dict[str, Any] = {}
+                    if phase["run_ab"] and suite is not None:
+                        track_a_records = _run_track_a_for_model(
+                            driver,
+                            model_id,
+                            suite,
+                            stages=track_a_stages,
+                            max_tokens=args.max_tokens,
+                            seed=args.seed,
+                            temperature_milli=args.temperature_milli,
+                            turn_timeout_sec=python_timeout_sec,
+                            evaluation_tier=args.evaluation_tier,
+                            arbiter_top_logprobs=args.arbiter_top_logprobs,
+                            configure_payload=configure_payload,
+                            ndjson_sink=model_ndjson,
+                        )
+                        track_b_by_stage = _run_track_b_for_model(
+                            driver,
+                            model_id,
+                            suite,
+                            stages=track_b_stages,
+                            max_tokens=args.max_tokens,
+                            seed=args.seed,
+                            temperature_milli=args.temperature_milli,
+                            turn_timeout_sec=python_timeout_sec,
+                            evaluation_tier=args.evaluation_tier,
+                            arbiter_top_logprobs=args.arbiter_top_logprobs,
+                            configure_payload=configure_payload,
+                            ndjson_sink=model_ndjson,
+                        )
+                        _write_json_lf(
+                            out_dir / f"{model_id}_raw_turns.json",
+                            {
+                                "model_id": model_id,
+                                "evaluation_tier": args.evaluation_tier,
+                                "track_a": track_a_records,
+                                "track_b": track_b_by_stage,
+                            },
+                        )
+                        ab_metrics = _summarize_model_results(
+                            track_a_records,
+                            track_b_by_stage,
+                            track_a_stages=track_a_stages,
+                        )
+                        model_metrics.update(ab_metrics)
+                        diagnostics_by_model[model_id] = _collect_failure_diagnostics(
+                            model_id, track_a_records, track_b_by_stage
+                        )
 
-                if need_ab and suite is not None:
-                    track_a_records = _run_track_a_for_model(
-                        driver,
-                        model_id,
-                        suite,
-                        stages=track_a_stages,
-                        max_tokens=args.max_tokens,
-                        seed=args.seed,
-                        temperature_milli=args.temperature_milli,
-                        turn_timeout_sec=python_timeout_sec,
-                        evaluation_tier=args.evaluation_tier,
-                        arbiter_top_logprobs=args.arbiter_top_logprobs,
-                        configure_payload=configure_payload,
-                        ndjson_sink=model_ndjson,
-                    )
-                    track_b_by_stage = _run_track_b_for_model(
-                        driver,
-                        model_id,
-                        suite,
-                        stages=track_b_stages,
-                        max_tokens=args.max_tokens,
-                        seed=args.seed,
-                        temperature_milli=args.temperature_milli,
-                        turn_timeout_sec=python_timeout_sec,
-                        evaluation_tier=args.evaluation_tier,
-                        arbiter_top_logprobs=args.arbiter_top_logprobs,
-                        configure_payload=configure_payload,
-                        ndjson_sink=model_ndjson,
-                    )
-                    _write_json_lf(
-                        out_dir / f"{model_id}_raw_turns.json",
-                        {
-                            "model_id": model_id,
-                            "evaluation_tier": args.evaluation_tier,
-                            "track_a": track_a_records,
-                            "track_b": track_b_by_stage,
-                        },
-                    )
-                    ab_metrics = _summarize_model_results(
-                        track_a_records,
-                        track_b_by_stage,
-                        track_a_stages=track_a_stages,
-                    )
-                    model_metrics.update(ab_metrics)
-                    diagnostics_by_model[model_id] = _collect_failure_diagnostics(
-                        model_id, track_a_records, track_b_by_stage
-                    )
+                    if (phase["run_c1"] or phase["run_c2"]) and track_c_spec is not None:
+                        axis_fn = lambda: build_host_axis_fields(
+                            probe_gpu_snapshot(), probe_ram_mib()
+                        )
+                        recover_fn = lambda cmds: _recover_driver_session(
+                            driver, configure_payload, retained_commands=cmds
+                        )
+                        if phase["run_c1"]:
+                            t1_sched = build_tier1_schedule(track_c_spec)
+                            c1_res: dict[str, Any] = {}
+                            for stg in TIER1_STAGES:
+                                res_stg = run_track_c_stage(
+                                    tier_name="tier1_100t",
+                                    stage=stg,
+                                    schedule=t1_sched,
+                                    system_prompt=str(track_c_spec["system_prompt"]),
+                                    model_alias=model_id,
+                                    send_cmd=lambda p: driver.send_command(
+                                        p, timeout_sec=python_timeout_sec
+                                    ),
+                                    ndjson_path=out_dir / f"track_c_t1_{model_id}_{stg}.ndjson",
+                                    max_tokens=int(track_c_spec["tier1_defaults"]["max_tokens"]),
+                                    seed=args.seed,
+                                    temperature_milli=args.temperature_milli,
+                                    evaluation_tier=args.evaluation_tier,
+                                    resume=args.resume,
+                                    live_non_probe_turns=False,
+                                    host_axis_provider=axis_fn,
+                                    recover_driver=recover_fn,
+                                )
+                                c1_res[stg] = res_stg["summary"]
+                            model_metrics["track_c_tier1"] = c1_res
 
-                if (need_c1 or need_c2) and track_c_spec is not None:
-                    axis_fn = lambda: build_host_axis_fields(probe_gpu_snapshot(), probe_ram_mib())
-                    if need_c1:
-                        t1_sched = build_tier1_schedule(track_c_spec)
-                        c1_res: dict[str, Any] = {}
-                        for stg in TIER1_STAGES:
-                            res_stg = run_track_c_stage(
-                                tier_name="tier1_100t",
-                                stage=stg,
-                                schedule=t1_sched,
-                                system_prompt=str(track_c_spec["system_prompt"]),
-                                model_alias=model_id,
-                                send_cmd=lambda p: driver.send_command(p, timeout_sec=python_timeout_sec),
-                                ndjson_path=out_dir / f"track_c_t1_{model_id}_{stg}.ndjson",
-                                max_tokens=int(track_c_spec["tier1_defaults"]["max_tokens"]),
-                                seed=args.seed,
-                                temperature_milli=args.temperature_milli,
-                                evaluation_tier=args.evaluation_tier,
-                                resume=args.resume,
-                                live_non_probe_turns=(stg == "1b-full"),
-                                host_axis_provider=axis_fn,
-                            )
-                            c1_res[stg] = res_stg["summary"]
-                        model_metrics["track_c_tier1"] = c1_res
+                        if phase["run_c2"]:
+                            t2_sched = build_tier2_schedule(track_c_spec)
+                            c2_res: dict[str, Any] = {}
+                            for stg in TIER2_STAGES:
+                                res_stg = run_track_c_stage(
+                                    tier_name="tier2_replay",
+                                    stage=stg,
+                                    schedule=t2_sched,
+                                    system_prompt=str(track_c_spec["system_prompt"]),
+                                    model_alias=model_id,
+                                    send_cmd=lambda p: driver.send_command(
+                                        p, timeout_sec=python_timeout_sec
+                                    ),
+                                    ndjson_path=out_dir / f"track_c_t2_{model_id}_{stg}.ndjson",
+                                    max_tokens=int(track_c_spec["tier2_defaults"]["max_tokens"]),
+                                    seed=args.seed,
+                                    temperature_milli=args.temperature_milli,
+                                    evaluation_tier=args.evaluation_tier,
+                                    resume=args.resume,
+                                    live_non_probe_turns=False,
+                                    flush_every_turns=int(
+                                        track_c_spec["tier2_defaults"]["flush_every_turns"]
+                                    ),
+                                    host_axis_provider=axis_fn,
+                                    recover_driver=recover_fn,
+                                )
+                                c2_res[stg] = res_stg["summary"]
+                            model_metrics["track_c_tier2"] = c2_res
 
-                    if need_c2:
-                        t2_sched = build_tier2_schedule(track_c_spec)
-                        c2_res: dict[str, Any] = {}
-                        for stg in TIER2_STAGES:
-                            res_stg = run_track_c_stage(
-                                tier_name="tier2_replay",
-                                stage=stg,
-                                schedule=t2_sched,
-                                system_prompt=str(track_c_spec["system_prompt"]),
-                                model_alias=model_id,
-                                send_cmd=lambda p: driver.send_command(p, timeout_sec=python_timeout_sec),
-                                ndjson_path=out_dir / f"track_c_t2_{model_id}_{stg}.ndjson",
-                                max_tokens=int(track_c_spec["tier2_defaults"]["max_tokens"]),
-                                seed=args.seed,
-                                temperature_milli=args.temperature_milli,
-                                evaluation_tier=args.evaluation_tier,
-                                resume=args.resume,
-                                live_non_probe_turns=False,
-                                flush_every_turns=int(track_c_spec["tier2_defaults"]["flush_every_turns"]),
-                                host_axis_provider=axis_fn,
-                            )
-                            c2_res[stg] = res_stg["summary"]
-                        model_metrics["track_c_tier2"] = c2_res
+        all_ndjson.extend(model_ndjson)
+        if model_ndjson:
+            _write_ndjson_lf(out_dir / f"{model_id}_telemetry.ndjson", model_ndjson)
 
-            all_ndjson.extend(model_ndjson)
-            if model_ndjson:
-                _write_ndjson_lf(out_dir / f"{model_id}_telemetry.ndjson", model_ndjson)
-
-            summary_models[model_id] = {
-                "model_provenance": {
-                    "model_id": model_id,
-                    "repo": model_entry["repo"],
-                    "base_model": model_entry["base_model"],
-                    "revision": model_entry["revision"],
-                    "license": model_entry["license"],
-                    "model_filename": model_file.name,
-                    "size_bytes": model_entry["size_bytes"],
-                    "sha256": model_entry["sha256"],
-                },
-                "server_launch_flags": server.normalized_launch_flags,
-                "server_props": server.props,
-                "self_check_ok": True,
-                "warmup": warmup_info,
-                "gpu_before_load": gpu_before_load,
-                "gpu_after_load": gpu_after_load,
-                "wall_time_sec": round(time.monotonic() - model_wall_start, 3),
-                "metrics": model_metrics,
-            }
+        model_entry_summary: dict[str, Any] = {
+            "model_provenance": {
+                "model_id": model_id,
+                "repo": model_entry["repo"],
+                "base_model": model_entry["base_model"],
+                "revision": model_entry["revision"],
+                "license": model_entry["license"],
+                "model_filename": model_file.name,
+                "size_bytes": model_entry["size_bytes"],
+                "sha256": model_entry["sha256"],
+            },
+            "server_launch_flags": first_launch_flags,
+            "server_phases": phase_records,
+            "server_props": first_props,
+            "self_check_ok": True,
+            "warmup": first_warmup,
+            "wall_time_sec": round(time.monotonic() - model_wall_start, 3),
+        }
+        if args.mode == "diag":
+            model_entry_summary["diagnostics"] = diag_payload
+        else:
+            model_entry_summary["gpu_before_load"] = gpu_before_load
+            model_entry_summary["gpu_after_load"] = first_gpu_after_load
+            model_entry_summary["metrics"] = model_metrics
+        summary_models[model_id] = model_entry_summary
 
         time.sleep(0.5)
         summary_models[model_id]["gpu_after_unload"] = probe_gpu_snapshot()
+
+    unique_ctx_values = sorted(set(effective_ctx_by_track.values()))
+    effective_ctx_scalar = unique_ctx_values[0] if len(unique_ctx_values) == 1 else None
 
     columns, rows = _build_render_compatible_table(summary_models, track_a_stages)
     summary_payload: dict[str, Any] = {
@@ -1108,7 +1259,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "temperature_milli": args.temperature_milli,
             "seed": args.seed,
             "max_tokens": args.max_tokens,
-            "ctx_size": args.ctx_size,
+            "ctx_size": effective_ctx_scalar,
+            "effective_ctx_by_track": effective_ctx_by_track,
             "n_gpu_layers": args.gpu_layers,
             "enable_arbiter_stage": bool(args.enable_arbiter_stage),
             "arbiter_top_logprobs": args.arbiter_top_logprobs,
@@ -1169,7 +1321,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--temperature-milli", type=int, default=DEFAULT_TEMP_MILLI)
-    parser.add_argument("--ctx-size", type=int, default=DEFAULT_CTX_SIZE)
+    parser.add_argument(
+        "--ctx-size",
+        type=int,
+        default=None,
+        help="Override n_ctx explicitly (defaults: 8192 for ab/diag, track_c_base.json n_ctx for c1/c2).",
+    )
     parser.add_argument("--gpu-layers", type=int, default=DEFAULT_GPU_LAYERS)
     parser.add_argument("--turn-timeout-sec", type=float, default=DEFAULT_TURN_TIMEOUT_SEC)
     parser.add_argument(

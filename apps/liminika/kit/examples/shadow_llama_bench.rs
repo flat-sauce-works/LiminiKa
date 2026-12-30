@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thin stdin/stdout JSON-Lines production driver calling official `liminika-kit` public APIs
-//! (`0` float, `0` external crates, `0 std::net`, `0 std::fs`, `0 std::time`, `0 std::process`,
-//! `0` panics/unwraps).
+//! (`0` float, `0` external crates, `0 std::net`, `0 std::fs`, `0 std::time`,
+//! `0 std::process::Command`, `0` panics/unwraps).
 //!
 //! One-shot CLI entrypoint:
 //! - `--resolve-env [--config <path>] [--home-dir <path>] [--data-dir <path>]`
@@ -54,7 +54,7 @@ use liminika_kit::{
 use liminika_llama::{
     ArbiterConfig, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget,
     MAX_DENY_GUARD_TERMS, MAX_DENY_TERM_BYTES, PublicArbiterSession, PublicStreamArbiter,
-    SidecarClientConfig, StopSequences, StreamTransport, TcpLoopbackTransport, WireDialect,
+    SidecarClientConfig, StopSequences, TcpLoopbackTransport, WireDialect,
     default_stream_arbiter_policy, default_stream_arbiter_topology,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText};
@@ -62,12 +62,12 @@ use liminika_llm::diagnostics::{CoalescingEventRing, LatencyPressureConfig};
 use liminika_llm::packer::BudgetHint;
 use liminika_platform_net::LoopbackTransportConfig;
 use liminika_runtime::{
-    AgeEpochs, AxisId, BaseArtifactPolicy, DecayUnitSec, GraphBlueprint, KernelInput,
-    LACUNA_CODE_EXTERIOR, MemoryBlobStore, NoopStateStore, POLICY_TAG_SECRET, PortObservation,
-    PublicRetainedStore, Q7_MAX, RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig,
-    Runtime, ScopeFrame, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget, StepRequest,
-    WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
-    escape_json,
+    AgeEpochs, AxisId, BaseArtifactPolicy, ConfinedRetainedStore, DecayUnitSec, DigestPort,
+    GraphBlueprint, HashScheme, KernelInput, LACUNA_CODE_EXTERIOR, MemoryBlobStore, NoopStateStore,
+    POLICY_TAG_SECRET, PortObservation, PublicRetainedStore, Q7_MAX, RetainedRecordInput,
+    RetainedRecordKind, RetainedStoreConfig, Runtime, ScopeFrame, ScopeMasks, SpaceId,
+    StaticTelemetrySource, StepBudget, StepRequest, WallClockSec, compile_spec_to_blueprint,
+    default_runtime_bounds, default_runtime_residual, escape_json,
 };
 use liminika_shadow::{
     ExpansionPolicy, ExternalScoreSlot, LocalFrameSpec, NullContextProvider, ObservationSignal,
@@ -573,7 +573,26 @@ impl DriverSession {
             RetainedStoreConfig::default(),
         )
         .map_err(|e| format!("{e:?}"))?;
-        let session = ShadowRetainedSession::new(board, retained_store, None);
+        let confined_crc = mint_rt
+            .graph()
+            .node(CONFINED_SPACE)
+            .ok_or_else(|| "missing_confined_space".to_string())?
+            .topology_crc32;
+        let mut confined_binding = [0u8; 32];
+        let _ = WasmDeterministicCryptoBackend
+            .digest_chunks(
+                HashScheme::Blake3,
+                &[&confined_crc.to_le_bytes()],
+                &mut confined_binding,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let confined_store = ConfinedRetainedStore::new(
+            DRIVER_RETAINED_DOMAIN_TAG ^ 0x0000_0000_0000_00FF,
+            confined_binding,
+            RetainedStoreConfig::default(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let session = ShadowRetainedSession::new(board, retained_store, Some(confined_store));
         let arbiter = if opt_bool(obj, "enable_arbiter")?.unwrap_or(false) {
             let mut arb_cfg = ArbiterConfig::conservative();
             if let Some(v) = opt_u32(obj, "arbiter_entropy_alert_milli_nats")? {
@@ -974,7 +993,7 @@ impl DriverSession {
             other => DriverErr::Plain(format!("{other:?}")),
         })?;
         let slot_erased = !turn_res.kv_tainted_by_confined;
-        let elapsed_ms = self.client.transport().last_attempt_elapsed_ms();
+        let elapsed_ms = turn_res.elapsed_ms;
         drop(turn_res);
         Ok(format!(
             "{{\"ok\":true,\"cmd\":\"confined_diag_turn\",\"slot_id\":{slot_id},\
