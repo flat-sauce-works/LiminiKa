@@ -277,6 +277,7 @@ pub const IGNORE_SCAN_ROOTS: &[&str] = &[
     "adapters",
     "platform",
     "apps",
+    "tools/bench",
     "xtask",
     "archive/eval/candle_eval/src",
     "archive/eval/candle_eval/tests",

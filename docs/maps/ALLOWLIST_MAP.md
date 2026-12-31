@@ -22,7 +22,7 @@ Summary: **Layer 1** static allowlists projected write-only from `xtask/src/enve
 | Crate / Workspace | Kind | Authorized Direct External Deps |
 | :--- | :--- | :--- |
 | `liminika-platform-crypto` (`platform/crypto`) | Root workspace (`PlatformLayer`) | `blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize` |
-| All other 17 root workspace crates | Root workspace | `0` direct and transitive external deps |
+| All other 18 root workspace crates | Root workspace | `0` direct and transitive external deps |
 | [`archive/eval/candle_eval`](../../archive/eval/candle_eval/Cargo.toml) | IsolatedWorkspace (own `Cargo.lock` + `deny.toml`) | Decoupled from root `Cargo.lock` |
 | [`fuzz`](../../fuzz/Cargo.toml) | FuzzHarness (`0` tracked `Cargo.lock`) | Decoupled from root `Cargo.lock` |
 

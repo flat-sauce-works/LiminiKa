@@ -76,7 +76,7 @@ To prevent allowlists from decaying into stale exemptions:
 | Allowlist Axis | Current Allocation | Enforcement |
 | :--- | :--- | :--- |
 | Audited FFI `unsafe` | `7` files / exact cap `18` blocks | `EA-03` + Exact-Cap & Zero-Use Enforcement |
-| External dependencies (`platform/crypto` only) | `6` audited crates (`17/18` crates at `0`) | `dag` + `cargo deny` + Zero-Use Enforcement |
+| External dependencies (`platform/crypto` only) | `6` audited crates (`18/19` crates at `0`) | `dag` + `cargo deny` + Zero-Use Enforcement |
 | Zero-float policy | `15` strict zero-float / `2` float-permitted System crates | `purity` (`zero_float`) |
 | Default-Deny OS files (`fs`/`net`/`time`/`process`) | `3` / `1` / `1` / `3` src files | `EA-01` + Static Zero-Use Enforcement |
 | Declassification call cap | `4` files / exact cap `5` calls | `declassify_constitution` + Exact-Cap & Zero-Use Enforcement |

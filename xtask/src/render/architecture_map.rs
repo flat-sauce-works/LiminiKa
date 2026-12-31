@@ -11,7 +11,7 @@ use std::process::Command;
 
 use crate::envelope::{
     ADVISORY_FILE_PROD_CODE_LINES, ARCHITECTURE_MAP_REL_PATH, AbstractionFamily, BoundaryRole,
-    CircularLayer, MAX_INTEGRATION_TEST_LINES_PCT, MAX_XTASK_PROD_LOC_PCT,
+    CircularLayer, EnvelopeProfile, MAX_INTEGRATION_TEST_LINES_PCT, MAX_XTASK_PROD_LOC_PCT,
     MIN_INTEGRATION_TEST_LINES_FLOOR, MIN_XTASK_PROD_LOC_FLOOR, UnsafePolicy, WIRE_SSOT_REL_PATH,
     WORKSPACE_CRATES, WorkspaceTier, classify_circular_path, effective_integration_test_lines_cap,
     effective_xtask_prod_loc_cap, ratio_basis_points,
@@ -71,9 +71,9 @@ pub fn format_hotspots(repo_root: &Path, tree: &RepoTree) -> String {
             if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                 let loc = parsed.prod_loc();
                 let code_lines = parsed.prod_code_lines();
-                if spec.boundary_role == BoundaryRole::Envelope {
+                if spec.envelope_profile == EnvelopeProfile::VerificationEnvelope {
                     xtask_prod_loc += loc;
-                } else {
+                } else if spec.boundary_role != BoundaryRole::Envelope {
                     system_prod_loc += loc;
                 }
                 rows.push((loc, code_lines, rel.to_string()));

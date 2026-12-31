@@ -175,7 +175,7 @@ impl WorkspaceTier {
             Self::Adapter => "Pure Adapter (`adapters/`)",
             Self::Platform => "Platform Layer (`platform/`)",
             Self::App => "Official App (`apps/liminika/`)",
-            Self::Tooling => "Tooling (`xtask/`)",
+            Self::Tooling => "Tooling (`xtask/`, `tools/`)",
         }
     }
 }
@@ -193,6 +193,8 @@ pub enum CrateRole {
     PlatformLayer,
     /// Application wiring shell under `apps/`.
     AppShell,
+    /// Envelope-layer tool crate under `tools/` (one-way deps onto System, 0 direct external deps).
+    EnvelopeTool,
     /// Verification envelope tooling crate (`xtask`).
     Tooling,
 }
@@ -206,6 +208,7 @@ impl CrateRole {
             Self::WorkloadAdapter => "workload_adapter",
             Self::PlatformLayer => "platform_layer",
             Self::AppShell => "app_shell",
+            Self::EnvelopeTool => "envelope_tool",
             Self::Tooling => "tooling",
         }
     }
@@ -218,6 +221,7 @@ impl CrateRole {
             "workload_adapter" => Some(Self::WorkloadAdapter),
             "platform_layer" => Some(Self::PlatformLayer),
             "app_shell" => Some(Self::AppShell),
+            "envelope_tool" => Some(Self::EnvelopeTool),
             "tooling" => Some(Self::Tooling),
             _ => None,
         }
@@ -230,7 +234,7 @@ impl CrateRole {
             Self::PortableAdapter | Self::WorkloadAdapter => WorkspaceTier::Adapter,
             Self::PlatformLayer => WorkspaceTier::Platform,
             Self::AppShell => WorkspaceTier::App,
-            Self::Tooling => WorkspaceTier::Tooling,
+            Self::EnvelopeTool | Self::Tooling => WorkspaceTier::Tooling,
         }
     }
 }
@@ -254,6 +258,8 @@ pub enum EnvelopeProfile {
     AppCli,
     /// Official runtime application library (`apps/liminika/llama`).
     AppShell,
+    /// Envelope-layer tool crate under `tools/` (0 direct external deps, one-way System deps).
+    EnvelopeTool,
     /// Zero-dependency verification envelope runner (`xtask`).
     VerificationEnvelope,
 }
@@ -270,6 +276,7 @@ impl EnvelopeProfile {
             Self::PlatformLayer => "platform_layer",
             Self::AppCli => "app_cli",
             Self::AppShell => "app_shell",
+            Self::EnvelopeTool => "envelope_tool",
             Self::VerificationEnvelope => "verification_envelope",
         }
     }
@@ -285,6 +292,7 @@ impl EnvelopeProfile {
             "platform_layer" => Some(Self::PlatformLayer),
             "app_cli" => Some(Self::AppCli),
             "app_shell" => Some(Self::AppShell),
+            "envelope_tool" => Some(Self::EnvelopeTool),
             "verification_envelope" => Some(Self::VerificationEnvelope),
             _ => None,
         }
@@ -298,6 +306,7 @@ impl EnvelopeProfile {
             Self::WorkloadAdapter => CrateRole::WorkloadAdapter,
             Self::PlatformLayer => CrateRole::PlatformLayer,
             Self::AppCli | Self::AppShell => CrateRole::AppShell,
+            Self::EnvelopeTool => CrateRole::EnvelopeTool,
             Self::VerificationEnvelope => CrateRole::Tooling,
         }
     }
@@ -310,7 +319,7 @@ impl EnvelopeProfile {
                 BoundaryRole::Interpretation
             }
             Self::PlatformLayer | Self::AppCli | Self::AppShell => BoundaryRole::Realization,
-            Self::VerificationEnvelope => BoundaryRole::Envelope,
+            Self::EnvelopeTool | Self::VerificationEnvelope => BoundaryRole::Envelope,
         }
     }
 
@@ -327,6 +336,7 @@ impl EnvelopeProfile {
     pub const fn default_spec(self) -> CrateSpec {
         let role = self.expected_role();
         let is_no_std = matches!(self, Self::CoreNoStd);
+        let is_envelope_tool = matches!(self, Self::EnvelopeTool);
         CrateSpec {
             tier: role.tier(),
             role,
@@ -335,12 +345,23 @@ impl EnvelopeProfile {
             unsafe_policy: self.expected_unsafe_policy(),
             no_std: is_no_std,
             single_invariants_ledger: is_no_std,
+            zero_float: !is_envelope_tool,
+            zero_fs: !is_envelope_tool,
+            zero_external_deps_transitive: !is_envelope_tool,
+            vocab_policy: if is_envelope_tool {
+                VocabPolicy::AdapterGlobalOnly
+            } else {
+                VocabPolicy::CoreDomainAgnostic
+            },
             wasm_compatible: matches!(
                 self,
                 Self::CoreNoStd | Self::CoreStdPure | Self::PortableAdapter | Self::WorkloadAdapter
             ),
             has_lib: !matches!(self, Self::VerificationEnvelope),
-            has_bin: matches!(self, Self::AppCli | Self::VerificationEnvelope),
+            has_bin: matches!(
+                self,
+                Self::AppCli | Self::EnvelopeTool | Self::VerificationEnvelope
+            ),
             ..CrateSpec::STRICT_DEFAULT
         }
     }
@@ -619,7 +640,7 @@ macro_rules! crate_entry {
     };
 }
 
-/// Single-source-of-truth table of all active root workspace crates (`18` members).
+/// Single-source-of-truth table of all active root workspace crates (`19` members).
 ///
 /// Every entry inherits [`EnvelopeProfile::default_spec`] (layered over
 /// [`CrateSpec::STRICT_DEFAULT`]) so only explicit dependencies and opt-outs appear below.
@@ -737,6 +758,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         vocab_policy: VocabPolicy::AdapterGlobalOnly,
     },
     crate_entry! {
+        "tools/bench", "liminika-bench", "liminika_bench", "ToolsBench", "Envelope Tool",
+        EnvelopeTool,
+        allowed_internal_deps: &["liminika-codec", "liminika-kit"],
+    },
+    crate_entry! {
         "xtask", "xtask", "xtask", "Xtask", "Tooling", VerificationEnvelope,
         zero_float: false, zero_fs: false, vocab_policy: VocabPolicy::ToolingExempt,
     },
@@ -804,7 +830,11 @@ pub fn classify_circular_path(rel: &str) -> Option<(CircularLayer, String)> {
             let short = spec.dir.rsplit('/').next().unwrap_or(spec.dir);
             return match spec.tier {
                 WorkspaceTier::Tooling => {
-                    Some((CircularLayer::Envelope, format!("envelope/{short}")))
+                    if spec.dir.starts_with("tools/") {
+                        Some((CircularLayer::Envelope, spec.dir.to_string()))
+                    } else {
+                        Some((CircularLayer::Envelope, format!("envelope/{short}")))
+                    }
                 }
                 WorkspaceTier::CoreRuntime | WorkspaceTier::Adapter => match spec.boundary_role {
                     BoundaryRole::Abstraction => {

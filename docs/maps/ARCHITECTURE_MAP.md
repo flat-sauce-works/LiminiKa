@@ -35,7 +35,8 @@ flowchart TD
     AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, WASM, 0 ext deps, 22223 prod LOC)"]
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs, 0 ext deps, 3262 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 30347 prod LOC)"]
+  ToolsBench["Envelope Tool liminika-bench<br/>(std, 0 unsafe, 0 ext deps, 6476 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 30403 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -87,6 +88,8 @@ flowchart TD
   AppLlama --> PlatformNet
   AppLlama --> Runtime
   AppLlama -.->|dev| Lv1
+  ToolsBench --> Codec
+  ToolsBench --> AppKit
 ```
 
 ## Active Crate Inventory
@@ -110,8 +113,9 @@ flowchart TD
 | Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 2711 | 0 | `std`, `0 unsafe`, `0 float` |
 | Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 22223 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 3262 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
-| Tooling (`xtask/`) | `Envelope` | Tooling | `xtask` | `xtask` | 30347 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **18 crates** | — | **149218** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
+| Tooling (`xtask/`, `tools/`) | `Envelope` | Envelope Tool | `liminika-bench` | `tools/bench` | 6476 | 0 | `std`, `0 unsafe` |
+| Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 30403 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **19 crates** | — | **155750** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -138,6 +142,7 @@ flowchart TD
 | `liminika-cli` | `R2` | — | 1 | `forbid` | 0 | 0 | 0 | 1 |
 | `liminika-kit` | `R2` | — | 0 | `forbid` | 0 | 0 | 0 | 0 |
 | `liminika-llama` | `R2` | — | 1 | `forbid` | 0 | 0 | 0 | 0 |
+| `liminika-bench` | `Envelope` | — | — | `forbid` | `0` | tooling | tooling | tooling |
 | `xtask` | `Envelope` | — | — | `forbid` | `0` | tooling | tooling | tooling |
 
 ## Circular 4-Layer Membership (`Human <-> Envelope <-> System(R0/R1/R2) <-> Physical`)
@@ -158,7 +163,7 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `Envelope` | `envelope/xtask` | 55 |
 | `Envelope` | `examples` | 4 |
 | `Envelope` | `fuzz` | 8 |
-| `Envelope` | `tools/bench` | 37 |
+| `Envelope` | `tools/bench` | 49 |
 | `System R0 (Abstraction)` | `r0/core` | 14 |
 | `System R0 (Abstraction)` | `r0/kernel` | 14 |
 | `System R0 (Abstraction)` | `r0/liminal` | 11 |
@@ -178,4 +183,4 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R2 (Realization)` | `r2/fs` | 7 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 5 |
-| **Total** | **32 circular paths** | **495** |
+| **Total** | **32 circular paths** | **507** |

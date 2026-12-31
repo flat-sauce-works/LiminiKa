@@ -70,6 +70,9 @@ fn dir_matches_role(crate_dir: &str, role: CrateRole) -> bool {
             crate_dir.starts_with("platform/") && crate_dir.len() > "platform/".len()
         }
         CrateRole::AppShell => crate_dir.starts_with("apps/") && crate_dir.len() > "apps/".len(),
+        CrateRole::EnvelopeTool => {
+            crate_dir.starts_with("tools/") && crate_dir.len() > "tools/".len()
+        }
         CrateRole::Tooling => crate_dir == "xtask",
     }
 }
@@ -151,6 +154,13 @@ fn check_profile_contract_against_spec(
         EnvelopeProfile::AppCli => (
             spec.has_bin && spec.unsafe_policy == UnsafePolicy::Forbid,
             "`app_cli` requires a binary target and unsafe_policy = `forbid`",
+        ),
+        EnvelopeProfile::EnvelopeTool => (
+            spec.allowed_external_deps.is_empty()
+                && spec.unsafe_policy == UnsafePolicy::Forbid
+                && spec.boundary_role == crate::envelope::BoundaryRole::Envelope,
+            "`envelope_tool` requires 0 direct external deps, Envelope boundary role, and \
+             unsafe_policy = `forbid`",
         ),
         EnvelopeProfile::VerificationEnvelope => (
             spec.allowed_internal_deps.is_empty() && spec.zero_external_deps_transitive,
@@ -262,7 +272,8 @@ pub fn validate_crate_passport_manifest(
         violations.push(format!(
             "Passport gate ({rel_manifest}): directory `{crate_dir}` mismatches declared role \
              `{}` (substrate/* <-> core_runtime, adapters/* <-> portable_adapter|workload_adapter, \
-             platform/* <-> platform_layer, apps/* <-> app_shell, xtask <-> tooling)",
+             platform/* <-> platform_layer, apps/* <-> app_shell, tools/* <-> envelope_tool, \
+             xtask <-> tooling)",
             role.as_str()
         ));
     }
@@ -335,6 +346,15 @@ pub fn validate_three_layer_dag_edges(crates: &[(&str, CrateRole, Vec<String>)])
                         | CrateRole::WorkloadAdapter
                         | CrateRole::PlatformLayer
                         | CrateRole::AppShell
+                ),
+                CrateRole::EnvelopeTool => matches!(
+                    dep_role,
+                    CrateRole::CoreRuntime
+                        | CrateRole::PortableAdapter
+                        | CrateRole::WorkloadAdapter
+                        | CrateRole::PlatformLayer
+                        | CrateRole::AppShell
+                        | CrateRole::EnvelopeTool
                 ),
                 CrateRole::Tooling => false,
             };
@@ -553,6 +573,11 @@ unsafe_policy = "audited_ffi"
                     "liminika-kit".to_string(),
                 ],
             ),
+            (
+                "liminika-bench",
+                CrateRole::EnvelopeTool,
+                vec!["liminika-kit".to_string()],
+            ),
             ("xtask", CrateRole::Tooling, vec![]),
         ];
         assert!(validate_three_layer_dag_edges(&valid_edges).is_empty());
@@ -589,6 +614,16 @@ unsafe_policy = "audited_ffi"
                 vec!["xtask".to_string()],
             ),
             (
+                "liminika-kit",
+                CrateRole::AppShell,
+                vec!["liminika-bench".to_string()],
+            ),
+            (
+                "liminika-bench",
+                CrateRole::EnvelopeTool,
+                vec!["xtask".to_string()],
+            ),
+            (
                 "xtask",
                 CrateRole::Tooling,
                 vec!["liminika-runtime".to_string()],
@@ -597,8 +632,8 @@ unsafe_policy = "audited_ffi"
         let rev_hits = validate_three_layer_dag_edges(&reverse_edges);
         assert_eq!(
             rev_hits.len(),
-            7,
-            "expected 7 reverse/cross-platform violations: {rev_hits:?}"
+            9,
+            "expected 9 reverse/cross-platform violations: {rev_hits:?}"
         );
     }
 }

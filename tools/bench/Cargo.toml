@@ -1,0 +1,33 @@
+# name: tools/bench/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-external-dependency Envelope benchmark core for offline pack validation, scoring, statistics, provenance, and long-horizon schedules"
+
+[lib]
+name = "liminika_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "liminika-bench"
+path = "src/main.rs"
+
+[dependencies]
+liminika-codec = { version = "0.10.0", path = "../../substrate/interpretation/codec" }
+liminika-kit = { version = "0.10.0", path = "../../apps/liminika/kit" }
+
+[package.metadata.liminika]
+role = "envelope_tool"
+envelope_profile = "envelope_tool"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

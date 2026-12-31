@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::envelope::{SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES, WorkspaceTier};
+use crate::envelope::{EnvelopeProfile, SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES};
 #[cfg(test)]
 use crate::scanner::ParsedRustFile;
 use crate::scanner::{
@@ -398,7 +398,9 @@ fn reachable_consumer_crates(
     loop {
         let mut grew = false;
         for spec in WORKSPACE_CRATES {
-            if spec.tier == WorkspaceTier::Tooling || reachable_dirs.contains(spec.dir) {
+            if spec.envelope_profile == EnvelopeProfile::VerificationEnvelope
+                || reachable_dirs.contains(spec.dir)
+            {
                 continue;
             }
             if spec
@@ -503,12 +505,12 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
 
     let lib_crate_dirs: BTreeSet<&str> = WORKSPACE_CRATES
         .iter()
-        .filter(|c| c.has_lib && c.tier != WorkspaceTier::Tooling)
+        .filter(|c| c.has_lib && c.envelope_profile != EnvelopeProfile::VerificationEnvelope)
         .map(|c| c.dir)
         .collect();
     let all_prod_crate_dirs: Vec<&str> = WORKSPACE_CRATES
         .iter()
-        .filter(|c| c.tier != WorkspaceTier::Tooling)
+        .filter(|c| c.envelope_profile != EnvelopeProfile::VerificationEnvelope)
         .map(|c| c.dir)
         .chain(std::iter::once("archive/eval/candle_eval"))
         .collect();
