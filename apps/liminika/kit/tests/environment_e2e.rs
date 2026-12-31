@@ -231,7 +231,7 @@ fn home_isolation_minimal_container_precedence_and_secret_key_rules() {
         .push(("LMNK_DIFF_SEED".to_string(), "1337".to_string()));
     home_snap
         .lmnk_vars
-        .push(("LMNK_DRIVER_BIN".to_string(), "/opt/driver".to_string()));
+        .push(("LMNK_CUSTOM_OPT".to_string(), "/opt/custom".to_string()));
     home_snap.lmnk_vars.push((
         "LMNK_FFI_LIB".to_string(),
         "/opt/ffi/libliminika_ffi.so".to_string(),
@@ -271,8 +271,8 @@ fn home_isolation_minimal_container_precedence_and_secret_key_rules() {
         resolved.unknown_env_keys,
         vec![
             "LMNK_ABI_MANIFEST",
+            "LMNK_CUSTOM_OPT",
             "LMNK_DIFF_SEED",
-            "LMNK_DRIVER_BIN",
             "LMNK_FFI_LIB",
         ]
     );

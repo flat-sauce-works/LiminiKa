@@ -27,7 +27,7 @@ pub struct NominalDiagHostAxis {
     pub host_ceiling_or_fault: bool,
 }
 
-/// Canonical constant [`NominalDiagHostAxis`] matching `tools/bench/diag.py::NOMINAL_DIAG_HOST_AXIS`.
+/// Canonical constant [`NominalDiagHostAxis`] for off-path diagnostic turns.
 pub const NOMINAL_DIAG_HOST_AXIS: NominalDiagHostAxis = NominalDiagHostAxis {
     host_headroom_q7: 128,
     host_pressured: false,
@@ -178,7 +178,7 @@ pub struct DistributionDivergence {
 }
 
 impl DistributionDivergence {
-    /// Serializes this divergence report into JSON primitives matching `tools/bench/diag.py`.
+    /// Serializes this divergence report into canonical JSON primitives.
     #[must_use]
     pub fn to_json(self) -> JsonValue {
         let mut obj = BTreeMap::new();

@@ -61,6 +61,56 @@ fn print_help() {
     );
 }
 
+fn print_run_help() {
+    println!(
+        "Usage: liminika-bench run [OPTIONS]\n\
+         \n\
+         Execute live diag / Track A/B / Track C-Base directly via in-process liminika-kit.\n\
+         \n\
+         Options:\n\
+           --mode <dev|eval|diag>         Execution mode (default: dev).\n\
+           --track <a|b|ab|c1|c2|all>     Track selection (default: ab).\n\
+           --evaluation-tier <TIER>       base_vanilla or full_stack (default: base_vanilla).\n\
+           --enable-arbiter-stage         Add opt-in 2_arb comparison stage in Track A/B.\n\
+           --arbiter-top-logprobs <0|5>   Explicit top_logprobs for 2_arb (default: 5).\n\
+           --resume                       Resume Track C-Base from atomic NDJSON checkpoints.\n\
+           --run-id <ID>                  Single-segment run identifier (required for --resume).\n\
+           --output-dir <PATH>            Tier-1 explicit output root override.\n\
+           --models <CSV>                 Optional comma-separated model filter.\n\
+           --topics <CSV>                 Optional comma-separated Track A/B topic filter.\n\
+           --langs <CSV>                  Optional comma-separated language filter (ja,en).\n\
+           --max-tokens <N>               Max generated tokens per turn (default: 160).\n\
+           --seed <N>                     Deterministic RNG seed (default: 42).\n\
+           --temperature-milli <N>        Temperature in thousandths (default: 0).\n\
+           --ctx-size <N>                 Override n_ctx across phases.\n\
+           --gpu-layers <N>               GPU offload layer count (default: 99).\n\
+           --turn-timeout-sec <SEC>       Per-turn deadline in seconds (default: 90).\n\
+           --endpoint <ADDR>              Numeric loopback server (127.0.0.1:PORT / [::1]:PORT).\n\
+           --acquisition-manifest <PATH>  Path to acquisition_manifest.json.\n\
+           --pack-manifest <PATH>         Path to tools/bench/packs/manifest.json.\n\
+           --track-c-manifest <PATH>      Path to tools/bench/packs/track_c_base.json.\n\
+           --config / --home-dir / --data-dir / --state-dir / --models-dir /\n\
+           --model-path / --inference-bin Direct LMNK_* / lmnk.conf CLI overrides.\n\
+           -h, --help                     Show this help message."
+    );
+}
+
+fn has_run_help_flag(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if !matches!(arg, "--enable-arbiter-stage" | "--resume") && arg.starts_with("--") {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn read_stdin_bytes() -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     io::stdin()
@@ -348,12 +398,9 @@ fn cmd_stats_eval() -> Result<JsonValue, String> {
         }
         "time_equation" => {
             let get_u64 = |k: &str| -> Result<u64, String> {
-                u64::try_from(
-                    req.get(k)
-                        .and_then(JsonValue::as_i64)
-                        .ok_or_else(|| format!("missing `{k}`"))?,
-                )
-                .map_err(|_| format!("negative `{k}`"))
+                req.get(k)
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| format!("missing non-negative `{k}`"))
             };
             let ok = verify_turn_time_equation(
                 get_u64("total_elapsed_ms")?,
@@ -751,6 +798,10 @@ fn run(argv: &[String]) -> Result<(), String> {
     let rest = &argv[1..];
     let out = match first {
         "run" => {
+            if has_run_help_flag(rest) {
+                print_run_help();
+                return Ok(());
+            }
             let cfg = parse_run_args(rest)?;
             let telemetry = NativeHostTelemetry::new();
             run_live_bench(&cfg, &telemetry)?

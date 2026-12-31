@@ -14,8 +14,8 @@
 //!   and inference-enabled tools without silently dropping typos.
 //!
 //! All `std::env` snapshot collection stays strictly at thin binary entrypoints (`cli/src/main.rs`
-//! and `kit/examples/shadow_llama_bench.rs`), while local filesystem reads and two-tier symlink
-//! probes delegate to `liminika-platform-fs` under `#[cfg(feature = "native")]`.
+//! and `tools/bench/`), while local filesystem reads and two-tier symlink probes delegate to
+//! `liminika-platform-fs` under `#[cfg(feature = "native")]`.
 
 use std::fmt::{self, Write as _};
 #[cfg(feature = "native")]

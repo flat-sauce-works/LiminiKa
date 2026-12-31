@@ -10,14 +10,18 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::envelope::{
-    ADVISORY_FILE_PROD_CODE_LINES, ARCHITECTURE_MAP_REL_PATH, AbstractionFamily, BoundaryRole,
-    CircularLayer, EnvelopeProfile, MAX_INTEGRATION_TEST_LINES_PCT, MAX_XTASK_PROD_LOC_PCT,
-    MIN_INTEGRATION_TEST_LINES_FLOOR, MIN_XTASK_PROD_LOC_FLOOR, UnsafePolicy, WIRE_SSOT_REL_PATH,
-    WORKSPACE_CRATES, WorkspaceTier, classify_circular_path, effective_integration_test_lines_cap,
+    ADVISORY_FILE_PROD_CODE_LINES, ARCHITECTURE_MAP_REL_PATH, AbstractionFamily,
+    BINARY_OR_NON_LF_EXTS, BoundaryRole, CircularLayer, EnvelopeProfile, FFI_C_CPP_CODE_EXTS,
+    FFI_C_HEADER_EXTS, MAX_INTEGRATION_TEST_LINES_PCT, MAX_POLYGLOT_FILE_LINES,
+    MAX_POLYGLOT_PROD_FILES_PER_UNIT, MAX_POLYGLOT_PROD_TOTAL_LINES_PER_UNIT,
+    MAX_XTASK_PROD_LOC_PCT, MIN_INTEGRATION_TEST_LINES_FLOOR, MIN_XTASK_PROD_LOC_FLOOR,
+    POLYGLOT_CODE_EXTS, POLYGLOT_FOLD_AXES, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
+    WorkspaceTier, classify_circular_path, effective_integration_test_lines_cap,
     effective_xtask_prod_loc_cap, ratio_basis_points,
 };
 use crate::scanner::{
     RepoTree, parse_manifest_deps_classified, read_abi_version_hex, read_workspace_version,
+    scan_polyglot_terminals, scan_public_env_var_surface,
 };
 
 fn collect_recent_git_churn(
@@ -530,6 +534,71 @@ pub fn render_architecture_map_md(repo_root: &Path, tree: &RepoTree) -> String {
         ring_counts.len(),
         tree.files.len()
     ));
+
+    let poly = scan_polyglot_terminals(
+        repo_root,
+        tree,
+        POLYGLOT_CODE_EXTS,
+        FFI_C_HEADER_EXTS,
+        FFI_C_CPP_CODE_EXTS,
+        BINARY_OR_NON_LF_EXTS,
+        POLYGLOT_FOLD_AXES,
+    );
+    out.push_str(&format!(
+        "\n## Polyglot Terminal Inventory (`ffi/` Only)\n\n\
+         Non-Rust executable code is confined strictly to `ffi/` (outside `ffi/`: **{}** code \
+         files, **{}** shebang scripts; enforced by `xtask` `polyglot_terminal`). Each \
+         `ffi/bindings/` leaf unit (flat `<lang>/` or `4^d` folded `{{native,vm,script,wasm}}/\
+         <lang>/`) caps Bucket 1 production code at `<= {MAX_POLYGLOT_PROD_FILES_PER_UNIT}` files, \
+         `<= {MAX_POLYGLOT_FILE_LINES}` lines/file, and \
+         `<= {MAX_POLYGLOT_PROD_TOTAL_LINES_PER_UNIT}` total lines.\n\n\
+         | Surface / Leaf Unit | Layout | Bucket 1 Prod (Files / Lines) \
+         | Bucket 2 Manifest/Header/Example | Bucket 3 Tests (Files / Lines) |\n\
+         | :--- | :--- | ---: | ---: | ---: |\n\
+         | `ffi/include` (C/C++ ABI headers) | C-ABI | — | {} / {} | — |\n\
+         | `ffi/examples` (C/C++ examples) | C-ABI | — | {} / {} | — |\n\
+         | `ffi/tests` (C/C++ CTest suite) | C-ABI | — | — | {} / {} |\n",
+        poly.outside_ffi_code.len(),
+        poly.outside_ffi_shebang.len(),
+        poly.ffi_c_surface.include_files,
+        poly.ffi_c_surface.include_lines,
+        poly.ffi_c_surface.example_files,
+        poly.ffi_c_surface.example_lines,
+        poly.ffi_c_surface.test_files,
+        poly.ffi_c_surface.test_lines,
+    ));
+    for unit in &poly.binding_units {
+        let prod_lines: usize = unit.prod_files.iter().map(|(_, l)| *l).sum();
+        let test_lines: usize = unit.test_files.iter().map(|(_, l)| *l).sum();
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} / {} | {} | {} / {} |\n",
+            unit.root,
+            unit.layout,
+            unit.prod_files.len(),
+            prod_lines,
+            unit.manifest_header_example_files.len(),
+            unit.test_files.len(),
+            test_lines,
+        ));
+    }
+
+    let env_entries = scan_public_env_var_surface(repo_root);
+    out.push_str(
+        "\n## Public Environment Variable Surface (`LMNK_*` vs. FFI Boundary)\n\n\
+         Auto-extracted directly from primary source parsers (`apps/liminika/kit/src/\
+         environment_parse.rs` and `ffi/`). Secret-bearing `LMNK_*` names fail closed in the \
+         environment resolver; FFI binding variables (`LMNK_FFI_*`, `LMNK_ABI_MANIFEST`) stay \
+         outside `lmnk.conf` (test-only deterministic seeds such as `LMNK_DIFF_SEED` and \
+         `LMNK_DST_SEED` are omitted from runtime resolution).\n\n\
+         | Env Variable | Surface | `lmnk.conf` Key | Primary Source |\n\
+         | :--- | :--- | :--- | :--- |\n",
+    );
+    for entry in &env_entries {
+        out.push_str(&format!(
+            "| `{}` | {} | {} | `{}` |\n",
+            entry.env_var, entry.surface, entry.config_key, entry.source_file
+        ));
+    }
     out
 }
 

@@ -1,17 +1,15 @@
 // name: xtask/src/gates/workflow_ci_parity.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Single-macOS-job 3-way step isolation, `bench-harness-unit-matrix` parity, `changes`
-//! path-filter hygiene, and `miri` / `spec-validation` CI scope gates.
+//! Single-macOS-job 2-way step isolation, unified 3-OS Rust `liminika-bench` trigger parity,
+//! `changes` path-filter hygiene, and `miri` / `spec-validation` CI scope gates.
 
 use std::collections::BTreeMap;
 
 use crate::scanner::workflow_yaml::{ParsedWorkflow, gh_expr_eval};
 use crate::scanner::{gh_expr_guarantees, strip_hash_comments};
 
-use super::workflow_audit::{
-    expr_excludes_windows, expr_requires_windows_only, job_declares_macos_runner,
-};
+use super::workflow_audit::job_declares_macos_runner;
 
 fn eval_atom(expr: &str, true_atoms: &[&str]) -> Option<bool> {
     gh_expr_eval(expr, &|a| true_atoms.contains(&a))
@@ -45,30 +43,44 @@ fn is_macos_cpp_only_trigger(norm: &str) -> bool {
     )
 }
 
-fn is_bench_or_schedule_trigger(norm: &str) -> bool {
-    matches!(
-        norm,
-        "needs.changes.outputs.bench=='true'"
-            | "github.ref=='refs/heads/main'"
-            | "github.event_name=='workflow_dispatch'"
-            | "github.event_name=='schedule'"
-    )
+/// Extracts path patterns under a specific `dorny/paths-filter` section (e.g., `rust:`) inside
+/// the `changes` job block.
+fn extract_changes_filter_patterns(changes_active: &str, filter_name: &str) -> Vec<String> {
+    let header = format!("{filter_name}:");
+    let mut in_section = false;
+    let mut section_indent = 0usize;
+    let mut patterns = Vec::new();
+    for raw_line in changes_active.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+        if !in_section {
+            if trimmed == header {
+                in_section = true;
+                section_indent = indent;
+            }
+            continue;
+        }
+        if indent <= section_indent {
+            break;
+        }
+        if let Some(after_dash) = trimmed.strip_prefix("- ") {
+            patterns.push(after_dash.trim().to_string());
+        }
+    }
+    patterns
 }
 
-/// Verifies single-macOS-job consolidation, 3-way step isolation (`bench` / native Rust / C++
-/// FFI), zero OS-independent `wasm32` in `macos-unified-check`, and Linux+Windows parity in
-/// `bench-harness-unit-matrix`.
-pub(super) fn audit_macos_and_bench_ci_parity(
+/// Verifies single-macOS-job consolidation, 2-way step isolation (native Rust + `liminika-bench`
+/// vs C/C++ FFI), zero OS-independent `wasm32` in `macos-unified-check`, and complete retirement
+/// of legacy Python `tools/bench` CI jobs/steps.
+pub(super) fn audit_macos_and_rust_bench_ci_parity(
     wf: &ParsedWorkflow,
     jobs: &BTreeMap<String, String>,
     violations: &mut Vec<String>,
 ) {
-    const PY_UNIX_NEEDLE: &str =
-        "python3 -B -m unittest discover -s tools/bench -p \"test_*.py\" -v";
-    const PY_WIN_NEEDLE: &str = "python -B -m unittest discover -s tools/bench -p \"test_*.py\" -v";
-    const CHG_OK: &str = "needs.changes.result=='success'";
-    const CHG_SKIP: &str = "needs.changes.result=='skipped'";
-    const OUT_BENCH: &str = "needs.changes.outputs.bench=='true'";
     const OUT_RUST: &str = "needs.changes.outputs.rust=='true'";
     const OUT_CPP: &str = "needs.changes.outputs.cpp=='true'";
     const EV_SCHED: &str = "github.event_name=='schedule'";
@@ -95,75 +107,30 @@ pub(super) fn audit_macos_and_bench_ci_parity(
         }
     }
 
-    if let Some(py_job) = wf.jobs.iter().find(|j| j.id == "bench-harness-unit-matrix") {
-        let active = strip_hash_comments(
-            jobs.get("bench-harness-unit-matrix")
-                .map_or("", String::as_str),
-        );
-        for req_os in ["ubuntu-latest", "windows-latest"] {
-            if !active.contains(req_os) {
+    for job in &wf.jobs {
+        for step in &job.steps {
+            if step.has_run
+                && step.run_body.contains("unittest discover")
+                && step.run_body.contains("tools/bench")
+            {
                 violations.push(format!(
-                    "CI parity gate: `bench-harness-unit-matrix` missing required OS `{req_os}`"
+                    "CI parity gate: job `{}` still invokes retired Python `tools/bench` unittest",
+                    job.id
                 ));
             }
         }
-        let job_if = py_job.if_expr.as_deref().unwrap_or("");
-        let ok = eval_atom(job_if, &[CHG_OK, OUT_BENCH]) == Some(true)
-            && eval_atom(job_if, &[CHG_SKIP, EV_SCHED]) == Some(true)
-            && eval_atom(job_if, &["cancelled()", CHG_OK, OUT_BENCH]) == Some(false)
-            && eval_atom(job_if, &[OUT_BENCH]) == Some(false);
-        if !ok {
-            violations.push(
-                "CI parity gate: `bench-harness-unit-matrix` job `if:` must run on bench + \
-                 schedule, check `needs.changes.result`, and respect `!cancelled()`"
-                    .to_string(),
-            );
-        }
-        let has_unix = py_job.steps.iter().any(|s| {
-            s.has_run
-                && s.if_expr.as_deref().is_some_and(expr_excludes_windows)
-                && s.run_body.contains(PY_UNIX_NEEDLE)
-        });
-        let has_win = py_job.steps.iter().any(|s| {
-            s.has_run
-                && s.if_expr.as_deref().is_some_and(expr_requires_windows_only)
-                && s.shell.as_deref() == Some("pwsh")
-                && s.run_body.contains(PY_WIN_NEEDLE)
-                && s.run_body.contains("$ErrorActionPreference = 'Stop'")
-                && s.run_body.contains("$LASTEXITCODE")
-        });
-        if !has_unix {
-            violations.push(format!(
-                "CI parity gate: `bench-harness-unit-matrix` missing Linux Python tools/bench \
-                 unittest `{PY_UNIX_NEEDLE}`"
-            ));
-        }
-        if !has_win {
-            violations.push(format!(
-                "CI parity gate: `bench-harness-unit-matrix` missing Windows `shell: pwsh` Python \
-                 tools/bench unittest `{PY_WIN_NEEDLE}` with `$ErrorActionPreference = 'Stop'` \
-                 and `$LASTEXITCODE` guard"
-            ));
-        }
-    } else {
-        violations.push(
-            "CI parity gate: missing 2-OS `bench-harness-unit-matrix` job in ci.yml".to_string(),
-        );
     }
 
     if let Some(macos_job) = wf.jobs.iter().find(|j| j.id == "macos-unified-check") {
         let job_if = macos_job.if_expr.as_deref().unwrap_or("");
-        let job_ok = eval_atom(job_if, &[CHG_OK, OUT_BENCH]) == Some(true)
-            && eval_atom(job_if, &[CHG_OK, OUT_RUST]) == Some(true)
-            && eval_atom(job_if, &[CHG_OK, OUT_CPP]) == Some(true)
-            && eval_atom(job_if, &[CHG_SKIP, EV_SCHED]) == Some(true)
-            && eval_atom(job_if, &["cancelled()", CHG_OK, OUT_BENCH]) == Some(false)
-            && eval_atom(job_if, &[OUT_BENCH]) == Some(false);
+        let job_ok = eval_atom(job_if, &[OUT_RUST]) == Some(true)
+            && eval_atom(job_if, &[OUT_CPP]) == Some(true)
+            && eval_atom(job_if, &[EV_SCHED]) == Some(false)
+            && gh_expr_guarantees(job_if, is_macos_rust_cpp_step_trigger);
         if !job_ok {
             violations.push(
-                "CI parity gate: `macos-unified-check` job `if:` must gate on `!cancelled()`, \
-                 `needs.changes.result` (`success`/`skipped`), and `cpp || rust || bench || main \
-                 || workflow_dispatch || schedule`"
+                "CI parity gate: `macos-unified-check` job `if:` must gate strictly on \
+                 `cpp || rust || main || workflow_dispatch` (excluding `schedule`)"
                     .to_string(),
             );
         }
@@ -182,6 +149,7 @@ pub(super) fn audit_macos_and_bench_ci_parity(
             "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
             "cargo test --locked --workspace --doc --all-features",
             "cargo nextest run --locked --workspace --all-targets --all-features",
+            "cargo test --locked --release -p liminika-bench",
         ] {
             if !active_macos.contains(req_cmd) {
                 violations.push(format!(
@@ -195,51 +163,11 @@ pub(super) fn audit_macos_and_bench_ci_parity(
                 .as_deref()
                 .is_some_and(|u| u.starts_with("actions/checkout@"))
         });
-        let py_idx = macos_job
-            .steps
-            .iter()
-            .position(|s| s.has_run && s.run_body.contains(PY_UNIX_NEEDLE));
         let rust_setup_idx = macos_job.steps.iter().position(|s| {
             s.uses
                 .as_deref()
                 .is_some_and(|u| u.starts_with("dtolnay/rust-toolchain@"))
         });
-
-        if let Some(pi) = py_idx {
-            if checkout_idx.is_some_and(|ci| pi <= ci) {
-                violations.push(
-                    "CI parity gate: `macos-unified-check` Python tools/bench step must run after \
-                     `Checkout repository`"
-                        .to_string(),
-                );
-            }
-            if rust_setup_idx.is_some_and(|ri| pi >= ri) {
-                violations.push(
-                    "CI parity gate: `macos-unified-check` Python tools/bench step must run \
-                     before `Install Rust toolchain`"
-                        .to_string(),
-                );
-            }
-            let py_if = macos_job.steps[pi].if_expr.as_deref().unwrap_or("");
-            let py_ok = eval_atom(py_if, &[OUT_BENCH]) == Some(true)
-                && eval_atom(py_if, &[EV_SCHED]) == Some(true)
-                && eval_atom(py_if, &[OUT_RUST]) == Some(false)
-                && eval_atom(py_if, &[OUT_CPP]) == Some(false)
-                && gh_expr_guarantees(py_if, is_bench_or_schedule_trigger);
-            if !py_ok {
-                violations.push(
-                    "CI parity gate: `macos-unified-check` Python tools/bench step `if:` must run \
-                     on bench + schedule and skip unrelated cpp/rust-only changes"
-                        .to_string(),
-                );
-            }
-        } else {
-            violations.push(format!(
-                "CI parity gate: `macos-unified-check` missing macOS Python tools/bench unittest \
-                 `{PY_UNIX_NEEDLE}`"
-            ));
-        }
-
         if rust_setup_idx.is_none() {
             violations.push(
                 "CI parity gate: `macos-unified-check` missing `dtolnay/rust-toolchain` setup step"
@@ -248,7 +176,7 @@ pub(super) fn audit_macos_and_bench_ci_parity(
         }
 
         for (idx, step) in macos_job.steps.iter().enumerate() {
-            if Some(idx) == checkout_idx || Some(idx) == py_idx {
+            if Some(idx) == checkout_idx {
                 continue;
             }
             let step_label = step
@@ -259,12 +187,11 @@ pub(super) fn audit_macos_and_bench_ci_parity(
             let Some(step_if) = step.if_expr.as_deref() else {
                 violations.push(format!(
                     "CI parity gate: `macos-unified-check` step {step_label} is missing a \
-                     step-level `if:` guard excluding bench-only and schedule runs"
+                     step-level `if:` guard for 2-way rust/cpp isolation"
                 ));
                 continue;
             };
-            let skips_bench_sched = eval_atom(step_if, &[OUT_BENCH]) == Some(false)
-                && eval_atom(step_if, &[EV_SCHED]) == Some(false);
+            let skips_sched = eval_atom(step_if, &[EV_SCHED]) == Some(false);
             let on_rust = eval_atom(step_if, &[OUT_RUST]) == Some(true);
             let on_cpp = eval_atom(step_if, &[OUT_CPP]) == Some(true);
             let is_shared_setup = step.uses.as_deref().is_some_and(|u| {
@@ -282,53 +209,55 @@ pub(super) fn audit_macos_and_bench_ci_parity(
                         || step.run_body.contains("verify --conformance")));
 
             if is_shared_setup {
-                if !(skips_bench_sched
+                if !(skips_sched
                     && on_rust
                     && on_cpp
                     && gh_expr_guarantees(step_if, is_macos_rust_cpp_step_trigger))
                 {
                     violations.push(format!(
                         "CI parity gate: `macos-unified-check` shared setup step {step_label} \
-                         `if:` must run on cpp/rust and exclude bench-only and schedule runs"
+                         `if:` must run on cpp/rust and exclude schedule runs"
                     ));
                 }
             } else if is_cpp_step {
-                if !(skips_bench_sched
+                if !(skips_sched
                     && on_cpp
                     && !on_rust
                     && gh_expr_guarantees(step_if, is_macos_cpp_only_trigger))
                 {
                     violations.push(format!(
                         "CI parity gate: `macos-unified-check` C/C++ step {step_label} `if:` must \
-                         isolate cpp changes (excluding rust-only, bench-only, and schedule runs)"
+                         isolate cpp changes (excluding rust-only and schedule runs)"
                     ));
                 }
             } else if is_rust_only_step {
-                if !(skips_bench_sched
+                if !(skips_sched
                     && on_rust
                     && !on_cpp
                     && gh_expr_guarantees(step_if, is_macos_rust_only_trigger))
                 {
                     violations.push(format!(
                         "CI parity gate: `macos-unified-check` Rust-only step {step_label} `if:` \
-                         must isolate rust changes (excluding cpp-only, bench-only, and schedule)"
+                         must isolate rust changes (excluding cpp-only and schedule)"
                     ));
                 }
-            } else if !(skips_bench_sched
+            } else if !(skips_sched
                 && (on_rust || on_cpp)
                 && gh_expr_guarantees(step_if, is_macos_rust_cpp_step_trigger))
             {
                 violations.push(format!(
                     "CI parity gate: `macos-unified-check` step {step_label} `if:` must exclude \
-                     bench-only and schedule runs while enabling cpp/rust changes"
+                     schedule runs while enabling cpp/rust changes"
                 ));
             }
         }
     }
 }
 
-/// Verifies `changes` path filters (`tools/bench/**`, `tools/**`, positive-only `archive/eval/`),
-/// `miri` scoping, and non-duplicative `spec-validation` checks.
+/// Verifies `changes` path filters (`tools/bench/**` wired directly into `rust:`, `tools/**` in
+/// `hygiene:`, positive-only `archive/eval/`, zero retired `bench:`/`scripts/**`/`cmake/**`
+/// ghost filters), 3-OS Rust trigger parity (`rust-check-matrix`, `macos-unified-check`,
+/// `msrv-check`), `miri` scoping, and non-duplicative `spec-validation` checks.
 pub(super) fn audit_changes_miri_spec_ci_parity(
     wf: &ParsedWorkflow,
     jobs: &BTreeMap<String, String>,
@@ -336,16 +265,39 @@ pub(super) fn audit_changes_miri_spec_ci_parity(
 ) {
     if let Some(changes_block) = jobs.get("changes") {
         let active = strip_hash_comments(changes_block);
-        for req in [
-            "'tools/bench/**'",
-            "'tools/**'",
-            "'archive/eval/candle_eval/**'",
-        ] {
-            if !active.contains(req) {
-                violations.push(format!(
-                    "CI parity gate: `changes` path filters missing required `{req}`"
-                ));
-            }
+        let rust_patterns = extract_changes_filter_patterns(&active, "rust");
+        if !rust_patterns.iter().any(|p| p == "'tools/bench/**'") {
+            violations.push(
+                "CI parity gate: `changes` `rust:` path filter missing `'tools/bench/**'` \
+                 (required so standalone `liminika-bench` changes fire 3-OS Rust CI)"
+                    .to_string(),
+            );
+        }
+        let hygiene_patterns = extract_changes_filter_patterns(&active, "hygiene");
+        if !hygiene_patterns.iter().any(|p| p == "'tools/**'") {
+            violations.push(
+                "CI parity gate: `changes` `hygiene:` path filter missing `'tools/**'`".to_string(),
+            );
+        }
+        let eval_patterns = extract_changes_filter_patterns(&active, "eval");
+        if !eval_patterns
+            .iter()
+            .any(|p| p == "'archive/eval/candle_eval/**'")
+        {
+            violations.push(
+                "CI parity gate: `changes` `eval:` path filter missing \
+                 `'archive/eval/candle_eval/**'`"
+                    .to_string(),
+            );
+        }
+        if !extract_changes_filter_patterns(&active, "bench").is_empty()
+            || active.contains("steps.filter.outputs.bench")
+        {
+            violations.push(
+                "CI parity gate: `changes` contains retired standalone `bench:` filter/output \
+                 (fold `'tools/bench/**'` directly into `rust:`)"
+                    .to_string(),
+            );
         }
         for ghost in ["'scripts/**'", "'cmake/**'"] {
             if active.contains(ghost) {
@@ -365,6 +317,19 @@ pub(super) fn audit_changes_miri_spec_ci_parity(
                          permitted)"
                     ));
                 }
+            }
+        }
+    }
+
+    // Verify 3-OS Rust + MSRV jobs all fire when `rust == 'true'` (including `tools/bench/**`).
+    for job_id in ["rust-check-matrix", "macos-unified-check", "msrv-check"] {
+        if let Some(job) = wf.jobs.iter().find(|j| j.id == job_id) {
+            let expr = job.if_expr.as_deref().unwrap_or("");
+            if eval_atom(expr, &["needs.changes.outputs.rust=='true'"]) != Some(true) {
+                violations.push(format!(
+                    "CI parity gate: `{job_id}` job `if:` must fire when \
+                     `needs.changes.outputs.rust == 'true'`"
+                ));
             }
         }
     }

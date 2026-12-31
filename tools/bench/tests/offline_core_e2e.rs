@@ -700,3 +700,48 @@ fn track_c_schedules_window_grading_and_aggregation_match_contracts() {
     );
     let _ = Path::new("ok");
 }
+
+#[test]
+fn cli_run_help_flags_exit_zero_and_u64_json_preserves_full_precision() {
+    let bin = env!("CARGO_BIN_EXE_liminika-bench");
+    for args in [
+        vec!["run", "--help"],
+        vec!["run", "-h"],
+        vec!["run", "--mode", "diag", "--help"],
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("spawn liminika-bench");
+        assert!(
+            out.status.success(),
+            "expected exit 0 for `{args:?}`, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Usage: liminika-bench run [OPTIONS]"),
+            "missing run usage header for `{args:?}`: {stdout}"
+        );
+        assert!(
+            stdout.contains("--output-dir") && stdout.contains("--evaluation-tier"),
+            "missing expected run flags in help for `{args:?}`"
+        );
+    }
+
+    // Values > i64::MAX (such as stable_prefix_digest) must round-trip losslessly.
+    let big = 10_753_010_168_175_258_123u64;
+    let raw = format!(r#"{{"max_u64":{},"stable_prefix_digest":{big}}}"#, u64::MAX);
+    let parsed = parse_json(&raw).expect("parse high u64");
+    assert_eq!(
+        parsed
+            .get("stable_prefix_digest")
+            .and_then(JsonValue::as_u64),
+        Some(big)
+    );
+    assert_eq!(
+        parsed.get("max_u64").and_then(JsonValue::as_u64),
+        Some(u64::MAX)
+    );
+    assert_eq!(parsed.to_compact_json(), raw);
+}

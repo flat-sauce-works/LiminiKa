@@ -84,7 +84,7 @@ pub struct GradeResult {
 }
 
 impl GradeResult {
-    /// Serializes this grade into JSON primitives matching `tools/bench/scoring.py::GradeResult`.
+    /// Serializes this grade into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -407,7 +407,7 @@ pub fn detect_repetition_collapse(text: &str) -> bool {
     false
 }
 
-/// Optional grading inputs mirroring `tools/bench/scoring.py::grade_response` keyword options.
+/// Optional grading inputs passed to [`grade_response`].
 #[derive(Debug, Clone, Default)]
 pub struct GradeOptions<'a> {
     /// Non-`None` turn error message (triggers fail-closed grade).

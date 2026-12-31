@@ -730,7 +730,9 @@ fn sanitize_props_value(value: &JsonValue, depth: usize) -> Option<JsonValue> {
         return None;
     }
     match value {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) => Some(value.clone()),
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::UInt(_) => {
+            Some(value.clone())
+        }
         JsonValue::Float(f) => f.is_finite().then_some(JsonValue::Float(*f)),
         JsonValue::Str(s) => {
             if has_disallowed_control_or_bidi(s) || find_host_path_violation(s).is_some() {
@@ -1032,6 +1034,10 @@ fn scan_pii_node(
             }
         }
         JsonValue::Str(s) => scan_pii_str(s, sensitive_tokens, path, key_name, violations),
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => {}
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::UInt(_)
+        | JsonValue::Float(_) => {}
     }
 }

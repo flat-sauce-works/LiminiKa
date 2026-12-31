@@ -11,8 +11,8 @@ flowchart TD
 Human["Human Maintainer<br/>(Amendment Sovereignty)"]
 subgraph StaticEnvelope["Static Verification Envelope (xtask/src/envelope/)"]
 EnvData["envelope/{allowlist,axioms,boundary_cells,excisions,invariants,policy,wire,workspace}.rs<br/>(23 invariants, 168 typed anchors)"]
-Scanner["scanner/{c_header,const_extract,crypto,json,manifest,repo_tree,rust_ir,rust_lex}.rs<br/>scanner/{text_match,workflow_yaml}.rs<br/>(Generic Zero-Dep Conformance Primitives)"]
-Gates["gates/{allowlist,axioms,axioms_ea04,axioms_ea04_scrub,boundary_coverage,c_header_parity}.rs<br/>gates/{constitution,dag,dead_audit,excisions,integrity_audit,passport}.rs<br/>gates/{purity,purity_metadata,tree_audit,verification,wire_audit,workflow_audit}.rs<br/>gates/{workflow_ci_parity}.rs<br/>(Read-Only Checks + Positive Controls)"]
+Scanner["scanner/{c_header,const_extract,crypto,json,manifest,polyglot,repo_tree,rust_ir}.rs<br/>scanner/{rust_lex,text_match,workflow_yaml}.rs<br/>(Generic Zero-Dep Conformance Primitives)"]
+Gates["gates/{allowlist,axioms,axioms_ea04,axioms_ea04_scrub,boundary_coverage,c_header_parity}.rs<br/>gates/{constitution,dag,dead_audit,excisions,integrity_audit,passport}.rs<br/>gates/{polyglot_terminal,purity,purity_metadata,tree_audit,verification,wire_audit}.rs<br/>gates/{workflow_audit,workflow_ci_parity}.rs<br/>(Read-Only Checks + Positive Controls)"]
 Render["render/{abi_manifest,allowlist_map,architecture_map,benchmarks,boundary_cell_map,excision_map,verification_map}.rs<br/>(Write-Only Sinks)"]
 end
 subgraph DynamicEnvelope["Dynamic Verification Envelope (whole_view_dst + diff + fault injection)"]
@@ -143,8 +143,7 @@ Verified in `.github/workflows/ci.yml` so specialized checks cannot be silently 
 | xtask copyleft scan | [`license-ip-gate`](../../.github/workflows/ci.yml) | Single-source-of-truth copyleft keyword prohibition in Layer 1. |
 | xtask envelope + self-tests | [`hygiene-and-arch-check`](../../.github/workflows/ci.yml) | Static envelope gates, map freshness, and positive-control mutation self-tests. |
 | CMake + CTest C11/C++20 | [`cpp-build-matrix`](../../.github/workflows/ci.yml) | Native C11/C++20 static and shared ABI compilation, sanitizers, and smoke tests. |
-| Python bench harness (Linux & Windows) | [`bench-harness-unit-matrix`](../../.github/workflows/ci.yml) | Zero-pip offline unit suite for tools/bench across Linux and Windows (macOS in macos-unified-check). |
-| macOS unified Rust, C/C++ & bench check | [`macos-unified-check`](../../.github/workflows/ci.yml) | Single serialized macOS job with 3-way step isolation (bench, native Rust, C/C++ FFI). |
+| macOS unified Rust & C/C++ FFI check | [`macos-unified-check`](../../.github/workflows/ci.yml) | Single serialized macOS job with 2-way step isolation (native Rust + bench, C/C++ FFI). |
 | Miri Strict Provenance | [`miri`](../../.github/workflows/ci.yml) | Undefined-behavior and strict-provenance verification for Lv.0..Lv.2 and FFI. |
 | Rustdoc + WASM + Fuzz compile | [`rust-check-matrix`](../../.github/workflows/ci.yml) | WASM portability across 10 crates, clean rustdoc, and fuzz compilation. |
 | lychee offline link check | [`docs-check`](../../.github/workflows/ci.yml) | Offline relative Markdown link verification across docs and security policy. |

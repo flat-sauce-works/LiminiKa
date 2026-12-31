@@ -19,7 +19,7 @@ use crate::scanner::{
 };
 
 use super::workflow_ci_parity::{
-    audit_changes_miri_spec_ci_parity, audit_macos_and_bench_ci_parity,
+    audit_changes_miri_spec_ci_parity, audit_macos_and_rust_bench_ci_parity,
 };
 
 fn push_fmt_diff(
@@ -598,6 +598,7 @@ const STANDING_SHADOW_RELEASE_TOKENS: &[&str] = &[
         "--test environment_e2e"
     ),
     "cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e",
+    "cargo test --locked --release -p liminika-bench",
     concat!(
         "cargo run --locked --release -p liminika-cli -- verify --conformance ",
         "--target all --seeds 32 --steps 16 --json"
@@ -775,7 +776,7 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
         }
     }
 
-    audit_macos_and_bench_ci_parity(&wf, &jobs, &mut violations);
+    audit_macos_and_rust_bench_ci_parity(&wf, &jobs, &mut violations);
     audit_changes_miri_spec_ci_parity(&wf, &jobs, &mut violations);
 
     violations.extend(audit_ci_yaml_isolated_workspaces(ci_yaml, SUB_MANIFESTS));
@@ -1131,53 +1132,28 @@ mod tests {
                 .any(|v| v.contains("app_sandbox_runtime_e2e"))
         );
 
-        let missing_py_unix = live_ci.replacen(
-            "python3 -B -m unittest discover -s tools/bench -p \"test_*.py\" -v",
-            "true",
+        let missing_bench_rel = live_ci.replacen(
+            "          cargo test --locked --release -p liminika-bench\n",
+            "",
             1,
         );
-        assert_ne!(missing_py_unix, live_ci);
+        assert_ne!(missing_bench_rel, live_ci);
         assert!(
-            audit_ci_yaml_pins_and_matrix(&missing_py_unix)
+            audit_ci_yaml_pins_and_matrix(&missing_bench_rel)
                 .iter()
-                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("Linux Python"))
+                .any(|v| v.contains("cargo test --locked --release -p liminika-bench"))
         );
 
-        let missing_py_win = live_ci.replacen(
-            "python -B -m unittest discover -s tools/bench -p \"test_*.py\" -v",
-            "Write-Output ok",
-            1,
+        let readded_py_job = format!(
+            "{live_ci}\n  stray-python-bench-job:\n    runs-on: ubuntu-latest\n    \
+             permissions:\n      contents: read\n    steps:\n      \
+             - run: python3 -B -m unittest discover -s tools/bench\n"
         );
-        assert_ne!(missing_py_win, live_ci);
+        let py_hits = audit_ci_yaml_pins_and_matrix(&readded_py_job);
         assert!(
-            audit_ci_yaml_pins_and_matrix(&missing_py_win)
+            py_hits
                 .iter()
-                .any(|v| v.contains("bench-harness-unit-matrix")
-                    && v.contains("Windows `shell: pwsh`"))
-        );
-
-        let missing_win_os = live_ci.replacen(
-            "os: [ubuntu-latest, windows-latest]",
-            "os: [ubuntu-latest]",
-            1,
-        );
-        assert_ne!(missing_win_os, live_ci);
-        assert!(
-            audit_ci_yaml_pins_and_matrix(&missing_win_os)
-                .iter()
-                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("windows-latest"))
-        );
-
-        let missing_linux_os = live_ci.replacen(
-            "os: [ubuntu-latest, windows-latest]",
-            "os: [windows-latest]",
-            1,
-        );
-        assert_ne!(missing_linux_os, live_ci);
-        assert!(
-            audit_ci_yaml_pins_and_matrix(&missing_linux_os)
-                .iter()
-                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("ubuntu-latest"))
+                .any(|v| v.contains("retired Python `tools/bench` unittest"))
         );
     }
 
@@ -1200,7 +1176,7 @@ mod tests {
             "comment-only macos mention must not trigger single-macOS-job gate"
         );
 
-        // Negative 1: re-adding `macos-latest` to `bench-harness-unit-matrix` matrix.os.
+        // Negative 1: re-adding `macos-latest` to a matrix job.
         let matrix_macos = live_ci.replacen(
             "        os: [ubuntu-latest, windows-latest]",
             "        os: [ubuntu-latest, windows-latest, macos-latest]",
@@ -1209,8 +1185,7 @@ mod tests {
         assert!(
             audit_ci_yaml_pins_and_matrix(&matrix_macos)
                 .iter()
-                .any(|v| v.contains("single-macOS-job invariant")
-                    && v.contains("bench-harness-unit-matrix"))
+                .any(|v| v.contains("single-macOS-job invariant"))
         );
 
         // Negative 2: adding a separate job with scalar `runs-on: macOS-15`.
@@ -1259,24 +1234,10 @@ mod tests {
                 .any(|v| v.contains("must remain the sole macOS runner job"))
         );
 
-        // Negative 6: removing `macos-unified-check` Python tools/bench step.
+        // Negative 6: dropping `if:` from a shared setup step inside `macos-unified-check`.
         let (prefix, macos_rest) = live_ci
             .split_once("  macos-unified-check:")
             .expect("macos-unified-check must exist");
-        let missing_macos_py_rest = macos_rest.replacen(
-            "python3 -B -m unittest discover -s tools/bench -p \"test_*.py\" -v",
-            "true",
-            1,
-        );
-        assert_ne!(missing_macos_py_rest, macos_rest);
-        let missing_macos_py = format!("{prefix}  macos-unified-check:{missing_macos_py_rest}");
-        assert!(
-            audit_ci_yaml_pins_and_matrix(&missing_macos_py)
-                .iter()
-                .any(|v| v.contains("macos-unified-check") && v.contains("missing macOS Python"))
-        );
-
-        // Negative 7: dropping `if:` from a shared setup step inside `macos-unified-check`.
         let rust_step_guard = "      - name: Install Rust toolchain\n        \
             if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' \
             || (github.event_name == 'push' && github.ref == 'refs/heads/main') \
@@ -1291,7 +1252,7 @@ mod tests {
                 .any(|v| v.contains("Install Rust toolchain") && v.contains("missing a step-level"))
         );
 
-        // Negative 8: leaking `schedule` into a shared setup step `if:` inside `macos-unified-check`.
+        // Negative 7: leaking `schedule` into a shared setup step `if:` inside `macos-unified-check`.
         let leaked_sched_guard = "      - name: Enable Rust caching (macOS unified)\n        \
             if: ${{ needs.changes.outputs.cpp == 'true' || needs.changes.outputs.rust == 'true' \
             || (github.event_name == 'push' && github.ref == 'refs/heads/main') \
@@ -1308,72 +1269,10 @@ mod tests {
             audit_ci_yaml_pins_and_matrix(&leaked_sched)
                 .iter()
                 .any(|v| v.contains("Enable Rust caching (macOS unified)")
-                    && v.contains("exclude bench-only and schedule"))
+                    && v.contains("exclude schedule"))
         );
 
-        // Negative 9: placing macOS Python `tools/bench` step after `Install Rust toolchain`.
-        let py_step_block = concat!(
-            "      - name: Run zero-pip Python bench harness unit tests (macOS)\n",
-            "        if: ${{ needs.changes.outputs.bench == 'true' || ",
-            "(github.event_name == 'push' && github.ref == 'refs/heads/main') || ",
-            "github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}\n",
-            "        run: |\n",
-            "          python3 -B -m unittest discover -s tools/bench ",
-            "-p \"test_*.py\" -v\n\n",
-        );
-        let rust_install_block = concat!(
-            "      - name: Install Rust toolchain\n",
-            "        if: ${{ needs.changes.outputs.cpp == 'true' || ",
-            "needs.changes.outputs.rust == 'true' || ",
-            "(github.event_name == 'push' && github.ref == 'refs/heads/main') || ",
-            "github.event_name == 'workflow_dispatch' }}\n",
-            "        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 ",
-            "# master\n",
-            "        with:\n",
-            "          toolchain: stable\n",
-            "          components: clippy\n\n",
-        );
-        let swapped_pair = format!("{rust_install_block}{py_step_block}");
-        let orig_pair = format!("{py_step_block}{rust_install_block}");
-        let swapped_rest = macos_rest.replacen(&orig_pair, &swapped_pair, 1);
-        assert_ne!(swapped_rest, macos_rest);
-        let swapped_ci = format!("{prefix}  macos-unified-check:{swapped_rest}");
-        assert!(
-            audit_ci_yaml_pins_and_matrix(&swapped_ci)
-                .iter()
-                .any(|v| v.contains("must run before `Install Rust toolchain`"))
-        );
-
-        // Negative 10: dropping `schedule` from `macos-unified-check` job-level `if:`.
-        let dropped_job_sched_rest =
-            macos_rest.replacen(" || github.event_name == 'schedule')", ")", 1);
-        assert_ne!(dropped_job_sched_rest, macos_rest);
-        let dropped_job_sched = format!("{prefix}  macos-unified-check:{dropped_job_sched_rest}");
-        assert!(
-            audit_ci_yaml_pins_and_matrix(&dropped_job_sched)
-                .iter()
-                .any(|v| v.contains("macos-unified-check") && v.contains("job `if:`"))
-        );
-
-        // Negative 11: dropping `$LASTEXITCODE` guard on Windows `bench-harness-unit-matrix` step.
-        let (py_prefix, py_rest) = live_ci
-            .split_once("  bench-harness-unit-matrix:")
-            .expect("bench-harness-unit-matrix must exist");
-        let missing_win_ec_rest = py_rest.replacen(
-            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n",
-            "",
-            1,
-        );
-        assert_ne!(missing_win_ec_rest, py_rest);
-        let missing_win_ec =
-            format!("{py_prefix}  bench-harness-unit-matrix:{missing_win_ec_rest}");
-        assert!(
-            audit_ci_yaml_pins_and_matrix(&missing_win_ec)
-                .iter()
-                .any(|v| v.contains("bench-harness-unit-matrix") && v.contains("$LASTEXITCODE"))
-        );
-
-        // Negative 12: leaking `cpp` into macOS Rust-only test step breaks 3-way isolation.
+        // Negative 8: leaking `cpp` into macOS Rust-only test step breaks 2-way isolation.
         let leak_cpp_rest = macos_rest.replacen(
             "      - name: Run macOS Clippy, Doc & Workspace Tests\n        \
              if: ${{ needs.changes.outputs.rust == 'true'",
@@ -1389,7 +1288,7 @@ mod tests {
                 .any(|v| v.contains("Rust-only step") && v.contains("excluding cpp-only"))
         );
 
-        // Negative 13: leaking `rust` into macOS C++-only FFI step breaks 3-way isolation.
+        // Negative 9: leaking `rust` into macOS C++-only FFI step breaks 2-way isolation.
         let leak_rust_rest = macos_rest.replacen(
             "      - name: Verify C11/C++20 Headers & CMake Static + Shared FFI CTest (macOS)\n        \
              if: ${{ needs.changes.outputs.cpp == 'true'",
@@ -1405,7 +1304,7 @@ mod tests {
                 .any(|v| v.contains("C/C++ step") && v.contains("excluding rust-only"))
         );
 
-        // Negative 14: re-introducing `wasm32-unknown-unknown` in `macos-unified-check`.
+        // Negative 10: re-introducing `wasm32-unknown-unknown` in `macos-unified-check`.
         let wasm_macos_rest = macos_rest.replacen(
             "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings\n",
             "rustup target add wasm32-unknown-unknown\n          \
@@ -1420,12 +1319,20 @@ mod tests {
                 .any(|v| v.contains("macos-unified-check") && v.contains("wasm32-unknown-unknown"))
         );
 
-        // Negative 15: ghost/unauthorized filters in `changes`, `miri` leaking `rust`,
+        // Negative 11: removing `'tools/bench/**'` from `rust:` filter breaks 3-OS Rust bench CI.
+        let missing_bench_filter = live_ci.replacen("              - 'tools/bench/**'\n", "", 1);
+        assert_ne!(missing_bench_filter, live_ci);
+        assert!(
+            audit_ci_yaml_pins_and_matrix(&missing_bench_filter)
+                .iter()
+                .any(|v| v.contains("`rust:` path filter missing `'tools/bench/**'`"))
+        );
+
+        // Negative 12: ghost/unauthorized filters in `changes`, `miri` leaking `rust`,
         // and redundant `spec` test.
         let ghost_filter_ci = live_ci.replacen(
-            "            bench:\n              - 'tools/bench/**'\n",
+            "              - 'tools/bench/**'\n",
             concat!(
-                "            bench:\n",
                 "              - 'tools/bench/**'\n",
                 "              - 'scripts/**'\n",
                 "              - 'archive/eval/stray_bench/**'\n",

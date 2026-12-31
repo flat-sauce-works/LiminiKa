@@ -1114,7 +1114,7 @@ mod tests {
             "platform/fs/src/lib.rs",
             "apps/liminika/cli/src/main.rs",
             "docs/maps/ARCHITECTURE_MAP.md",
-            "tools/bench/run_bench.py",
+            "tools/bench/src/main.rs",
             "xtask/src/main.rs",
         ]
         .into_iter()

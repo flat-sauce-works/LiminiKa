@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Track C-Base offline schedule generation, symmetric `<= 4,096 B` sliding window, probe
-//! grading, and equal-denominator probe aggregation matching `tools/bench/track_c.py`.
+//! grading, and equal-denominator probe aggregation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -70,7 +70,7 @@ pub struct TrackCProbeSpec {
 }
 
 impl TrackCProbeSpec {
-    /// Serializes this probe specification into JSON primitives matching `tools/bench/track_c.py`.
+    /// Serializes this probe specification into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -165,7 +165,7 @@ pub struct TrackCScheduleEvent {
 }
 
 impl TrackCScheduleEvent {
-    /// Serializes this event into JSON primitives matching `tools/bench/track_c.py`.
+    /// Serializes this event into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -177,13 +177,10 @@ impl TrackCScheduleEvent {
             "event_type".to_string(),
             JsonValue::Str(self.event_type.clone()),
         );
-        obj.insert(
-            "scope_key".to_string(),
-            JsonValue::Int(self.scope_key as i64),
-        );
+        obj.insert("scope_key".to_string(), JsonValue::from_u64(self.scope_key));
         obj.insert(
             "generation".to_string(),
-            JsonValue::Int(self.generation as i64),
+            JsonValue::from_u64(self.generation),
         );
         obj.insert("kind".to_string(), JsonValue::Str(self.kind.clone()));
         obj.insert("text".to_string(), JsonValue::Str(self.text.clone()));
@@ -223,7 +220,7 @@ pub struct TrackCProbeGrade {
 }
 
 impl TrackCProbeGrade {
-    /// Serializes this probe grade into JSON primitives matching `tools/bench/track_c.py`.
+    /// Serializes this probe grade into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -288,9 +285,9 @@ fn req_usize(obj: &JsonValue, key: &str, ctx: &str) -> Result<usize, String> {
 fn req_u64(obj: &JsonValue, key: &str, ctx: &str) -> Result<u64, String> {
     let val = obj
         .get(key)
-        .and_then(JsonValue::as_i64)
         .ok_or_else(|| format!("{ctx}: missing integer `{key}`"))?;
-    u64::try_from(val).map_err(|_| format!("{ctx}: negative `{key}`: {val}"))
+    val.as_u64()
+        .ok_or_else(|| format!("{ctx}: expected non-negative u64 `{key}`"))
 }
 
 fn req_str_val<'a>(obj: &'a JsonValue, key: &str, ctx: &str) -> Result<&'a str, String> {

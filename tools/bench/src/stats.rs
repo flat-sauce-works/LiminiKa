@@ -1,8 +1,7 @@
 // name: tools/bench/src/stats.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency statistical primitives, Track A/B aggregators, and turn-time equation checks
-//! matching `tools/bench/stats.py`.
+//! Zero-dependency statistical primitives, Track A/B aggregators, and turn-time equation checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -173,7 +172,7 @@ pub struct WilsonCi {
 }
 
 impl WilsonCi {
-    /// Serializes this interval into JSON primitives matching `tools/bench/stats.py::wilson_ci_95`.
+    /// Serializes this interval into canonical JSON primitives.
     #[must_use]
     pub fn to_json(self) -> JsonValue {
         let mut obj = BTreeMap::new();

@@ -35,8 +35,8 @@ flowchart TD
     AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, WASM, 0 ext deps, 22223 prod LOC)"]
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs, 0 ext deps, 3262 prod LOC)"]
   end
-  ToolsBench["Envelope Tool liminika-bench<br/>(std, 0 unsafe, 0 ext deps, 11838 prod LOC)"]
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 30406 prod LOC)"]
+  ToolsBench["Envelope Tool liminika-bench<br/>(std, 0 unsafe, 0 ext deps, 11942 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 31250 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -119,9 +119,9 @@ flowchart TD
 | Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 2711 | 0 | `std`, `0 unsafe`, `0 float` |
 | Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 22223 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 3262 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
-| Tooling (`xtask/`, `tools/`) | `Envelope` | Envelope Tool | `liminika-bench` | `tools/bench` | 11838 | 0 | `std`, `0 unsafe` |
-| Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 30406 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **19 crates** | — | **161115** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
+| Tooling (`xtask/`, `tools/`) | `Envelope` | Envelope Tool | `liminika-bench` | `tools/bench` | 11942 | 0 | `std`, `0 unsafe` |
+| Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 31250 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **19 crates** | — | **162063** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -166,10 +166,10 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `Envelope` | `envelope/ci` | 5 |
 | `Envelope` | `envelope/governance` | 9 |
 | `Envelope` | `envelope/workspace` | 8 |
-| `Envelope` | `envelope/xtask` | 55 |
+| `Envelope` | `envelope/xtask` | 57 |
 | `Envelope` | `examples` | 4 |
 | `Envelope` | `fuzz` | 8 |
-| `Envelope` | `tools/bench` | 57 |
+| `Envelope` | `tools/bench` | 47 |
 | `System R0 (Abstraction)` | `r0/core` | 14 |
 | `System R0 (Abstraction)` | `r0/kernel` | 14 |
 | `System R0 (Abstraction)` | `r0/liminal` | 11 |
@@ -182,11 +182,38 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R1 (Interpretation)` | `r1/shadow` | 18 |
 | `System R1 (Interpretation)` | `r1/spec` | 6 |
 | `System R2 (Realization)` | `app/cli` | 18 |
-| `System R2 (Realization)` | `app/kit` | 58 |
+| `System R2 (Realization)` | `app/kit` | 57 |
 | `System R2 (Realization)` | `app/llama` | 18 |
 | `System R2 (Realization)` | `app/models` | 1 |
 | `System R2 (Realization)` | `r2/crypto` | 2 |
 | `System R2 (Realization)` | `r2/fs` | 7 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 5 |
-| **Total** | **32 circular paths** | **515** |
+| **Total** | **32 circular paths** | **506** |
+
+## Polyglot Terminal Inventory (`ffi/` Only)
+
+Non-Rust executable code is confined strictly to `ffi/` (outside `ffi/`: **0** code files, **0** shebang scripts; enforced by `xtask` `polyglot_terminal`). Each `ffi/bindings/` leaf unit (flat `<lang>/` or `4^d` folded `{native,vm,script,wasm}/<lang>/`) caps Bucket 1 production code at `<= 4` files, `<= 2000` lines/file, and `<= 2400` total lines.
+
+| Surface / Leaf Unit | Layout | Bucket 1 Prod (Files / Lines) | Bucket 2 Manifest/Header/Example | Bucket 3 Tests (Files / Lines) |
+| :--- | :--- | ---: | ---: | ---: |
+| `ffi/include` (C/C++ ABI headers) | C-ABI | — | 4 / 1321 | — |
+| `ffi/examples` (C/C++ examples) | C-ABI | — | 1 / 185 | — |
+| `ffi/tests` (C/C++ CTest suite) | C-ABI | — | — | 2 / 2444 |
+| `ffi/bindings/python` | `flat` | 2 / 1748 | 1 | 1 / 1251 |
+
+## Public Environment Variable Surface (`LMNK_*` vs. FFI Boundary)
+
+Auto-extracted directly from primary source parsers (`apps/liminika/kit/src/environment_parse.rs` and `ffi/`). Secret-bearing `LMNK_*` names fail closed in the environment resolver; FFI binding variables (`LMNK_FFI_*`, `LMNK_ABI_MANIFEST`) stay outside `lmnk.conf` (test-only deterministic seeds such as `LMNK_DIFF_SEED` and `LMNK_DST_SEED` are omitted from runtime resolution).
+
+| Env Variable | Surface | `lmnk.conf` Key | Primary Source |
+| :--- | :--- | :--- | :--- |
+| `LMNK_CONFIG` | Layer 1 (Base) | forbidden in `lmnk.conf` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_HOME` | Layer 1 (Base) | `home_dir` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_DATA_DIR` | Layer 1 (Base) | `data_dir` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_STATE_DIR` | Layer 1 (Base) | `state_dir` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_MODELS_DIR` | Layer 2 (`llama`) | `models_dir` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_MODEL_PATH` | Layer 2 (`llama`) | `model_path` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_INFERENCE_BIN` | Layer 2 (`llama`) | `inference_bin` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_ABI_MANIFEST` | FFI Binding / CTest | — (outside `lmnk.conf`) | `ffi/tests/CMakeLists.txt` |
+| `LMNK_FFI_LIB` | FFI Binding / CTest | — (outside `lmnk.conf`) | `ffi/bindings/python/liminika_ffi/_abi.py` |
