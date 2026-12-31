@@ -84,6 +84,9 @@ pub(super) fn audit_macos_and_rust_bench_ci_parity(
     const OUT_RUST: &str = "needs.changes.outputs.rust=='true'";
     const OUT_CPP: &str = "needs.changes.outputs.cpp=='true'";
     const EV_SCHED: &str = "github.event_name=='schedule'";
+    const EV_PUSH: &str = "github.event_name=='push'";
+    const REF_MAIN: &str = "github.ref=='refs/heads/main'";
+    const EV_DISPATCH: &str = "github.event_name=='workflow_dispatch'";
 
     let macos_jobs: Vec<&str> = wf
         .jobs
@@ -125,7 +128,10 @@ pub(super) fn audit_macos_and_rust_bench_ci_parity(
         let job_if = macos_job.if_expr.as_deref().unwrap_or("");
         let job_ok = eval_atom(job_if, &[OUT_RUST]) == Some(true)
             && eval_atom(job_if, &[OUT_CPP]) == Some(true)
+            && eval_atom(job_if, &[EV_PUSH, REF_MAIN]) == Some(true)
+            && eval_atom(job_if, &[EV_DISPATCH]) == Some(true)
             && eval_atom(job_if, &[EV_SCHED]) == Some(false)
+            && eval_atom(job_if, &[EV_SCHED, REF_MAIN]) == Some(false)
             && gh_expr_guarantees(job_if, is_macos_rust_cpp_step_trigger);
         if !job_ok {
             violations.push(
@@ -191,7 +197,10 @@ pub(super) fn audit_macos_and_rust_bench_ci_parity(
                 ));
                 continue;
             };
-            let skips_sched = eval_atom(step_if, &[EV_SCHED]) == Some(false);
+            let skips_sched = eval_atom(step_if, &[EV_SCHED]) == Some(false)
+                && eval_atom(step_if, &[EV_SCHED, REF_MAIN]) == Some(false);
+            let on_main_and_dispatch = eval_atom(step_if, &[EV_PUSH, REF_MAIN]) == Some(true)
+                && eval_atom(step_if, &[EV_DISPATCH]) == Some(true);
             let on_rust = eval_atom(step_if, &[OUT_RUST]) == Some(true);
             let on_cpp = eval_atom(step_if, &[OUT_CPP]) == Some(true);
             let is_shared_setup = step.uses.as_deref().is_some_and(|u| {
@@ -210,17 +219,19 @@ pub(super) fn audit_macos_and_rust_bench_ci_parity(
 
             if is_shared_setup {
                 if !(skips_sched
+                    && on_main_and_dispatch
                     && on_rust
                     && on_cpp
                     && gh_expr_guarantees(step_if, is_macos_rust_cpp_step_trigger))
                 {
                     violations.push(format!(
                         "CI parity gate: `macos-unified-check` shared setup step {step_label} \
-                         `if:` must run on cpp/rust and exclude schedule runs"
+                         `if:` must run on cpp/rust/main/dispatch and exclude schedule runs"
                     ));
                 }
             } else if is_cpp_step {
                 if !(skips_sched
+                    && on_main_and_dispatch
                     && on_cpp
                     && !on_rust
                     && gh_expr_guarantees(step_if, is_macos_cpp_only_trigger))
@@ -232,6 +243,7 @@ pub(super) fn audit_macos_and_rust_bench_ci_parity(
                 }
             } else if is_rust_only_step {
                 if !(skips_sched
+                    && on_main_and_dispatch
                     && on_rust
                     && !on_cpp
                     && gh_expr_guarantees(step_if, is_macos_rust_only_trigger))
@@ -242,6 +254,7 @@ pub(super) fn audit_macos_and_rust_bench_ci_parity(
                     ));
                 }
             } else if !(skips_sched
+                && on_main_and_dispatch
                 && (on_rust || on_cpp)
                 && gh_expr_guarantees(step_if, is_macos_rust_cpp_step_trigger))
             {
@@ -263,7 +276,11 @@ pub(super) fn audit_changes_miri_spec_ci_parity(
     jobs: &BTreeMap<String, String>,
     violations: &mut Vec<String>,
 ) {
-    if let Some(changes_block) = jobs.get("changes") {
+    let Some(changes_block) = jobs.get("changes") else {
+        violations.push("CI parity gate: missing required `changes` path-filter job".to_string());
+        return;
+    };
+    {
         let active = strip_hash_comments(changes_block);
         let rust_patterns = extract_changes_filter_patterns(&active, "rust");
         if !rust_patterns.iter().any(|p| p == "'tools/bench/**'") {
@@ -271,6 +288,12 @@ pub(super) fn audit_changes_miri_spec_ci_parity(
                 "CI parity gate: `changes` `rust:` path filter missing `'tools/bench/**'` \
                  (required so standalone `liminika-bench` changes fire 3-OS Rust CI)"
                     .to_string(),
+            );
+        }
+        let cpp_patterns = extract_changes_filter_patterns(&active, "cpp");
+        if !cpp_patterns.iter().any(|p| p == "'.cargo/**'") {
+            violations.push(
+                "CI parity gate: `changes` `cpp:` path filter missing `'.cargo/**'`".to_string(),
             );
         }
         let hygiene_patterns = extract_changes_filter_patterns(&active, "hygiene");
@@ -299,18 +322,20 @@ pub(super) fn audit_changes_miri_spec_ci_parity(
                     .to_string(),
             );
         }
-        for ghost in ["'scripts/**'", "'cmake/**'"] {
-            if active.contains(ghost) {
-                violations.push(format!(
-                    "CI parity gate: `changes` path filters contain retired/ghost filter `{ghost}`"
-                ));
-            }
-        }
         for raw_line in active.lines() {
             let trimmed = raw_line.trim();
             if let Some(after_dash) = trimmed.strip_prefix("- ") {
                 let pat = after_dash.trim();
-                if pat.starts_with("'archive/eval/") && pat != "'archive/eval/candle_eval/**'" {
+                let unquoted = pat.trim_matches(['\'', '"']);
+                if matches!(unquoted, "scripts/**" | "cmake/**") {
+                    violations.push(format!(
+                        "CI parity gate: `changes` path filters contain retired/ghost filter \
+                         `{pat}`"
+                    ));
+                }
+                if unquoted.starts_with("archive/eval/")
+                    && unquoted != "archive/eval/candle_eval/**"
+                {
                     violations.push(format!(
                         "CI parity gate: `changes` path filters contain unauthorized \
                          `archive/eval/` filter `{pat}` (only `'archive/eval/candle_eval/**'` is \
@@ -321,16 +346,18 @@ pub(super) fn audit_changes_miri_spec_ci_parity(
         }
     }
 
-    // Verify 3-OS Rust + MSRV jobs all fire when `rust == 'true'` (including `tools/bench/**`).
+    // Verify 3-OS Rust + MSRV jobs exist and all fire when `rust == 'true'` (`tools/bench/**`).
     for job_id in ["rust-check-matrix", "macos-unified-check", "msrv-check"] {
-        if let Some(job) = wf.jobs.iter().find(|j| j.id == job_id) {
-            let expr = job.if_expr.as_deref().unwrap_or("");
-            if eval_atom(expr, &["needs.changes.outputs.rust=='true'"]) != Some(true) {
-                violations.push(format!(
-                    "CI parity gate: `{job_id}` job `if:` must fire when \
-                     `needs.changes.outputs.rust == 'true'`"
-                ));
-            }
+        let Some(job) = wf.jobs.iter().find(|j| j.id == job_id) else {
+            violations.push(format!("CI parity gate: missing required job `{job_id}`"));
+            continue;
+        };
+        let expr = job.if_expr.as_deref().unwrap_or("");
+        if eval_atom(expr, &["needs.changes.outputs.rust=='true'"]) != Some(true) {
+            violations.push(format!(
+                "CI parity gate: `{job_id}` job `if:` must fire when \
+                 `needs.changes.outputs.rust == 'true'`"
+            ));
         }
     }
 
@@ -347,7 +374,11 @@ pub(super) fn audit_changes_miri_spec_ci_parity(
         }
     }
 
-    if let Some(spec_job) = wf.jobs.iter().find(|j| j.id == "spec-validation") {
+    let Some(spec_job) = wf.jobs.iter().find(|j| j.id == "spec-validation") else {
+        violations.push("CI parity gate: missing required job `spec-validation`".to_string());
+        return;
+    };
+    {
         let s_if = spec_job.if_expr.as_deref().unwrap_or("");
         if eval_atom(s_if, &["needs.changes.outputs.spec=='true'"]) != Some(true)
             || eval_atom(s_if, &["needs.changes.outputs.rust=='true'"]) != Some(false)

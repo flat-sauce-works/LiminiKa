@@ -744,4 +744,68 @@ fn cli_run_help_flags_exit_zero_and_u64_json_preserves_full_precision() {
         Some(u64::MAX)
     );
     assert_eq!(parsed.to_compact_json(), raw);
+
+    // Non-ASCII / signed unicode escapes fail closed without UTF-8 boundary panics.
+    assert!(parse_json("\"\\uab\u{3042}\"").is_err());
+    assert!(parse_json("\"\\u+041\"").is_err());
+
+    // Basename & PII boundary hardening (mixed slashes, dot segments, non-ASCII verbatim,
+    // underscore-adjacent UUID/IPv4, sensitive key redaction in child paths).
+    for bad in [
+        r"\Users\alice",
+        r"\\?/C:/Users/alice",
+        r"\\./PhysicalDrive0/evil",
+        "/home/./alice",
+        r"C:\Users\.\alice",
+        "\\\\?\\a\u{3042}",
+    ] {
+        assert_eq!(extract_safe_basename(bad), None, "expected None for {bad}");
+    }
+    let tricky_pii = parse_json(
+        r#"{
+            "C:\\Users\\secret_key": {"nested": "host_192.168.1.10"},
+            "uuid_val": "run_11111111-2222-3333-4444-555555555555",
+            "tilde_bs": "~alice\\models",
+            "win_mixed": "\\Users/alice",
+            "file_single": "file:/my_dir/model.gguf"
+        }"#,
+    )
+    .expect("parse tricky pii");
+    let hits = audit_pii_free_with_tokens(&tricky_pii, &[]);
+    assert!(hits.len() >= 6, "expected >=6 PII hits, got: {hits:?}");
+    assert!(
+        !hits.iter().any(|h| h.contains("secret_key")),
+        "sensitive object key must never leak into violation paths: {hits:?}"
+    );
+
+    // Underflowing logprobs and non-positive eps must never produce NaN/Inf in KL divergence.
+    let mut lp_p = BTreeMap::new();
+    lp_p.insert("a".to_string(), -0.1);
+    lp_p.insert("b".to_string(), -2.0);
+    let mut lp_q = BTreeMap::new();
+    lp_q.insert("a".to_string(), -1000.0);
+    lp_q.insert("b".to_string(), -0.1);
+    let div = compute_distribution_divergence(
+        &[("a".to_string(), lp_p)],
+        &[("b".to_string(), lp_q)],
+        0.0,
+    );
+    assert!(div.mean_kl_nats.is_finite() && div.max_kl_nats.is_finite());
+
+    // Stdin subcommands honor --help and fail closed on unknown flags without blocking on stdin.
+    let help_sc = std::process::Command::new(bin)
+        .args(["score-case", "--help"])
+        .output()
+        .expect("spawn score-case --help");
+    assert!(help_sc.status.success());
+    let bad_sc = std::process::Command::new(bin)
+        .args(["score-case", "--bogus"])
+        .output()
+        .expect("spawn score-case --bogus");
+    assert!(!bad_sc.status.success());
+    let run_help_after_unknown = std::process::Command::new(bin)
+        .args(["run", "--unknown", "--help"])
+        .output()
+        .expect("spawn run --unknown --help");
+    assert!(run_help_after_unknown.status.success());
 }

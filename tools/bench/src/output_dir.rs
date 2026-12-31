@@ -39,7 +39,12 @@ fn normalize_lexically(path: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
                     out.push(comp.as_os_str());
                 }
             }
@@ -149,14 +154,20 @@ pub fn resolve_output_dir(
         (validate_output_target_safe(&cand_root, repo_root)?, "cli")
     } else if let Some((raw_data, orig)) = data_dir
         && orig != ValueOrigin::OsDefault
-        && !raw_data.is_empty()
+        && !raw_data.trim().is_empty()
     {
         if has_disallowed_control_or_bidi(raw_data) {
             return Err(
                 "resolved data_dir contains disallowed control or BiDi characters".to_string(),
             );
         }
-        let cand = Path::new(raw_data).join("bench");
+        let raw_path = Path::new(raw_data);
+        let base_data = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            base_cwd.join(raw_path)
+        };
+        let cand = base_data.join("bench");
         (
             validate_output_target_safe(&cand, repo_root)?,
             "env_data_dir",
@@ -169,7 +180,15 @@ pub fn resolve_output_dir(
         )
     };
 
-    let raw_out = safe_root.join(mode).join(run_id);
+    let mode_dir = safe_root.join(mode);
+    if let Ok(meta) = fs::symlink_metadata(&mode_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write through symlink mode directory: {mode}"
+        ));
+    }
+    let raw_out = mode_dir.join(run_id);
     if let Ok(meta) = fs::symlink_metadata(&raw_out)
         && meta.file_type().is_symlink()
     {

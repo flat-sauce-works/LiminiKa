@@ -214,10 +214,25 @@ pub(crate) fn parse_csv_filter(
     Ok(Some(set))
 }
 
+const MAX_TEMPERATURE_MILLI: u32 = 2_000;
+
+fn validate_safe_model_id(model_id: &str, source: &str) -> Result<(), String> {
+    if extract_safe_basename(model_id).as_deref() != Some(model_id)
+        || model_id.contains('/')
+        || model_id.contains('\\')
+    {
+        return Err(format!(
+            "{source} model_id must be a single safe filename segment without separators"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates CLI flag combinations fail-closed before launching any sidecar or workload.
 ///
 /// # Errors
-/// Returns an error on unsupported modes/tracks/tiers, contradictory flags, or invalid endpoints.
+/// Returns an error on unsupported modes/tracks/tiers, contradictory flags, unsafe identifiers,
+/// out-of-range numeric bounds, or invalid endpoints.
 pub fn validate_run_config(cfg: &LiveRunConfig) -> Result<EvaluationTier, String> {
     if !matches!(cfg.mode.as_str(), "dev" | "eval" | "diag") {
         return Err(format!("unsupported --mode `{}`", cfg.mode));
@@ -230,11 +245,24 @@ pub fn validate_run_config(cfg: &LiveRunConfig) -> Result<EvaluationTier, String
     if !matches!(cfg.arbiter_top_logprobs, 0 | 5) {
         return Err("--arbiter-top-logprobs must be 0 or 5".to_string());
     }
+    if cfg.temperature_milli > MAX_TEMPERATURE_MILLI {
+        return Err(format!(
+            "--temperature-milli must be <= {MAX_TEMPERATURE_MILLI}"
+        ));
+    }
     if cfg.env_overrides.model_path.is_some() && cfg.models.is_some() {
         return Err("--model-path and --models cannot be combined".to_string());
     }
-    if cfg.resume && cfg.run_id.is_none() {
-        return Err("--resume requires an explicit --run-id".to_string());
+    if cfg.resume {
+        if cfg.run_id.is_none() {
+            return Err("--resume requires an explicit --run-id".to_string());
+        }
+        if cfg.mode == "diag" || !matches!(cfg.track.as_str(), "c1" | "c2") {
+            return Err(
+                "--resume is supported strictly for Track C-Base (--track c1 or c2 in dev/eval)"
+                    .to_string(),
+            );
+        }
     }
     if let Some(ref rid) = cfg.run_id
         && (extract_safe_basename(rid).as_deref() != Some(rid.as_str())
@@ -252,7 +280,11 @@ pub fn validate_run_config(cfg: &LiveRunConfig) -> Result<EvaluationTier, String
         return Err("--max-tokens must be > 0".to_string());
     }
     let _ = compute_timeout_contract(cfg.turn_timeout_sec)?;
-    let _ = parse_csv_filter(cfg.models.as_deref(), "--models")?;
+    if let Some(models) = parse_csv_filter(cfg.models.as_deref(), "--models")? {
+        for m in &models {
+            validate_safe_model_id(m, "--models")?;
+        }
+    }
     let _ = parse_csv_filter(cfg.topics.as_deref(), "--topics")?;
     let _ = parse_csv_filter(cfg.langs.as_deref(), "--langs")?;
     if let Some(ref ep) = cfg.endpoint {
@@ -518,6 +550,7 @@ pub(crate) fn load_managed_targets(
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "acquisition model entry missing `model_id`".to_string())?
             .to_string();
+        validate_safe_model_id(&model_id, "acquisition manifest")?;
         let lic = entry
             .get("license")
             .and_then(JsonValue::as_str)

@@ -210,9 +210,11 @@ pub fn probe_host_memory_total_mib() -> Option<u64> {
     }
 }
 
-/// Probes anonymous primary GPU device memory (`free_mib`, `total_mib`) in MiB via a verified
+/// Probes anonymous primary compute device memory (`free_mib`, `total_mib`) in MiB via a verified
 /// system `nvidia-smi` binary (`DeviceMemoryReading::UNOBSERVED` when unavailable, unsupported,
 /// timed out, or malformed; never panics and never invokes a shell or `PATH` lookup).
+///
+/// Note: rejects leaf symlinks fail-closed under CWE-426 defense (`validate_executable_path`).
 #[must_use]
 pub fn probe_device_memory_mib() -> DeviceMemoryReading {
     #[cfg(windows)]

@@ -103,6 +103,9 @@ impl MockLlamaServer {
     fn start(behavior: MockBehavior) -> Self {
         let listener =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind mock loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set mock listener nonblocking");
         let addr = listener.local_addr().expect("local_addr");
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(MockServerState {
@@ -115,16 +118,19 @@ impl MockLlamaServer {
         let stop_bg = Arc::clone(&stop);
         let state_bg = Arc::clone(&state);
         let join = thread::spawn(move || {
-            for incoming in listener.incoming() {
-                if stop_bg.load(Ordering::Acquire) {
-                    break;
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        handle_mock_connection(&mut stream, &state_bg);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
                 }
-                let Ok(mut stream) = incoming else {
-                    break;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                handle_mock_connection(&mut stream, &state_bg);
             }
         });
         Self {
@@ -1042,4 +1048,42 @@ fn test_os_independent_raii_sidecar_reap_and_temp_dir_cleanup() {
         log_path.is_file(),
         "dedicated child log file must be created and released cleanly"
     );
+
+    // Upfront CLI validation rejects path-traversal model_id, out-of-range temperature/timeout,
+    // and --resume on non-Track-C modes/tracks fail-closed before launching any sidecar.
+    let tel = UnobservedHostTelemetry::new();
+    let traversal_cfg = LiveRunConfig {
+        models: Some("../../escape".to_string()),
+        ..Default::default()
+    };
+    assert!(run_live_bench(&traversal_cfg, &tel).is_err());
+
+    let hot_temp_cfg = LiveRunConfig {
+        temperature_milli: 2_001,
+        ..Default::default()
+    };
+    assert!(run_live_bench(&hot_temp_cfg, &tel).is_err());
+
+    let huge_timeout_cfg = LiveRunConfig {
+        turn_timeout_sec: 1e308,
+        ..Default::default()
+    };
+    assert!(run_live_bench(&huge_timeout_cfg, &tel).is_err());
+
+    let bad_resume_diag = LiveRunConfig {
+        mode: "diag".to_string(),
+        resume: true,
+        run_id: Some("r1".to_string()),
+        ..Default::default()
+    };
+    assert!(run_live_bench(&bad_resume_diag, &tel).is_err());
+
+    let bad_resume_ab = LiveRunConfig {
+        mode: "dev".to_string(),
+        track: "ab".to_string(),
+        resume: true,
+        run_id: Some("r1".to_string()),
+        ..Default::default()
+    };
+    assert!(run_live_bench(&bad_resume_ab, &tel).is_err());
 }

@@ -158,7 +158,7 @@ const fn is_ascii_alnum(ch: char) -> bool {
 }
 
 #[inline]
-fn is_python_word_char(ch: char) -> bool {
+fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
@@ -221,7 +221,7 @@ fn is_abbrev_before_dot(chars: &[char], dot_idx: usize) -> bool {
     ] {
         let len = abbrev.len();
         if dot_idx >= len && &chars[dot_idx - len..dot_idx] == abbrev {
-            let before_ok = dot_idx == len || !is_python_word_char(chars[dot_idx - len - 1]);
+            let before_ok = dot_idx == len || !is_word_char(chars[dot_idx - len - 1]);
             if before_ok {
                 return true;
             }

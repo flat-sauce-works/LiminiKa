@@ -240,7 +240,7 @@ pub struct McNemarResult {
 }
 
 impl McNemarResult {
-    /// Serializes this result into JSON primitives matching `mcnemar_exact_two_sided`.
+    /// Serializes this result into JSON primitives.
     #[must_use]
     pub fn to_json(self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -582,7 +582,7 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
                 .unwrap_or(0);
             if rw > 0 {
                 rewind_turns += 1;
-                rewinds_total += rw;
+                rewinds_total = rewinds_total.saturating_add(rw);
             }
             let tr = ct
                 .get("transient_retry_count")
@@ -590,7 +590,7 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
                 .unwrap_or(0);
             if tr > 0 {
                 transient_retry_turns += 1;
-                transient_retries_total += tr;
+                transient_retries_total = transient_retries_total.saturating_add(tr);
             }
             if let Some(eff) = effective_elapsed_ms(ct) {
                 elapsed_vals.push(eff);
@@ -606,12 +606,6 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
             }
         }
 
-        if let Some(ev) = err_val {
-            let code = classify_error_code(ev.as_str(), err_kind);
-            *error_counts.entry(code).or_insert(0) += 1;
-            continue;
-        }
-        ok_turns += 1;
         let tel = rec.get("telemetry");
         if tel
             .and_then(|t| t.get("server_truncated"))
@@ -624,6 +618,12 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
         {
             server_truncated_count += 1;
         }
+        if let Some(ev) = err_val {
+            let code = classify_error_code(ev.as_str(), err_kind);
+            *error_counts.entry(code).or_insert(0) += 1;
+            continue;
+        }
+        ok_turns += 1;
         if tel
             .and_then(|t| t.get("finish_reason"))
             .and_then(JsonValue::as_str)
@@ -872,16 +872,29 @@ pub fn aggregate_track_b_sessions(sessions: &[JsonValue]) -> Result<JsonValue, S
                 {
                     retry_ms.push(v);
                 }
-                rewinds_total += ct
+                let rw = ct
                     .get("rewinds_performed")
                     .and_then(JsonValue::as_i64)
                     .unwrap_or(0);
-                transient_retries_total += ct
+                if rw > 0 {
+                    rewinds_total = rewinds_total.saturating_add(rw);
+                }
+                let tr = ct
                     .get("transient_retry_count")
                     .and_then(JsonValue::as_i64)
                     .unwrap_or(0);
+                if tr > 0 {
+                    transient_retries_total = transient_retries_total.saturating_add(tr);
+                }
             }
             let Some(tel) = t.get("telemetry").filter(|v| v.as_object().is_some()) else {
+                if grade
+                    .and_then(|g| g.get("server_truncated"))
+                    .and_then(JsonValue::as_bool)
+                    == Some(true)
+                {
+                    server_truncated += 1;
+                }
                 if cost_telemetry(t)
                     .and_then(|ct| ct.get("cache_prompt_forced_off"))
                     .and_then(JsonValue::as_bool)
@@ -917,9 +930,12 @@ pub fn aggregate_track_b_sessions(sessions: &[JsonValue]) -> Result<JsonValue, S
                 cached_zero_on_turn += 1;
             }
             if let (Some(c), Some(e)) = (cached, evaluated)
-                && c + e > 0
+                && c >= 0
+                && e >= 0
+                && let Some(denom) = c.checked_add(e)
+                && denom > 0
             {
-                hit_ratios.push((c as f64) / ((c + e) as f64));
+                hit_ratios.push((c as f64) / (denom as f64));
             }
             if let Some(v) = tel.get("server_prompt_us").and_then(JsonValue::as_f64) {
                 prompt_ms.push(v / 1000.0);

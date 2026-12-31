@@ -1013,7 +1013,11 @@ impl BaseEnvironment {
                 .unknown_env_keys
                 .iter()
                 .map(|k| {
-                    if k.starts_with(LMNK_ENV_PREFIX)
+                    let has_lmnk_prefix = k
+                        .as_bytes()
+                        .get(..LMNK_ENV_PREFIX.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(LMNK_ENV_PREFIX.as_bytes()));
+                    if has_lmnk_prefix
                         && !is_forbidden_secret_key(k)
                         && find_host_path_fragment(k).is_none()
                         && !k.chars().any(is_disallowed_redacted_char)

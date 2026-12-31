@@ -155,9 +155,14 @@ pub fn resolve_binding_leaf_unit(
     }
 }
 
+fn has_shebang_prefix(bytes: &[u8]) -> bool {
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    body.starts_with(b"#!")
+}
+
 fn count_lines_and_shebang(path: &Path) -> Result<(usize, bool), String> {
     let bytes = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
-    let has_shebang = bytes.starts_with(b"#!");
+    let has_shebang = has_shebang_prefix(&bytes);
     let lines = match std::str::from_utf8(&bytes) {
         Ok(text) => text.lines().count(),
         Err(_) => bytes.iter().filter(|&&b| b == b'\n').count(),
@@ -196,7 +201,7 @@ pub fn scan_polyglot_terminals(
             }
             match fs::read(repo_root.join(rel)) {
                 Ok(bytes) => {
-                    if bytes.starts_with(b"#!") {
+                    if has_shebang_prefix(&bytes) {
                         report.outside_ffi_shebang.push(rel.to_string());
                     }
                 }
@@ -233,6 +238,19 @@ pub fn scan_polyglot_terminals(
                             }
                         }
                         PolyglotBucket::ManifestHeaderOrExample => {
+                            if !is_binary {
+                                match fs::read(repo_root.join(rel)) {
+                                    Ok(bytes) if has_shebang_prefix(&bytes) => {
+                                        report.misplaced_ffi_code.push(rel.to_string());
+                                        continue;
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => {
+                                        report.unreadable_files.push(rel.to_string());
+                                        continue;
+                                    }
+                                }
+                            }
                             entry.manifest_header_example_files.push(rel.to_string());
                         }
                     }
@@ -240,6 +258,14 @@ pub fn scan_polyglot_terminals(
                 None => {
                     if is_code {
                         report.misplaced_ffi_code.push(rel.to_string());
+                    } else if !is_binary {
+                        match fs::read(repo_root.join(rel)) {
+                            Ok(bytes) if has_shebang_prefix(&bytes) => {
+                                report.misplaced_ffi_code.push(rel.to_string());
+                            }
+                            Ok(_) => {}
+                            Err(_) => report.unreadable_files.push(rel.to_string()),
+                        }
                     }
                 }
             }
@@ -248,36 +274,69 @@ pub fn scan_polyglot_terminals(
 
         if rel.starts_with("ffi/include/") {
             if is_c_header {
-                if let Ok((lines, _)) = count_lines_and_shebang(&repo_root.join(rel)) {
-                    report.ffi_c_surface.include_files += 1;
-                    report.ffi_c_surface.include_lines += lines;
+                match count_lines_and_shebang(&repo_root.join(rel)) {
+                    Ok((lines, _)) => {
+                        report.ffi_c_surface.include_files += 1;
+                        report.ffi_c_surface.include_lines += lines;
+                    }
+                    Err(_) => report.unreadable_files.push(rel.to_string()),
                 }
             } else if is_code {
                 report.misplaced_ffi_code.push(rel.to_string());
+            } else if !is_binary {
+                match fs::read(repo_root.join(rel)) {
+                    Ok(bytes) if has_shebang_prefix(&bytes) => {
+                        report.misplaced_ffi_code.push(rel.to_string());
+                    }
+                    Ok(_) => {}
+                    Err(_) => report.unreadable_files.push(rel.to_string()),
+                }
             }
             continue;
         }
 
         if rel.starts_with("ffi/examples/") {
             if is_c_cpp {
-                if let Ok((lines, _)) = count_lines_and_shebang(&repo_root.join(rel)) {
-                    report.ffi_c_surface.example_files += 1;
-                    report.ffi_c_surface.example_lines += lines;
+                match count_lines_and_shebang(&repo_root.join(rel)) {
+                    Ok((lines, _)) => {
+                        report.ffi_c_surface.example_files += 1;
+                        report.ffi_c_surface.example_lines += lines;
+                    }
+                    Err(_) => report.unreadable_files.push(rel.to_string()),
                 }
             } else if is_code {
                 report.misplaced_ffi_code.push(rel.to_string());
+            } else if !is_binary {
+                match fs::read(repo_root.join(rel)) {
+                    Ok(bytes) if has_shebang_prefix(&bytes) => {
+                        report.misplaced_ffi_code.push(rel.to_string());
+                    }
+                    Ok(_) => {}
+                    Err(_) => report.unreadable_files.push(rel.to_string()),
+                }
             }
             continue;
         }
 
         if rel.starts_with("ffi/tests/") {
             if is_c_cpp {
-                if let Ok((lines, _)) = count_lines_and_shebang(&repo_root.join(rel)) {
-                    report.ffi_c_surface.test_files += 1;
-                    report.ffi_c_surface.test_lines += lines;
+                match count_lines_and_shebang(&repo_root.join(rel)) {
+                    Ok((lines, _)) => {
+                        report.ffi_c_surface.test_files += 1;
+                        report.ffi_c_surface.test_lines += lines;
+                    }
+                    Err(_) => report.unreadable_files.push(rel.to_string()),
                 }
             } else if is_code {
                 report.misplaced_ffi_code.push(rel.to_string());
+            } else if !is_binary {
+                match fs::read(repo_root.join(rel)) {
+                    Ok(bytes) if has_shebang_prefix(&bytes) => {
+                        report.misplaced_ffi_code.push(rel.to_string());
+                    }
+                    Ok(_) => {}
+                    Err(_) => report.unreadable_files.push(rel.to_string()),
+                }
             }
             continue;
         }
@@ -286,11 +345,14 @@ pub fn scan_polyglot_terminals(
         // (e.g., `ffi/CMakeLists.txt`, `ffi/abi_manifest.json`) are permitted.
         if is_code {
             report.misplaced_ffi_code.push(rel.to_string());
-        } else if !is_binary
-            && let Ok(bytes) = fs::read(repo_root.join(rel))
-            && bytes.starts_with(b"#!")
-        {
-            report.misplaced_ffi_code.push(rel.to_string());
+        } else if !is_binary {
+            match fs::read(repo_root.join(rel)) {
+                Ok(bytes) if has_shebang_prefix(&bytes) => {
+                    report.misplaced_ffi_code.push(rel.to_string());
+                }
+                Ok(_) => {}
+                Err(_) => report.unreadable_files.push(rel.to_string()),
+            }
         }
     }
 
@@ -298,29 +360,41 @@ pub fn scan_polyglot_terminals(
     report
 }
 
+fn slice_fn_body<'a>(source: &'a str, fn_sig_needle: &str) -> Option<&'a str> {
+    let start = source.find(fn_sig_needle)?;
+    let tail = &source[start..];
+    let after = &tail[fn_sig_needle.len()..];
+    let next_fn = [after.find("\nfn "), after.find("\npub ")]
+        .into_iter()
+        .flatten()
+        .min();
+    let end = next_fn.map_or(tail.len(), |idx| fn_sig_needle.len() + idx);
+    Some(&tail[..end])
+}
+
 fn extract_quoted_lmnk_keys_in_fn(source: &str, fn_sig_needle: &str) -> Vec<String> {
-    let Some(start) = source.find(fn_sig_needle) else {
+    let Some(body) = slice_fn_body(source, fn_sig_needle) else {
         return Vec::new();
     };
-    let tail = &source[start..];
-    let end = tail[fn_sig_needle.len()..]
-        .find("\nfn ")
-        .or_else(|| tail[fn_sig_needle.len()..].find("\npub "))
-        .map_or(tail.len(), |idx| fn_sig_needle.len() + idx);
-    let body = &tail[..end];
     let mut keys = Vec::new();
     for line in body.lines() {
-        let trimmed = line.trim();
-        if let Some(after) = trimmed.strip_prefix("\"LMNK_")
-            && let Some((rest, _)) = after.split_once('"')
-        {
-            let full = format!("LMNK_{rest}");
-            if full
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                && !keys.contains(&full)
-            {
-                keys.push(full);
+        let code = line.split("//").next().unwrap_or(line);
+        let mut rest = code;
+        while let Some(pos) = rest.find("\"LMNK_") {
+            let after = &rest[pos + "\"LMNK_".len()..];
+            if let Some((suffix, tail)) = after.split_once('"') {
+                let full = format!("LMNK_{suffix}");
+                if !suffix.is_empty()
+                    && full
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && !keys.contains(&full)
+                {
+                    keys.push(full);
+                }
+                rest = tail;
+            } else {
+                break;
             }
         }
     }
@@ -328,15 +402,9 @@ fn extract_quoted_lmnk_keys_in_fn(source: &str, fn_sig_needle: &str) -> Vec<Stri
 }
 
 fn extract_config_keys_in_fn(source: &str, fn_sig_needle: &str) -> BTreeSet<String> {
-    let Some(start) = source.find(fn_sig_needle) else {
+    let Some(body) = slice_fn_body(source, fn_sig_needle) else {
         return BTreeSet::new();
     };
-    let tail = &source[start..];
-    let end = tail[fn_sig_needle.len()..]
-        .find("\nfn ")
-        .or_else(|| tail[fn_sig_needle.len()..].find("\npub "))
-        .map_or(tail.len(), |idx| fn_sig_needle.len() + idx);
-    let body = &tail[..end];
     let mut keys = BTreeSet::new();
     for line in body.lines() {
         let trimmed = line.trim();
@@ -351,32 +419,62 @@ fn extract_config_keys_in_fn(source: &str, fn_sig_needle: &str) -> BTreeSet<Stri
 }
 
 fn extract_ffi_env_vars_from_text(text: &str, out: &mut BTreeSet<String>) {
-    for needle in ["environ.get(\"", "environ.get('", "\"LMNK_"] {
-        let mut rest = text;
-        while let Some(pos) = rest.find(needle) {
-            let after = &rest[pos + needle.len()..];
-            let key: String = after
-                .chars()
-                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
-                .collect();
-            let candidate = if needle == "\"LMNK_" {
-                format!("LMNK_{key}")
-            } else {
-                key
-            };
-            if (candidate.starts_with("LMNK_FFI_") || candidate == "LMNK_ABI_MANIFEST")
-                && candidate.len() > "LMNK_".len()
-            {
-                out.insert(candidate);
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let active = raw_line.split('#').next().unwrap_or(raw_line);
+        for needle in ["environ.get(\"", "environ.get('", "\"LMNK_"] {
+            let mut rest = active;
+            while let Some(pos) = rest.find(needle) {
+                let after = &rest[pos + needle.len()..];
+                let key: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                    .collect();
+                let candidate = if needle == "\"LMNK_" {
+                    format!("LMNK_{key}")
+                } else {
+                    key
+                };
+                if (candidate.starts_with("LMNK_FFI_") || candidate == "LMNK_ABI_MANIFEST")
+                    && candidate.len() > "LMNK_".len()
+                {
+                    out.insert(candidate);
+                }
+                rest = after;
             }
-            rest = after;
         }
     }
 }
 
-/// Extracts the public `LMNK_*` environment variable surface directly from primary source files
-/// (`apps/liminika/kit/src/environment_parse.rs`, `ffi/bindings/python/liminika_ffi/_abi.py`, and
-/// `ffi/tests/CMakeLists.txt`) with zero hardcoded duplication.
+fn collect_ffi_binding_sources(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> =
+        entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "__pycache__" || name == "tests" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_ffi_binding_sources(root, &path, out);
+        } else if path.is_file()
+            && !name.ends_with(".md")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+/// Extracts the public `LMNK_*` environment variable surface from primary source files
+/// (`apps/liminika/kit/src/environment_parse.rs`, non-test `ffi/bindings/` sources, and
+/// `ffi/tests/CMakeLists.txt`).
 pub fn scan_public_env_var_surface(repo_root: &Path) -> Vec<PublicEnvVarEntry> {
     let mut entries = Vec::new();
     let env_parse_rel = "apps/liminika/kit/src/environment_parse.rs";
@@ -407,16 +505,20 @@ pub fn scan_public_env_var_surface(repo_root: &Path) -> Vec<PublicEnvVarEntry> {
         }
     }
 
+    let mut ffi_sources = Vec::new();
+    collect_ffi_binding_sources(
+        repo_root,
+        &repo_root.join("ffi").join("bindings"),
+        &mut ffi_sources,
+    );
+    ffi_sources.push("ffi/tests/CMakeLists.txt".to_string());
     let mut ffi_vars: BTreeMap<String, String> = BTreeMap::new();
-    for ffi_rel in [
-        "ffi/bindings/python/liminika_ffi/_abi.py",
-        "ffi/tests/CMakeLists.txt",
-    ] {
-        if let Ok(text) = fs::read_to_string(repo_root.join(ffi_rel)) {
+    for ffi_rel in ffi_sources {
+        if let Ok(text) = fs::read_to_string(repo_root.join(&ffi_rel)) {
             let mut found = BTreeSet::new();
             extract_ffi_env_vars_from_text(&text, &mut found);
             for var in found {
-                ffi_vars.entry(var).or_insert_with(|| ffi_rel.to_string());
+                ffi_vars.entry(var).or_insert_with(|| ffi_rel.clone());
             }
         }
     }

@@ -191,7 +191,7 @@ pub fn parse_json_with_key_orders(
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(format!(
-            "trailing non-whitespace byte at offset {}",
+            "trailing bytes after JSON value at byte {}",
             parser.pos
         ));
     }
@@ -266,6 +266,10 @@ impl<'a> JsonParser<'a> {
     fn parse_hex4(&mut self) -> Result<u16, String> {
         if self.pos + 4 > self.bytes.len() {
             return Err(format!("truncated unicode escape at byte {}", self.pos));
+        }
+        let raw = &self.bytes[self.pos..self.pos + 4];
+        if !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(format!("invalid unicode escape at byte {}", self.pos));
         }
         let slice = &self.src[self.pos..self.pos + 4];
         self.pos += 4;
@@ -417,6 +421,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded {MAX_JSON_DEPTH}"));
+        }
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
@@ -444,6 +451,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize, record_keys: bool) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded {MAX_JSON_DEPTH}"));
+        }
         self.pos += 1;
         let mut map = BTreeMap::new();
         let mut ordered_keys = Vec::new();

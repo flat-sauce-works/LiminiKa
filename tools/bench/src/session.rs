@@ -4,8 +4,8 @@
 //! In-process `liminika-kit` session driver (`DirectBenchSession`, zero IPC, zero external deps).
 //!
 //! Drives `ShadowRetainedSession`, `PublicStreamArbiter`, `LlamaSidecarClient`, `DirtySlotLatch`,
-//! `0x0403` replay verification, and `PublicRetainedStatsSnapshot` directly through official
-//! `liminika-kit` public APIs without any child driver binary or JSON-Lines stdin/stdout pipe.
+//! `0x0403` replay verification, and `PublicRetainedStatsSnapshot` directly in-process over
+//! numeric-loopback HTTP/SSE via official `liminika-kit` public APIs.
 
 use std::collections::BTreeMap;
 
@@ -169,13 +169,23 @@ pub struct DirectSessionConfig {
     pub turn_deadline_ms: u64,
 }
 
+/// Maximum permitted per-turn timeout in seconds (`86,400 s` = 24 hours), ensuring exact
+/// `u32` millisecond conversion and strict `turn_deadline_ms < read_timeout_ms`.
+pub const MAX_TURN_TIMEOUT_SEC: f64 = 86_400.0;
+
 /// Computes `(turn_deadline_ms, read_timeout_ms)` maintaining `turn_deadline_ms < read_timeout_ms`.
 ///
 /// # Errors
-/// Returns an error if `turn_timeout_sec` is non-positive or non-finite.
+/// Returns an error if `turn_timeout_sec` is non-positive, non-finite, or exceeds
+/// [`MAX_TURN_TIMEOUT_SEC`].
 pub fn compute_timeout_contract(turn_timeout_sec: f64) -> Result<(u64, u64), String> {
-    if !turn_timeout_sec.is_finite() || turn_timeout_sec <= 0.0 {
-        return Err("turn_timeout_sec must be finite and > 0".to_string());
+    if !turn_timeout_sec.is_finite()
+        || turn_timeout_sec <= 0.0
+        || turn_timeout_sec > MAX_TURN_TIMEOUT_SEC
+    {
+        return Err(format!(
+            "turn_timeout_sec must be finite and in (0, {MAX_TURN_TIMEOUT_SEC}]"
+        ));
     }
     let deadline_ms = ((turn_timeout_sec * 1_000.0).round() as u64).max(1_000);
     let read_ms = deadline_ms.saturating_add(RUST_READ_TIMEOUT_MARGIN_MS);

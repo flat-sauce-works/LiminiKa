@@ -286,7 +286,7 @@ pub const MAX_POLYGLOT_PROD_TOTAL_LINES_PER_UNIT: usize = 2_400;
 /// remain thin ABI wrappers without subprocesses, network I/O, or host locale coupling.
 pub const POLYGLOT_PYTHON_FORBIDDEN_IMPORTS: &[&str] = words! {
     "subprocess", "socket", "http", "urllib", "multiprocessing", "locale", "shutil", "tempfile",
-    "platform", "ftplib", "smtplib", "xmlrpc", "asyncio",
+    "platform", "ftplib", "smtplib", "xmlrpc", "asyncio", "importlib",
 };
 
 /// Host physical probe commands and OS-dependent basename helpers forbidden in `ffi/bindings/`

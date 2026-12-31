@@ -64,9 +64,15 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         #[cfg(windows)]
         {
             if path.exists() {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
+                let bak_path: PathBuf =
+                    path.with_file_name(format!(".{file_name}.bak.{pid}.{seq}"));
+                let _ = fs::remove_file(&bak_path);
+                if fs::rename(path, &bak_path).is_ok() {
+                    if fs::rename(&tmp_path, path).is_ok() {
+                        let _ = fs::remove_file(&bak_path);
+                        return Ok(());
+                    }
+                    let _ = fs::rename(&bak_path, path);
                 }
             }
         }
@@ -144,6 +150,21 @@ pub fn load_completed_ndjson_state(
             .and_then(JsonValue::as_i64)
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| "Track C NDJSON record missing valid turn_index".to_string())?;
+        if completed.contains_key(&t_idx) {
+            // Keep the latest valid record for duplicate turn_index without keeping stale duplicates.
+            valid_lines.pop();
+            if let Some(prev_pos) = valid_lines.iter().position(|ln| {
+                parse_json(ln)
+                    .ok()
+                    .and_then(|v| v.get("turn_index").and_then(JsonValue::as_i64))
+                    .and_then(|n| usize::try_from(n).ok())
+                    == Some(t_idx)
+            }) {
+                valid_lines[prev_pos] = val.to_compact_json();
+            } else {
+                valid_lines.push(val.to_compact_json());
+            }
+        }
         completed.insert(t_idx, val);
     }
 
@@ -266,6 +287,32 @@ pub fn run_track_c_stage(
 
     let (existing, persisted_replay, mut ndjson_lines) = if params.resume {
         let state = load_completed_ndjson_state(ndjson_path, true)?;
+        for (&t_idx, rec) in &state.completed {
+            if let Some(tier) = rec.get("tier").and_then(JsonValue::as_str)
+                && tier != params.tier_name
+            {
+                return Err(format!(
+                    "Track C checkpoint turn {t_idx} tier `{tier}` mismatches `{}`",
+                    params.tier_name
+                ));
+            }
+            if let Some(stg) = rec.get("stage").and_then(JsonValue::as_str)
+                && stg != params.stage
+            {
+                return Err(format!(
+                    "Track C checkpoint turn {t_idx} stage `{stg}` mismatches `{}`",
+                    params.stage
+                ));
+            }
+            if let Some(et) = rec.get("evaluation_tier").and_then(JsonValue::as_str)
+                && et != params.evaluation_tier
+            {
+                return Err(format!(
+                    "Track C checkpoint turn {t_idx} evaluation_tier `{et}` mismatches `{}`",
+                    params.evaluation_tier
+                ));
+            }
+        }
         (state.completed, state.persisted_replay, state.valid_lines)
     } else {
         if ndjson_path.exists() {
@@ -421,10 +468,21 @@ pub fn run_track_c_stage(
 
             let mut out = session.execute_public_turn(&turn);
             if !out.ok
-                && matches!(out.error_kind, Some("http_error" | "timeout"))
+                && matches!(
+                    out.error_kind,
+                    Some(
+                        "http_error"
+                            | "timeout"
+                            | "turn_failed"
+                            | "turn_deadline_exceeded"
+                            | "retry_budget_exhausted"
+                    )
+                )
                 && let Some(recover) = recover_fn.as_mut()
                 && recover(session).is_ok()
             {
+                resumed_committed_turns =
+                    resumed_committed_turns.saturating_add(session_committed_turns);
                 session_committed_turns = 0;
                 if params.stage == "2-retained" {
                     replay_retained_ops(session, &retained_ops)?;

@@ -92,7 +92,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **Positive Witness**: [`clause4_positive_control_checks_fire_for_every_permanent_excision_record`](../../xtask/src/gates/excisions.rs)
 - **Veto Witness**: [`clause2_and_clause3_controls_for_overdue_migrations_permanent_cap_and_ghost_paths`](../../xtask/src/gates/excisions.rs)
 
-### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (17/18 forbid) & Declassify Constitution
+### <a id="cell-envelope-unsafe-declassify"></a>`CELL-04` — Unsafe Air-Gap (18/19 forbid) & Declassify Constitution
 
 - **Position**: MacroCell `MC-ENV-0` (`0.0.3`) | Ring `2. Envelope <-> System` | Branch `StaticEnvelope` | Axis `Envelope` | Domain `Envelope` | Crate `xtask`
 - **RuleMask**: `forbid(unsafe_code), declassify == 5, NoStringError`

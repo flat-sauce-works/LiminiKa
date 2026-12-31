@@ -28,17 +28,36 @@ use crate::envelope::{
 };
 use crate::scanner::{RepoTree, scan_polyglot_terminals};
 
-fn strip_python_triple_quoted_and_comments(source: &str) -> Vec<(usize, String)> {
+fn find_unescaped_triple(s: &str, delim: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let d_bytes = delim.as_bytes();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'\\' {
+            let next_len = s[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + next_len;
+            continue;
+        }
+        if &bytes[i..i + 3] == d_bytes {
+            return Some(i);
+        }
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    None
+}
+
+fn strip_python_docstrings_and_comments(source: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut in_triple: Option<&str> = None;
+    let mut in_docstring: Option<&str> = None;
 
     for (idx, raw) in source.lines().enumerate() {
         let lineno = idx + 1;
         let mut line = raw;
-        if let Some(delim) = in_triple {
-            if let Some(pos) = line.find(delim) {
+        if let Some(delim) = in_docstring {
+            if let Some(pos) = find_unescaped_triple(line, delim) {
                 line = &line[pos + 3..];
-                in_triple = None;
+                in_docstring = None;
             } else {
                 continue;
             }
@@ -50,45 +69,46 @@ fn strip_python_triple_quoted_and_comments(source: &str) -> Vec<(usize, String)>
         let mut in_double = false;
         while i < bytes.len() {
             if !in_single && !in_double {
-                if line[i..].starts_with("\"\"\"") {
-                    if let Some(close) = line[i + 3..].find("\"\"\"") {
-                        i += 6 + close;
-                        continue;
+                let triple = if line[i..].starts_with("\"\"\"") {
+                    Some("\"\"\"")
+                } else if line[i..].starts_with("'''") {
+                    Some("'''")
+                } else {
+                    None
+                };
+                if let Some(delim) = triple {
+                    // Strip standalone docstrings only; keep value expressions (`x = """..."""`)
+                    // so host-probe scanning catches triple-quoted string payloads.
+                    if active.trim().is_empty() {
+                        if let Some(close) = find_unescaped_triple(&line[i + 3..], delim) {
+                            i += 6 + close;
+                            continue;
+                        }
+                        in_docstring = Some(delim);
+                        break;
                     }
-                    in_triple = Some("\"\"\"");
-                    break;
-                }
-                if line[i..].starts_with("'''") {
-                    if let Some(close) = line[i + 3..].find("'''") {
-                        i += 6 + close;
-                        continue;
-                    }
-                    in_triple = Some("'''");
-                    break;
+                    active.push_str(delim);
+                    i += 3;
+                    continue;
                 }
                 if bytes[i] == b'#' {
                     break;
                 }
             }
             let b = bytes[i];
-            if in_single {
+            if in_single || in_double {
                 if b == b'\\' && i + 1 < bytes.len() {
-                    active.push(b as char);
-                    active.push(bytes[i + 1] as char);
-                    i += 2;
+                    active.push('\\');
+                    if let Some(esc_ch) = line[i + 1..].chars().next() {
+                        active.push(esc_ch);
+                        i += 1 + esc_ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
-                if b == b'\'' {
+                if (in_single && b == b'\'') || (in_double && b == b'"') {
                     in_single = false;
-                }
-            } else if in_double {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    active.push(b as char);
-                    active.push(bytes[i + 1] as char);
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
                     in_double = false;
                 }
             } else if b == b'\'' {
@@ -107,8 +127,51 @@ fn strip_python_triple_quoted_and_comments(source: &str) -> Vec<(usize, String)>
     out
 }
 
-fn check_python_import_line(rel: &str, lineno: usize, trimmed: &str, violations: &mut Vec<String>) {
-    if let Some(rest) = trimmed.strip_prefix("import ") {
+fn strip_python_quoted_literals(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_len = line[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + next_len;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_kw_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(kw)?;
+    let first = rest.chars().next()?;
+    first.is_ascii_whitespace().then(|| rest.trim_start())
+}
+
+fn check_python_statement(rel: &str, lineno: usize, stmt: &str, violations: &mut Vec<String>) {
+    let trimmed = stmt.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(rest) = strip_kw_ws(trimmed, "import") {
         for part in rest.split(',') {
             let root = part
                 .trim()
@@ -122,9 +185,8 @@ fn check_python_import_line(rel: &str, lineno: usize, trimmed: &str, violations:
                 ));
             }
         }
-    } else if let Some(rest) = trimmed.strip_prefix("from ") {
+    } else if let Some(rest) = strip_kw_ws(trimmed, "from") {
         let root = rest
-            .trim_start()
             .split(|c: char| c.is_ascii_whitespace() || c == '.')
             .next()
             .unwrap_or("");
@@ -133,6 +195,38 @@ fn check_python_import_line(rel: &str, lineno: usize, trimmed: &str, violations:
                 "Polyglot terminal gate: {rel}:{lineno}: forbidden thin-terminal Python \
                  import `{root}`"
             ));
+        }
+    }
+    if trimmed.contains("__import__(") {
+        violations.push(format!(
+            "Polyglot terminal gate: {rel}:{lineno}: dynamic `__import__` is forbidden in thin \
+             binding production code"
+        ));
+    }
+    let after_assert = strip_kw_ws(trimmed, "assert").or_else(|| {
+        trimmed
+            .strip_prefix("assert(")
+            .map(|_| &trimmed["assert".len()..])
+    });
+    if let Some(rest) = after_assert
+        && (rest.contains('(') || rest.contains(":="))
+    {
+        violations.push(format!(
+            "Polyglot terminal gate: {rel}:{lineno}: call- or assignment-bearing production \
+             `assert` is forbidden (silently stripped under `python -O`; raise an explicit \
+             exception instead)"
+        ));
+    }
+}
+
+fn check_python_code_line(rel: &str, lineno: usize, line: &str, violations: &mut Vec<String>) {
+    let stripped = strip_python_quoted_literals(line);
+    for semi_part in stripped.split(';') {
+        check_python_statement(rel, lineno, semi_part, violations);
+        if let Some((_, inline_suite)) = semi_part.split_once(':')
+            && !inline_suite.trim().is_empty()
+        {
+            check_python_statement(rel, lineno, inline_suite, violations);
         }
     }
 }
@@ -158,9 +252,10 @@ pub fn audit_polyglot_prod_source(rel: &str, bytes: &[u8]) -> Vec<String> {
         ));
     }
 
-    let is_python = rel.ends_with(".py") || rel.ends_with(".pyw");
+    let rel_lower = rel.to_ascii_lowercase();
+    let is_python = rel_lower.ends_with(".py") || rel_lower.ends_with(".pyw");
     let active_lines: Vec<(usize, String)> = if is_python {
-        strip_python_triple_quoted_and_comments(source)
+        strip_python_docstrings_and_comments(source)
     } else {
         source
             .lines()
@@ -183,17 +278,7 @@ pub fn audit_polyglot_prod_source(rel: &str, bytes: &[u8]) -> Vec<String> {
             }
         }
         if is_python {
-            let trimmed = line.trim_start();
-            check_python_import_line(rel, *lineno, trimmed, &mut violations);
-            if let Some(after_assert) = trimmed.strip_prefix("assert ")
-                && (after_assert.contains('(') || after_assert.contains(":="))
-            {
-                violations.push(format!(
-                    "Polyglot terminal gate: {rel}:{lineno}: call- or assignment-bearing \
-                     production `assert` is forbidden (silently stripped under `python -O`; \
-                     raise an explicit exception instead)"
-                ));
-            }
+            check_python_code_line(rel, *lineno, line, &mut violations);
         }
     }
     violations
@@ -524,18 +609,44 @@ mod tests {
             );
         }
 
-        // Pure mypy narrowing assert and comments mentioning banned words must NOT false-positive.
+        // Pure mypy narrowing assert (even with parenthesized message string) and UTF-8 escapes
+        // inside strings must NOT panic or false-positive.
         let clean_py = concat!(
             "\"\"\"Never use subprocess, locale, or powercfg here.\"\"\"\n",
             "# os.path.basename is avoided\n",
             "import ctypes\n",
             "def ok(sec_array):\n",
-            "    assert sec_array is not None\n",
-            "    return sec_array\n",
+            "    s = \"\\\u{2014}\"\n",
+            "    assert sec_array is not None, \"invalid (null)\"\n",
+            "    return sec_array, s\n",
         );
         assert!(
             audit_polyglot_prod_source("ffi/bindings/python/pkg/ok.py", clean_py.as_bytes())
                 .is_empty()
         );
+
+        // Adversarial bypass controls: uppercase .PY, chained/tab/inline imports, __import__,
+        // assert(...), and triple-quoted value expressions carrying host-probe tokens.
+        let bypass_py = concat!(
+            "x = 1; import subprocess\n",
+            "if True: import\timportlib\n",
+            "m = __import__('socket')\n",
+            "cmd = \"\"\"powercfg\"\"\"\n",
+            "assert(check_valid(x))\n",
+        );
+        let bypass_hits =
+            audit_polyglot_prod_source("ffi/bindings/python/pkg/BAD.PY", bypass_py.as_bytes());
+        for needle in [
+            "import `subprocess`",
+            "import `importlib`",
+            "__import__",
+            "powercfg",
+            "production `assert`",
+        ] {
+            assert!(
+                bypass_hits.iter().any(|h| h.contains(needle)),
+                "expected bypass hit `{needle}`, got: {bypass_hits:?}"
+            );
+        }
     }
 }

@@ -187,16 +187,19 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         let end = pos
             .checked_add(chunk_len)
             .ok_or_else(|| "chunk length overflow".to_string())?;
-        if end + 2 > raw.len() || &raw[end..end + 2] != b"\r\n" {
+        let next_pos = end
+            .checked_add(2)
+            .ok_or_else(|| "chunk trailer length overflow".to_string())?;
+        if next_pos > raw.len() || &raw[end..next_pos] != b"\r\n" {
             return Err("truncated chunked body payload".to_string());
         }
         if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
             return Err("decoded chunked HTTP response exceeded byte cap".to_string());
         }
         out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2;
+        pos = next_pos;
     }
-    Ok(out)
+    Err("truncated chunked body: missing terminal zero chunk".to_string())
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, JsonValue), String> {
@@ -242,7 +245,10 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, JsonValue), String> {
     let body_bytes = if is_chunked {
         decode_chunked_body(raw_body)?
     } else if let Some(n) = content_len {
-        raw_body[..raw_body.len().min(n)].to_vec()
+        if raw_body.len() < n {
+            return Err("truncated HTTP response body".to_string());
+        }
+        raw_body[..n].to_vec()
     } else {
         raw_body.to_vec()
     };
@@ -591,14 +597,26 @@ impl SidecarHandle {
         let port = allocate_ephemeral_loopback_port()?;
         let endpoint = LoopbackEndpoint::new("127.0.0.1", port)?;
         let slot_dir = create_ephemeral_slot_dir()?;
-        if let Some(parent) = log_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("failed creating log dir: {e}"))?;
+        if let Some(parent) = log_path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            remove_dir_bounded_non_panicking(&slot_dir);
+            return Err(format!("failed creating log dir: {e}"));
         }
-        let stdout_file =
-            File::create(log_path).map_err(|e| format!("failed creating log file: {e}"))?;
-        let stderr_file = stdout_file
-            .try_clone()
-            .map_err(|e| format!("failed cloning log file: {e}"))?;
+        let stdout_file = match File::create(log_path) {
+            Ok(f) => f,
+            Err(e) => {
+                remove_dir_bounded_non_panicking(&slot_dir);
+                return Err(format!("failed creating log file: {e}"));
+            }
+        };
+        let stderr_file = match stdout_file.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                remove_dir_bounded_non_panicking(&slot_dir);
+                return Err(format!("failed cloning log file: {e}"));
+            }
+        };
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .stdin(Stdio::null())
@@ -719,14 +737,11 @@ impl SidecarHandle {
                     let wait_deadline = Instant::now() + Duration::from_secs(5);
                     loop {
                         match child.try_wait() {
-                            Ok(Some(_)) => break,
+                            Ok(Some(_)) | Err(_) => break,
                             Ok(None) if Instant::now() < wait_deadline => {
                                 thread::sleep(Duration::from_millis(20));
                             }
-                            _ => {
-                                let _ = child.wait();
-                                break;
-                            }
+                            Ok(None) => break,
                         }
                     }
                 }

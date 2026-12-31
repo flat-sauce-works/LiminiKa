@@ -43,7 +43,7 @@ Summary: **23** load-bearing invariants, **168** machine-checked anchors, **0** 
 | `INV-02` `[permissive-no-copyleft]` | Strict Permissive Licensing & Copyleft Prohibition | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-03` `[frozen-archives]` | Frozen Archive Immutability (11 files across 5 paths) | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-04` `[no-std-zero-float-wasm]` | `#![no_std]`, Zero-Float, Zero-std::fs, and 10-Crate WASM Portability | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
-| `INV-05` `[forbid-unsafe-ffi-miri]` | 17/18 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
+| `INV-05` `[forbid-unsafe-ffi-miri]` | 18/19 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
 | `INV-06` `[wire-pod-zero-alloc]` | Power-of-Four Wire POD Layout & Zero-Heap-Allocation Hot Path | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
 | `INV-07` `[lacuna-clearance-mint]` | Lossless Lacuna Semilattice & Affine Clearance Mint Confinement | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `N/A` | `COVERED` |
 | `INV-08` `[taint-triad-confinement]` | Three-Way Turn-Taint Triad & Monotonic Egress Confinement | `CI + Fuzz` | `COVERED` | `COVERED` | `COVERED` | `COVERED` | `COVERED` | `COVERED` |

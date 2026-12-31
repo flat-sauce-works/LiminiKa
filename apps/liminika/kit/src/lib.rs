@@ -7,7 +7,8 @@
 //! Organized into orthogonal feature profiles so WASM-compatible portable workflows stay cleanly
 //! decoupled from OS platform layers and optional inference clients:
 //! - `--no-default-features` (`wasm32-unknown-unknown` compatible, `0` external deps, `0`
-//!   `platform/*`, `0` LLM): [`broadcast`], pure [`verify_replay`] map renderers, [`error`],
+//!   `platform/*`, `0` LLM): [`broadcast`], [`environment`] (fail-closed `LMNK_*` / `lmnk.conf`
+//!   resolver), pure [`verify_replay`] map renderers, [`error`],
 //!   [`gateway`] (colorless inbound port, independent security boundary, and pure `Read`/`Write`
 //!   HTTP/1.1 Keep-Alive/SSE reference engine with [`gateway::MemoryGatewayPort`]), and
 //!   [`shadow`] (three-mode `control`, `telemetry`, and `verify` composition: 6-stage colorless

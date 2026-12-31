@@ -138,7 +138,7 @@ cargo test --locked -p liminika-runtime --test whole_view_dst
 cargo xtask --perf-radar
 cargo xtask --perf-radar --avx2
 
-# Standing --release Shadow real-machine & seeded dynamic conformance suite (also run via `cargo xtask --verify-shadow` and default `--ci-local`; see `docs/guides/shadow.md`)
+# Standing --release Shadow real-machine & seeded dynamic conformance suite (also run via `cargo xtask --verify-shadow` and default `--ci-local`; 3-OS CI also runs `cargo test --locked --release -p liminika-bench`, invoked locally via `--ci-local --bench`; see `docs/guides/shadow.md`)
 cargo test --locked --release -p liminika-shadow --tests
 cargo test --locked --release -p liminika-platform-fs --lib
 cargo test --locked --release -p liminika-platform-net --lib

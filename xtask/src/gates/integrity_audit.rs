@@ -763,7 +763,7 @@ pub fn check_public_docs_terminology_and_tone(repo_root: &Path, tree: &RepoTree)
         {
             continue;
         }
-        if !file.rel.ends_with(".md") && !file.rel.ends_with(".MD") {
+        if !file.rel.to_ascii_lowercase().ends_with(".md") {
             continue;
         }
         let full = repo_root.join(&file.rel);

@@ -326,6 +326,11 @@ pub fn run_live_bench(
     });
 
     let mut preflight_obj = BTreeMap::new();
+    preflight_obj.insert("run_id".to_string(), JsonValue::Str(run_id.clone()));
+    preflight_obj.insert(
+        "git_branch".to_string(),
+        JsonValue::Str(git_info.git_branch.clone()),
+    );
     preflight_obj.insert("host_environment".to_string(), host_env_json.clone());
     preflight_obj.insert(
         "environment_resolution".to_string(),
@@ -818,6 +823,14 @@ pub fn run_live_bench(
         &cfg.extra_pii_tokens,
         "summary.json",
     )?;
+    let diag_all_passed = cfg.mode != "diag"
+        || (!summary_models.is_empty()
+            && summary_models.values().all(|m| {
+                m.get("diagnostics")
+                    .and_then(|d| d.get("all_passed"))
+                    .and_then(JsonValue::as_bool)
+                    == Some(true)
+            }));
     if !diagnostics_by_model.is_empty() {
         audit_and_write_json(
             &resolved_out.path.join("diagnostics.json"),
@@ -843,7 +856,10 @@ pub fn run_live_bench(
         .unwrap_or_else(|| format!("<{}>/{}/{run_id}", resolved_out.origin, cfg.mode));
 
     let mut receipt = BTreeMap::new();
-    receipt.insert("ok".to_string(), JsonValue::Bool(true));
+    receipt.insert("ok".to_string(), JsonValue::Bool(diag_all_passed));
+    if cfg.mode == "diag" {
+        receipt.insert("all_passed".to_string(), JsonValue::Bool(diag_all_passed));
+    }
     receipt.insert("run_id".to_string(), JsonValue::Str(run_id));
     receipt.insert("mode".to_string(), JsonValue::Str(cfg.mode.clone()));
     receipt.insert("track".to_string(), JsonValue::Str(cfg.track.clone()));
@@ -861,5 +877,8 @@ pub fn run_live_bench(
         JsonValue::Float(total_wall),
     );
     receipt.insert("pii_violations".to_string(), JsonValue::Int(0));
+    if !diag_all_passed {
+        return Err("one or more diagnostics failed (see summary.json)".to_string());
+    }
     Ok(JsonValue::Object(receipt))
 }

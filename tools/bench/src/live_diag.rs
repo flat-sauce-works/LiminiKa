@@ -338,7 +338,7 @@ pub fn run_inv09_kl_diag(
     let post_confined = compute_distribution_divergence(&dist_clean_1, &dist_post, DEFAULT_KL_EPS);
 
     let prefix_prompt = format!("{DIAG_INTERFERENCE_PREFIX}{DIAG_PUBLIC_PROMPT}");
-    let dist_prefix = probe_completion_probs(
+    let dist_prefix = match probe_completion_probs(
         endpoint,
         &prefix_prompt,
         max_tokens,
@@ -346,11 +346,17 @@ pub fn run_inv09_kl_diag(
         n_probs,
         true,
         timeout,
-    )?;
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = session.erase_slot(0);
+            return Err(e);
+        }
+    };
     let prefix_sensitivity =
         compute_distribution_divergence(&dist_clean_1, &dist_prefix, DEFAULT_KL_EPS);
 
-    let dist_unerased = probe_completion_probs(
+    let dist_unerased = match probe_completion_probs(
         endpoint,
         DIAG_PUBLIC_PROMPT,
         max_tokens,
@@ -358,7 +364,13 @@ pub fn run_inv09_kl_diag(
         n_probs,
         true,
         timeout,
-    )?;
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = session.erase_slot(0);
+            return Err(e);
+        }
+    };
     let unerased_followup =
         compute_distribution_divergence(&dist_clean_1, &dist_unerased, DEFAULT_KL_EPS);
     let _ = session.erase_slot(0)?;

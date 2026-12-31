@@ -176,7 +176,7 @@ pub struct PackSuite {
 }
 
 impl PackSuite {
-    /// Serializes a compact JSON summary suitable for offline validation and parity checks.
+    /// Serializes a compact JSON summary for offline pack-suite validation.
     #[must_use]
     pub fn to_summary_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();

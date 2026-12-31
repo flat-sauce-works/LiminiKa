@@ -777,7 +777,7 @@ pub fn build_tier2_schedule(
         return Err("tier2 total_turns must be >= 100".to_string());
     }
     if !(4..=32).contains(&n_checkpoints) {
-        return Err("tier2 checkpoint_count must be in 4..32".to_string());
+        return Err("tier2 checkpoint_count must be in 4..=32".to_string());
     }
 
     let init_by_turn: BTreeMap<usize, &TrackCConstraint> = spec

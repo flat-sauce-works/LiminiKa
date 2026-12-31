@@ -1,11 +1,11 @@
 // name: tools/bench/src/provenance.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Static provenance, PII-zero JSON auditing, recursive `/props` sanitization, pure-ASCII
-//! `powercfg` GUID classification, and 3-tier `--output-dir` resolution.
+//! Static provenance, PII-zero JSON auditing, recursive `/props` sanitization, and pure-ASCII
+//! `powercfg` GUID classification.
 //!
 //! Directly reuses existing Rust SSOTs (`liminika_codec::path_policy`, `liminika_kit::environment`,
-//! `liminika_kit::NativeHostTelemetry`, and `liminika_kit::derive_device_mem_headroom_q7`).
+//! `liminika_kit::NativeHostTelemetry`, and `HostResourceSample::device_mem_headroom_q7`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -37,7 +37,6 @@ const IPV4_VERSION_EXEMPT_KEYS: &[&str] = &[
     "os_display",
     "os_version",
     "driver_version",
-    "python_version",
     "version_output_live",
     "build_info",
 ];
@@ -132,7 +131,7 @@ fn has_win_root_relative(text: &str) -> bool {
         for target in ["users", "windows", "program files", "programdata"] {
             if lower[j..].starts_with(target) {
                 let after = j + target.len();
-                if after < n && b[after] == b'\\' {
+                if after < n && matches!(b[after], b'\\' | b'/') {
                     return true;
                 }
             }
@@ -218,7 +217,19 @@ fn has_tilde_home(text: &str) -> bool {
         while j < limit && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'.' | b'_' | b'-')) {
             j += 1;
         }
-        if j < n && b[j] == b'/' {
+        if j < n && matches!(b[j], b'/' | b'\\') {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_file_uri(text: &str) -> bool {
+    let b = text.as_bytes();
+    for i in 0..b.len().saturating_sub(5) {
+        let left_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        if left_ok && b[i..i + 5].eq_ignore_ascii_case(b"file:") && matches!(b[i + 5], b'/' | b'\\')
+        {
             return true;
         }
     }
@@ -258,6 +269,9 @@ pub fn find_host_path_violation(text: &str) -> Option<&'static str> {
     }
     if has_tilde_home(text) {
         return Some("contains tilde user home path");
+    }
+    if has_file_uri(text) {
+        return Some("contains file:// URI");
     }
     if has_win_drive_relative(text) {
         return Some("contains Windows drive-relative path");
@@ -314,23 +328,31 @@ pub fn extract_safe_basename(raw_path: &str) -> Option<String> {
     if raw_path.starts_with("\\/") || raw_path.starts_with("/\\") {
         return None;
     }
-    // 1. Win32 device namespace (`\\.\...`, `//./...`).
-    if raw_path.starts_with("\\\\.\\") || raw_path.starts_with("//./") {
-        return None;
-    }
-    // 2. Windows verbatim prefix (`\\?\...`, `//?/...`).
-    if raw_path.starts_with("\\\\?\\") || raw_path.starts_with("//?/") {
+    // 1-2. Win32 device (`\\.\`, `//./`) and verbatim (`\\?\`, `//?/`) namespaces, incl. mixed.
+    let raw_b = raw_path.as_bytes();
+    if raw_b.len() >= 4
+        && ((raw_b[0] == b'\\' && raw_b[1] == b'\\') || (raw_b[0] == b'/' && raw_b[1] == b'/'))
+        && matches!(raw_b[2], b'?' | b'.')
+        && matches!(raw_b[3], b'\\' | b'/')
+    {
+        if raw_b[2] == b'.' {
+            return None;
+        }
         let is_bs = raw_path.starts_with("\\\\?\\");
+        let is_fs = raw_path.starts_with("//?/");
+        if !is_bs && !is_fs {
+            return None;
+        }
         let rem = &raw_path[4..];
         let rb = rem.as_bytes();
-        if rem.len() >= 4 && rem[..3].eq_ignore_ascii_case("unc") && matches!(rb[3], b'\\' | b'/') {
+        if rb.len() >= 4 && rb[..3].eq_ignore_ascii_case(b"unc") && matches!(rb[3], b'\\' | b'/') {
             return extract_unc_leaf(&rem[4..]);
         }
         let expected_sep = if is_bs { b'\\' } else { b'/' };
-        if rem.len() >= 4 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == expected_sep {
+        if rb.len() >= 4 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == expected_sep {
             let segs: Vec<&str> = rem[3..]
                 .split(['\\', '/'])
-                .filter(|p| !p.is_empty())
+                .filter(|p| !p.is_empty() && *p != ".")
                 .collect();
             if segs.is_empty() || segs.contains(&"..") {
                 return None;
@@ -355,7 +377,10 @@ pub fn extract_safe_basename(raw_path: &str) -> Option<String> {
         if body.is_empty() {
             return None;
         }
-        let segs: Vec<&str> = body.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+        let segs: Vec<&str> = body
+            .split(['\\', '/'])
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
         if segs.is_empty() || segs.contains(&"..") {
             return None;
         }
@@ -365,16 +390,16 @@ pub fn extract_safe_basename(raw_path: &str) -> Option<String> {
         let leaf = *segs.last()?;
         return is_safe_leaf_segment(leaf).then(|| leaf.to_string());
     }
-    // 5. POSIX absolute or cross-OS relative path.
-    let is_posix_abs = raw_path.starts_with('/');
+    // 5. POSIX absolute, Windows root-relative, or cross-OS relative path.
+    let is_rooted = raw_path.starts_with('/') || raw_path.starts_with('\\');
     let segs: Vec<&str> = raw_path
         .split(['\\', '/'])
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && *p != ".")
         .collect();
     if segs.is_empty() || segs.contains(&"..") {
         return None;
     }
-    if is_posix_abs {
+    if is_rooted {
         if segs.len() == 1 && segs[0].eq_ignore_ascii_case("root") {
             return None;
         }
@@ -462,16 +487,15 @@ pub fn is_permissive_license(raw_license: &str) -> bool {
 }
 
 fn find_first_ascii_uuid(bytes: &[u8]) -> Option<String> {
-    // Pure ASCII filter mirrors `raw.decode("ascii", errors="ignore")` followed by `\b<uuid>\b`.
+    // Pure-ASCII filter skips non-ASCII bytes and matches ASCII-alphanumeric-bounded UUIDs.
     let ascii: Vec<u8> = bytes.iter().copied().filter(|&b| b < 0x80).collect();
     let n = ascii.len();
     if n < 36 {
         return None;
     }
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     for i in 0..=n - 36 {
-        let left_ok = i == 0 || !is_word(ascii[i - 1]);
-        let right_ok = i + 36 == n || !is_word(ascii[i + 36]);
+        let left_ok = i == 0 || !ascii[i - 1].is_ascii_alphanumeric();
+        let right_ok = i + 36 == n || !ascii[i + 36].is_ascii_alphanumeric();
         if !left_ok || !right_ok {
             continue;
         }
@@ -686,7 +710,10 @@ fn collect_live_env_snapshot() -> EnvironmentSnapshot {
         let Some(k) = raw_k.to_str() else {
             continue;
         };
-        if k.len() >= 5 && k[..5].eq_ignore_ascii_case("LMNK_") {
+        if k.as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"LMNK_"))
+        {
             match raw_v.into_string() {
                 Ok(v) => snap.lmnk_vars.push((k.to_string(), v)),
                 Err(_) => snap.has_invalid_utf8_lmnk_var = true,
@@ -771,8 +798,8 @@ pub fn sanitize_server_props(raw_props: &JsonValue) -> JsonValue {
     };
     let mut out = BTreeMap::new();
 
-    if let Some(JsonValue::Int(total_slots)) = map.get("total_slots") {
-        out.insert("total_slots".to_string(), JsonValue::Int(*total_slots));
+    if let Some(v @ (JsonValue::Int(_) | JsonValue::UInt(_))) = map.get("total_slots") {
+        out.insert("total_slots".to_string(), v.clone());
     }
 
     if let Some(JsonValue::Str(raw_alias)) = map.get("model_alias")
@@ -817,20 +844,20 @@ pub fn sanitize_server_props(raw_props: &JsonValue) -> JsonValue {
         .and_then(JsonValue::as_object)
     {
         let clean_ctx = match dgs.get("n_ctx") {
-            Some(JsonValue::Int(v)) => JsonValue::Int(*v),
+            Some(v @ (JsonValue::Int(_) | JsonValue::UInt(_))) => v.clone(),
             _ => JsonValue::Null,
         };
         let mut clean_params = BTreeMap::new();
         if let Some(raw_params) = dgs.get("params").and_then(JsonValue::as_object) {
             for k in ["n_predict", "seed"] {
                 let val = match raw_params.get(k) {
-                    Some(JsonValue::Int(v)) => JsonValue::Int(*v),
+                    Some(v @ (JsonValue::Int(_) | JsonValue::UInt(_))) => v.clone(),
                     _ => JsonValue::Null,
                 };
                 clean_params.insert(k.to_string(), val);
             }
             let temp = match raw_params.get("temperature") {
-                Some(JsonValue::Int(v)) => JsonValue::Int(*v),
+                Some(v @ (JsonValue::Int(_) | JsonValue::UInt(_))) => v.clone(),
                 Some(JsonValue::Float(f)) if f.is_finite() => JsonValue::Float(*f),
                 _ => JsonValue::Null,
             };
@@ -851,11 +878,10 @@ pub fn sanitize_server_props(raw_props: &JsonValue) -> JsonValue {
 fn find_non_loopback_ipv4s(text: &str) -> Vec<String> {
     let b = text.as_bytes();
     let n = b.len();
-    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut found = Vec::new();
     let mut i = 0usize;
     while i < n {
-        if b[i].is_ascii_digit() && (i == 0 || !is_word(b[i - 1])) {
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
             let start = i;
             let mut pos = i;
             let mut octets = [0u16; 4];
@@ -885,7 +911,7 @@ fn find_non_loopback_ipv4s(text: &str) -> Vec<String> {
                     }
                 }
             }
-            if ok && (pos == n || !is_word(b[pos])) {
+            if ok && (pos == n || !b[pos].is_ascii_alphanumeric()) {
                 let ip = &text[start..pos];
                 if ip != "127.0.0.1" {
                     found.push(ip.to_string());
@@ -1012,6 +1038,7 @@ fn scan_pii_node(
     match node {
         JsonValue::Object(map) => {
             for (k, v) in map {
+                let before = violations.len();
                 scan_pii_str(
                     k,
                     sensitive_tokens,
@@ -1019,7 +1046,12 @@ fn scan_pii_node(
                     "<key>",
                     violations,
                 );
-                scan_pii_node(v, sensitive_tokens, &format!("{path}.{k}"), k, violations);
+                let child_path = if violations.len() > before {
+                    format!("{path}.<redacted_key>")
+                } else {
+                    format!("{path}.{k}")
+                };
+                scan_pii_node(v, sensitive_tokens, &child_path, k, violations);
             }
         }
         JsonValue::Array(items) => {

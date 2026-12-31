@@ -57,7 +57,10 @@ fn print_help() {
            resolve-output  Verify 3-tier output directory precedence and safety guards.\n\
            probe-static    Emit static git provenance, ASCII power plan, and kit telemetry.\n\
            track-c-plan    Emit deterministic Track C-Base c1 or c2 schedule JSON.\n\
-           track-c-eval    Evaluate Track C sliding window, probe grade, or aggregation stdin JSON."
+           track-c-eval    Evaluate Track C sliding window, probe grade, or aggregation stdin JSON.\n\
+         \n\
+         Options:\n\
+           -h, --help      Show this help message (use `<SUBCOMMAND> --help` for subcommand help)."
     );
 }
 
@@ -96,19 +99,60 @@ fn print_run_help() {
 }
 
 fn has_run_help_flag(args: &[String]) -> bool {
+    const RUN_VALUE_FLAGS: &[&str] = &[
+        "--mode",
+        "--track",
+        "--evaluation-tier",
+        "--arbiter-top-logprobs",
+        "--run-id",
+        "--output-dir",
+        "--models",
+        "--topics",
+        "--langs",
+        "--max-tokens",
+        "--seed",
+        "--temperature-milli",
+        "--ctx-size",
+        "--gpu-layers",
+        "--turn-timeout-sec",
+        "--endpoint",
+        "--acquisition-manifest",
+        "--pack-manifest",
+        "--track-c-manifest",
+        "--config",
+        "--home-dir",
+        "--data-dir",
+        "--state-dir",
+        "--models-dir",
+        "--model-path",
+        "--inference-bin",
+    ];
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
         if matches!(arg, "-h" | "--help") {
             return true;
         }
-        if !matches!(arg, "--enable-arbiter-stage" | "--resume") && arg.starts_with("--") {
+        if RUN_VALUE_FLAGS.contains(&arg) {
             i += 2;
             continue;
         }
         i += 1;
     }
     false
+}
+
+fn check_stdin_subcommand_args(name: &str, rest: &[String]) -> Result<bool, String> {
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("Usage: liminika-bench {name} < request.json");
+        return Ok(true);
+    }
+    if let Some(first) = rest.first() {
+        return Err(format!(
+            "unexpected argument `{first}` for `{name}` (reads JSON from stdin; use `--help`)"
+        ));
+    }
+    Ok(false)
 }
 
 fn read_stdin_bytes() -> Result<Vec<u8>, String> {
@@ -807,13 +851,28 @@ fn run(argv: &[String]) -> Result<(), String> {
             run_live_bench(&cfg, &telemetry)?
         }
         "validate-packs" => cmd_validate_packs(rest)?,
-        "score-case" => cmd_score_case()?,
-        "stats-eval" => cmd_stats_eval()?,
+        "score-case" => {
+            if check_stdin_subcommand_args("score-case", rest)? {
+                return Ok(());
+            }
+            cmd_score_case()?
+        }
+        "stats-eval" => {
+            if check_stdin_subcommand_args("stats-eval", rest)? {
+                return Ok(());
+            }
+            cmd_stats_eval()?
+        }
         "audit-json" => cmd_audit_json(rest)?,
         "resolve-output" => cmd_resolve_output(rest)?,
         "probe-static" => cmd_probe_static(rest)?,
         "track-c-plan" => cmd_track_c_plan(rest)?,
-        "track-c-eval" => cmd_track_c_eval()?,
+        "track-c-eval" => {
+            if check_stdin_subcommand_args("track-c-eval", rest)? {
+                return Ok(());
+            }
+            cmd_track_c_eval()?
+        }
         other => return Err(format!("unknown subcommand `{other}` (use `--help`)")),
     };
     println!("{}", out.to_compact_json());

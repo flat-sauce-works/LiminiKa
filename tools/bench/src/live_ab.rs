@@ -344,7 +344,7 @@ pub fn run_track_b_for_model(
                 turn.host_axis = host_axis;
                 turn.use_arbiter = use_arb;
                 turn.top_logprobs = req_lp;
-                if stage != "1b" {
+                if stage != "1a" && stage != "1b" {
                     turn.anchor = Some(sess.anchor_text.clone());
                     turn.pull = Some(pull_text.clone());
                     turn.deny = Some(deny_text.clone());

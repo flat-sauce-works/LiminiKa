@@ -163,7 +163,7 @@ pub enum WorkspaceTier {
     Platform,
     /// Official application wiring under `apps/liminika/`.
     App,
-    /// Repository verification and automation tooling (`xtask`).
+    /// Repository verification, benchmark, and automation tooling (`xtask`, `tools/bench`).
     Tooling,
 }
 
@@ -256,7 +256,7 @@ pub enum EnvelopeProfile {
     PlatformLayer,
     /// Official CLI binary application (`apps/liminika/cli`).
     AppCli,
-    /// Official runtime application library (`apps/liminika/llama`).
+    /// Official runtime application library (`apps/liminika/{kit,llama}`).
     AppShell,
     /// Envelope-layer tool crate under `tools/` (0 direct external deps, one-way System deps).
     EnvelopeTool,
@@ -870,13 +870,6 @@ pub fn classify_circular_path(rel: &str) -> Option<(CircularLayer, String)> {
         let sub = rest.split('/').next()?;
         if matches!(sub, "eval" | "fixtures") && rest.contains('/') {
             return Some((CircularLayer::Envelope, format!("archive/{sub}")));
-        }
-        return None;
-    }
-    if let Some(rest) = rel.strip_prefix("tools/") {
-        let sub = rest.split('/').next()?;
-        if matches!(sub, "bench") && rest.contains('/') {
-            return Some((CircularLayer::Envelope, format!("tools/{sub}")));
         }
         return None;
     }

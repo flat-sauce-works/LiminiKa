@@ -815,7 +815,10 @@ pub fn run_verify_diff(
     }
 
     if impact.envelope_or_meta {
-        return run_ci_local(root, opts);
+        let mut merged = opts;
+        merged.bench |= impact.bench;
+        merged.eval |= impact.eval;
+        return run_ci_local(root, merged);
     }
 
     let t_start = Instant::now();

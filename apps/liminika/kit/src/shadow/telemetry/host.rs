@@ -345,16 +345,28 @@ impl HostResourceSample {
     #[must_use]
     pub const fn to_public_host_axis_snapshot(&self) -> PublicHostAxisSnapshot {
         let norm = self.normalize();
+        let dev_total = opt_u64_to_u32_checked(norm.device_memory.total_mib);
+        let dev_used = if dev_total.is_some() {
+            opt_u64_to_u32_checked(norm.device_memory.used_mib())
+        } else {
+            None
+        };
+        let ram_total = opt_u64_to_u32_checked(norm.host_memory.total_mib);
+        let ram_used = if ram_total.is_some() {
+            opt_u64_to_u32_checked(norm.host_memory.used_mib())
+        } else {
+            None
+        };
         PublicHostAxisSnapshot {
             observed_headroom_q7: norm.device_memory.headroom_q7(),
             any_observed_pressure: false,
             ceiling_or_fault: false,
             bound_summary: None,
-            device_mem_used_mib: opt_u64_to_u32_checked(norm.device_memory.used_mib()),
-            device_mem_total_mib: opt_u64_to_u32_checked(norm.device_memory.total_mib),
+            device_mem_used_mib: dev_used,
+            device_mem_total_mib: dev_total,
             host_temp_c: norm.host_temp_c,
-            ram_used_mib: opt_u64_to_u32_checked(norm.host_memory.used_mib()),
-            ram_total_mib: opt_u64_to_u32_checked(norm.host_memory.total_mib),
+            ram_used_mib: ram_used,
+            ram_total_mib: ram_total,
         }
     }
 }
