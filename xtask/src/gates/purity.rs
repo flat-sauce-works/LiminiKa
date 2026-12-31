@@ -10,10 +10,10 @@ use std::path::Path;
 use crate::envelope::{
     ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, BoundaryRole, CANONICAL_SPDX_TOKEN,
     CONSTITUTIONAL_BANNED_VOCAB, CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS,
-    GLOBAL_BANNED_COMPOUNDS, MAX_FILE_TOTAL_LINES, MAX_INTEGRATION_TEST_LINES_PCT, MAX_LINE_COLS,
-    MAX_PROD_LOC_PER_FILE, MAX_XTASK_PROD_LOC_PCT, MIN_INTEGRATION_TEST_LINES_FLOOR,
+    EnvelopeProfile, GLOBAL_BANNED_COMPOUNDS, MAX_FILE_TOTAL_LINES, MAX_INTEGRATION_TEST_LINES_PCT,
+    MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, MAX_XTASK_PROD_LOC_PCT, MIN_INTEGRATION_TEST_LINES_FLOOR,
     MIN_XTASK_PROD_LOC_FLOOR, NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS,
-    NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES, WorkspaceTier,
+    NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
     effective_integration_test_lines_cap, effective_xtask_prod_loc_cap, ratio_basis_points,
 };
 use crate::gates::purity_metadata::check_core_domain_metadata;
@@ -1014,7 +1014,7 @@ pub fn check_single_crate_active_sources(
         if is_test_dir {
             continue;
         }
-        if spec.tier == WorkspaceTier::Tooling {
+        if spec.envelope_profile == EnvelopeProfile::VerificationEnvelope {
             xtask_prod_loc += parsed.prod_loc();
         }
 
@@ -1068,7 +1068,7 @@ pub fn check_single_crate_active_sources(
         }
     }
 
-    if spec.tier == WorkspaceTier::Tooling {
+    if spec.envelope_profile == EnvelopeProfile::VerificationEnvelope {
         let system_prod_loc = compute_system_prod_loc(repo_root, tree);
         if let Some(err) = check_xtask_prod_loc_budget(xtask_prod_loc, system_prod_loc) {
             violations.push(err);

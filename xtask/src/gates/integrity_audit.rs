@@ -791,7 +791,9 @@ pub fn check_single_crate_integrity(
         violations.extend(scan_transient_audit_labels(&parsed.source, rel));
         let is_test = rel.contains("/tests/");
         let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel);
-        if spec.tier != WorkspaceTier::Tooling || !is_test {
+        if spec.envelope_profile != crate::envelope::EnvelopeProfile::VerificationEnvelope
+            || !is_test
+        {
             violations.extend(scan_disallowed_allow_or_expect_parsed(
                 &parsed,
                 rel,

@@ -127,6 +127,7 @@ pub const EA05_COMPILE_FAIL_SCAN_PREFIXES: &[&str] = &[
     "adapters/",
     "platform/",
     "apps/",
+    "tools/bench/",
     "xtask/",
     "archive/eval/candle_eval/",
     "fuzz/",

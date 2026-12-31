@@ -20,6 +20,7 @@ members = [
   "apps/liminika/cli",
   "apps/liminika/kit",
   "apps/liminika/llama",
+  "tools/bench",
   "xtask",
 ]
 default-members = [
