@@ -1,8 +1,9 @@
 // name: tools/bench/src/main.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal offline CLI for `liminika-bench` pack validation, grading, statistics, PII auditing,
-//! output-root resolution, static provenance probing, and Track C-Base planning.
+//! Unified CLI for `liminika-bench` combining direct in-process live benchmark execution
+//! (`run`) with offline pack validation, grading, statistics, PII auditing, output-root
+//! resolution, static provenance probing, and Track C-Base planning.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -26,6 +27,7 @@ use liminika_bench::provenance::{
     extract_safe_basename, is_permissive_license, probe_git_provenance,
     probe_host_telemetry_via_kit, probe_power_plan, resolve_env_for_bench, sanitize_server_props,
 };
+use liminika_bench::runner::{parse_run_args, run_live_bench};
 use liminika_bench::scoring::{GradeOptions, detect_repetition_collapse, grade_response};
 use liminika_bench::stats::{
     aggregate_track_a_records, aggregate_track_b_sessions, latin_square_stage_order,
@@ -36,15 +38,18 @@ use liminika_bench::track_c::{
     build_stage1b_sliding_window, build_tier1_schedule, build_tier2_schedule, grade_track_c_probe,
     load_track_c_spec,
 };
-use liminika_kit::{EnvironmentCliOverrides, ValueOrigin, format_redacted_environment_json};
+use liminika_kit::{
+    EnvironmentCliOverrides, NativeHostTelemetry, ValueOrigin, format_redacted_environment_json,
+};
 
 fn print_help() {
     println!(
         "Usage: liminika-bench <SUBCOMMAND> [OPTIONS]\n\
          \n\
-         Offline benchmark verification CLI (zero external crates, zero GPU/server launch).\n\
+         Unified zero-external-dependency benchmark CLI (in-process liminika-kit, zero IPC).\n\
          \n\
          Subcommands:\n\
+           run             Execute live diag / a / b / ab / c1 / c2 / all via liminika-kit.\n\
            validate-packs  Validate pack manifest, undirected .txt packs, and track_c_base.json.\n\
            score-case      Grade one JSON request from stdin across Anchor/Pull/Deny/stability.\n\
            stats-eval      Evaluate statistical/KL/aggregation JSON request from stdin.\n\
@@ -745,6 +750,11 @@ fn run(argv: &[String]) -> Result<(), String> {
     }
     let rest = &argv[1..];
     let out = match first {
+        "run" => {
+            let cfg = parse_run_args(rest)?;
+            let telemetry = NativeHostTelemetry::new();
+            run_live_bench(&cfg, &telemetry)?
+        }
         "validate-packs" => cmd_validate_packs(rest)?,
         "score-case" => cmd_score_case()?,
         "stats-eval" => cmd_stats_eval()?,

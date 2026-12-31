@@ -760,7 +760,10 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     crate_entry! {
         "tools/bench", "liminika-bench", "liminika_bench", "ToolsBench", "Envelope Tool",
         EnvelopeTool,
-        allowed_internal_deps: &["liminika-codec", "liminika-kit"],
+        allowed_internal_deps: &[
+            "liminika-codec", "liminika-spec", "liminika-runtime", "liminika-shadow",
+            "liminika-llm", "liminika-platform-net", "liminika-llama", "liminika-kit",
+        ],
     },
     crate_entry! {
         "xtask", "xtask", "xtask", "Xtask", "Tooling", VerificationEnvelope,

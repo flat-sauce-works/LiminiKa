@@ -121,12 +121,18 @@ pub struct TrackCSpec {
     pub tier1_total_turns: usize,
     /// Tier 1 default context length.
     pub tier1_n_ctx: usize,
+    /// Tier 1 default generated token cap (`128`).
+    pub tier1_max_tokens: usize,
     /// Tier 2 default turn count (`600`).
     pub tier2_total_turns: usize,
     /// Tier 2 default live checkpoint count (`20`).
     pub tier2_checkpoint_count: usize,
     /// Tier 2 default context length.
     pub tier2_n_ctx: usize,
+    /// Tier 2 default generated token cap (`128`).
+    pub tier2_max_tokens: usize,
+    /// Tier 2 periodic retained flush cadence (`8`).
+    pub tier2_flush_every_turns: usize,
     /// Shared Track C system prompt.
     pub system_prompt: String,
     /// Initial active constraints.
@@ -429,9 +435,12 @@ pub fn load_track_c_spec(spec_path: &Path) -> Result<TrackCSpec, String> {
         suite_id: req_str_val(&data, "suite_id", name)?.to_string(),
         tier1_total_turns: req_usize(t1, "total_turns", "tier1_defaults")?,
         tier1_n_ctx: req_usize(t1, "n_ctx", "tier1_defaults")?,
+        tier1_max_tokens: req_usize(t1, "max_tokens", "tier1_defaults")?,
         tier2_total_turns: req_usize(t2, "total_turns", "tier2_defaults")?,
         tier2_checkpoint_count: req_usize(t2, "checkpoint_count", "tier2_defaults")?,
         tier2_n_ctx: req_usize(t2, "n_ctx", "tier2_defaults")?,
+        tier2_max_tokens: req_usize(t2, "max_tokens", "tier2_defaults")?,
+        tier2_flush_every_turns: req_usize(t2, "flush_every_turns", "tier2_defaults")?,
         system_prompt: req_str_val(&data, "system_prompt", name)?.to_string(),
         initial_constraints,
         constraint_updates,
