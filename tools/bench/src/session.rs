@@ -23,9 +23,9 @@ use liminika_kit::{
     verify_board_level1_replay,
 };
 use liminika_llama::{
-    ArbiterConfig, HttpError, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest,
-    LoopbackTarget, PublicArbiterSession, PublicStreamArbiter, PublicTurnFailureTelemetry,
-    SidecarClientConfig, TcpLoopbackTransport, WireDialect, default_stream_arbiter_policy,
+    ArbiterConfig, LlamaClientError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackTarget,
+    PublicArbiterSession, PublicStreamArbiter, PublicTurnFailureTelemetry, SidecarClientConfig,
+    TcpLoopbackTransport, WireDialect, default_stream_arbiter_policy,
     default_stream_arbiter_topology,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText};
@@ -45,6 +45,7 @@ use liminika_spec::parse_and_validate_lmnk;
 
 use crate::json::{JsonValue, parse_json};
 use crate::sidecar::LoopbackEndpoint;
+use crate::stats::TurnErrorKind;
 
 const SESSION_BLUEPRINT: &str = r#"// name: bench_session.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
@@ -348,15 +349,15 @@ pub fn retained_stats_to_json(stats: &PublicRetainedStatsSnapshot) -> JsonValue 
     let mut obj = BTreeMap::new();
     obj.insert(
         "total_nodes_stored".to_string(),
-        JsonValue::Int(stats.total_nodes_stored as i64),
+        JsonValue::from_u64(stats.total_nodes_stored),
     );
     obj.insert(
         "cold_leaf_count".to_string(),
-        JsonValue::Int(stats.cold_leaf_count as i64),
+        JsonValue::from_u64(stats.cold_leaf_count),
     );
     obj.insert(
         "folded_rollup_nodes".to_string(),
-        JsonValue::Int(stats.folded_rollup_nodes as i64),
+        JsonValue::from_u64(stats.folded_rollup_nodes),
     );
     obj.insert(
         "active_leaf_records".to_string(),
@@ -364,7 +365,7 @@ pub fn retained_stats_to_json(stats: &PublicRetainedStatsSnapshot) -> JsonValue 
     );
     obj.insert(
         "total_records_appended".to_string(),
-        JsonValue::Int(stats.total_records_appended as i64),
+        JsonValue::from_u64(stats.total_records_appended),
     );
     obj.insert(
         "frontier_ref_count".to_string(),
@@ -455,17 +456,28 @@ pub fn sample_live_host_axis(
     (sample, Some(sample.to_public_host_axis_snapshot()))
 }
 
-fn classify_kit_error_kind(err: &KitError) -> &'static str {
+fn classify_kit_error_kind(err: &KitError) -> TurnErrorKind {
     match err {
-        KitError::Llama(LlamaClientError::ContextOverflow { .. }) => "context_overflow",
-        KitError::Llama(LlamaClientError::FailClosedAborted) => "arbiter_aborted",
-        KitError::Llama(LlamaClientError::TurnDeadlineExceeded) => "turn_deadline_exceeded",
-        KitError::Llama(LlamaClientError::ReadTimeout) => "timeout",
-        KitError::Llama(LlamaClientError::RetryBudgetExhausted { .. }) => "retry_budget_exhausted",
-        KitError::Llama(LlamaClientError::InvalidRequest) => "invalid_request",
-        KitError::Llama(LlamaClientError::Http(HttpError::HttpStatus { .. })) => "http_error",
-        KitError::Llama(LlamaClientError::Http(_)) => "http_error",
-        _ => "turn_failed",
+        KitError::Llama(LlamaClientError::ContextOverflow { .. }) => TurnErrorKind::ContextOverflow,
+        KitError::Llama(LlamaClientError::FailClosedAborted) => TurnErrorKind::ArbiterAborted,
+        KitError::Llama(LlamaClientError::TurnDeadlineExceeded) => {
+            TurnErrorKind::TurnDeadlineExceeded
+        }
+        KitError::Llama(LlamaClientError::ReadTimeout) => TurnErrorKind::Timeout,
+        KitError::Llama(LlamaClientError::RetryBudgetExhausted { .. }) => {
+            TurnErrorKind::RetryBudgetExhausted
+        }
+        KitError::Llama(
+            LlamaClientError::InvalidRequest
+            | LlamaClientError::DisallowedEndpoint
+            | LlamaClientError::ConfinedDialectUnsupported
+            | LlamaClientError::InvalidTopology,
+        ) => TurnErrorKind::InvalidRequest,
+        KitError::Llama(LlamaClientError::Http(_)) => TurnErrorKind::HttpError,
+        KitError::Llama(LlamaClientError::Io { .. } | LlamaClientError::Json(_)) => {
+            TurnErrorKind::TransportError
+        }
+        _ => TurnErrorKind::TurnFailed,
     }
 }
 
@@ -608,7 +620,10 @@ impl DirectBenchSession {
         if cfg.connect_timeout_ms == 0
             || cfg.read_timeout_ms == 0
             || cfg.turn_deadline_ms == 0
+            || cfg.connect_timeout_ms > u64::from(u32::MAX)
+            || cfg.read_timeout_ms > u64::from(u32::MAX)
             || cfg.turn_deadline_ms > u64::from(u32::MAX)
+            || cfg.read_timeout_ms <= cfg.turn_deadline_ms
         {
             return Err("invalid_transport_timeout".to_string());
         }
@@ -878,7 +893,7 @@ impl DirectBenchSession {
     /// Executes one public `Shadow` x `Llama` turn without panicking, recording honest failure
     /// telemetry and strictly public `PublicRetainedStatsSnapshot` counters.
     pub fn execute_public_turn(&mut self, params: &PublicTurnParams) -> PublicTurnOutcome {
-        let fail_plain = |msg: String, kind: &'static str, stats: PublicRetainedStatsSnapshot| {
+        let fail_plain = |msg: String, kind: TurnErrorKind, stats: PublicRetainedStatsSnapshot| {
             PublicTurnOutcome {
                 ok: false,
                 text: String::new(),
@@ -886,7 +901,7 @@ impl DirectBenchSession {
                 partial_telemetry: None,
                 retained_stats: stats,
                 error: Some(msg),
-                error_kind: Some(kind),
+                error_kind: Some(kind.as_str()),
                 abort_reason: None,
                 top_logprobs_effective: None,
             }
@@ -896,26 +911,26 @@ impl DirectBenchSession {
         if params.top_logprobs > 20 {
             return fail_plain(
                 "invalid_top_logprobs".to_string(),
-                "invalid_request",
+                TurnErrorKind::InvalidRequest,
                 base_stats,
             );
         }
         if params.retained_max_leaves > 4 {
             return fail_plain(
                 "invalid_retained_max_leaves".to_string(),
-                "invalid_request",
+                TurnErrorKind::InvalidRequest,
                 base_stats,
             );
         }
         if params.use_arbiter && self.arbiter.is_none() {
             return fail_plain(
                 "arbiter_not_configured".to_string(),
-                "invalid_request",
+                TurnErrorKind::InvalidRequest,
                 base_stats,
             );
         }
         if let Err(e) = self.evaluation_tier.validate_turn_inputs(0, 0) {
-            return fail_plain(format!("{e:?}"), "invalid_request", base_stats);
+            return fail_plain(format!("{e:?}"), TurnErrorKind::InvalidRequest, base_stats);
         }
 
         let mut input = ShadowLlamaTurnInput::new_chat(
@@ -930,7 +945,9 @@ impl DirectBenchSession {
         input.request.seed = params.seed;
         input = match input.with_temperature_milli(params.temperature_milli) {
             Ok(v) => v,
-            Err(e) => return fail_plain(format!("{e:?}"), "invalid_request", base_stats),
+            Err(e) => {
+                return fail_plain(format!("{e:?}"), TurnErrorKind::InvalidRequest, base_stats);
+            }
         };
         input.ablation_stage = params.ablation_stage;
         input.shared_kv_slot_id = params.shared_kv_slot_id;
@@ -938,26 +955,32 @@ impl DirectBenchSession {
         input.now_unix_sec = params.now_unix_sec;
         if let Some(ax) = params.host_axis {
             if let Err(e) = ax.validate() {
-                return fail_plain(format!("{e:?}"), "invalid_request", base_stats);
+                return fail_plain(format!("{e:?}"), TurnErrorKind::InvalidRequest, base_stats);
             }
             input.host_axis = Some(ax);
         }
         if let Some(raw) = params.anchor.as_deref() {
             match ShadowLaneFragment::parse_public(raw) {
                 Ok(f) => input.anchor = Some(f),
-                Err(e) => return fail_plain(format!("{e:?}"), "invalid_request", base_stats),
+                Err(e) => {
+                    return fail_plain(format!("{e:?}"), TurnErrorKind::InvalidRequest, base_stats);
+                }
             }
         }
         if let Some(raw) = params.pull.as_deref() {
             match ShadowLaneFragment::parse_public(raw) {
                 Ok(f) => input.pull = Some(f),
-                Err(e) => return fail_plain(format!("{e:?}"), "invalid_request", base_stats),
+                Err(e) => {
+                    return fail_plain(format!("{e:?}"), TurnErrorKind::InvalidRequest, base_stats);
+                }
             }
         }
         if let Some(raw) = params.deny.as_deref() {
             match ShadowLaneFragment::parse_public(raw) {
                 Ok(f) => input.deny = Some(f),
-                Err(e) => return fail_plain(format!("{e:?}"), "invalid_request", base_stats),
+                Err(e) => {
+                    return fail_plain(format!("{e:?}"), TurnErrorKind::InvalidRequest, base_stats);
+                }
             }
         }
 
@@ -980,7 +1003,9 @@ impl DirectBenchSession {
                         u32::try_from(exp.expansion.filtered_out_count).unwrap_or(u32::MAX);
                     input.retained_slots.extend(exp.slots);
                 }
-                Err(e) => return fail_plain(format!("{e:?}"), "turn_failed", base_stats),
+                Err(e) => {
+                    return fail_plain(format!("{e:?}"), TurnErrorKind::TurnFailed, base_stats);
+                }
             }
         }
 
@@ -992,12 +1017,12 @@ impl DirectBenchSession {
 
         let mut step_out = match self.step_space_outcome(PUBLIC_SPACE) {
             Ok(s) => s,
-            Err(e) => return fail_plain(e, "turn_failed", retained_stats),
+            Err(e) => return fail_plain(e, TurnErrorKind::TurnFailed, retained_stats),
         };
         let Some(clearance) = step_out.decision.junctions.primary_action_clearance.take() else {
             return fail_plain(
                 "clearance_denied".to_string(),
-                "turn_failed",
+                TurnErrorKind::TurnFailed,
                 retained_stats,
             );
         };
@@ -1037,7 +1062,7 @@ impl DirectBenchSession {
                     partial_telemetry: partial_telemetry_to_json(partial),
                     retained_stats,
                     error: Some(format!("{err:?}")),
-                    error_kind: Some(kind),
+                    error_kind: Some(kind.as_str()),
                     abort_reason,
                     top_logprobs_effective: Some(params.top_logprobs),
                 };
@@ -1051,11 +1076,20 @@ impl DirectBenchSession {
             tel = tel.with_host_axis(ax);
         }
         let tel_str = format_unified_llama_turn_ndjson(&tel);
-        let parsed_tel = parse_json(&tel_str).ok();
+        let parsed_tel = match parse_json(&tel_str) {
+            Ok(v) => v,
+            Err(e) => {
+                return fail_plain(
+                    format!("telemetry_json_parse_failed: {e}"),
+                    TurnErrorKind::TurnFailed,
+                    retained_stats,
+                );
+            }
+        };
         PublicTurnOutcome {
             ok: true,
             text: outcome.inference.text,
-            telemetry: parsed_tel,
+            telemetry: Some(parsed_tel),
             partial_telemetry: None,
             retained_stats,
             error: None,

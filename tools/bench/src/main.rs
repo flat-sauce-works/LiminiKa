@@ -291,23 +291,32 @@ fn cmd_score_case() -> Result<JsonValue, String> {
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
 
-    let custom_markers: Option<BTreeMap<String, Vec<String>>> = req
-        .get("negation_markers")
-        .and_then(JsonValue::as_object)
-        .map(|obj| {
+    let custom_markers: Option<BTreeMap<String, Vec<String>>> = match req.get("negation_markers") {
+        None | Some(JsonValue::Null) => None,
+        Some(raw) => {
+            let obj = raw
+                .as_object()
+                .ok_or("`negation_markers` must be an object of string arrays")?;
             let mut m = BTreeMap::new();
             for (k, v) in obj {
-                if let Some(arr) = v.as_array() {
-                    let list: Vec<String> = arr
-                        .iter()
-                        .filter_map(JsonValue::as_str)
-                        .map(str::to_string)
-                        .collect();
-                    m.insert(k.clone(), list);
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| format!("`negation_markers[{k}]` must be an array"))?;
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    list.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                format!("`negation_markers[{k}]` elements must be strings")
+                            })?
+                            .to_string(),
+                    );
                 }
+                m.insert(k.clone(), list);
             }
-            m
-        });
+            Some(m)
+        }
+    };
 
     let opts = GradeOptions {
         error,
@@ -330,14 +339,20 @@ fn parse_step_seq(val: &JsonValue, key: &str) -> Result<Vec<TokenProbStep>, Stri
         if pair.len() != 2 {
             return Err("step entry must have length 2".to_string());
         }
-        let tok = pair[0].as_str().unwrap_or("").to_string();
+        let tok = pair[0]
+            .as_str()
+            .ok_or("step entry token (index 0) must be a string")?
+            .to_string();
+        let obj = pair[1]
+            .as_object()
+            .ok_or("step entry distribution (index 1) must be an object")?;
         let mut dist = BTreeMap::new();
-        if let Some(obj) = pair[1].as_object() {
-            for (k, v) in obj {
-                if let Some(lp) = v.as_f64() {
-                    dist.insert(k.clone(), lp);
-                }
-            }
+        for (k, v) in obj {
+            let lp = v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("step entry logprob for `{k}` must be a finite number"))?;
+            dist.insert(k.clone(), lp);
         }
         steps.push((tok, dist));
     }
@@ -505,6 +520,9 @@ fn cmd_audit_json(args: &[String]) -> Result<JsonValue, String> {
                 mode_license = Some(args.get(i).ok_or("missing --check-license value")?.clone());
             }
             other if !other.starts_with('-') || other == "-" => {
+                if path_arg.is_some() {
+                    return Err(format!("unexpected extra positional path `{other}`"));
+                }
                 path_arg = Some(other.to_string());
             }
             other => return Err(format!("unknown audit-json flag `{other}`")),
@@ -769,11 +787,13 @@ fn cmd_track_c_eval() -> Result<JsonValue, String> {
     match op {
         "window" => {
             let entries = json_str_list(&req, "history")?;
-            let max_bytes = req
-                .get("max_bytes")
-                .and_then(JsonValue::as_i64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(MAX_WINDOW_UTF8_BYTES);
+            let max_bytes = match req.get("max_bytes") {
+                None | Some(JsonValue::Null) => MAX_WINDOW_UTF8_BYTES,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("`max_bytes` must be a non-negative integer")?,
+            };
             let out = build_stage1b_sliding_window(&entries, max_bytes);
             let mut obj = BTreeMap::new();
             obj.insert("byte_len".to_string(), JsonValue::Int(out.len() as i64));

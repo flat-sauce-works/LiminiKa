@@ -250,6 +250,9 @@ pub fn validate_run_config(cfg: &LiveRunConfig) -> Result<EvaluationTier, String
             "--temperature-milli must be <= {MAX_TEMPERATURE_MILLI}"
         ));
     }
+    if cfg.mode == "diag" && cfg.temperature_milli != 0 {
+        return Err("--mode diag requires deterministic greedy --temperature-milli 0".to_string());
+    }
     if cfg.env_overrides.model_path.is_some() && cfg.models.is_some() {
         return Err("--model-path and --models cannot be combined".to_string());
     }
@@ -644,6 +647,7 @@ pub(crate) fn load_managed_targets(
     } else {
         let mdir = models_dir
             .ok_or_else(|| "models_dir is required when --model-path is not set".to_string())?;
+        let mut matched_ids = BTreeSet::new();
         for entry in entries {
             let mid = entry
                 .get("model_id")
@@ -654,6 +658,7 @@ pub(crate) fn load_managed_targets(
             {
                 continue;
             }
+            matched_ids.insert(mid.to_string());
             let entry_name = entry
                 .get("path")
                 .and_then(JsonValue::as_str)
@@ -666,6 +671,19 @@ pub(crate) fn load_managed_targets(
                 ));
             }
             targets.push(build_target(entry, full)?);
+        }
+        if let Some(filter) = selected_models {
+            let unknown: Vec<&str> = filter
+                .iter()
+                .filter(|id| !matched_ids.contains(id.as_str()))
+                .map(String::as_str)
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "unknown model_id(s) in --models filter: {}",
+                    unknown.join(", ")
+                ));
+            }
         }
         if targets.is_empty() {
             return Err("no models selected from acquisition manifest".to_string());

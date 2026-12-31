@@ -103,12 +103,31 @@ fn has_win_drive_relative(text: &str) -> bool {
         if b[i].is_ascii_alphabetic() && b[i + 1] == b':' {
             let left_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
             let next = b[i + 2];
-            if left_ok
-                && !next.is_ascii_whitespace()
-                && next != b':'
-                && next != b'/'
-                && next != b'\\'
+            if !left_ok
+                || next.is_ascii_whitespace()
+                || matches!(
+                    next,
+                    b':' | b'/' | b'\\' | b'"' | b'\'' | b')' | b',' | b';'
+                )
             {
+                continue;
+            }
+            let start = i + 2;
+            let mut end = start;
+            while end < n
+                && !b[end].is_ascii_whitespace()
+                && !matches!(b[end], b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';')
+            {
+                end += 1;
+            }
+            let tok = &b[start..end];
+            let starts_dot = tok.first() == Some(&b'.');
+            let has_sep = tok.iter().any(|&c| c == b'\\' || c == b'/');
+            let has_alpha_ext = tok
+                .windows(2)
+                .enumerate()
+                .any(|(idx, w)| idx > 0 && w[0] == b'.' && w[1].is_ascii_alphabetic());
+            if starts_dot || has_sep || has_alpha_ext {
                 return true;
             }
         }

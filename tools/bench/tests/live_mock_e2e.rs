@@ -1163,6 +1163,14 @@ fn test_mock_endpoint_reflects_props_n_ctx_across_tracks_and_rejects_mismatch() 
     .expect("parse ext_all summary");
     let dec = summary_all.get("decoding_config").expect("decoding_config");
     assert_eq!(dec.get("ctx_size").and_then(JsonValue::as_i64), Some(2_048));
+    assert_eq!(dec.get("n_gpu_layers"), Some(&JsonValue::Null));
+    assert_eq!(dec.get("max_tokens"), Some(&JsonValue::Null));
+    let eff_mt = dec
+        .get("effective_max_tokens_by_track")
+        .expect("effective_max_tokens_by_track");
+    assert_eq!(eff_mt.get("ab").and_then(JsonValue::as_i64), Some(160));
+    assert_eq!(eff_mt.get("c1").and_then(JsonValue::as_i64), Some(128));
+    assert_eq!(eff_mt.get("c2").and_then(JsonValue::as_i64), Some(128));
     let eff = dec
         .get("effective_ctx_by_track")
         .expect("effective_ctx_by_track");
@@ -1258,7 +1266,25 @@ fn test_mock_endpoint_reflects_props_n_ctx_across_tracks_and_rejects_mismatch() 
     let dec_unobs = summary_unobs
         .get("decoding_config")
         .expect("decoding_config");
+    assert_eq!(
+        dec_unobs.get("dialect").and_then(JsonValue::as_str),
+        Some("openai_chat+native_completion")
+    );
+    assert_eq!(
+        dec_unobs.get("max_tokens").and_then(JsonValue::as_i64),
+        Some(32)
+    );
     assert_eq!(dec_unobs.get("ctx_size"), Some(&JsonValue::Null));
+
+    // 4. Non-zero --temperature-milli under --mode diag must fail closed upfront.
+    let mut bad_diag_temp = cfg_unobs.clone();
+    bad_diag_temp.temperature_milli = 100;
+    bad_diag_temp.run_id = Some("ext_diag_nonzero_temp".to_string());
+    assert!(
+        run_live_bench(&bad_diag_temp, &UnobservedHostTelemetry::new())
+            .expect_err("diag mode must reject non-zero temperature_milli")
+            .contains("temperature-milli")
+    );
     assert_eq!(
         dec_unobs
             .get("effective_ctx_by_track")
@@ -1530,5 +1556,73 @@ fn test_mock_track_c_resume_rejects_meta_mismatch_missing_or_corrupt() {
         )
         .expect_err("turn missing tier must fail")
         .contains("tier")
+    );
+
+    // 6. Resuming a checkpoint that already contains a `stage_replay` record plus a missing
+    //    probe turn must replace (never duplicate) `stage_replay`, allowing another --resume.
+    let replay_replace_path = tmp.path.join("replace_stage_replay.ndjson");
+    let pruned: Vec<String> = valid_lines
+        .iter()
+        .filter(|ln| {
+            parse_json(ln)
+                .ok()
+                .and_then(|v| v.get("turn_index").and_then(JsonValue::as_i64))
+                != Some(100)
+        })
+        .cloned()
+        .collect();
+    fs::write(&replay_replace_path, format!("{}\n", pruned.join("\n")))
+        .expect("write pruned checkpoint with existing stage_replay");
+    let _ = run_track_c_stage(
+        &mut session,
+        &sched,
+        &replay_replace_path,
+        &resume_base,
+        &UnobservedHostTelemetry::new(),
+        None,
+    )
+    .expect("resume over checkpoint with existing stage_replay");
+    let after_lines: Vec<String> = fs::read_to_string(&replay_replace_path)
+        .expect("read resumed checkpoint")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let stage_replay_count = after_lines
+        .iter()
+        .filter(|ln| {
+            parse_json(ln).ok().and_then(|v| {
+                v.get("record_type")
+                    .and_then(JsonValue::as_str)
+                    .map(|rt| rt == "stage_replay")
+            }) == Some(true)
+        })
+        .count();
+    assert_eq!(
+        stage_replay_count, 1,
+        "resuming with new committed turns must replace prior stage_replay without duplicating it"
+    );
+    let _ = run_track_c_stage(
+        &mut session,
+        &sched,
+        &replay_replace_path,
+        &resume_base,
+        &UnobservedHostTelemetry::new(),
+        None,
+    )
+    .expect("second --resume after stage_replay replacement must succeed cleanly");
+
+    // 7. DirectBenchSession::open rejects invalid timeout ordering (read_timeout_ms <= deadline).
+    assert!(
+        DirectBenchSession::open(&DirectSessionConfig {
+            endpoint: LoopbackEndpoint::parse(&server.endpoint_str()).expect("endpoint"),
+            ablation_stage: ShadowAblationStage::FramePartition,
+            attach_runtime: true,
+            evaluation_tier: EvaluationTier::BaseVanilla,
+            enable_arbiter: false,
+            connect_timeout_ms: 5_000,
+            read_timeout_ms: 10_000,
+            turn_deadline_ms: 10_000,
+        })
+        .is_err()
     );
 }

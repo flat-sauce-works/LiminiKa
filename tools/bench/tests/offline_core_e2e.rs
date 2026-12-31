@@ -31,9 +31,10 @@ use liminika_bench::scoring::{
     GradeOptions, detect_repetition_collapse, find_term_spans, grade_response,
 };
 use liminika_bench::stats::{
-    aggregate_track_a_records, aggregate_track_b_sessions, assert_uniform_evaluation_tier,
-    classify_abort_reason, classify_error_code, latin_square_stage_order, mcnemar_exact_two_sided,
-    quantile_linear, summarize_distribution, verify_turn_time_equation, wilson_ci_95,
+    TurnErrorKind, aggregate_track_a_records, aggregate_track_b_sessions,
+    assert_uniform_evaluation_tier, classify_abort_reason, classify_error_code,
+    latin_square_stage_order, mcnemar_exact_two_sided, quantile_linear, summarize_distribution,
+    verify_turn_time_equation, wilson_ci_95,
 };
 use liminika_bench::track_c::{
     MAX_WINDOW_UTF8_BYTES, aggregate_track_c_probes, build_stage1b_sliding_window,
@@ -849,6 +850,22 @@ fn cli_run_help_flags_exit_zero_and_u64_json_preserves_full_precision() {
             "track-c-eval",
             r#"{"op":"grade","text":"hello world","required_term_groups":[[123]],"forbidden_terms":[]}"#,
         ),
+        (
+            "stats-eval",
+            r#"{"op":"kl_div","seq_p":[[123,{"a":-0.1}]],"seq_q":[["a",{"a":-0.1}]]}"#,
+        ),
+        (
+            "stats-eval",
+            r#"{"op":"kl_div","seq_p":[["a",{"a":"bad"}]],"seq_q":[["a",{"a":-0.1}]]}"#,
+        ),
+        (
+            "score-case",
+            r#"{"text":"orchard","lang":"en","negation_markers":{"en":[123]}}"#,
+        ),
+        (
+            "track-c-eval",
+            r#"{"op":"window","history":["a"],"max_bytes":-5}"#,
+        ),
     ] {
         let mut child = std::process::Command::new(bin)
             .arg(sub)
@@ -870,4 +887,192 @@ fn cli_run_help_flags_exit_zero_and_u64_json_preserves_full_precision() {
             "`{sub}` must fail closed on invalid payload `{payload}`"
         );
     }
+
+    // Extra positional path on audit-json fails closed.
+    let extra_path = std::process::Command::new(bin)
+        .args(["audit-json", "first.json", "second.json"])
+        .output()
+        .expect("spawn audit-json extra path");
+    assert!(!extra_path.status.success());
+}
+
+#[test]
+fn error_kind_ssot_aggregator_symmetry_drive_relative_and_filter_guards_hold() {
+    // 1. Closed-set TurnErrorKind SSOT round-trip & recoverability classification.
+    let expected_kinds = [
+        "context_overflow",
+        "arbiter_aborted",
+        "turn_deadline_exceeded",
+        "retry_budget_exhausted",
+        "invalid_request",
+        "http_error",
+        "transport_error",
+        "timeout",
+        "turn_failed",
+    ];
+    assert_eq!(TurnErrorKind::ALL.len(), expected_kinds.len());
+    for (&kind, &expected_label) in TurnErrorKind::ALL.iter().zip(expected_kinds.iter()) {
+        assert_eq!(kind.as_str(), expected_label);
+        assert_eq!(TurnErrorKind::parse_ascii_label(expected_label), Some(kind));
+        assert_eq!(
+            classify_error_code(None, Some(expected_label)),
+            expected_label
+        );
+    }
+    assert_eq!(TurnErrorKind::parse_ascii_label("unrecognized_code"), None);
+    assert_eq!(
+        classify_error_code(None, Some("unrecognized_code")),
+        "other_error"
+    );
+    assert!(TurnErrorKind::is_context_overflow_label(Some(
+        "  CONTEXT_OVERFLOW "
+    )));
+    assert!(!TurnErrorKind::is_context_overflow_label(Some("timeout")));
+    assert!(TurnErrorKind::HttpError.is_recoverable_sidecar_error());
+    assert!(TurnErrorKind::TransportError.is_recoverable_sidecar_error());
+    assert!(TurnErrorKind::Timeout.is_recoverable_sidecar_error());
+    assert!(!TurnErrorKind::InvalidRequest.is_recoverable_sidecar_error());
+    assert!(!TurnErrorKind::ArbiterAborted.is_recoverable_sidecar_error());
+    assert!(!TurnErrorKind::ContextOverflow.is_recoverable_sidecar_error());
+    assert!(!TurnErrorKind::TurnFailed.is_recoverable_sidecar_error());
+
+    // 2. Aggregators & graders count error_kind even when `error` is null/absent.
+    let g_a = grade_response(
+        "orchard fruit platform",
+        "en",
+        &svec(&["platform"]),
+        &svec(&["orchard"]),
+        &[],
+        &[],
+        &GradeOptions {
+            error: None,
+            error_kind: Some("timeout"),
+            server_truncated: false,
+            negation_markers: None,
+        },
+    );
+    assert!(!g_a.passed && g_a.error_present && !g_a.context_overflow);
+
+    let g_c = grade_track_c_probe(
+        "HarborLine",
+        Some(&svec(&["HarborLine"])),
+        &[],
+        None,
+        None,
+        Some("transport_error"),
+        false,
+    )
+    .expect("grade c");
+    assert!(!g_c.passed && g_c.error_present && !g_c.context_overflow);
+
+    let ta_null_err = parse_json(
+        r#"[
+          {"evaluation_tier":"base_vanilla","error":null,"error_kind":"timeout",
+           "grade":{"passed":false},"telemetry":{"budget_contracted":true,"total_elapsed_ms":50}}
+        ]"#,
+    )
+    .expect("ta null err");
+    let ta_agg = aggregate_track_a_records(ta_null_err.as_array().expect("arr")).expect("agg a");
+    assert_eq!(
+        ta_agg.get("error_total").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        ta_agg
+            .get("error_breakdown")
+            .and_then(|m| m.get("timeout"))
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        ta_agg.get("contraction_count").and_then(JsonValue::as_i64),
+        Some(0),
+        "error_kind-only record must not fall through into ok_turns"
+    );
+
+    let tb_null_err = parse_json(
+        r#"[{"verify_replay":{"ok":true,"matched":true},"turns":[
+          {"evaluation_tier":"base_vanilla","turn_index":1,"error":null,"error_kind":"transport_error",
+           "grade":{"passed":false},"telemetry":null}
+        ]}]"#,
+    )
+    .expect("tb null err");
+    let tb_agg = aggregate_track_b_sessions(tb_null_err.as_array().expect("arr")).expect("agg b");
+    assert_eq!(
+        tb_agg
+            .get("per_turn")
+            .and_then(|p| p.get("turn_1"))
+            .and_then(|t| t.get("error_breakdown"))
+            .and_then(|m| m.get("transport_error"))
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    let tc_null_err = parse_json(
+        r#"[{"evaluation_tier":"base_vanilla","error":null,"error_kind":"CONTEXT_OVERFLOW",
+             "grade":{"passed":false,"forbidden_leak_count":0},"telemetry":null}]"#,
+    )
+    .expect("tc null err");
+    let tc_agg =
+        aggregate_track_c_probes(tc_null_err.as_array().expect("arr"), None).expect("agg c");
+    assert_eq!(
+        tc_agg.get("error_total").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        tc_agg
+            .get("context_overflow_count")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // 3. Drive-relative PII check rejects real paths while sparing benign prose ratios/labels.
+    for benign in ["A:1", "p:0.05", "x:y", "k:v", "Q:What is this?", "(s:10)"] {
+        assert_eq!(
+            find_host_path_violation(benign),
+            None,
+            "benign text `{benign}` must not false-positive as a Windows drive-relative path"
+        );
+    }
+    for real_path in [
+        "C:rel.txt",
+        "C:dir\\model.gguf",
+        "C:dir/file",
+        "C:..",
+        "D:.",
+    ] {
+        assert!(
+            find_host_path_violation(real_path).is_some(),
+            "drive-relative path `{real_path}` must still be detected"
+        );
+    }
+
+    // 4. Unknown --topics / --langs filter items fail closed instead of silently running subsets.
+    let manifest_path = bench_dir().join("packs/manifest.json");
+    let bad_topics: std::collections::BTreeSet<String> =
+        ["apple".to_string(), "nonexistent_topic".to_string()]
+            .into_iter()
+            .collect();
+    assert!(
+        load_pack_suite(&manifest_path, Some(&bad_topics), None)
+            .expect_err("unknown topic filter must fail closed")
+            .contains("unknown topic_id")
+    );
+    let bad_langs: std::collections::BTreeSet<String> =
+        ["en".to_string(), "zz".to_string()].into_iter().collect();
+    assert!(
+        load_pack_suite(&manifest_path, None, Some(&bad_langs))
+            .expect_err("unknown lang filter must fail closed")
+            .contains("unknown language")
+    );
+
+    // 5. Track C spec validation rejects colliding turn indices & invalid update kinds upfront.
+    let tmp = make_temp_dir("tc_spec_val");
+    let raw_spec = fs::read_to_string(bench_dir().join("packs/track_c_base.json"))
+        .expect("read track_c_base.json");
+    let bad_kind = raw_spec.replace("\"revocation_tombstone\"", "\"bogus_kind\"");
+    let bad_kind_path = tmp.join("bad_kind.json");
+    fs::write(&bad_kind_path, bad_kind.as_bytes()).expect("write bad kind");
+    assert!(load_track_c_spec(&bad_kind_path).is_err());
+    let _ = fs::remove_dir_all(&tmp);
 }

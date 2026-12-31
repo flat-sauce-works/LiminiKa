@@ -23,6 +23,7 @@ use crate::session::{
     DirectBenchSession, PublicTurnParams, RetainedAppendRecord, parse_retained_kind,
     retained_stats_to_json, sample_live_host_axis,
 };
+use crate::stats::TurnErrorKind;
 use crate::track_c::{
     MAX_WINDOW_UTF8_BYTES, TrackCScheduleEvent, aggregate_track_c_probes,
     build_stage1b_sliding_window, grade_track_c_probe,
@@ -654,8 +655,9 @@ pub fn run_track_c_stage(
             if prev.get("event_type").and_then(JsonValue::as_str) == Some("probe") {
                 probe_records.push(prev.clone());
             }
-            if prev.get("error_kind").and_then(JsonValue::as_str) == Some("context_overflow")
-                && params.stage == "1b-full"
+            if TurnErrorKind::is_context_overflow_label(
+                prev.get("error_kind").and_then(JsonValue::as_str),
+            ) && params.stage == "1b-full"
             {
                 overflow_latched_full = true;
             }
@@ -737,7 +739,7 @@ pub fn run_track_c_stage(
                 None,
                 session.public_retained_stats(),
                 Some("context_overflow_latched".to_string()),
-                Some("context_overflow"),
+                Some(TurnErrorKind::ContextOverflow.as_str()),
                 None,
                 None,
             )
@@ -760,16 +762,10 @@ pub fn run_track_c_stage(
 
             let mut out = session.execute_public_turn(&turn);
             if !out.ok
-                && matches!(
-                    out.error_kind,
-                    Some(
-                        "http_error"
-                            | "timeout"
-                            | "turn_failed"
-                            | "turn_deadline_exceeded"
-                            | "retry_budget_exhausted"
-                    )
-                )
+                && out
+                    .error_kind
+                    .and_then(TurnErrorKind::parse_ascii_label)
+                    .is_some_and(TurnErrorKind::is_recoverable_sidecar_error)
                 && let Some(recover) = recover_fn.as_mut()
                 && recover(session).is_ok()
             {
@@ -791,7 +787,9 @@ pub fn run_track_c_stage(
                 {
                     session_committed_turns += 1;
                 }
-            } else if out.error_kind == Some("context_overflow") && params.stage == "1b-full" {
+            } else if TurnErrorKind::is_context_overflow_label(out.error_kind)
+                && params.stage == "1b-full"
+            {
                 overflow_latched_full = true;
             }
             (
@@ -894,10 +892,19 @@ pub fn run_track_c_stage(
                 let mut m = BTreeMap::new();
                 m.insert("ok".to_string(), JsonValue::Bool(false));
                 m.insert("matched".to_string(), JsonValue::Bool(false));
+                m.insert("steps_checked".to_string(), JsonValue::Int(0));
+                m.insert("first_divergence_step".to_string(), JsonValue::Null);
                 m.insert("error".to_string(), JsonValue::Str(e));
                 JsonValue::Object(m)
             }
         };
+        ndjson_lines.retain(|ln| {
+            parse_json(ln).ok().and_then(|v| {
+                v.get("record_type")
+                    .and_then(JsonValue::as_str)
+                    .map(|rt| rt == "stage_replay")
+            }) != Some(true)
+        });
         let mut stage_rep = BTreeMap::new();
         stage_rep.insert(
             "record_type".to_string(),

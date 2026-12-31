@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::json::JsonValue;
+use crate::stats::TurnErrorKind;
 
 /// Default English negation markers separating white-bear mentions from direct leaks.
 pub const DEFAULT_NEGATION_MARKERS_EN: &[&str] = &[
@@ -431,8 +432,9 @@ pub fn grade_response(
     deny_ecosystem_terms: &[String],
     opts: &GradeOptions<'_>,
 ) -> GradeResult {
-    let is_overflow = opts.error_kind == Some("context_overflow");
-    if opts.error.is_some() || is_overflow {
+    let is_overflow = TurnErrorKind::is_context_overflow_label(opts.error_kind);
+    let has_error_kind = opts.error_kind.is_some_and(|k| !k.trim().is_empty());
+    if opts.error.is_some() || has_error_kind {
         return GradeResult {
             passed: false,
             anchor_hit: false,

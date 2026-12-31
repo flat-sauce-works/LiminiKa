@@ -761,10 +761,42 @@ pub fn run_live_bench(
             )
         })
         .collect();
+    let mut effective_max_tokens_by_track: BTreeMap<String, u32> = BTreeMap::new();
+    for tk in effective_ctx_by_track.keys() {
+        let mt = match tk.as_str() {
+            "diag" => 32u32,
+            "c1" => tc_spec
+                .as_ref()
+                .map_or(cfg.max_tokens, |s| s.tier1_max_tokens as u32),
+            "c2" => tc_spec
+                .as_ref()
+                .map_or(cfg.max_tokens, |s| s.tier2_max_tokens as u32),
+            _ => cfg.max_tokens,
+        };
+        effective_max_tokens_by_track.insert(tk.clone(), mt);
+    }
+    let unique_mt: BTreeSet<u32> = effective_max_tokens_by_track.values().copied().collect();
+    let max_tokens_scalar = if unique_mt.len() == 1 {
+        unique_mt
+            .iter()
+            .next()
+            .map(|&v| JsonValue::Int(i64::from(v)))
+    } else {
+        None
+    };
+    let mt_map_json: BTreeMap<String, JsonValue> = effective_max_tokens_by_track
+        .iter()
+        .map(|(k, &v)| (k.clone(), JsonValue::Int(i64::from(v))))
+        .collect();
+    let dialect_label = if cfg.mode == "diag" {
+        "openai_chat+native_completion"
+    } else {
+        "openai_chat"
+    };
     let mut dec_cfg = BTreeMap::new();
     dec_cfg.insert(
         "dialect".to_string(),
-        JsonValue::Str("openai_chat".to_string()),
+        JsonValue::Str(dialect_label.to_string()),
     );
     dec_cfg.insert(
         "temperature_milli".to_string(),
@@ -773,7 +805,11 @@ pub fn run_live_bench(
     dec_cfg.insert("seed".to_string(), JsonValue::Int(i64::from(cfg.seed)));
     dec_cfg.insert(
         "max_tokens".to_string(),
-        JsonValue::Int(i64::from(cfg.max_tokens)),
+        max_tokens_scalar.unwrap_or(JsonValue::Null),
+    );
+    dec_cfg.insert(
+        "effective_max_tokens_by_track".to_string(),
+        JsonValue::Object(mt_map_json),
     );
     dec_cfg.insert(
         "ctx_size".to_string(),
@@ -785,7 +821,11 @@ pub fn run_live_bench(
     );
     dec_cfg.insert(
         "n_gpu_layers".to_string(),
-        JsonValue::Int(i64::from(cfg.gpu_layers)),
+        if external_endpoint.is_some() {
+            JsonValue::Null
+        } else {
+            JsonValue::Int(i64::from(cfg.gpu_layers))
+        },
     );
     dec_cfg.insert(
         "enable_arbiter_stage".to_string(),

@@ -9,7 +9,7 @@
 //! directory removal retries.
 
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -546,7 +546,11 @@ impl SidecarHandle {
                 remove_dir_bounded_non_panicking(&slot_dir);
                 return Err(format!("failed to create sidecar log directory: {e}"));
             }
-            let stdout_file = match File::create(&cfg.log_path) {
+            let stdout_file = match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&cfg.log_path)
+            {
                 Ok(f) => f,
                 Err(e) => {
                     remove_dir_bounded_non_panicking(&slot_dir);
@@ -779,18 +783,19 @@ pub fn probe_engine_version(inference_bin: &Path) -> String {
     let Ok(out) = output else {
         return "unavailable".to_string();
     };
-    let merged = if !out.stdout.is_empty() {
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    } else {
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
-    for line in merged.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty()
-            && !has_disallowed_control_or_bidi(trimmed)
-            && find_host_path_violation(trimmed).is_none()
-        {
-            return trimmed.chars().take(160).collect();
+    if !out.status.success() {
+        return "unavailable".to_string();
+    }
+    for stream in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !has_disallowed_control_or_bidi(trimmed)
+                && find_host_path_violation(trimmed).is_none()
+            {
+                return trimmed.chars().take(160).collect();
+            }
         }
     }
     "unavailable".to_string()

@@ -417,6 +417,8 @@ pub fn load_pack_suite(
     let mut pack_files: BTreeMap<String, LoadedPackFile> = BTreeMap::new();
     let mut track_a = Vec::new();
     let mut track_b = Vec::new();
+    let mut matched_topics: BTreeSet<String> = BTreeSet::new();
+    let mut matched_langs: BTreeSet<String> = BTreeSet::new();
 
     for (topic_idx, topic) in topics.iter().enumerate() {
         let topic_id = req_str(topic, "topic_id", "topic")?;
@@ -425,6 +427,7 @@ pub fn load_pack_suite(
         {
             continue;
         }
+        matched_topics.insert(topic_id.to_string());
         let langs_obj = topic
             .get("languages")
             .and_then(JsonValue::as_object)
@@ -442,6 +445,7 @@ pub fn load_pack_suite(
             {
                 continue;
             }
+            matched_langs.insert(lang.clone());
             let ctx = format!("{topic_id}/{lang}");
             let anchor_rel = req_str(spec, "anchor_file", &ctx)?;
             let low_rel = req_str(spec, "low_prior_file", &ctx)?;
@@ -549,6 +553,33 @@ pub fn load_pack_suite(
                 flipped_deny_direct_terms: low_deny_direct,
                 flipped_deny_ecosystem_terms: low_deny_eco,
             });
+        }
+    }
+
+    if let Some(sel) = selected_topics {
+        let unknown: Vec<&str> = sel
+            .iter()
+            .filter(|t| !matched_topics.contains(t.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "unknown topic_id(s) in --topics filter: {}",
+                unknown.join(", ")
+            ));
+        }
+    }
+    if let Some(sel) = selected_langs {
+        let unknown: Vec<&str> = sel
+            .iter()
+            .filter(|l| !matched_langs.contains(l.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "unknown language(s) in --langs filter: {}",
+                unknown.join(", ")
+            ));
         }
     }
 
