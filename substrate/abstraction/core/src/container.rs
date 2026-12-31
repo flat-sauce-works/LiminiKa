@@ -102,7 +102,7 @@ pub struct ContainerHeader {
     /// Exact total container byte length including header, table, padding, and payloads (offset `16`).
     pub total_size: u64,
     /// Domain-neutral caller discriminator (`0` = core neutral, `0x8000_0000_0000_0000..` = open
-    /// fork/companion band, offset `24`).
+    /// fork/extension band, offset `24`).
     pub domain_tag: u64,
     /// Container profile discriminator (`1=State`, `2=Cache`, `3=Trace`, `4=Base`,
     /// `0x8000..=0xFFFF` fork band; `0` and `5..=0x7FFF` rejected fail-closed, offset `32`).

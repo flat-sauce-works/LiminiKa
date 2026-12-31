@@ -13,6 +13,7 @@ pub mod const_extract;
 pub mod crypto;
 pub mod json;
 pub mod manifest;
+pub mod polyglot;
 pub mod repo_tree;
 pub mod rust_ir;
 pub mod rust_lex;
@@ -39,6 +40,7 @@ pub use self::manifest::{
 };
 #[cfg(test)]
 pub use self::manifest::{parse_workspace_msrv, parse_workspace_version};
+pub use self::polyglot::{scan_polyglot_terminals, scan_public_env_var_surface};
 pub use self::repo_tree::{
     ParsedRustFile, RepoTree, collect_all_files, is_excluded_dir_name, rel_posix,
 };

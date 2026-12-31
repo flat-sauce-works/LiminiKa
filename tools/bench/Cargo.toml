@@ -22,6 +22,12 @@ path = "src/main.rs"
 
 [dependencies]
 liminika-codec = { version = "0.10.0", path = "../../substrate/interpretation/codec" }
+liminika-spec = { version = "0.10.0", path = "../../substrate/interpretation/spec" }
+liminika-runtime = { version = "0.10.0", path = "../../substrate/interpretation/runtime" }
+liminika-shadow = { version = "0.10.0", path = "../../adapters/shadow" }
+liminika-llm = { version = "0.10.0", path = "../../adapters/llm" }
+liminika-platform-net = { version = "0.10.0", path = "../../platform/net" }
+liminika-llama = { version = "0.10.0", path = "../../apps/liminika/llama" }
 liminika-kit = { version = "0.10.0", path = "../../apps/liminika/kit" }
 
 [package.metadata.liminika]

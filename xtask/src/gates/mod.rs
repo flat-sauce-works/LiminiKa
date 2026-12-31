@@ -21,6 +21,7 @@ mod dead_audit;
 mod excisions;
 mod integrity_audit;
 mod passport;
+mod polyglot_terminal;
 mod purity;
 mod purity_metadata;
 mod tree_audit;
@@ -56,6 +57,7 @@ use self::integrity_audit::{
 };
 pub use self::passport::check_single_crate;
 use self::passport::check_workspace_passports;
+use self::polyglot_terminal::check_polyglot_terminal_boundary;
 pub use self::purity::format_integration_test_line_advisory;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
 use self::tree_audit::{check_bidirectional_tree_envelope_parity, check_workspace_metadata_parity};
@@ -102,6 +104,7 @@ pub fn run_checks_with_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     violations.extend(check_platform_and_app_axiom_guards(repo_root, tree));
     violations.extend(check_design_rationale_fk_join(repo_root));
     violations.extend(check_shadow_guide_and_conformance_fk_join(repo_root, tree));
+    violations.extend(check_polyglot_terminal_boundary(repo_root, tree));
     violations
 }
 

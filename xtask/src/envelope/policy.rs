@@ -252,8 +252,54 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = words! {
     "citation_cff_schema", "integrity_and_docs", "tree_audit", "workflow_audit",
     "c_header_parity", "boundary_coverage", "wire_audit", "excisions", "declassify_constitution",
     "no_raw_string_security_error", "envelope_axioms", "allowlist_audit",
-    "design_rationale_freshness",
+    "design_rationale_freshness", "polyglot_terminal",
 };
+
+/// Non-Rust executable/source extensions confined strictly to `ffi/` (Rust-First boundary).
+pub const POLYGLOT_CODE_EXTS: &[&str] = words! {
+    "py", "pyw", "sh", "bash", "zsh", "ps1", "psm1", "bat", "cmd", "js", "mjs", "cjs", "ts",
+    "mts", "cts", "rb", "pl", "php", "lua", "c", "cc", "cpp", "cxx", "h", "hpp", "hh", "inl",
+    "java", "kt", "kts", "go", "swift", "cs", "fs", "zig", "nim", "dart", "r", "jl", "cu", "cuh",
+    "metal", "mm",
+};
+
+/// Header extensions permitted inside `ffi/include/`.
+pub const FFI_C_HEADER_EXTS: &[&str] = &["h", "hpp", "inl"];
+
+/// C/C++ source/header extensions permitted inside `ffi/examples/` and `ffi/tests/`.
+pub const FFI_C_CPP_CODE_EXTS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hpp", "hh", "inl"];
+
+/// Canonical colorless 4-axis `4^d` lazy-folding axes for `ffi/bindings/` (>= 5 languages).
+pub const POLYGLOT_FOLD_AXES: &[&str] = &["native", "vm", "script", "wasm"];
+
+/// Maximum Bucket 1 production code files permitted per `ffi/bindings/` leaf unit (Width-4).
+pub const MAX_POLYGLOT_PROD_FILES_PER_UNIT: usize = 4;
+
+/// Maximum total lines permitted per single Bucket 1 or Bucket 3 file inside `ffi/bindings/`.
+pub const MAX_POLYGLOT_FILE_LINES: usize = MAX_FILE_TOTAL_LINES;
+
+/// Calibrated maximum total production lines per `ffi/bindings/` leaf unit (sized for a 1:1
+/// 36-POD + 18-export ABI wrapper plus Prefix-Compat headroom while blocking fat harnesses).
+pub const MAX_POLYGLOT_PROD_TOTAL_LINES_PER_UNIT: usize = 2_400;
+
+/// Python standard-library modules banned in `ffi/bindings/` Bucket 1 production code so bindings
+/// remain thin ABI wrappers without subprocesses, network I/O, or host locale coupling.
+pub const POLYGLOT_PYTHON_FORBIDDEN_IMPORTS: &[&str] = words! {
+    "subprocess", "socket", "http", "urllib", "multiprocessing", "locale", "shutil", "tempfile",
+    "platform", "ftplib", "smtplib", "xmlrpc", "asyncio", "importlib",
+};
+
+/// Host physical probe commands and OS-dependent basename helpers forbidden in `ffi/bindings/`
+/// Bucket 1 production code across all languages.
+pub const POLYGLOT_FORBIDDEN_HOST_PROBE_TOKENS: &[&str] = &[
+    "powercfg",
+    "nvidia-smi",
+    "/proc/meminfo",
+    "sysctl",
+    "os.path.basename",
+    "ntpath.basename",
+    "posixpath.basename",
+];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
 /// (matched case-insensitively).
@@ -363,16 +409,10 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         role: "Native C11/C++20 static and shared ABI compilation, sanitizers, and smoke tests.",
     },
     ExternalToolContract {
-        name: "Python bench harness (Linux & Windows)",
-        ci_job: "bench-harness-unit-matrix",
-        required_tokens: &["tools/bench", "unittest discover"],
-        role: "Zero-pip offline unit suite for tools/bench across Linux and Windows (macOS in macos-unified-check).",
-    },
-    ExternalToolContract {
-        name: "macOS unified Rust, C/C++ & bench check",
+        name: "macOS unified Rust & C/C++ FFI check",
         ci_job: "macos-unified-check",
-        required_tokens: &["cmake", "ctest", "tools/bench", "cargo nextest run"],
-        role: "Single serialized macOS job with 3-way step isolation (bench, native Rust, C/C++ FFI).",
+        required_tokens: &["cmake", "ctest", "cargo nextest run", "liminika-bench"],
+        role: "Single serialized macOS job with 2-way step isolation (native Rust + bench, C/C++ FFI).",
     },
     ExternalToolContract {
         name: "Miri Strict Provenance",

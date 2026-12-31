@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::json::JsonValue;
+use crate::stats::TurnErrorKind;
 
 /// Default English negation markers separating white-bear mentions from direct leaks.
 pub const DEFAULT_NEGATION_MARKERS_EN: &[&str] = &[
@@ -84,7 +85,7 @@ pub struct GradeResult {
 }
 
 impl GradeResult {
-    /// Serializes this grade into JSON primitives matching `tools/bench/scoring.py::GradeResult`.
+    /// Serializes this grade into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -158,7 +159,7 @@ const fn is_ascii_alnum(ch: char) -> bool {
 }
 
 #[inline]
-fn is_python_word_char(ch: char) -> bool {
+fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
@@ -221,7 +222,7 @@ fn is_abbrev_before_dot(chars: &[char], dot_idx: usize) -> bool {
     ] {
         let len = abbrev.len();
         if dot_idx >= len && &chars[dot_idx - len..dot_idx] == abbrev {
-            let before_ok = dot_idx == len || !is_python_word_char(chars[dot_idx - len - 1]);
+            let before_ok = dot_idx == len || !is_word_char(chars[dot_idx - len - 1]);
             if before_ok {
                 return true;
             }
@@ -407,7 +408,7 @@ pub fn detect_repetition_collapse(text: &str) -> bool {
     false
 }
 
-/// Optional grading inputs mirroring `tools/bench/scoring.py::grade_response` keyword options.
+/// Optional grading inputs passed to [`grade_response`].
 #[derive(Debug, Clone, Default)]
 pub struct GradeOptions<'a> {
     /// Non-`None` turn error message (triggers fail-closed grade).
@@ -431,8 +432,9 @@ pub fn grade_response(
     deny_ecosystem_terms: &[String],
     opts: &GradeOptions<'_>,
 ) -> GradeResult {
-    let is_overflow = opts.error_kind == Some("context_overflow");
-    if opts.error.is_some() || is_overflow {
+    let is_overflow = TurnErrorKind::is_context_overflow_label(opts.error_kind);
+    let has_error_kind = opts.error_kind.is_some_and(|k| !k.trim().is_empty());
+    if opts.error.is_some() || has_error_kind {
         return GradeResult {
             passed: false,
             anchor_hit: false,

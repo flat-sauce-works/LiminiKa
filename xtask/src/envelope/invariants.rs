@@ -404,7 +404,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     inv! {
         "INV-05", "forbid-unsafe-ffi-miri",
-        "17/18 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance", "Workspace + FFI",
+        "18/19 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance", "Workspace + FFI",
         Physical / EnvelopeSystem, EveryCi, [C, NA, NA, C, C, C],
         "Unapproved unsafe block appears outside substrate/interpretation/ffi or FFI exhibits UB/aliasing under Miri.",
         [

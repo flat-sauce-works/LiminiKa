@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Track C-Base offline schedule generation, symmetric `<= 4,096 B` sliding window, probe
-//! grading, and equal-denominator probe aggregation matching `tools/bench/track_c.py`.
+//! grading, and equal-denominator probe aggregation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,9 +10,10 @@ use std::path::Path;
 
 use crate::json::{JsonValue, parse_json};
 use crate::scoring::{detect_repetition_collapse, find_term_spans};
+use crate::session::parse_retained_kind;
 use crate::stats::{
-    assert_uniform_evaluation_tier, classify_abort_reason, classify_error_code, count_map_to_json,
-    effective_elapsed_ms, summarize_distribution, wilson_ci_95,
+    TurnErrorKind, assert_uniform_evaluation_tier, classify_abort_reason, classify_error_code,
+    count_map_to_json, effective_elapsed_ms, summarize_distribution, wilson_ci_95,
 };
 
 /// Maximum UTF-8 byte budget enforced symmetrically on Stage `1b-window` (`4,096 B`).
@@ -70,7 +71,7 @@ pub struct TrackCProbeSpec {
 }
 
 impl TrackCProbeSpec {
-    /// Serializes this probe specification into JSON primitives matching `tools/bench/track_c.py`.
+    /// Serializes this probe specification into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -121,12 +122,18 @@ pub struct TrackCSpec {
     pub tier1_total_turns: usize,
     /// Tier 1 default context length.
     pub tier1_n_ctx: usize,
+    /// Tier 1 default generated token cap (`128`).
+    pub tier1_max_tokens: usize,
     /// Tier 2 default turn count (`600`).
     pub tier2_total_turns: usize,
     /// Tier 2 default live checkpoint count (`20`).
     pub tier2_checkpoint_count: usize,
     /// Tier 2 default context length.
     pub tier2_n_ctx: usize,
+    /// Tier 2 default generated token cap (`128`).
+    pub tier2_max_tokens: usize,
+    /// Tier 2 periodic retained flush cadence (`8`).
+    pub tier2_flush_every_turns: usize,
     /// Shared Track C system prompt.
     pub system_prompt: String,
     /// Initial active constraints.
@@ -159,7 +166,7 @@ pub struct TrackCScheduleEvent {
 }
 
 impl TrackCScheduleEvent {
-    /// Serializes this event into JSON primitives matching `tools/bench/track_c.py`.
+    /// Serializes this event into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -171,13 +178,10 @@ impl TrackCScheduleEvent {
             "event_type".to_string(),
             JsonValue::Str(self.event_type.clone()),
         );
-        obj.insert(
-            "scope_key".to_string(),
-            JsonValue::Int(self.scope_key as i64),
-        );
+        obj.insert("scope_key".to_string(), JsonValue::from_u64(self.scope_key));
         obj.insert(
             "generation".to_string(),
-            JsonValue::Int(self.generation as i64),
+            JsonValue::from_u64(self.generation),
         );
         obj.insert("kind".to_string(), JsonValue::Str(self.kind.clone()));
         obj.insert("text".to_string(), JsonValue::Str(self.text.clone()));
@@ -217,7 +221,7 @@ pub struct TrackCProbeGrade {
 }
 
 impl TrackCProbeGrade {
-    /// Serializes this probe grade into JSON primitives matching `tools/bench/track_c.py`.
+    /// Serializes this probe grade into canonical JSON primitives.
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -282,9 +286,9 @@ fn req_usize(obj: &JsonValue, key: &str, ctx: &str) -> Result<usize, String> {
 fn req_u64(obj: &JsonValue, key: &str, ctx: &str) -> Result<u64, String> {
     let val = obj
         .get(key)
-        .and_then(JsonValue::as_i64)
         .ok_or_else(|| format!("{ctx}: missing integer `{key}`"))?;
-    u64::try_from(val).map_err(|_| format!("{ctx}: negative `{key}`: {val}"))
+    val.as_u64()
+        .ok_or_else(|| format!("{ctx}: expected non-negative u64 `{key}`"))
 }
 
 fn req_str_val<'a>(obj: &'a JsonValue, key: &str, ctx: &str) -> Result<&'a str, String> {
@@ -363,11 +367,13 @@ pub fn load_track_c_spec(spec_path: &Path) -> Result<TrackCSpec, String> {
     }
     let mut constraint_updates = Vec::with_capacity(upd_arr.len());
     for u in upd_arr {
+        let kind_str = req_str_val(u, "kind", "constraint_update")?.to_string();
+        let _ = parse_retained_kind(&kind_str)?;
         constraint_updates.push(TrackCUpdate {
             turn: req_usize(u, "turn", "constraint_update")?,
             scope_key: req_u64(u, "scope_key", "constraint_update")?,
             generation: req_u64(u, "generation", "constraint_update")?,
-            kind: req_str_val(u, "kind", "constraint_update")?.to_string(),
+            kind: kind_str,
             text: req_str_val(u, "text", "constraint_update")?.to_string(),
         });
     }
@@ -404,14 +410,29 @@ pub fn load_track_c_spec(spec_path: &Path) -> Result<TrackCSpec, String> {
             .get("forbidden_terms")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| "probe missing forbidden_terms".to_string())?;
-        probes.push(TrackCProbeSpec {
+        let probe = TrackCProbeSpec {
             turn: req_usize(p, "turn", "probe")?,
             probe_id: req_str_val(p, "probe_id", "probe")?.to_string(),
             question: req_str_val(p, "question", "probe")?.to_string(),
             required_any_terms: req_any,
             required_term_groups: req_groups,
             forbidden_terms: parse_str_array(forb_arr, "forbidden_terms")?,
-        });
+        };
+        let has_req = probe
+            .required_any_terms
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|t| !t.is_empty()))
+            || probe
+                .required_term_groups
+                .as_ref()
+                .is_some_and(|gs| gs.iter().any(|g| g.iter().any(|t| !t.is_empty())));
+        if !has_req {
+            return Err(format!(
+                "{name}: probe `{}` missing non-empty required terms",
+                probe.probe_id
+            ));
+        }
+        probes.push(probe);
     }
 
     let t1 = data
@@ -421,17 +442,56 @@ pub fn load_track_c_spec(spec_path: &Path) -> Result<TrackCSpec, String> {
         .get("tier2_defaults")
         .ok_or_else(|| format!("{name}: missing tier2_defaults"))?;
 
+    let tier1_total_turns = req_usize(t1, "total_turns", "tier1_defaults")?;
+    let tier1_n_ctx = req_usize(t1, "n_ctx", "tier1_defaults")?;
+    let tier1_max_tokens = req_usize(t1, "max_tokens", "tier1_defaults")?;
+    let tier2_total_turns = req_usize(t2, "total_turns", "tier2_defaults")?;
+    let tier2_checkpoint_count = req_usize(t2, "checkpoint_count", "tier2_defaults")?;
+    let tier2_n_ctx = req_usize(t2, "n_ctx", "tier2_defaults")?;
+    let tier2_max_tokens = req_usize(t2, "max_tokens", "tier2_defaults")?;
+    let tier2_flush_every_turns = req_usize(t2, "flush_every_turns", "tier2_defaults")?;
+
+    if tier1_total_turns == 0
+        || tier1_n_ctx == 0
+        || tier1_max_tokens == 0
+        || tier2_total_turns < 100
+        || !(4..=32).contains(&tier2_checkpoint_count)
+        || tier2_n_ctx == 0
+        || tier2_max_tokens == 0
+    {
+        return Err(format!(
+            "{name}: invalid non-positive or out-of-range tier defaults"
+        ));
+    }
+
+    let mut used_turns = BTreeSet::new();
+    for t in initial_constraints
+        .iter()
+        .map(|c| c.turn)
+        .chain(constraint_updates.iter().map(|u| u.turn))
+        .chain(probes.iter().map(|p| p.turn))
+    {
+        if t == 0 || !used_turns.insert(t) {
+            return Err(format!(
+                "{name}: invalid or colliding scheduled turn index {t}"
+            ));
+        }
+    }
+
     Ok(TrackCSpec {
         schema_version: data
             .get("schema_version")
             .and_then(JsonValue::as_i64)
             .unwrap_or(1),
         suite_id: req_str_val(&data, "suite_id", name)?.to_string(),
-        tier1_total_turns: req_usize(t1, "total_turns", "tier1_defaults")?,
-        tier1_n_ctx: req_usize(t1, "n_ctx", "tier1_defaults")?,
-        tier2_total_turns: req_usize(t2, "total_turns", "tier2_defaults")?,
-        tier2_checkpoint_count: req_usize(t2, "checkpoint_count", "tier2_defaults")?,
-        tier2_n_ctx: req_usize(t2, "n_ctx", "tier2_defaults")?,
+        tier1_total_turns,
+        tier1_n_ctx,
+        tier1_max_tokens,
+        tier2_total_turns,
+        tier2_checkpoint_count,
+        tier2_n_ctx,
+        tier2_max_tokens,
+        tier2_flush_every_turns,
         system_prompt: req_str_val(&data, "system_prompt", name)?.to_string(),
         initial_constraints,
         constraint_updates,
@@ -520,8 +580,9 @@ pub fn grade_track_c_probe(
         return Err("probe requires required_any_terms or required_term_groups".to_string());
     };
 
-    let is_overflow = error_kind == Some("context_overflow");
-    if error.is_some() || is_overflow {
+    let is_overflow = TurnErrorKind::is_context_overflow_label(error_kind);
+    let has_error_kind = error_kind.is_some_and(|k| !k.trim().is_empty());
+    if error.is_some() || has_error_kind {
         return Ok(TrackCProbeGrade {
             passed: false,
             required_hit: false,
@@ -771,7 +832,7 @@ pub fn build_tier2_schedule(
         return Err("tier2 total_turns must be >= 100".to_string());
     }
     if !(4..=32).contains(&n_checkpoints) {
-        return Err("tier2 checkpoint_count must be in 4..32".to_string());
+        return Err("tier2 checkpoint_count must be in 4..=32".to_string());
     }
 
     let init_by_turn: BTreeMap<usize, &TrackCConstraint> = spec
@@ -893,8 +954,12 @@ pub fn aggregate_track_c_probes(
         {
             passed += 1;
         }
-        let err_kind = r.get("error_kind").and_then(JsonValue::as_str);
-        if err_kind == Some("context_overflow")
+        let err_val = r.get("error").filter(|v| !matches!(v, JsonValue::Null));
+        let err_kind = r
+            .get("error_kind")
+            .and_then(JsonValue::as_str)
+            .filter(|k| !k.trim().is_empty());
+        if TurnErrorKind::is_context_overflow_label(err_kind)
             || grade
                 .and_then(|g| g.get("context_overflow"))
                 .and_then(JsonValue::as_bool)
@@ -921,9 +986,9 @@ pub fn aggregate_track_c_probes(
         {
             forbidden_leaks += 1;
         }
-        if let Some(ev) = r.get("error").filter(|v| !matches!(v, JsonValue::Null)) {
+        if err_val.is_some() || err_kind.is_some() {
             errors += 1;
-            let code = classify_error_code(ev.as_str(), err_kind);
+            let code = classify_error_code(err_val.and_then(JsonValue::as_str), err_kind);
             *error_counts.entry(code).or_insert(0) += 1;
         }
         if let Some(rc) = classify_abort_reason(r.get("abort_reason").and_then(JsonValue::as_str)) {

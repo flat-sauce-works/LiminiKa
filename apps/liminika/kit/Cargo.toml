@@ -16,11 +16,6 @@ description = "Official R2 workflow facade kit wiring LiminiKa runtime, Slot Sea
 name = "liminika_kit"
 path = "src/lib.rs"
 
-[[example]]
-name = "shadow_llama_bench"
-path = "examples/shadow_llama_bench.rs"
-required-features = ["llama"]
-
 [features]
 default = ["native", "serve", "llama"]
 native = [

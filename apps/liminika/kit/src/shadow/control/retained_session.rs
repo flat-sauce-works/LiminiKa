@@ -238,6 +238,15 @@ struct ActiveScopeConstraint {
     leaf_digest: Option<[u8; 32]>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ReopenedPublicStats {
+    cold_leaves: u64,
+    rollup_nodes: u64,
+    records: u64,
+    frontier_refs: u16,
+    max_depth: u8,
+}
+
 /// WASM-compatible dual-zone session orchestrating [`ShadowCompositeBoard`],
 /// [`PublicRetainedStore`], optional [`ConfinedRetainedZone`], Level-1 `0x0405` retained-reference
 /// tracing, 3-depth `Release`, and irreversible [`BroadcastProfile`] lockout.
@@ -246,6 +255,7 @@ pub struct ShadowRetainedSession {
     public_retained: PublicRetainedStore,
     active_scope_constraints: BTreeMap<u64, ActiveScopeConstraint>,
     reopened_cold_leaves: Vec<RetainedNodeRef>,
+    reopened_stats: ReopenedPublicStats,
     confined_zone: Option<ConfinedRetainedZone>,
     broadcast_locked: bool,
 }
@@ -278,6 +288,7 @@ impl ShadowRetainedSession {
             public_retained,
             active_scope_constraints: BTreeMap::new(),
             reopened_cold_leaves: Vec::new(),
+            reopened_stats: ReopenedPublicStats::default(),
             confined_zone,
             broadcast_locked: already_locked,
         }
@@ -532,6 +543,7 @@ impl ShadowRetainedSession {
         self.public_retained = fresh;
         self.active_scope_constraints.clear();
         self.reopened_cold_leaves.clear();
+        self.reopened_stats = ReopenedPublicStats::default();
     }
 
     /// Rebuilds the deterministic active-constraint leaf index from the currently attached
@@ -588,8 +600,14 @@ impl ShadowRetainedSession {
         )?;
 
         let mut discovered_leaves: BTreeMap<[u8; 32], RetainedNodeRef> = BTreeMap::new();
+        let mut live_leaf_digests: BTreeMap<[u8; 32], ()> = BTreeMap::new();
         for leaf in self.public_retained.leaf_refs() {
             discovered_leaves.insert(leaf.node_blake3, *leaf);
+            live_leaf_digests.insert(leaf.node_blake3, ());
+        }
+        let mut unique_roots: BTreeMap<[u8; 32], ()> = BTreeMap::new();
+        for digest in root_or_leaf_digests {
+            unique_roots.insert(*digest, ());
         }
 
         let mut visited_rollups: BTreeMap<[u8; 32], u8> = BTreeMap::new();
@@ -641,6 +659,8 @@ impl ShadowRetainedSession {
         ordered_leaves.sort_by_key(|r| (r.min_epoch, r.max_epoch, r.node_blake3));
 
         let mut rebuilt_constraints: BTreeMap<u64, ActiveScopeConstraint> = BTreeMap::new();
+        let mut reopened_records: u64 = 0;
+        let mut reopened_only_leaves: u64 = 0;
         for leaf in &ordered_leaves {
             let exp = self.public_retained.expand_nodes(
                 &[leaf.node_blake3],
@@ -650,6 +670,11 @@ impl ShadowRetainedSession {
                 digest_port,
                 sig_port,
             )?;
+            if !live_leaf_digests.contains_key(&leaf.node_blake3) {
+                reopened_only_leaves = reopened_only_leaves.saturating_add(1);
+                let leaf_total = exp.records.len().saturating_add(exp.filtered_out_count) as u64;
+                reopened_records = reopened_records.saturating_add(leaf_total);
+            }
             for rec in &exp.records {
                 if rec.meta.kind == RetainedRecordKind::Constraint && rec.meta.scope_key != 0 {
                     record_rebuilt_constraint(
@@ -685,8 +710,24 @@ impl ShadowRetainedSession {
             }
         }
 
+        let live_rollups = self
+            .public_retained
+            .total_nodes_stored()
+            .saturating_sub(live_leaf_digests.len());
+        let reopened_rollups = visited_rollups.len().saturating_sub(live_rollups) as u64;
+        let reopened_max_depth = visited_rollups.values().copied().max().unwrap_or(0);
+        let live_frontier = self.public_retained.frontier_ref_count();
+        let reopened_frontier =
+            u16::try_from(unique_roots.len().saturating_sub(live_frontier)).unwrap_or(u16::MAX);
         self.active_scope_constraints = rebuilt_constraints;
         self.reopened_cold_leaves = ordered_leaves;
+        self.reopened_stats = ReopenedPublicStats {
+            cold_leaves: reopened_only_leaves,
+            rollup_nodes: reopened_rollups,
+            records: reopened_records,
+            frontier_refs: reopened_frontier,
+            max_depth: reopened_max_depth,
+        };
         Ok(self.active_scope_constraints.len())
     }
 
@@ -699,24 +740,34 @@ impl ShadowRetainedSession {
     }
 
     /// Captures an `O(1)`, zero-allocation [`PublicRetainedStatsSnapshot`] from the strictly
-    /// public `4^d` retained store and public autonomous constraint index (`INV-09`: zero access
-    /// to confined state).
+    /// public `4^d` retained store, reopened cold-tree summary, and public autonomous constraint
+    /// index (`INV-09`: zero access to confined state).
     #[inline]
     #[must_use]
     pub fn public_retained_stats(&self) -> PublicRetainedStatsSnapshot {
-        let total_nodes_stored = self.public_retained.total_nodes_stored() as u64;
-        let cold_leaf_count = self.public_retained.leaf_refs().len() as u64;
-        let folded_rollup_nodes = total_nodes_stored.saturating_sub(cold_leaf_count);
+        let live_total = self.public_retained.total_nodes_stored() as u64;
+        let live_leaves = self.public_retained.leaf_refs().len() as u64;
+        let live_rollups = live_total.saturating_sub(live_leaves);
+        let cold_leaf_count = live_leaves.saturating_add(self.reopened_stats.cold_leaves);
+        let folded_rollup_nodes = live_rollups.saturating_add(self.reopened_stats.rollup_nodes);
+        let total_nodes_stored = cold_leaf_count.saturating_add(folded_rollup_nodes);
+        let live_frontier =
+            u16::try_from(self.public_retained.frontier_ref_count()).unwrap_or(u16::MAX);
         PublicRetainedStatsSnapshot {
             total_nodes_stored,
             cold_leaf_count,
             folded_rollup_nodes,
             active_leaf_records: u32::try_from(self.public_retained.active_leaf_len())
                 .unwrap_or(u32::MAX),
-            total_records_appended: self.public_retained.total_records_appended(),
-            frontier_ref_count: u16::try_from(self.public_retained.frontier_ref_count())
-                .unwrap_or(u16::MAX),
-            max_active_depth: self.public_retained.max_active_depth(),
+            total_records_appended: self
+                .public_retained
+                .total_records_appended()
+                .saturating_add(self.reopened_stats.records),
+            frontier_ref_count: live_frontier.saturating_add(self.reopened_stats.frontier_refs),
+            max_active_depth: self
+                .public_retained
+                .max_active_depth()
+                .max(self.reopened_stats.max_depth),
             active_constraint_scopes: u32::try_from(self.active_scope_constraints.len())
                 .unwrap_or(u32::MAX),
             turn_expanded_nodes: 0,

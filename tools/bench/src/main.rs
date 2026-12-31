@@ -1,8 +1,9 @@
 // name: tools/bench/src/main.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal offline CLI for `liminika-bench` pack validation, grading, statistics, PII auditing,
-//! output-root resolution, static provenance probing, and Track C-Base planning.
+//! Unified CLI for `liminika-bench` combining direct in-process live benchmark execution
+//! (`run`) with offline pack validation, grading, statistics, PII auditing, output-root
+//! resolution, static provenance probing, and Track C-Base planning.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -26,6 +27,7 @@ use liminika_bench::provenance::{
     extract_safe_basename, is_permissive_license, probe_git_provenance,
     probe_host_telemetry_via_kit, probe_power_plan, resolve_env_for_bench, sanitize_server_props,
 };
+use liminika_bench::runner::{parse_run_args, run_live_bench};
 use liminika_bench::scoring::{GradeOptions, detect_repetition_collapse, grade_response};
 use liminika_bench::stats::{
     aggregate_track_a_records, aggregate_track_b_sessions, latin_square_stage_order,
@@ -36,15 +38,18 @@ use liminika_bench::track_c::{
     build_stage1b_sliding_window, build_tier1_schedule, build_tier2_schedule, grade_track_c_probe,
     load_track_c_spec,
 };
-use liminika_kit::{EnvironmentCliOverrides, ValueOrigin, format_redacted_environment_json};
+use liminika_kit::{
+    EnvironmentCliOverrides, NativeHostTelemetry, ValueOrigin, format_redacted_environment_json,
+};
 
 fn print_help() {
     println!(
         "Usage: liminika-bench <SUBCOMMAND> [OPTIONS]\n\
          \n\
-         Offline benchmark verification CLI (zero external crates, zero GPU/server launch).\n\
+         Unified zero-external-dependency benchmark CLI (in-process liminika-kit, zero IPC).\n\
          \n\
          Subcommands:\n\
+           run             Execute live diag / a / b / ab / c1 / c2 / all via liminika-kit.\n\
            validate-packs  Validate pack manifest, undirected .txt packs, and track_c_base.json.\n\
            score-case      Grade one JSON request from stdin across Anchor/Pull/Deny/stability.\n\
            stats-eval      Evaluate statistical/KL/aggregation JSON request from stdin.\n\
@@ -52,8 +57,106 @@ fn print_help() {
            resolve-output  Verify 3-tier output directory precedence and safety guards.\n\
            probe-static    Emit static git provenance, ASCII power plan, and kit telemetry.\n\
            track-c-plan    Emit deterministic Track C-Base c1 or c2 schedule JSON.\n\
-           track-c-eval    Evaluate Track C sliding window, probe grade, or aggregation stdin JSON."
+           track-c-eval    Evaluate Track C sliding window, probe grade, or aggregation stdin JSON.\n\
+         \n\
+         Options:\n\
+           -h, --help      Show this help message (use `<SUBCOMMAND> --help` for subcommand help)."
     );
+}
+
+fn print_run_help() {
+    println!(
+        "Usage: liminika-bench run [OPTIONS]\n\
+         \n\
+         Execute live diag / Track A/B / Track C-Base directly via in-process liminika-kit.\n\
+         \n\
+         Options:\n\
+           --mode <dev|eval|diag>         Execution mode (default: dev).\n\
+           --track <a|b|ab|c1|c2|all>     Track selection (default: ab).\n\
+           --evaluation-tier <TIER>       base_vanilla or full_stack (default: base_vanilla).\n\
+           --enable-arbiter-stage         Add opt-in 2_arb comparison stage in Track A/B.\n\
+           --arbiter-top-logprobs <0|5>   Explicit top_logprobs for 2_arb (default: 5).\n\
+           --resume                       Resume Track C-Base from atomic NDJSON checkpoints.\n\
+           --run-id <ID>                  Single-segment run identifier (required for --resume).\n\
+           --output-dir <PATH>            Tier-1 explicit output root override.\n\
+           --models <CSV>                 Optional comma-separated model filter.\n\
+           --topics <CSV>                 Optional comma-separated Track A/B topic filter.\n\
+           --langs <CSV>                  Optional comma-separated language filter (ja,en).\n\
+           --max-tokens <N>               Max generated tokens per turn (default: 160).\n\
+           --seed <N>                     Deterministic RNG seed (default: 42).\n\
+           --temperature-milli <N>        Temperature in thousandths (default: 0).\n\
+           --ctx-size <N>                 Override n_ctx across phases.\n\
+           --gpu-layers <N>               GPU offload layer count (default: 99).\n\
+           --turn-timeout-sec <SEC>       Per-turn deadline in seconds (default: 90).\n\
+           --endpoint <ADDR>              Numeric loopback server (127.0.0.1:PORT / [::1]:PORT).\n\
+           --acquisition-manifest <PATH>  Path to acquisition_manifest.json.\n\
+           --pack-manifest <PATH>         Path to tools/bench/packs/manifest.json.\n\
+           --track-c-manifest <PATH>      Path to tools/bench/packs/track_c_base.json.\n\
+           --config / --home-dir / --data-dir / --state-dir / --models-dir /\n\
+           --model-path / --inference-bin Direct LMNK_* / lmnk.conf CLI overrides.\n\
+           -h, --help                     Show this help message."
+    );
+}
+
+fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_run_help_flag(args: &[String]) -> bool {
+    const RUN_VALUE_FLAGS: &[&str] = &[
+        "--mode",
+        "--track",
+        "--evaluation-tier",
+        "--arbiter-top-logprobs",
+        "--run-id",
+        "--output-dir",
+        "--models",
+        "--topics",
+        "--langs",
+        "--max-tokens",
+        "--seed",
+        "--temperature-milli",
+        "--ctx-size",
+        "--gpu-layers",
+        "--turn-timeout-sec",
+        "--endpoint",
+        "--acquisition-manifest",
+        "--pack-manifest",
+        "--track-c-manifest",
+        "--config",
+        "--home-dir",
+        "--data-dir",
+        "--state-dir",
+        "--models-dir",
+        "--model-path",
+        "--inference-bin",
+    ];
+    has_help_flag(args, RUN_VALUE_FLAGS)
+}
+
+fn check_stdin_subcommand_args(name: &str, rest: &[String]) -> Result<bool, String> {
+    if has_help_flag(rest, &[]) {
+        println!("Usage: liminika-bench {name} < request.json");
+        return Ok(true);
+    }
+    if let Some(first) = rest.first() {
+        return Err(format!(
+            "unexpected argument `{first}` for `{name}` (reads JSON from stdin; use `--help`)"
+        ));
+    }
+    Ok(false)
 }
 
 fn read_stdin_bytes() -> Result<Vec<u8>, String> {
@@ -188,23 +291,32 @@ fn cmd_score_case() -> Result<JsonValue, String> {
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
 
-    let custom_markers: Option<BTreeMap<String, Vec<String>>> = req
-        .get("negation_markers")
-        .and_then(JsonValue::as_object)
-        .map(|obj| {
+    let custom_markers: Option<BTreeMap<String, Vec<String>>> = match req.get("negation_markers") {
+        None | Some(JsonValue::Null) => None,
+        Some(raw) => {
+            let obj = raw
+                .as_object()
+                .ok_or("`negation_markers` must be an object of string arrays")?;
             let mut m = BTreeMap::new();
             for (k, v) in obj {
-                if let Some(arr) = v.as_array() {
-                    let list: Vec<String> = arr
-                        .iter()
-                        .filter_map(JsonValue::as_str)
-                        .map(str::to_string)
-                        .collect();
-                    m.insert(k.clone(), list);
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| format!("`negation_markers[{k}]` must be an array"))?;
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    list.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                format!("`negation_markers[{k}]` elements must be strings")
+                            })?
+                            .to_string(),
+                    );
                 }
+                m.insert(k.clone(), list);
             }
-            m
-        });
+            Some(m)
+        }
+    };
 
     let opts = GradeOptions {
         error,
@@ -227,14 +339,20 @@ fn parse_step_seq(val: &JsonValue, key: &str) -> Result<Vec<TokenProbStep>, Stri
         if pair.len() != 2 {
             return Err("step entry must have length 2".to_string());
         }
-        let tok = pair[0].as_str().unwrap_or("").to_string();
+        let tok = pair[0]
+            .as_str()
+            .ok_or("step entry token (index 0) must be a string")?
+            .to_string();
+        let obj = pair[1]
+            .as_object()
+            .ok_or("step entry distribution (index 1) must be an object")?;
         let mut dist = BTreeMap::new();
-        if let Some(obj) = pair[1].as_object() {
-            for (k, v) in obj {
-                if let Some(lp) = v.as_f64() {
-                    dist.insert(k.clone(), lp);
-                }
-            }
+        for (k, v) in obj {
+            let lp = v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("step entry logprob for `{k}` must be a finite number"))?;
+            dist.insert(k.clone(), lp);
         }
         steps.push((tok, dist));
     }
@@ -264,30 +382,36 @@ fn cmd_stats_eval() -> Result<JsonValue, String> {
             Ok(wilson_ci_95(k, n)?.to_json())
         }
         "mcnemar" => {
-            let b: Vec<bool> = req
+            let b_raw = req
                 .get("baseline")
                 .and_then(JsonValue::as_array)
-                .ok_or("missing `baseline`")?
-                .iter()
-                .map(|v| v.as_bool().unwrap_or(false))
-                .collect();
-            let c: Vec<bool> = req
+                .ok_or("missing `baseline`")?;
+            let c_raw = req
                 .get("candidate")
                 .and_then(JsonValue::as_array)
-                .ok_or("missing `candidate`")?
-                .iter()
-                .map(|v| v.as_bool().unwrap_or(false))
-                .collect();
+                .ok_or("missing `candidate`")?;
+            let mut b = Vec::with_capacity(b_raw.len());
+            for v in b_raw {
+                b.push(v.as_bool().ok_or("`baseline` elements must be booleans")?);
+            }
+            let mut c = Vec::with_capacity(c_raw.len());
+            for v in c_raw {
+                c.push(v.as_bool().ok_or("`candidate` elements must be booleans")?);
+            }
             Ok(mcnemar_exact_two_sided(&b, &c)?.to_json())
         }
         "distribution" => {
-            let vals: Vec<f64> = req
+            let raw_vals = req
                 .get("values")
                 .and_then(JsonValue::as_array)
-                .ok_or("missing `values`")?
-                .iter()
-                .filter_map(JsonValue::as_f64)
-                .collect();
+                .ok_or("missing `values`")?;
+            let mut vals = Vec::with_capacity(raw_vals.len());
+            for v in raw_vals {
+                vals.push(
+                    v.as_f64()
+                        .ok_or("`values` elements must be finite numbers")?,
+                );
+            }
             Ok(summarize_distribution(&vals).to_json())
         }
         "latin_square" => {
@@ -343,12 +467,9 @@ fn cmd_stats_eval() -> Result<JsonValue, String> {
         }
         "time_equation" => {
             let get_u64 = |k: &str| -> Result<u64, String> {
-                u64::try_from(
-                    req.get(k)
-                        .and_then(JsonValue::as_i64)
-                        .ok_or_else(|| format!("missing `{k}`"))?,
-                )
-                .map_err(|_| format!("negative `{k}`"))
+                req.get(k)
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| format!("missing non-negative `{k}`"))
             };
             let ok = verify_turn_time_equation(
                 get_u64("total_elapsed_ms")?,
@@ -399,6 +520,9 @@ fn cmd_audit_json(args: &[String]) -> Result<JsonValue, String> {
                 mode_license = Some(args.get(i).ok_or("missing --check-license value")?.clone());
             }
             other if !other.starts_with('-') || other == "-" => {
+                if path_arg.is_some() {
+                    return Err(format!("unexpected extra positional path `{other}`"));
+                }
                 path_arg = Some(other.to_string());
             }
             other => return Err(format!("unknown audit-json flag `{other}`")),
@@ -663,11 +787,13 @@ fn cmd_track_c_eval() -> Result<JsonValue, String> {
     match op {
         "window" => {
             let entries = json_str_list(&req, "history")?;
-            let max_bytes = req
-                .get("max_bytes")
-                .and_then(JsonValue::as_i64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(MAX_WINDOW_UTF8_BYTES);
+            let max_bytes = match req.get("max_bytes") {
+                None | Some(JsonValue::Null) => MAX_WINDOW_UTF8_BYTES,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("`max_bytes` must be a non-negative integer")?,
+            };
             let out = build_stage1b_sliding_window(&entries, max_bytes);
             let mut obj = BTreeMap::new();
             obj.insert("byte_len".to_string(), JsonValue::Int(out.len() as i64));
@@ -684,24 +810,30 @@ fn cmd_track_c_eval() -> Result<JsonValue, String> {
             } else {
                 None
             };
-            let req_groups: Option<Vec<Vec<String>>> = req
-                .get("required_term_groups")
-                .and_then(JsonValue::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|g| {
-                            g.as_array()
-                                .map(|items| {
-                                    items
-                                        .iter()
-                                        .filter_map(JsonValue::as_str)
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                });
+            let req_groups: Option<Vec<Vec<String>>> = match req.get("required_term_groups") {
+                None | Some(JsonValue::Null) => None,
+                Some(raw_groups) => {
+                    let arr = raw_groups
+                        .as_array()
+                        .ok_or("`required_term_groups` must be an array of string arrays")?;
+                    let mut groups = Vec::with_capacity(arr.len());
+                    for g in arr {
+                        let items = g
+                            .as_array()
+                            .ok_or("`required_term_groups` entries must be arrays")?;
+                        let mut grp = Vec::with_capacity(items.len());
+                        for item in items {
+                            grp.push(
+                                item.as_str()
+                                    .ok_or("`required_term_groups` elements must be strings")?
+                                    .to_string(),
+                            );
+                        }
+                        groups.push(grp);
+                    }
+                    Some(groups)
+                }
+            };
             let forb = json_str_list(&req, "forbidden_terms")?;
             let error = req.get("error").and_then(JsonValue::as_str);
             let error_kind = req.get("error_kind").and_then(JsonValue::as_str);
@@ -745,14 +877,99 @@ fn run(argv: &[String]) -> Result<(), String> {
     }
     let rest = &argv[1..];
     let out = match first {
-        "validate-packs" => cmd_validate_packs(rest)?,
-        "score-case" => cmd_score_case()?,
-        "stats-eval" => cmd_stats_eval()?,
-        "audit-json" => cmd_audit_json(rest)?,
-        "resolve-output" => cmd_resolve_output(rest)?,
-        "probe-static" => cmd_probe_static(rest)?,
-        "track-c-plan" => cmd_track_c_plan(rest)?,
-        "track-c-eval" => cmd_track_c_eval()?,
+        "run" => {
+            if has_run_help_flag(rest) {
+                print_run_help();
+                return Ok(());
+            }
+            let cfg = parse_run_args(rest)?;
+            let telemetry = NativeHostTelemetry::new();
+            run_live_bench(&cfg, &telemetry)?
+        }
+        "validate-packs" => {
+            if has_help_flag(rest, &["--manifest", "--track-c", "--topics", "--langs"]) {
+                println!(
+                    "Usage: liminika-bench validate-packs [--manifest <PATH>] \
+                     [--track-c <PATH> | --no-track-c] [--topics <CSV>] [--langs <CSV>]"
+                );
+                return Ok(());
+            }
+            cmd_validate_packs(rest)?
+        }
+        "score-case" => {
+            if check_stdin_subcommand_args("score-case", rest)? {
+                return Ok(());
+            }
+            cmd_score_case()?
+        }
+        "stats-eval" => {
+            if check_stdin_subcommand_args("stats-eval", rest)? {
+                return Ok(());
+            }
+            cmd_stats_eval()?
+        }
+        "audit-json" => {
+            if has_help_flag(
+                rest,
+                &["--extra-token", "--extract-basename", "--check-license"],
+            ) {
+                println!(
+                    "Usage: liminika-bench audit-json [PATH|-] [--extra-token <TOK>] \
+                     [--no-host-env] [--sanitize-props] [--powercfg-ascii-stdin] \
+                     [--extract-basename <PATH>] [--check-license <SPDX>]"
+                );
+                return Ok(());
+            }
+            cmd_audit_json(rest)?
+        }
+        "resolve-output" => {
+            if has_help_flag(
+                rest,
+                &[
+                    "--repo-root",
+                    "--mode",
+                    "--run-id",
+                    "--output-dir",
+                    "--data-dir",
+                    "--data-origin",
+                    "--cwd",
+                ],
+            ) {
+                println!(
+                    "Usage: liminika-bench resolve-output --repo-root <PATH> \
+                     --mode <dev|eval|diag> --run-id <ID> [--output-dir <PATH>] \
+                     [--data-dir <PATH>] [--data-origin <ORIGIN>] [--cwd <PATH>] [--resume]"
+                );
+                return Ok(());
+            }
+            cmd_resolve_output(rest)?
+        }
+        "probe-static" => {
+            if has_help_flag(rest, &["--repo-root"]) {
+                println!("Usage: liminika-bench probe-static [--repo-root <PATH>]");
+                return Ok(());
+            }
+            cmd_probe_static(rest)?
+        }
+        "track-c-plan" => {
+            if has_help_flag(
+                rest,
+                &["--spec", "--tier", "--total-turns", "--checkpoints"],
+            ) {
+                println!(
+                    "Usage: liminika-bench track-c-plan [--spec <PATH>] [--tier <c1|c2>] \
+                     [--total-turns <N>] [--checkpoints <N>]"
+                );
+                return Ok(());
+            }
+            cmd_track_c_plan(rest)?
+        }
+        "track-c-eval" => {
+            if check_stdin_subcommand_args("track-c-eval", rest)? {
+                return Ok(());
+            }
+            cmd_track_c_eval()?
+        }
         other => return Err(format!("unknown subcommand `{other}` (use `--help`)")),
     };
     println!("{}", out.to_compact_json());

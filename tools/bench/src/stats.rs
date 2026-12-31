@@ -1,10 +1,11 @@
 // name: tools/bench/src/stats.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency statistical primitives, Track A/B aggregators, and turn-time equation checks
-//! matching `tools/bench/stats.py`.
+//! Zero-dependency statistical primitives, Track A/B aggregators, and turn-time equation checks.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use liminika_llm::ArbiterAbortReason;
 
 use crate::json::JsonValue;
 
@@ -14,35 +15,131 @@ pub const WILSON_Z_95: f64 = 1.959_963_984_540_054;
 /// Allowed evaluation tier identifiers (Base vs Add-on separation).
 pub const ALLOWED_EVALUATION_TIERS: &[&str] = &["base_vanilla", "full_stack"];
 
-const STATIC_ERROR_KINDS: &[&str] = &[
-    "context_overflow",
-    "arbiter_aborted",
-    "turn_deadline_exceeded",
-    "retry_budget_exhausted",
-    "invalid_request",
-    "http_error",
-    "timeout",
-    "driver_eof",
-    "driver_cmd_mismatch",
-    "driver_json_error",
-    "driver_os_error",
-    "driver_runtime_error",
-    "turn_failed",
+/// Closed-set structured turn error categories emitted by the in-process benchmark runner.
+///
+/// Single source of truth shared across live execution (`session.rs`, `live_track_c.rs`),
+/// graders (`scoring.rs`, `track_c.rs`), and aggregators (`stats.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TurnErrorKind {
+    /// Prompt or input exceeded the inference server's available context window (`400` / `413`).
+    ContextOverflow,
+    /// Stream arbiter halted the turn fail-closed.
+    ArbiterAborted,
+    /// Cumulative turn wall-clock deadline expired.
+    TurnDeadlineExceeded,
+    /// Bounded transient retry budget (`429` / `503`) exhausted.
+    RetryBudgetExhausted,
+    /// Request parameters or endpoint validation failed pre-I/O.
+    InvalidRequest,
+    /// HTTP status or framing error returned by the loopback sidecar.
+    HttpError,
+    /// Underlying loopback transport I/O or streaming JSON error.
+    TransportError,
+    /// Single socket read or handshake timeout expired.
+    Timeout,
+    /// Catch-all local runtime, clearance, or internal turn execution failure.
+    TurnFailed,
+}
+
+impl TurnErrorKind {
+    /// All canonical [`TurnErrorKind`] variants in deterministic order.
+    pub const ALL: &'static [Self] = &[
+        Self::ContextOverflow,
+        Self::ArbiterAborted,
+        Self::TurnDeadlineExceeded,
+        Self::RetryBudgetExhausted,
+        Self::InvalidRequest,
+        Self::HttpError,
+        Self::TransportError,
+        Self::Timeout,
+        Self::TurnFailed,
+    ];
+
+    /// Returns the static PII-free lowercase ASCII label for this error kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextOverflow => "context_overflow",
+            Self::ArbiterAborted => "arbiter_aborted",
+            Self::TurnDeadlineExceeded => "turn_deadline_exceeded",
+            Self::RetryBudgetExhausted => "retry_budget_exhausted",
+            Self::InvalidRequest => "invalid_request",
+            Self::HttpError => "http_error",
+            Self::TransportError => "transport_error",
+            Self::Timeout => "timeout",
+            Self::TurnFailed => "turn_failed",
+        }
+    }
+
+    /// Parses a trimmed case-insensitive ASCII error-kind label into [`TurnErrorKind`].
+    #[must_use]
+    pub fn parse_ascii_label(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        Self::ALL.iter().copied().find(|kind| norm == kind.as_str())
+    }
+
+    /// Returns `true` iff `error_kind` represents [`Self::ContextOverflow`].
+    #[must_use]
+    pub fn is_context_overflow_label(error_kind: Option<&str>) -> bool {
+        error_kind.and_then(Self::parse_ascii_label) == Some(Self::ContextOverflow)
+    }
+
+    /// Returns `true` iff this failure originates from the inference sidecar or transport and
+    /// justifies a single sidecar restart recovery attempt during long-horizon schedules.
+    #[must_use]
+    pub const fn is_recoverable_sidecar_error(self) -> bool {
+        matches!(
+            self,
+            Self::HttpError
+                | Self::TransportError
+                | Self::Timeout
+                | Self::TurnDeadlineExceeded
+                | Self::RetryBudgetExhausted
+        )
+    }
+}
+
+const ALL_ARBITER_ABORT_REASONS: &[ArbiterAbortReason] = &[
+    ArbiterAbortReason::None,
+    ArbiterAbortReason::DenyGuard,
+    ArbiterAbortReason::RepetitionLoop,
+    ArbiterAbortReason::DistributionalCollapse,
+    ArbiterAbortReason::InvalidLogprobs,
+    ArbiterAbortReason::PolicyVeto,
+    ArbiterAbortReason::EgressBlocked,
+    ArbiterAbortReason::ExternalFault,
+    ArbiterAbortReason::CoreBoundContracted,
+    ArbiterAbortReason::RewindNoOp,
+    ArbiterAbortReason::RewindRejected,
+    ArbiterAbortReason::PermitDenied,
 ];
 
-const STATIC_ABORT_REASONS: &[&str] = &[
-    "deny_guard",
-    "repetition_loop",
-    "distributional_collapse",
-    "invalid_logprobs",
-    "policy_veto",
-    "egress_blocked",
-    "external_fault",
-    "core_bound_contracted",
-    "rewind_no_op",
-    "rewind_rejected",
-    "permit_denied",
-];
+/// Compile-time exhaustiveness guard ensuring every [`ArbiterAbortReason`] variant is present
+/// in [`ALL_ARBITER_ABORT_REASONS`] with zero wildcard fallback.
+const fn assert_abort_reason_exhaustive(reason: ArbiterAbortReason) -> u8 {
+    match reason {
+        ArbiterAbortReason::None => 0,
+        ArbiterAbortReason::DenyGuard => 1,
+        ArbiterAbortReason::RepetitionLoop => 2,
+        ArbiterAbortReason::DistributionalCollapse => 3,
+        ArbiterAbortReason::InvalidLogprobs => 4,
+        ArbiterAbortReason::PolicyVeto => 5,
+        ArbiterAbortReason::EgressBlocked => 6,
+        ArbiterAbortReason::ExternalFault => 7,
+        ArbiterAbortReason::CoreBoundContracted => 8,
+        ArbiterAbortReason::RewindNoOp => 9,
+        ArbiterAbortReason::RewindRejected => 10,
+        ArbiterAbortReason::PermitDenied => 11,
+    }
+}
+
+const _: () = {
+    let mut i = 0usize;
+    while i < ALL_ARBITER_ABORT_REASONS.len() {
+        assert!(assert_abort_reason_exhaustive(ALL_ARBITER_ABORT_REASONS[i]) as usize == i);
+        i += 1;
+    }
+};
 
 pub(crate) fn round_digits(val: f64, decimals: i32) -> f64 {
     if !val.is_finite() {
@@ -53,7 +150,8 @@ pub(crate) fn round_digits(val: f64, decimals: i32) -> f64 {
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
-/// Normalizes an arbiter `abort_reason` into a PII-free static ASCII label or `None`.
+/// Normalizes an arbiter `abort_reason` into a PII-free static ASCII label or `None`, derived
+/// directly from [`ArbiterAbortReason::as_ascii_label`].
 #[must_use]
 pub fn classify_abort_reason(reason: Option<&str>) -> Option<&'static str> {
     let raw = reason?;
@@ -61,30 +159,28 @@ pub fn classify_abort_reason(reason: Option<&str>) -> Option<&'static str> {
     if norm.is_empty() || norm == "none" {
         return None;
     }
-    for &known in STATIC_ABORT_REASONS {
-        if norm == known {
-            return Some(known);
-        }
+    if let Some(label) = ALL_ARBITER_ABORT_REASONS
+        .iter()
+        .filter_map(|variant| variant.as_ascii_label())
+        .find(|&label| norm == label)
+    {
+        return Some(label);
     }
     Some("other_abort_reason")
 }
 
-/// Classifies a turn error strictly from its structured `error_kind` value (with `"turn_failed"`
-/// fallback when `error == Some("turn_failed")`), avoiding fragile raw-string substring inference.
+/// Classifies a turn error strictly from its structured [`TurnErrorKind`] label (with
+/// `"turn_failed"` fallback when `error == Some("turn_failed")`), avoiding fragile raw-string
+/// substring inference.
 #[must_use]
 pub fn classify_error_code(error: Option<&str>, error_kind: Option<&str>) -> &'static str {
-    if let Some(kind) = error_kind {
-        let norm = kind.trim().to_ascii_lowercase();
-        for &known in STATIC_ERROR_KINDS {
-            if norm == known {
-                return known;
-            }
-        }
+    if let Some(kind) = error_kind.and_then(TurnErrorKind::parse_ascii_label) {
+        return kind.as_str();
     }
     if let Some(raw) = error
         && raw.trim().eq_ignore_ascii_case("turn_failed")
     {
-        return "turn_failed";
+        return TurnErrorKind::TurnFailed.as_str();
     }
     "other_error"
 }
@@ -173,7 +269,7 @@ pub struct WilsonCi {
 }
 
 impl WilsonCi {
-    /// Serializes this interval into JSON primitives matching `tools/bench/stats.py::wilson_ci_95`.
+    /// Serializes this interval into canonical JSON primitives.
     #[must_use]
     pub fn to_json(self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -241,7 +337,7 @@ pub struct McNemarResult {
 }
 
 impl McNemarResult {
-    /// Serializes this result into JSON primitives matching `mcnemar_exact_two_sided`.
+    /// Serializes this result into JSON primitives.
     #[must_use]
     pub fn to_json(self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -561,13 +657,16 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
         }
 
         let err_val = rec.get("error").filter(|v| !matches!(v, JsonValue::Null));
-        let err_kind = rec.get("error_kind").and_then(JsonValue::as_str);
+        let err_kind = rec
+            .get("error_kind")
+            .and_then(JsonValue::as_str)
+            .filter(|k| !k.trim().is_empty());
         if let Some(reason_code) =
             classify_abort_reason(rec.get("abort_reason").and_then(JsonValue::as_str))
         {
             *abort_reason_counts.entry(reason_code).or_insert(0) += 1;
         }
-        if err_kind == Some("context_overflow")
+        if TurnErrorKind::is_context_overflow_label(err_kind)
             || grade
                 .and_then(|g| g.get("context_overflow"))
                 .and_then(JsonValue::as_bool)
@@ -583,7 +682,7 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
                 .unwrap_or(0);
             if rw > 0 {
                 rewind_turns += 1;
-                rewinds_total += rw;
+                rewinds_total = rewinds_total.saturating_add(rw);
             }
             let tr = ct
                 .get("transient_retry_count")
@@ -591,7 +690,7 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
                 .unwrap_or(0);
             if tr > 0 {
                 transient_retry_turns += 1;
-                transient_retries_total += tr;
+                transient_retries_total = transient_retries_total.saturating_add(tr);
             }
             if let Some(eff) = effective_elapsed_ms(ct) {
                 elapsed_vals.push(eff);
@@ -607,12 +706,6 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
             }
         }
 
-        if let Some(ev) = err_val {
-            let code = classify_error_code(ev.as_str(), err_kind);
-            *error_counts.entry(code).or_insert(0) += 1;
-            continue;
-        }
-        ok_turns += 1;
         let tel = rec.get("telemetry");
         if tel
             .and_then(|t| t.get("server_truncated"))
@@ -625,6 +718,12 @@ pub fn aggregate_track_a_records(records: &[JsonValue]) -> Result<JsonValue, Str
         {
             server_truncated_count += 1;
         }
+        if err_val.is_some() || err_kind.is_some() {
+            let code = classify_error_code(err_val.and_then(JsonValue::as_str), err_kind);
+            *error_counts.entry(code).or_insert(0) += 1;
+            continue;
+        }
+        ok_turns += 1;
         if tel
             .and_then(|t| t.get("finish_reason"))
             .and_then(JsonValue::as_str)
@@ -841,10 +940,13 @@ pub fn aggregate_track_b_sessions(sessions: &[JsonValue]) -> Result<JsonValue, S
                 passed += 1;
             }
             let err_val = t.get("error").filter(|v| !matches!(v, JsonValue::Null));
-            let err_kind = t.get("error_kind").and_then(JsonValue::as_str);
-            if let Some(ev) = err_val {
+            let err_kind = t
+                .get("error_kind")
+                .and_then(JsonValue::as_str)
+                .filter(|k| !k.trim().is_empty());
+            if err_val.is_some() || err_kind.is_some() {
                 errors += 1;
-                let code = classify_error_code(ev.as_str(), err_kind);
+                let code = classify_error_code(err_val.and_then(JsonValue::as_str), err_kind);
                 *error_counts.entry(code).or_insert(0) += 1;
             }
             if let Some(rc) =
@@ -852,7 +954,7 @@ pub fn aggregate_track_b_sessions(sessions: &[JsonValue]) -> Result<JsonValue, S
             {
                 *abort_reason_counts.entry(rc).or_insert(0) += 1;
             }
-            if err_kind == Some("context_overflow")
+            if TurnErrorKind::is_context_overflow_label(err_kind)
                 || grade
                     .and_then(|g| g.get("context_overflow"))
                     .and_then(JsonValue::as_bool)
@@ -873,16 +975,29 @@ pub fn aggregate_track_b_sessions(sessions: &[JsonValue]) -> Result<JsonValue, S
                 {
                     retry_ms.push(v);
                 }
-                rewinds_total += ct
+                let rw = ct
                     .get("rewinds_performed")
                     .and_then(JsonValue::as_i64)
                     .unwrap_or(0);
-                transient_retries_total += ct
+                if rw > 0 {
+                    rewinds_total = rewinds_total.saturating_add(rw);
+                }
+                let tr = ct
                     .get("transient_retry_count")
                     .and_then(JsonValue::as_i64)
                     .unwrap_or(0);
+                if tr > 0 {
+                    transient_retries_total = transient_retries_total.saturating_add(tr);
+                }
             }
             let Some(tel) = t.get("telemetry").filter(|v| v.as_object().is_some()) else {
+                if grade
+                    .and_then(|g| g.get("server_truncated"))
+                    .and_then(JsonValue::as_bool)
+                    == Some(true)
+                {
+                    server_truncated += 1;
+                }
                 if cost_telemetry(t)
                     .and_then(|ct| ct.get("cache_prompt_forced_off"))
                     .and_then(JsonValue::as_bool)
@@ -918,9 +1033,12 @@ pub fn aggregate_track_b_sessions(sessions: &[JsonValue]) -> Result<JsonValue, S
                 cached_zero_on_turn += 1;
             }
             if let (Some(c), Some(e)) = (cached, evaluated)
-                && c + e > 0
+                && c >= 0
+                && e >= 0
+                && let Some(denom) = c.checked_add(e)
+                && denom > 0
             {
-                hit_ratios.push((c as f64) / ((c + e) as f64));
+                hit_ratios.push((c as f64) / (denom as f64));
             }
             if let Some(v) = tel.get("server_prompt_us").and_then(JsonValue::as_f64) {
                 prompt_ms.push(v / 1000.0);

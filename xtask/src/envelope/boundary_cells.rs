@@ -321,7 +321,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
     ),
     cell!(
         "CELL-04", "cell-envelope-unsafe-declassify",
-        "Unsafe Air-Gap (17/18 forbid) & Declassify Constitution",
+        "Unsafe Air-Gap (18/19 forbid) & Declassify Constitution",
         EnvelopeSystem / Static @ (Envelope, 0, 3), "Envelope", "Envelope", "xtask",
         "forbid(unsafe_code), declassify == 5, NoStringError",
         concat!(

@@ -232,6 +232,54 @@ fn public_retained_stats_snapshot_tracks_4d_rollups_and_isolates_confined_zone_i
     }
     let after_confined: PublicRetainedStatsSnapshot = session.public_retained_stats();
     assert_eq!(after_confined, base_stats);
+
+    // Reopening from persisted frontier digests + watermark checkpoint into a fresh session
+    // preserves 4^d cold tree statistics (nodes, leaves, rollups, depth, frontier, cold records).
+    session
+        .persist_public_retained_watermarks_checkpoint(&store, &backend, None)
+        .expect("persist watermarks");
+    let mut frontier_digests: Vec<[u8; 32]> = Vec::new();
+    for depth in 0..=session.public_retained().max_active_depth() {
+        for r in session.public_retained().frontier_at_depth(depth) {
+            frontier_digests.push(r.node_blake3);
+        }
+    }
+    assert_eq!(frontier_digests.len(), 2);
+    let reopen_board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FramePartition,
+    )
+    .expect("reopen board");
+    let reopen_pub = PublicRetainedStore::new(
+        0x0707,
+        0x1122_3344,
+        "MIT OR Apache-2.0",
+        "retained-stats-reopen",
+        cfg,
+    )
+    .expect("reopen pub");
+    let mut reopened = ShadowRetainedSession::new(reopen_board, reopen_pub, None);
+    let reopened_scopes = reopened
+        .reopen_public_retained_from_digests(
+            &frontier_digests,
+            &store,
+            &BaseArtifactPolicy::RequireContentHash,
+            &backend,
+            &backend,
+        )
+        .expect("reopen digests");
+    // Scope 10 is in cold leaf 1 (surviving), scope 20 was revoked at seq 50, scope 30 is in the
+    // un-flushed active leaf -> 1 surviving cold active constraint scope after cold reopen.
+    assert_eq!(reopened_scopes, 1);
+    let reopened_stats = reopened.public_retained_stats();
+    assert_eq!(reopened_stats.total_nodes_stored, 22);
+    assert_eq!(reopened_stats.cold_leaf_count, 17);
+    assert_eq!(reopened_stats.folded_rollup_nodes, 5);
+    assert_eq!(reopened_stats.active_leaf_records, 0);
+    assert_eq!(reopened_stats.total_records_appended, 68);
+    assert_eq!(reopened_stats.frontier_ref_count, 2);
+    assert_eq!(reopened_stats.max_active_depth, 2);
+    assert_eq!(reopened_stats.active_constraint_scopes, 1);
 }
 
 #[cfg(feature = "native")]
@@ -262,13 +310,29 @@ fn native_host_telemetry_probe_is_panic_free_and_composable_with_override() {
     let axis = native.sample_public_host_axis();
     assert!(axis.validate().is_ok());
 
-    // Composing an external host memory override works identically on all OSes without disturbing
-    // native device memory readings.
+    // 1. Deterministic override composition (zero live-probe volatility): verifies exact
+    // device-memory preservation when overlaying an external host memory sample.
     let ram_override = HostMemorySample::new(Some(65_536), Some(40_960)).expect("ram override");
+    let static_base = StaticHostTelemetry::new(sample).expect("validated sample");
+    let static_merged = OverrideHostTelemetry::wrap(static_base)
+        .with_host_memory(ram_override)
+        .sample_host_resources();
+    assert_eq!(static_merged.host_memory, ram_override);
+    assert_eq!(static_merged.device_memory, sample.device_memory);
+
+    // 2. Live override composition over NativeHostTelemetry: verifies panic-free execution,
+    // invariant validity, host memory replacement, and static total device memory consistency
+    // without asserting bit-equality on volatile free device memory across back-to-back probes.
     let wrapped = OverrideHostTelemetry::wrap(native).with_host_memory(ram_override);
     let merged = wrapped.sample_host_resources();
+    assert!(merged.validate().is_ok());
     assert_eq!(merged.host_memory, ram_override);
-    assert_eq!(merged.device_memory, sample.device_memory);
+    if sample.device_memory.total_mib.is_some() && merged.device_memory.total_mib.is_some() {
+        assert_eq!(
+            merged.device_memory.total_mib,
+            sample.device_memory.total_mib
+        );
+    }
 }
 
 #[cfg(feature = "llama")]

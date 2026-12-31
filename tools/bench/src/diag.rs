@@ -27,7 +27,7 @@ pub struct NominalDiagHostAxis {
     pub host_ceiling_or_fault: bool,
 }
 
-/// Canonical constant [`NominalDiagHostAxis`] matching `tools/bench/diag.py::NOMINAL_DIAG_HOST_AXIS`.
+/// Canonical constant [`NominalDiagHostAxis`] for off-path diagnostic turns.
 pub const NOMINAL_DIAG_HOST_AXIS: NominalDiagHostAxis = NominalDiagHostAxis {
     host_headroom_q7: 128,
     host_pressured: false,
@@ -178,7 +178,7 @@ pub struct DistributionDivergence {
 }
 
 impl DistributionDivergence {
-    /// Serializes this divergence report into JSON primitives matching `tools/bench/diag.py`.
+    /// Serializes this divergence report into canonical JSON primitives.
     #[must_use]
     pub fn to_json(self) -> JsonValue {
         let mut obj = BTreeMap::new();
@@ -244,12 +244,17 @@ pub fn compute_distribution_divergence(
         };
     }
 
+    let safe_eps = if eps.is_finite() && eps > 0.0 {
+        eps
+    } else {
+        DEFAULT_KL_EPS
+    };
     let mut support_exact = seq_p.len() == seq_q.len();
     let mut scored_steps = 0usize;
     let mut kl_values = Vec::new();
     let mut jsd_values = Vec::new();
     let mut max_abs_lp_diff = 0.0_f64;
-    let eps_log = eps.ln();
+    let eps_log = safe_eps.ln();
     let ln2 = 2.0_f64.ln();
     let empty_map = BTreeMap::new();
 
@@ -286,8 +291,8 @@ pub fn compute_distribution_divergence(
         let mut sum_p = 0.0_f64;
         let mut sum_q = 0.0_f64;
         for &k in &union_keys {
-            let vp = norm_p.get(k).copied().unwrap_or(eps);
-            let vq = norm_q.get(k).copied().unwrap_or(eps);
+            let vp = norm_p.get(k).copied().unwrap_or(safe_eps).max(safe_eps);
+            let vq = norm_q.get(k).copied().unwrap_or(safe_eps).max(safe_eps);
             sum_p += vp;
             sum_q += vq;
             raw_p.push((k, vp));

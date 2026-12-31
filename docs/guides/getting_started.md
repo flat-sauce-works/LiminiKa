@@ -16,7 +16,7 @@ This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtas
 
 ## 2. Workspace Layout & First Build
 
-The repository contains **18 unified root workspace crates** organized under **Non-Definition of Realization** plus the external Verification Envelope (`xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
+The repository contains **19 unified root workspace crates** (`17` System crates organized under **Non-Definition of Realization** plus `2` `Envelope` tooling crates: `tools/bench/` and `xtask/`, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md)):
 
 - **Pure Substrate (`substrate/`, 100% domain-agnostic, `0` external deps, `0` OS I/O, zero LLM code)**:
   - `substrate/abstraction/{liminal,kernel,core}` (`Lv.0..=Lv.2`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
@@ -27,14 +27,15 @@ The repository contains **18 unified root workspace crates** organized under **N
   - `adapters/shadow` (`liminika-shadow`): `0` ext deps, `0` float, `0` OS I/O, WASM (`default = ["runtime"]`, pure standalone core under `--no-default-features`), domain-agnostic width-4 x depth-4 zone-monotonic tree search, `Sector` 4-Tree folding, pure-integer Tukey & 1-vs-Rest Box-Pareto ranking, 3+1 lane mediation, `StablePrefix`/`DynamicTail` partitioning, and `56 B` zero-alloc hot-path telemetry.
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure `Lv.0..=Lv.2` core plus pure `R1` wire framing and 3-stage `PublicStreamArbiter` / `ConfinedStreamArbiter`; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
 - **Environment-Isolation Capability Layers (`platform/{fs,crypto,net,process}`, `0 runtime`, `0` cross-platform or adapter deps, `Law R2 = 0`)**:
-  - `platform/fs`: `FsSlotStore`, `OwnerOnlyAppendFile`, atomic I/O, owner-only ACL reads, symlink/reparse `path_guard` (`0` ext deps, mandatory Windows `FileAclEnforcer`).
+  - `platform/fs`: `FsSlotStore`, `OwnerOnlyAppendFile`, atomic I/O, owner-only ACL reads, symlink/reparse `path_guard`, and bounded Linux `/proc/meminfo` `host_memory` probe (`0` ext deps, mandatory Windows `FileAclEnforcer`).
   - `platform/crypto`: sole crate permitted the 6 audited Ed2024 crypto crates (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`).
   - `platform/net`: permit-gated strict loopback (`127.x.y.z` / `[::1]`) TCP connector and zero-dep `TcpLoopbackListener` (`0` ext deps).
-  - `platform/process`: `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` (`0` ext deps).
+  - `platform/process`: `WindowsSystem32AclEnforcer`, non-shell `VerifiedProcessLauncher`, and bounded zero-`unsafe` `host_probe` (`sysctl` / `nvidia-smi`, `0` ext deps).
 - **Official Applications (`apps/liminika/{cli,kit,llama}`)**:
   - `apps/liminika/cli` (`liminika-cli`): thin `liminika` CLI binary (`kit` `default-features = false, features = ["native", "serve"]`, `0` LLM, `0 std::fs`/`env` in `commands.rs`, `env_cmd.rs`, `serve.rs`, and `verify_conformance.rs`).
-  - `apps/liminika/kit` (`liminika-kit`): orthogonal `R2` workflow facades, unified `LMNK_*`/`lmnk.conf` `environment` resolver, & WASM-ready composite board (`default = ["native", "serve", "llama"]`; `--no-default-features` is the 10th `wasm32` crate with pluggable `InboundGatewayPort`, `InboundSecurityPolicy`, `ShadowCompositeBoard`, `ShadowGatewayHandler`, and `shadow::verify` adversarial conformance engine; `native` adds `FsNdjsonTelemetrySink`, separated Bearer token file load/generate, `VerifiedChildGuard`, Slot Seal, and Replay; `serve` adds physical `LoopbackGatewayPort`; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
+  - `apps/liminika/kit` (`liminika-kit`): orthogonal `R2` workflow facades, unified `LMNK_*`/`lmnk.conf` `environment` resolver, & WASM-ready composite board (`default = ["native", "serve", "llama"]`; `--no-default-features` is the 10th `wasm32` crate with pluggable `InboundGatewayPort`, `InboundSecurityPolicy`, `ShadowCompositeBoard`, `ShadowGatewayHandler`, portable `HostTelemetryPort` / `OverrideHostTelemetry`, and `shadow::verify` adversarial conformance engine; `native` adds `FsNdjsonTelemetrySink`, `NativeHostTelemetry`, separated Bearer token file load/generate, `VerifiedChildGuard`, Slot Seal, and Replay; `serve` adds physical `LoopbackGatewayPort`; `0` direct OS I/O, `Law R2 = 0`, `Copy` `KitError`, zero synthetic `Clearance` forging).
   - `apps/liminika/llama` (`liminika-llama`): `#![forbid(unsafe_code)]`, `0` external crates, `0 platform/{fs,crypto,process}`, thin permit-gated loopback HTTP/1.1 + SSE client wired over `adapters/llm` + `platform/net` with fail-closed KV taint latch.
+- **Benchmark Harness (`tools/bench/`, `liminika-bench`, `Envelope` Tool)**: `#![forbid(unsafe_code)]`, `0` external deps, standalone in-process Rust benchmark CLI (`run`, `validate-packs`, offline core + deterministic mock-HTTP E2E, driving `liminika-kit` directly with zero IPC; see [`tools/bench/README.md`](../../tools/bench/README.md)).
 - **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, Static Zero-Use Enforcement, two-tier `ExcisionGuard`), hygiene fixer, copyleft & C/C++ checks, `--fast`, standalone `--verify-shadow` (6-step `--release` Shadow verification), strict default `--ci-local` (running static, debug, WASM, and standing `--release` `--verify-shadow` checks), `--check-toolchains`, `--perf-radar`, `--audit-dead`, `--why-locus`, `--allowlist-map`, and `--sync-maps`.
 
 ```bash
@@ -52,7 +53,7 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# Verify 18-crate DAG, purity gates, verification envelope, copyleft scan, standing Shadow suite, and file hygiene
+# Verify 19-crate DAG, purity gates, verification envelope, copyleft scan, standing Shadow suite, and file hygiene
 cargo xtask --fast
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
@@ -130,7 +131,7 @@ See the [C-ABI Specification](../specs/c_abi_spec.md), [`ffi/examples/minimal_ke
 
 ## 5. Local Evaluation & Active Bench Harness (`tools/bench/` & `archive/eval/candle_eval/`)
 
-Active sidecar benchmark runs and zero-`pip` offline regression tests live under [`tools/bench/`](../../tools/bench/README.md) (`python3 -B -m unittest discover -s tools/bench -p "test_*.py" -v`).
+Active sidecar benchmark runs and offline/mock-HTTP regression tests live in the standalone zero-external-dependency Rust `Envelope` crate [`tools/bench/`](../../tools/bench/README.md) (`cargo test --locked -p liminika-bench --all-targets`; live runs via `cargo run --locked --release -p liminika-bench -- run --mode diag`).
 
 `archive/eval/candle_eval/` is an isolated historical Cargo workspace (`candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
 

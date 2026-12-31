@@ -39,7 +39,7 @@ impl HostMemoryReading {
 /// Parses one `/proc/meminfo` value tail (after `Key:`) expecting `<unsigned_int> kB`.
 ///
 /// Rejects negative signs, `+`, non-ASCII digits, `u64` overflow, missing or unrecognized units
-/// (only `kB` / `KiB` are accepted so byte/MiB/GiB units are never silently mis-scaled), and
+/// (only `kB` / `KB` / `KiB` are accepted so byte/MiB/GiB units are never silently mis-scaled), and
 /// trailing segments.
 fn parse_meminfo_kib_value(rest: &[u8]) -> Option<u64> {
     let trimmed = trim_ascii_ws(rest);

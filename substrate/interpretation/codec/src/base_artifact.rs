@@ -5,7 +5,7 @@
 //! `0` float, `0 std::fs`, `0` external deps, WASM-compatible).
 //!
 //! Enforces strict portability (`CONTAINER_FLAG_LOCAL == 0`), arbitrary caller `domain_tag: u64`
-//! (`0` core neutral or open fork/companion band), strictly ascending section ordering
+//! (`0` core neutral or open fork/extension band), strictly ascending section ordering
 //! (`prev_kind < cur_kind`), mandatory hash- and signature-covered `SECTION_KIND_PROVENANCE = 4`
 //! (`< 0xFF00`), unified `Lv.2` `LMNK-V1-*` tamper-evidence over [`DigestPort`] /
 //! [`SignatureVerifierPort`], and clean separation between cryptographic verification facts

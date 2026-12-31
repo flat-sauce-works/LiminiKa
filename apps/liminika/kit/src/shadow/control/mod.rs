@@ -9,8 +9,10 @@
 //!   `DynamicTail` partitioning, zone-monotonic tree search, `Sector` 4-Tree folding, Box-Pareto,
 //!   hot-path telemetry ring, and single-commit `Runtime` execution.
 //! - [`handler`]: Non-LLM [`ShadowGatewayHandler`] (`HTTP/1.1` + finite safe SSE).
+//! - [`mediation_ir`]: Modality-agnostic four-lane mediation IR (`0` LLM dependency).
+//! - [`retained_session`]: Dual-zone `4^d` retained session with `0x0405` trace and lockout.
 //! - `serve_runner`: Physical numeric-loopback serve runner (`feature = "serve"`).
-//! - `llama_bridge`: Thin `Shadow` x `Llama` composite wiring (`feature = "llama"`).
+//! - `llama_bridge` / `llm_lowering`: Thin `Shadow` x `Llama` bridge and lowering (`feature = "llama"`).
 
 /// Six-stage colorless ablation selector, profile, and composite turn request/outcome types.
 pub mod ablation;

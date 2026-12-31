@@ -298,7 +298,7 @@ pub fn absolutize_cli_path(
     }
 
     let base = cwd.ok_or(EnvironmentError::RelativePathNotAllowed(slot))?;
-    validate_host_path(base, platform, EnvironmentSlot::HomeDir)?;
+    validate_host_path(base, platform, slot)?;
     let win = platform == HostPlatform::Windows;
     if !slot.is_directory() && (raw.ends_with('/') || (win && raw.ends_with('\\'))) {
         return Err(invalid_path(slot, PathGuardError::MissingFileName));

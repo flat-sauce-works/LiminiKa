@@ -131,11 +131,12 @@ impl VerifiedProcessLauncher {
 }
 
 /// Spawns a pre-validated absolute probe executable directly (no shell, cleared environment with
-/// Windows `SystemRoot`/`WINDIR` bootstrap only, `stdin`/`stderr` routed to null) and captures at
-/// most `max_stdout_bytes` within a bounded polling timeout (`0 std::time` clocks).
+/// validated Windows `SystemRoot`/`WINDIR`/`ProgramFiles` bootstrap only, `stdin`/`stderr` routed
+/// to null) and captures at most `max_stdout_bytes` within a bounded polling timeout (`0 std::time`
+/// clocks).
 ///
-/// Fails closed (`None`) on executable validation failure, spawn error, timeout, non-zero exit
-/// status, stdout ceiling overflow, or reader thread error.
+/// Fails closed (`None`) on executable validation failure, spawn error, reader thread creation
+/// failure, timeout, non-zero exit status, stdout ceiling overflow, or reader thread error.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn run_bounded_ascii_probe(
     executable: &Path,
@@ -167,14 +168,18 @@ pub(crate) fn run_bounded_ascii_probe(
 
     let stdout = child.stdout.take()?;
     let cap_plus_one = (max_stdout_bytes as u64).saturating_add(1);
-    let reader = std::thread::spawn(move || -> Option<Vec<u8>> {
+    let Ok(reader) = std::thread::Builder::new().spawn(move || -> Option<Vec<u8>> {
         let mut buf = Vec::new();
         stdout.take(cap_plus_one).read_to_end(&mut buf).ok()?;
         if buf.len() > max_stdout_bytes {
             return None;
         }
         Some(buf)
-    });
+    }) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
 
     let max_polls = u64::from(timeout_ms).div_ceil(POLL_INTERVAL_MS).max(1);
     let mut exit_status = None;
@@ -205,7 +210,7 @@ pub(crate) fn run_bounded_ascii_probe(
     Some(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 

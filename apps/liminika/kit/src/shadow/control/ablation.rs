@@ -191,7 +191,7 @@ impl Default for ShadowAblationProfile {
 /// `0` device names/hostnames/paths, WASM-compatible).
 ///
 /// Feeds optional host-side resource headroom and folded `Lv.2` [`BoundSummary`] into
-/// [`crate::ShadowCompositeBoard`] budget derivation while keeping `platform/*` and `adapters/*`
+/// [`crate::ShadowCompositeBoard`] budget derivation while keeping `substrate/*` and `adapters/*`
 /// completely free of hardware-specific probe commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PublicHostAxisSnapshot {

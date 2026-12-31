@@ -221,7 +221,7 @@ pub trait BrokerClient {
     /// Current tier along the unidirectional offload DAG (`Tier0..=Tier2`).
     fn current_tier(&self) -> OffloadTier;
 
-    /// `true` when this domain holds active user/foreground focus (accuracy floor protected).
+    /// `true` when this domain holds active focus (accuracy floor protected).
     fn is_focused(&self) -> bool;
 
     /// `true` when this domain is already dormant (`Tier2` suspended).

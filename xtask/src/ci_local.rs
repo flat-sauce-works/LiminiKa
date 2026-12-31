@@ -31,9 +31,10 @@ pub struct CiLocalOptions {
     /// Skip `cargo deny` checks (useful in offline environments without advisory-db access).
     pub skip_deny: bool,
     /// Include decoupled `archive/eval/candle_eval` deny, clippy, and test checks (also runs
-    /// `tools/bench` unit tests).
+    /// Release `liminika-bench` checks).
     pub eval: bool,
-    /// Include zero-pip `tools/bench/` Python unit tests without running `candle_eval`.
+    /// Include Release `liminika-bench` (`tools/bench`) tests and `validate-packs` without
+    /// running `candle_eval`.
     pub bench: bool,
     /// Also run CUDA Clippy on `archive/eval/candle_eval` (implies `--eval`).
     pub cuda: bool,
@@ -223,27 +224,18 @@ fn run_cmd_checked(
     run_cmd_capture_stdout(bin, args, cwd, envs, remove_rustflags).map(|_| ())
 }
 
-fn run_bench_harness_unittest(root: &Path) -> Result<(), String> {
-    let args = [
-        "-B",
-        "-m",
-        "unittest",
-        "discover",
-        "-s",
-        "tools/bench",
-        "-p",
-        "test_*.py",
-        "-v",
-    ];
-    let primary = if cfg!(windows) { "python" } else { "python3" };
-    let fallback = if cfg!(windows) { "python3" } else { "python" };
-    match run_cmd_checked(std::ffi::OsStr::new(primary), &args, root, &[], false) {
-        Ok(()) => Ok(()),
-        Err(first_err) if first_err.starts_with("failed to launch") => {
-            run_cmd_checked(std::ffi::OsStr::new(fallback), &args, root, &[], false)
-        }
-        Err(err) => Err(err),
-    }
+fn run_rust_bench_release_checks(root: &Path) -> Result<(), String> {
+    run_cargo_line(
+        root,
+        "test --locked --release -p liminika-bench --all-targets",
+        &[],
+    )?;
+    run_cargo_line(root, "test --locked --release -p liminika-bench --doc", &[])?;
+    run_cargo_line(
+        root,
+        "run --locked --release -p liminika-bench -- validate-packs",
+        &[],
+    )
 }
 
 fn run_inprocess_envelope(root: &Path, results: &mut Vec<StepResult>) {
@@ -716,9 +708,11 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
     );
 
     if opts.bench || include_eval {
-        run_step(&mut results, "python -B unittest (tools/bench)", || {
-            run_bench_harness_unittest(root)
-        });
+        run_step(
+            &mut results,
+            "liminika-bench --release tests + validate-packs",
+            || run_rust_bench_release_checks(root),
+        );
     }
 
     verify_shadow::run_verify_shadow_steps(root, &mut results);
@@ -782,7 +776,7 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
         plan.push("archive/eval/candle_eval clippy + offline tests");
     }
     if impact.bench {
-        plan.push("tools/bench python -B unittest");
+        plan.push("tools/bench liminika-bench clippy + debug/release tests + validate-packs");
     }
     if impact.fuzz {
         plan.push("fuzz rustfmt --edition 2024 --check");
@@ -821,7 +815,10 @@ pub fn run_verify_diff(
     }
 
     if impact.envelope_or_meta {
-        return run_ci_local(root, opts);
+        let mut merged = opts;
+        merged.bench |= impact.bench;
+        merged.eval |= impact.eval;
+        return run_ci_local(root, merged);
     }
 
     let t_start = Instant::now();
@@ -872,9 +869,19 @@ pub fn run_verify_diff(
     }
 
     if impact.bench {
-        run_step(&mut results, "tools/bench python -B unittest", || {
-            run_bench_harness_unittest(root)
-        });
+        run_step(
+            &mut results,
+            "tools/bench liminika-bench clippy + debug/release tests + validate-packs",
+            || {
+                run_cargo_line(
+                    root,
+                    "clippy --locked -p liminika-bench --all-targets -- -D warnings",
+                    &[],
+                )?;
+                run_cargo_line(root, "test --locked -p liminika-bench --all-targets", &[])?;
+                run_rust_bench_release_checks(root)
+            },
+        );
     }
 
     if impact.core_low && opts.full {
@@ -907,7 +914,7 @@ mod tests {
                 .any(|s| s.contains("archive/eval/candle_eval"))
         );
 
-        let bench_only = DiffImpact::from_paths(&["tools/bench/run_bench.py"]);
+        let bench_only = DiffImpact::from_paths(&["tools/bench/src/runner.rs"]);
         assert!(
             bench_only.bench
                 && !bench_only.eval
@@ -937,7 +944,7 @@ mod tests {
 
         let combined = DiffImpact::from_paths(&[
             "substrate/abstraction/liminal/src/invariants.rs",
-            "tools/bench/run_bench.py",
+            "tools/bench/src/runner.rs",
             "archive/eval/candle_eval/src/report.rs",
             "fuzz/fuzz_targets/lmnk_spec.rs",
         ]);

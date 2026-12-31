@@ -1,8 +1,10 @@
 // name: apps/liminika/kit/src/shadow/telemetry/native.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Physical bounded owner-only NDJSON [`ColdTelemetrySink`] backed by `liminika-platform-fs`
-//! (`feature = "native"`, `0 std::fs` in `liminika-kit`, `0` LLM deps, `0 unsafe`).
+//! Physical bounded owner-only NDJSON [`ColdTelemetrySink`] backed by `liminika-platform-fs` and
+//! native zero-`unsafe` [`NativeHostTelemetry`] backed by `liminika-platform-fs` +
+//! `liminika-platform-process` (`feature = "native"`, `0 std::fs/process` in `liminika-kit`,
+//! `0` LLM deps, `0 unsafe`).
 
 use std::path::Path;
 

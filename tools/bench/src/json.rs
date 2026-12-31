@@ -13,7 +13,7 @@ use std::path::Path;
 pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Zero-dependency RFC 8259 JSON value tree with deterministic sorted object keys.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum JsonValue {
     /// JSON `null`.
     Null,
@@ -21,6 +21,8 @@ pub enum JsonValue {
     Bool(bool),
     /// Signed 64-bit integer number.
     Int(i64),
+    /// Unsigned 64-bit integer number (preserves full 64-bit precision above `i64::MAX`).
+    UInt(u64),
     /// Finite IEEE-754 floating-point number.
     Float(f64),
     /// UTF-8 JSON string.
@@ -31,7 +33,34 @@ pub enum JsonValue {
     Object(BTreeMap<String, JsonValue>),
 }
 
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::UInt(a), Self::UInt(b)) => a == b,
+            (Self::Int(a), Self::UInt(b)) => *a >= 0 && (*a as u64) == *b,
+            (Self::UInt(a), Self::Int(b)) => *b >= 0 && *a == (*b as u64),
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => a == b,
+            (Self::Object(a), Self::Object(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl JsonValue {
+    /// Constructs a canonical integer [`JsonValue`] from `u64` without 64-bit precision loss.
+    #[must_use]
+    pub fn from_u64(v: u64) -> Self {
+        match i64::try_from(v) {
+            Ok(i) => Self::Int(i),
+            Err(_) => Self::UInt(v),
+        }
+    }
+
     /// Returns the inner string slice when this value is [`JsonValue::Str`].
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
@@ -50,20 +79,32 @@ impl JsonValue {
         }
     }
 
-    /// Returns the exact integer value when this value is [`JsonValue::Int`].
+    /// Returns the exact signed integer value when representable as `i64`.
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(v) => Some(*v),
+            Self::UInt(v) => i64::try_from(*v).ok(),
             _ => None,
         }
     }
 
-    /// Returns a finite `f64` when this value is [`JsonValue::Int`] or [`JsonValue::Float`].
+    /// Returns the exact unsigned integer value when representable as `u64`.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::UInt(v) => Some(*v),
+            Self::Int(v) => u64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns a finite `f64` when this value is numeric (`Int`, `UInt`, or finite `Float`).
     #[must_use]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Int(v) => Some(*v as f64),
+            Self::UInt(v) => Some(*v as f64),
             Self::Float(v) if v.is_finite() => Some(*v),
             _ => None,
         }
@@ -150,7 +191,7 @@ pub fn parse_json_with_key_orders(
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(format!(
-            "trailing non-whitespace byte at offset {}",
+            "trailing bytes after JSON value at byte {}",
             parser.pos
         ));
     }
@@ -225,6 +266,10 @@ impl<'a> JsonParser<'a> {
     fn parse_hex4(&mut self) -> Result<u16, String> {
         if self.pos + 4 > self.bytes.len() {
             return Err(format!("truncated unicode escape at byte {}", self.pos));
+        }
+        let raw = &self.bytes[self.pos..self.pos + 4];
+        if !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(format!("invalid unicode escape at byte {}", self.pos));
         }
         let slice = &self.src[self.pos..self.pos + 4];
         self.pos += 4;
@@ -356,8 +401,15 @@ impl<'a> JsonParser<'a> {
             }
         }
         let slice = &self.src[start..self.pos];
-        if !is_float && let Ok(v) = slice.parse::<i64>() {
-            return Ok(JsonValue::Int(v));
+        if !is_float {
+            if let Ok(v) = slice.parse::<i64>() {
+                return Ok(JsonValue::Int(v));
+            }
+            if !slice.starts_with('-')
+                && let Ok(v) = slice.parse::<u64>()
+            {
+                return Ok(JsonValue::UInt(v));
+            }
         }
         let f = slice
             .parse::<f64>()
@@ -369,6 +421,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded {MAX_JSON_DEPTH}"));
+        }
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
@@ -396,6 +451,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize, record_keys: bool) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded {MAX_JSON_DEPTH}"));
+        }
         self.pos += 1;
         let mut map = BTreeMap::new();
         let mut ordered_keys = Vec::new();
@@ -491,6 +549,9 @@ fn write_json(
         JsonValue::Bool(true) => out.push_str("true"),
         JsonValue::Bool(false) => out.push_str("false"),
         JsonValue::Int(v) => {
+            let _ = write!(out, "{v}");
+        }
+        JsonValue::UInt(v) => {
             let _ = write!(out, "{v}");
         }
         JsonValue::Float(v) => {
@@ -839,5 +900,55 @@ mod tests {
         assert_eq!(parse_json(&ascii).expect("ascii roundtrip"), parsed);
         assert!(parse_json(r#"{"a":1} trailing"#).is_err());
         assert!(parse_json(r#""\uD800""#).is_err());
+    }
+
+    #[test]
+    fn json_u64_boundary_values_roundtrip_without_f64_precision_loss() {
+        let cases: &[u64] = &[
+            0,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1,
+            10_753_010_168_175_258_001u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &n in cases {
+            let raw = format!(r#"{{"digest":{n}}}"#);
+            let parsed = parse_json(&raw).expect("parse u64 JSON");
+            let field = parsed.get("digest").expect("digest field");
+            assert_eq!(field.as_u64(), Some(n));
+            if n <= i64::MAX as u64 {
+                assert_eq!(field.as_i64(), Some(n as i64));
+                assert!(matches!(field, JsonValue::Int(_)));
+            } else {
+                assert_eq!(field.as_i64(), None);
+                assert!(matches!(field, JsonValue::UInt(_)));
+            }
+            assert_eq!(*field, JsonValue::from_u64(n));
+            let serialized = parsed.to_compact_json();
+            assert_eq!(serialized, raw);
+            let number_text = serialized
+                .strip_prefix(r#"{"digest":"#)
+                .and_then(|s| s.strip_suffix('}'))
+                .expect("digest wrapper");
+            assert_eq!(number_text, n.to_string());
+            assert!(
+                number_text.bytes().all(|b| b.is_ascii_digit()),
+                "u64 must serialize as exact integer: {serialized}"
+            );
+            assert_eq!(parse_json(&serialized).expect("reparse u64"), parsed);
+        }
+        assert_eq!(JsonValue::Int(42), JsonValue::UInt(42));
+        assert_eq!(JsonValue::UInt(42), JsonValue::Int(42));
+        assert_ne!(JsonValue::Int(-1), JsonValue::UInt(u64::MAX));
+        assert_eq!(JsonValue::Int(-1).as_u64(), None);
+        let min_json = format!(r#"{{"min":{}}}"#, i64::MIN);
+        assert_eq!(
+            parse_json(&min_json)
+                .expect("i64::MIN")
+                .get("min")
+                .and_then(JsonValue::as_i64),
+            Some(i64::MIN)
+        );
     }
 }

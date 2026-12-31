@@ -113,8 +113,8 @@ fn print_help() {
            --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
            --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
            --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
-           --bench              Include zero-pip `tools/bench/` Python unit tests in `--ci-local`.\n\
-           --eval               Include decoupled `archive/eval/candle_eval` & `tools/bench` checks in `--ci-local`.\n\
+           --bench              Include Release `liminika-bench` tests & `validate-packs` in `--ci-local`.\n\
+           --eval               Include `archive/eval/candle_eval` & Release `liminika-bench` in `--ci-local`.\n\
            --cuda               Include CUDA Clippy on `archive/eval/candle_eval` inside `--ci-local`.\n\
            --dry-run            Print `--verify-diff` plan without executing commands.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\

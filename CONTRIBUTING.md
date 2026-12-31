@@ -36,13 +36,13 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 
 - **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release snapshots).
 - **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`**, **`resolver = "3"`**.
-- **5-tier, 18-crate unified workspace** (governed by `xtask/` `Envelope` with `<= 4` immediate subdirectories per non-exempt directory):
+- **5-tier, 19-crate unified workspace** (`17` System crates + `2` `Envelope` tooling crates: `liminika-bench` and `xtask`, with `<= 4` immediate subdirectories per non-exempt directory and zero non-Rust executable code outside `ffi/`):
   - `substrate/` (`abstraction/{liminal,kernel,core}` + `interpretation/{spec,codec,runtime,ffi}`) stays 100% domain-agnostic with zero LLM code and zero external dependencies (`Law R2 = 0`, `Law R3 = 0`).
   - `substrate/abstraction/*`, `substrate/interpretation/{spec,codec,runtime}`, `adapters/{projection,shadow,llm}`, and `liminika-kit --no-default-features` remain zero external dependencies and zero OS I/O (`10` WASM-compatible crates).
   - `platform/crypto` is the sole crate permitted external cryptographic dependencies (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `getrandom`, `subtle`, `zeroize`); never add custom crypto. `platform/{fs,crypto,net,process}` confine environment-dependent OS and cryptographic logic into four single-capability layers strictly over `liminika-codec` (`0 runtime`, `0` cross-platform or adapter dependencies).
   - `substrate/interpretation/ffi` depends strictly on `substrate/abstraction/{liminal,kernel,core}` (`0` external deps, `0` codec/runtime dep, `0` alloc, `0` float, `0 void*`).
   - `apps/liminika/{cli,kit,llama}` wire official `R2` workflows over `substrate/` + `adapters/` + `platform/` (`liminika-kit` defaults to `default = ["native", "serve", "llama"]` with `--no-default-features` as the 10th `wasm32` non-LLM crate, `0` direct OS I/O in `src/`, `Law R2 = 0`, `Copy` `KitError`, and zero synthetic `Clearance` forging; `liminika-llama` keeps `0 platform/{fs,crypto,process}`).
-- **Unsafe code policy**: All 17 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `18` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
+- **Unsafe code policy**: All 18 non-FFI crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `18` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
 - **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `substrate/abstraction/liminal/src/invariants.rs` and each crate's `invariants.rs`.
 - **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
 - **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `<= 2,000` total lines/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
@@ -73,7 +73,7 @@ cargo xtask --perf-radar
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
 cargo xtask --check-cpp
-python3 -B -m unittest discover -s tools/bench -p "test_*.py" -v
+cargo test --locked -p liminika-bench --all-targets
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
