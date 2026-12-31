@@ -35,7 +35,7 @@ flowchart TD
     AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, WASM, 0 ext deps, 22295 prod LOC)"]
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs, 0 ext deps, 3262 prod LOC)"]
   end
-  ToolsBench["Envelope Tool liminika-bench<br/>(std, 0 unsafe, 0 ext deps, 12230 prod LOC)"]
+  ToolsBench["Envelope Tool liminika-bench<br/>(std, 0 unsafe, 0 ext deps, 12683 prod LOC)"]
   Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 31464 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
@@ -119,9 +119,9 @@ flowchart TD
 | Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 2711 | 0 | `std`, `0 unsafe`, `0 float` |
 | Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 22295 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 3262 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
-| Tooling (`xtask/`, `tools/`) | `Envelope` | Envelope Tool | `liminika-bench` | `tools/bench` | 12230 | 0 | `std`, `0 unsafe` |
+| Tooling (`xtask/`, `tools/`) | `Envelope` | Envelope Tool | `liminika-bench` | `tools/bench` | 12683 | 0 | `std`, `0 unsafe` |
 | Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 31464 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **19 crates** | — | **162679** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
+| **Total** | — | — | **19 crates** | — | **163132** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 

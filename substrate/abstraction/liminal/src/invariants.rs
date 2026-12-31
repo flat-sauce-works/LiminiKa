@@ -242,7 +242,7 @@ pub const CONTAINER_FORMAT_VERSION: u32 =
 /// Domain-neutral core `domain_tag` value (`0`) for `LMNK` container headers.
 pub const CONTAINER_DOMAIN_TAG_CORE: u64 = 0;
 
-/// Lower bound of the open fork and companion-application `domain_tag` band
+/// Lower bound of the open fork and caller-extension `domain_tag` band
 /// (`0x8000_0000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`).
 pub const CONTAINER_DOMAIN_TAG_FORK_MIN: u64 = 0x8000_0000_0000_0000;
 

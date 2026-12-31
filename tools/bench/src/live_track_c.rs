@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_kit::{HostTelemetryPort, ShadowAblationStage};
 
-use crate::json::{JsonValue, parse_json};
+use crate::json::{JsonValue, parse_json, sha256_hex};
 use crate::provenance::audit_pii_free;
 use crate::session::{
     DirectBenchSession, PublicTurnParams, RetainedAppendRecord, parse_retained_kind,
@@ -82,36 +82,50 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Schema version recorded in every Track C NDJSON `checkpoint_meta` header record.
+pub const CHECKPOINT_META_SCHEMA_VERSION: i64 = 1;
+
 /// Loaded state returned by [`load_completed_ndjson_state`] for `--resume`.
 #[derive(Debug, Clone)]
 pub struct LoadedCheckpointState {
+    /// Mandatory line-0 `checkpoint_meta` header when the checkpoint file existed on disk.
+    pub checkpoint_meta: Option<JsonValue>,
     /// Completed turn records indexed by 1-based `turn_index`.
     pub completed: BTreeMap<usize, JsonValue>,
-    /// Persisted `stage_replay` payload when previously completed.
+    /// Persisted `stage_replay` `verify_replay` payload when previously completed.
     pub persisted_replay: Option<JsonValue>,
-    /// Raw valid compact NDJSON lines preserved on disk.
+    /// `(tier, stage)` header recorded on the persisted `stage_replay` record, if present.
+    pub persisted_replay_scope: Option<(String, String)>,
+    /// Raw valid compact NDJSON lines preserved on disk (line 0 is always `checkpoint_meta`).
     pub valid_lines: Vec<String>,
 }
 
 /// Optional callback invoked once to recover a failed sidecar/session during Track C-Base.
 pub type SessionRecoveryFn<'a> = &'a mut dyn FnMut(&mut DirectBenchSession) -> Result<(), String>;
 
-/// Loads already-completed Track C NDJSON records and any persisted `stage_replay` record for
-/// `--resume`, discarding a partial trailing line cleanly when `recover_truncated_tail` is `true`.
+/// Loads already-completed Track C NDJSON records, the mandatory line-0 `checkpoint_meta` header,
+/// and any persisted `stage_replay` record for `--resume`, discarding a partial trailing turn line
+/// cleanly when `recover_truncated_tail` is `true`.
 ///
 /// # Errors
-/// Returns an error on malformed non-trailing lines or I/O failures.
+/// Fails closed on empty/headerless files, missing/corrupt/duplicate `checkpoint_meta` headers,
+/// unknown `record_type` values, malformed non-trailing lines, invalid `turn_index`, or I/O
+/// failures.
 pub fn load_completed_ndjson_state(
     path: &Path,
     recover_truncated_tail: bool,
 ) -> Result<LoadedCheckpointState, String> {
+    let mut checkpoint_meta = None;
     let mut completed = BTreeMap::new();
     let mut persisted_replay = None;
+    let mut persisted_replay_scope = None;
     let mut valid_lines = Vec::new();
     if !path.is_file() {
         return Ok(LoadedCheckpointState {
+            checkpoint_meta,
             completed,
             persisted_replay,
+            persisted_replay_scope,
             valid_lines,
         });
     }
@@ -122,6 +136,12 @@ pub fn load_completed_ndjson_state(
         .map(|ln| ln.strip_suffix(b"\r").unwrap_or(ln))
         .filter(|ln| !ln.iter().all(u8::is_ascii_whitespace))
         .collect();
+    if raw_lines.is_empty() {
+        return Err(
+            "Track C checkpoint file is empty and missing required checkpoint_meta header"
+                .to_string(),
+        );
+    }
 
     let mut truncated_tail = false;
     for (idx, line_bytes) in raw_lines.iter().enumerate() {
@@ -131,34 +151,85 @@ pub fn load_completed_ndjson_state(
             .and_then(|s| parse_json(s).map(|v| (s.to_string(), v)));
         let (line_str, val) = match parsed {
             Ok((s, v)) if v.as_object().is_some() => (s, v),
-            Ok(_) | Err(_) if is_last && recover_truncated_tail => {
+            Ok(_) | Err(_) if idx > 0 && is_last && recover_truncated_tail => {
                 truncated_tail = true;
                 break;
             }
             Ok(_) => return Err("Track C NDJSON record must be a JSON object".to_string()),
             Err(e) => return Err(e),
         };
-        valid_lines.push(line_str);
-        if val.get("record_type").and_then(JsonValue::as_str) == Some("stage_replay") {
-            if let Some(rep) = val.get("verify_replay").filter(|r| r.as_object().is_some()) {
-                persisted_replay = Some(rep.clone());
+        if idx == 0 {
+            if val.get("record_type").and_then(JsonValue::as_str) != Some("checkpoint_meta") {
+                return Err(
+                    "Track C checkpoint line 1 must be a valid `checkpoint_meta` header"
+                        .to_string(),
+                );
             }
+            checkpoint_meta = Some(val);
+            valid_lines.push(line_str);
             continue;
         }
+        match val.get("record_type") {
+            Some(JsonValue::Str(rt)) if rt == "checkpoint_meta" => {
+                return Err("duplicate Track C `checkpoint_meta` header in checkpoint".to_string());
+            }
+            Some(JsonValue::Str(rt)) if rt == "stage_replay" => {
+                if persisted_replay.is_some() {
+                    return Err("duplicate Track C `stage_replay` record in checkpoint".to_string());
+                }
+                let rep = val
+                    .get("verify_replay")
+                    .filter(|r| r.as_object().is_some())
+                    .ok_or_else(|| {
+                        "Track C `stage_replay` record missing `verify_replay` object".to_string()
+                    })?;
+                let rep_tier = val
+                    .get("tier")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        "Track C `stage_replay` record missing string `tier`".to_string()
+                    })?
+                    .to_string();
+                let rep_stage = val
+                    .get("stage")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        "Track C `stage_replay` record missing string `stage`".to_string()
+                    })?
+                    .to_string();
+                persisted_replay = Some(rep.clone());
+                persisted_replay_scope = Some((rep_tier, rep_stage));
+                valid_lines.push(line_str);
+                continue;
+            }
+            Some(_) => {
+                return Err(
+                    "Track C checkpoint contains unrecognized or non-string `record_type`"
+                        .to_string(),
+                );
+            }
+            None => {}
+        }
+
         let t_idx = val
             .get("turn_index")
             .and_then(JsonValue::as_i64)
             .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| "Track C NDJSON record missing valid turn_index".to_string())?;
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                "Track C NDJSON record missing valid 1-based `turn_index`".to_string()
+            })?;
+        valid_lines.push(line_str);
         if completed.contains_key(&t_idx) {
             // Keep the latest valid record for duplicate turn_index without keeping stale duplicates.
             valid_lines.pop();
-            if let Some(prev_pos) = valid_lines.iter().position(|ln| {
-                parse_json(ln)
+            if let Some(prev_pos) = valid_lines.iter().enumerate().skip(1).find_map(|(i, ln)| {
+                let matched = parse_json(ln)
                     .ok()
                     .and_then(|v| v.get("turn_index").and_then(JsonValue::as_i64))
                     .and_then(|n| usize::try_from(n).ok())
-                    == Some(t_idx)
+                    == Some(t_idx);
+                matched.then_some(i)
             }) {
                 valid_lines[prev_pos] = val.to_compact_json();
             } else {
@@ -176,8 +247,10 @@ pub fn load_completed_ndjson_state(
         write_bytes_atomic(path, rebuilt.as_bytes())?;
     }
     Ok(LoadedCheckpointState {
+        checkpoint_meta,
         completed,
         persisted_replay,
+        persisted_replay_scope,
         valid_lines,
     })
 }
@@ -225,6 +298,8 @@ pub struct TrackCStageParams {
     pub temperature_milli: u32,
     /// Evaluation tier label (`"base_vanilla"` or `"full_stack"`).
     pub evaluation_tier: String,
+    /// Effective context window (`n_ctx`) active for this stage (`None` when unobserved).
+    pub ctx_size: Option<u32>,
     /// When `true`, resumes from an existing atomic NDJSON checkpoint.
     pub resume: bool,
     /// Periodic flush cadence for `2-retained` active leaves.
@@ -263,13 +338,241 @@ fn persist_ndjson_atomic(
     Ok(line)
 }
 
+fn build_checkpoint_meta(params: &TrackCStageParams, schedule_len: usize) -> JsonValue {
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "record_type".to_string(),
+        JsonValue::Str("checkpoint_meta".to_string()),
+    );
+    meta.insert(
+        "schema_version".to_string(),
+        JsonValue::Int(CHECKPOINT_META_SCHEMA_VERSION),
+    );
+    meta.insert("tier".to_string(), JsonValue::Str(params.tier_name.clone()));
+    meta.insert("stage".to_string(), JsonValue::Str(params.stage.clone()));
+    meta.insert(
+        "evaluation_tier".to_string(),
+        JsonValue::Str(params.evaluation_tier.clone()),
+    );
+    meta.insert(
+        "model_alias".to_string(),
+        JsonValue::Str(params.model_alias.clone()),
+    );
+    meta.insert("seed".to_string(), JsonValue::Int(i64::from(params.seed)));
+    meta.insert(
+        "temperature_milli".to_string(),
+        JsonValue::Int(i64::from(params.temperature_milli)),
+    );
+    meta.insert(
+        "max_tokens".to_string(),
+        JsonValue::Int(i64::from(params.max_tokens)),
+    );
+    meta.insert(
+        "flush_every_turns".to_string(),
+        JsonValue::Int(params.flush_every_turns as i64),
+    );
+    meta.insert(
+        "ctx_size".to_string(),
+        params
+            .ctx_size
+            .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+    );
+    meta.insert(
+        "schedule_len".to_string(),
+        JsonValue::Int(schedule_len as i64),
+    );
+    meta.insert(
+        "system_prompt_sha256".to_string(),
+        JsonValue::Str(sha256_hex(params.system_prompt.as_bytes())),
+    );
+    JsonValue::Object(meta)
+}
+
+fn require_meta_str<'a>(meta: &'a JsonValue, key: &str) -> Result<&'a str, String> {
+    meta.get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("Track C checkpoint_meta missing string `{key}`"))
+}
+
+fn require_meta_u64(meta: &JsonValue, key: &str) -> Result<u64, String> {
+    meta.get(key)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| format!("Track C checkpoint_meta missing non-negative integer `{key}`"))
+}
+
+fn validate_checkpoint_meta(
+    meta: &JsonValue,
+    params: &TrackCStageParams,
+    schedule_len: usize,
+) -> Result<(), String> {
+    let schema_ver = meta
+        .get("schema_version")
+        .and_then(JsonValue::as_i64)
+        .ok_or_else(|| "Track C checkpoint_meta missing integer `schema_version`".to_string())?;
+    if schema_ver != CHECKPOINT_META_SCHEMA_VERSION {
+        return Err(format!(
+            "Track C checkpoint_meta schema_version `{schema_ver}` mismatches \
+             `{CHECKPOINT_META_SCHEMA_VERSION}`"
+        ));
+    }
+    for (key, expected) in [
+        ("tier", params.tier_name.as_str()),
+        ("stage", params.stage.as_str()),
+        ("evaluation_tier", params.evaluation_tier.as_str()),
+        ("model_alias", params.model_alias.as_str()),
+    ] {
+        let actual = require_meta_str(meta, key)?;
+        if actual != expected {
+            return Err(format!(
+                "Track C checkpoint_meta `{key}` (`{actual}`) mismatches `{expected}`"
+            ));
+        }
+    }
+    let expected_prompt_sha = sha256_hex(params.system_prompt.as_bytes());
+    let actual_prompt_sha = require_meta_str(meta, "system_prompt_sha256")?;
+    if actual_prompt_sha != expected_prompt_sha {
+        return Err(
+            "Track C checkpoint_meta `system_prompt_sha256` mismatches current system prompt"
+                .to_string(),
+        );
+    }
+    for (key, expected) in [
+        ("seed", u64::from(params.seed)),
+        ("temperature_milli", u64::from(params.temperature_milli)),
+        ("max_tokens", u64::from(params.max_tokens)),
+        ("flush_every_turns", params.flush_every_turns as u64),
+        ("schedule_len", schedule_len as u64),
+    ] {
+        let actual = require_meta_u64(meta, key)?;
+        if actual != expected {
+            return Err(format!(
+                "Track C checkpoint_meta `{key}` ({actual}) mismatches {expected}"
+            ));
+        }
+    }
+    let ctx_val = meta
+        .get("ctx_size")
+        .ok_or_else(|| "Track C checkpoint_meta missing `ctx_size`".to_string())?;
+    match (params.ctx_size, ctx_val) {
+        (None, JsonValue::Null) => {}
+        (Some(expected), v) => {
+            let actual = v.as_u64().ok_or_else(|| {
+                "Track C checkpoint_meta `ctx_size` must be a non-negative integer".to_string()
+            })?;
+            if actual != u64::from(expected) {
+                return Err(format!(
+                    "Track C checkpoint_meta `ctx_size` ({actual}) mismatches {expected}"
+                ));
+            }
+        }
+        (None, _) => {
+            return Err(
+                "Track C checkpoint_meta `ctx_size` mismatches unobserved current context"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_loaded_checkpoint(
+    state: &LoadedCheckpointState,
+    schedule: &[TrackCScheduleEvent],
+    params: &TrackCStageParams,
+) -> Result<(), String> {
+    let meta = state.checkpoint_meta.as_ref().ok_or_else(|| {
+        "Track C checkpoint missing required `checkpoint_meta` header".to_string()
+    })?;
+    validate_checkpoint_meta(meta, params, schedule.len())?;
+
+    if let Some((ref rep_tier, ref rep_stage)) = state.persisted_replay_scope {
+        if rep_tier != &params.tier_name {
+            return Err(format!(
+                "Track C checkpoint stage_replay tier `{rep_tier}` mismatches `{}`",
+                params.tier_name
+            ));
+        }
+        if rep_stage != &params.stage {
+            return Err(format!(
+                "Track C checkpoint stage_replay stage `{rep_stage}` mismatches `{}`",
+                params.stage
+            ));
+        }
+    }
+
+    for (&t_idx, rec) in &state.completed {
+        let ev = schedule
+            .get(t_idx.saturating_sub(1))
+            .filter(|e| e.turn_index == t_idx)
+            .ok_or_else(|| {
+                format!(
+                    "Track C checkpoint turn_index {t_idx} is out of range for schedule length {}",
+                    schedule.len()
+                )
+            })?;
+        for (key, expected) in [
+            ("tier", params.tier_name.as_str()),
+            ("stage", params.stage.as_str()),
+            ("evaluation_tier", params.evaluation_tier.as_str()),
+            ("event_type", ev.event_type.as_str()),
+        ] {
+            let actual = rec
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| format!("Track C checkpoint turn {t_idx} missing string `{key}`"))?;
+            if actual != expected {
+                return Err(format!(
+                    "Track C checkpoint turn {t_idx} `{key}` (`{actual}`) mismatches `{expected}`"
+                ));
+            }
+        }
+        if let Some(ref probe) = ev.probe {
+            let pid = rec
+                .get("probe_id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    format!("Track C checkpoint probe turn {t_idx} missing string `probe_id`")
+                })?;
+            if pid != probe.probe_id {
+                return Err(format!(
+                    "Track C checkpoint turn {t_idx} probe_id `{pid}` mismatches `{}`",
+                    probe.probe_id
+                ));
+            }
+            if rec.get("grade").and_then(JsonValue::as_object).is_none() {
+                return Err(format!(
+                    "Track C checkpoint probe turn {t_idx} missing `grade` object"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_fresh_checkpoint_lines(
+    params: &TrackCStageParams,
+    schedule_len: usize,
+) -> Result<Vec<String>, String> {
+    let meta = build_checkpoint_meta(params, schedule_len);
+    if params.enforce_pii_audit {
+        let hits = audit_pii_free(&meta, &params.extra_pii_tokens);
+        if !hits.is_empty() {
+            return Err(format!(
+                "Track C checkpoint_meta PII audit failed before write: {}",
+                hits[0]
+            ));
+        }
+    }
+    Ok(vec![meta.to_compact_json()])
+}
+
 /// Executes one symmetric Track C-Base stage (`1b-full`, `1b-window`, or `2-retained`) with
 /// atomic NDJSON checkpointing, `--resume` reconstruction, and strictly public
 /// `PublicRetainedStatsSnapshot` capture.
 ///
 /// # Errors
-/// Returns an error on unsupported stage, PII audit failure, checkpoint I/O failure, or
-/// unrecoverable session setup error.
+/// Returns an error on unsupported stage, PII audit failure, checkpoint metadata mismatch or
+/// corruption, checkpoint I/O failure, or unrecoverable session setup error.
 pub fn run_track_c_stage(
     session: &mut DirectBenchSession,
     schedule: &[TrackCScheduleEvent],
@@ -285,41 +588,31 @@ pub fn run_track_c_stage(
         return Err(format!("unsupported Track C stage `{}`", params.stage));
     }
 
+    let mut pending_checkpoint_flush = false;
     let (existing, persisted_replay, mut ndjson_lines) = if params.resume {
         let state = load_completed_ndjson_state(ndjson_path, true)?;
-        for (&t_idx, rec) in &state.completed {
-            if let Some(tier) = rec.get("tier").and_then(JsonValue::as_str)
-                && tier != params.tier_name
-            {
-                return Err(format!(
-                    "Track C checkpoint turn {t_idx} tier `{tier}` mismatches `{}`",
-                    params.tier_name
-                ));
-            }
-            if let Some(stg) = rec.get("stage").and_then(JsonValue::as_str)
-                && stg != params.stage
-            {
-                return Err(format!(
-                    "Track C checkpoint turn {t_idx} stage `{stg}` mismatches `{}`",
-                    params.stage
-                ));
-            }
-            if let Some(et) = rec.get("evaluation_tier").and_then(JsonValue::as_str)
-                && et != params.evaluation_tier
-            {
-                return Err(format!(
-                    "Track C checkpoint turn {t_idx} evaluation_tier `{et}` mismatches `{}`",
-                    params.evaluation_tier
-                ));
-            }
+        if state.checkpoint_meta.is_some() {
+            validate_loaded_checkpoint(&state, schedule, params)?;
+            (state.completed, state.persisted_replay, state.valid_lines)
+        } else {
+            pending_checkpoint_flush = true;
+            (
+                BTreeMap::new(),
+                None,
+                build_fresh_checkpoint_lines(params, schedule.len())?,
+            )
         }
-        (state.completed, state.persisted_replay, state.valid_lines)
     } else {
         if ndjson_path.exists() {
             fs::remove_file(ndjson_path)
                 .map_err(|e| format!("failed clearing prior checkpoint: {e}"))?;
         }
-        (BTreeMap::new(), None, Vec::new())
+        pending_checkpoint_flush = true;
+        (
+            BTreeMap::new(),
+            None,
+            build_fresh_checkpoint_lines(params, schedule.len())?,
+        )
     };
 
     session.reset_and_erase_slot0()?;
@@ -332,7 +625,6 @@ pub fn run_track_c_stage(
     let mut resumed_committed_turns = 0usize;
     let mut logical_sec = 10_000u64;
     let mut overflow_latched_full = false;
-    let mut pending_checkpoint_flush = false;
 
     for ev in schedule {
         let t_idx = ev.turn_index;

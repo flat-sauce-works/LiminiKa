@@ -808,4 +808,66 @@ fn cli_run_help_flags_exit_zero_and_u64_json_preserves_full_precision() {
         .output()
         .expect("spawn run --unknown --help");
     assert!(run_help_after_unknown.status.success());
+
+    // All remaining subcommands honor --help cleanly as promised by top-level usage.
+    for sub in [
+        "validate-packs",
+        "audit-json",
+        "resolve-output",
+        "probe-static",
+        "track-c-plan",
+        "stats-eval",
+        "track-c-eval",
+    ] {
+        let out = std::process::Command::new(bin)
+            .args([sub, "--help"])
+            .output()
+            .expect("spawn subcommand --help");
+        assert!(
+            out.status.success(),
+            "`{sub} --help` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("Usage: liminika-bench {sub}")),
+            "unexpected help text for `{sub}`: {stdout}"
+        );
+    }
+
+    // Stdin JSON evaluators fail closed on wrong element types (never silently coercing/dropping).
+    for (sub, payload) in [
+        (
+            "stats-eval",
+            r#"{"op":"mcnemar","baseline":[1,0],"candidate":[true,false]}"#,
+        ),
+        (
+            "stats-eval",
+            r#"{"op":"distribution","values":[1.0,"bad"]}"#,
+        ),
+        (
+            "track-c-eval",
+            r#"{"op":"grade","text":"hello world","required_term_groups":[[123]],"forbidden_terms":[]}"#,
+        ),
+    ] {
+        let mut child = std::process::Command::new(bin)
+            .arg(sub)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn stdin subcommand");
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(payload.as_bytes())
+            .expect("write payload");
+        let out = child.wait_with_output().expect("wait subcommand");
+        assert!(
+            !out.status.success(),
+            "`{sub}` must fail closed on invalid payload `{payload}`"
+        );
+    }
 }

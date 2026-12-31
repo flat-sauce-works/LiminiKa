@@ -76,12 +76,25 @@ struct RecordedRequest {
     body: JsonValue,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct MockBehavior {
     fail_chat_request_index: Option<usize>,
     overflow_prompt_bytes: Option<usize>,
     inject_pii_response: Option<String>,
     force_arbiter_repeat: bool,
+    props_n_ctx: Option<u32>,
+}
+
+impl Default for MockBehavior {
+    fn default() -> Self {
+        Self {
+            fail_chat_request_index: None,
+            overflow_prompt_bytes: None,
+            inject_pii_response: None,
+            force_arbiter_repeat: false,
+            props_n_ctx: Some(4_096),
+        }
+    }
 }
 
 struct MockServerState {
@@ -347,14 +360,28 @@ fn handle_mock_connection(stream: &mut TcpStream, state: &MockServerState) {
         return;
     }
     if method == "GET" && path == "/props" {
-        let props = concat!(
-            "{\"total_slots\":1,",
-            "\"model_alias\":\"C:\\\\Users\\\\mock_owner\\\\models\\\\mock.gguf\",",
-            "\"model_path\":\"C:\\\\Users\\\\mock_owner\\\\models\\\\mock.gguf\",",
-            "\"build_info\":\"b9999-mock\",",
-            "\"default_generation_settings\":{\"n_ctx\":4096,",
-            "\"params\":{\"n_predict\":128,\"seed\":42,\"temperature\":0.0}}}"
-        );
+        let props = match state.behavior.props_n_ctx {
+            Some(ctx) => format!(
+                concat!(
+                    "{{\"total_slots\":1,",
+                    "\"model_alias\":\"C:\\\\Users\\\\mock_owner\\\\models\\\\mock.gguf\",",
+                    "\"model_path\":\"C:\\\\Users\\\\mock_owner\\\\models\\\\mock.gguf\",",
+                    "\"build_info\":\"b9999-mock\",",
+                    "\"default_generation_settings\":{{\"n_ctx\":{ctx},",
+                    "\"params\":{{\"n_predict\":128,\"seed\":42,\"temperature\":0.0}}}}}}"
+                ),
+                ctx = ctx
+            ),
+            None => concat!(
+                "{\"total_slots\":1,",
+                "\"model_alias\":\"C:\\\\Users\\\\mock_owner\\\\models\\\\mock.gguf\",",
+                "\"model_path\":\"C:\\\\Users\\\\mock_owner\\\\models\\\\mock.gguf\",",
+                "\"build_info\":\"b9999-mock\",",
+                "\"default_generation_settings\":{",
+                "\"params\":{\"n_predict\":128,\"seed\":42,\"temperature\":0.0}}}"
+            )
+            .to_string(),
+        };
         write_http_reply(stream, "200 OK", "application/json", props.as_bytes());
         return;
     }
@@ -863,7 +890,8 @@ fn test_mock_track_c1_c2_overflow_retained_stats_and_atomic_resume() {
         "600T c2 2-retained must fold to depth >= 2"
     );
 
-    // Atomic --resume verification: truncate final records and append a simulated crash fragment.
+    // Atomic --resume verification: verify line-0 checkpoint_meta header, then truncate final
+    // records and append a simulated crash fragment.
     let ckpt_path = c1_dir.join("track_c_t1_mock_model_2-retained.ndjson");
     let original_lines: Vec<String> = fs::read_to_string(&ckpt_path)
         .expect("read checkpoint")
@@ -871,6 +899,15 @@ fn test_mock_track_c1_c2_overflow_retained_stats_and_atomic_resume() {
         .map(str::to_string)
         .collect();
     assert!(original_lines.len() > 60);
+    let header_meta = parse_json(&original_lines[0]).expect("parse checkpoint_meta");
+    assert_eq!(
+        header_meta.get("record_type").and_then(JsonValue::as_str),
+        Some("checkpoint_meta")
+    );
+    assert_eq!(
+        header_meta.get("ctx_size").and_then(JsonValue::as_i64),
+        Some(4_096)
+    );
     let mut interrupted = original_lines[..55].join("\n");
     interrupted.push_str("\n{\"turn_index\":56,\"truncated_crash_frag");
     fs::write(&ckpt_path, interrupted.as_bytes()).expect("write interrupted checkpoint");
@@ -902,6 +939,7 @@ fn test_mock_track_c1_c2_overflow_retained_stats_and_atomic_resume() {
             seed: 42,
             temperature_milli: 0,
             evaluation_tier: "base_vanilla".to_string(),
+            ctx_size: Some(4_096),
             resume: true,
             flush_every_turns: 8,
             enforce_pii_audit: true,
@@ -1086,4 +1124,411 @@ fn test_os_independent_raii_sidecar_reap_and_temp_dir_cleanup() {
         ..Default::default()
     };
     assert!(run_live_bench(&bad_resume_ab, &tel).is_err());
+}
+
+#[test]
+fn test_mock_endpoint_reflects_props_n_ctx_across_tracks_and_rejects_mismatch() {
+    // 1. External endpoint advertising n_ctx=2048 under --track all must merge into a single
+    //    phase and reflect 2048 across ab, c1, c2 and server_phases (never fabricating 8192/4096).
+    let server_2048 = MockLlamaServer::start(MockBehavior {
+        props_n_ctx: Some(2_048),
+        ..MockBehavior::default()
+    });
+    let tmp = TempScratchDir::new("endpoint_ctx");
+    let cfg_all = LiveRunConfig {
+        mode: "dev".to_string(),
+        track: "all".to_string(),
+        topics: Some("apple".to_string()),
+        langs: Some("en".to_string()),
+        run_id: Some("ext_all_2048".to_string()),
+        output_dir: Some(tmp.path.to_string_lossy().into_owned()),
+        endpoint: Some(server_2048.endpoint_str()),
+        models: Some("mock_model".to_string()),
+        repo_root_override: Some(repo_root()),
+        ..Default::default()
+    };
+    let receipt = run_live_bench(&cfg_all, &UnobservedHostTelemetry::new())
+        .expect("external --track all run");
+    assert_eq!(receipt.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    let summary_all = parse_json(
+        &fs::read_to_string(
+            tmp.path
+                .join("dev")
+                .join("ext_all_2048")
+                .join("summary.json"),
+        )
+        .expect("read ext_all summary"),
+    )
+    .expect("parse ext_all summary");
+    let dec = summary_all.get("decoding_config").expect("decoding_config");
+    assert_eq!(dec.get("ctx_size").and_then(JsonValue::as_i64), Some(2_048));
+    let eff = dec
+        .get("effective_ctx_by_track")
+        .expect("effective_ctx_by_track");
+    for track_key in ["ab", "c1", "c2"] {
+        assert_eq!(
+            eff.get(track_key).and_then(JsonValue::as_i64),
+            Some(2_048),
+            "track `{track_key}` must reflect external /props n_ctx=2048"
+        );
+    }
+    let phases = summary_all
+        .get("models")
+        .and_then(|m| m.get("mock_model"))
+        .and_then(|m| m.get("server_phases"))
+        .and_then(JsonValue::as_array)
+        .expect("server_phases");
+    assert_eq!(
+        phases.len(),
+        1,
+        "external --endpoint --track all must execute in a single server phase"
+    );
+    assert_eq!(
+        phases[0].get("phase").and_then(JsonValue::as_str),
+        Some("ab+c1+c2")
+    );
+    assert_eq!(
+        phases[0].get("ctx_size").and_then(JsonValue::as_i64),
+        Some(2_048)
+    );
+    // Verify Track C checkpoint_meta recorded the observed external n_ctx=2048.
+    let c1_ckpt = tmp
+        .path
+        .join("dev")
+        .join("ext_all_2048")
+        .join("track_c_t1_mock_model_2-retained.ndjson");
+    let first_line = fs::read_to_string(&c1_ckpt)
+        .expect("read c1 ckpt")
+        .lines()
+        .next()
+        .expect("line 0")
+        .to_string();
+    let meta = parse_json(&first_line).expect("parse c1 checkpoint_meta");
+    assert_eq!(
+        meta.get("ctx_size").and_then(JsonValue::as_i64),
+        Some(2_048)
+    );
+
+    // 2. Explicit --ctx-size conflicting with external /props n_ctx must fail closed.
+    let cfg_mismatch = LiveRunConfig {
+        mode: "diag".to_string(),
+        ctx_size: Some(8_192),
+        run_id: Some("ext_ctx_mismatch".to_string()),
+        output_dir: Some(tmp.path.to_string_lossy().into_owned()),
+        endpoint: Some(server_2048.endpoint_str()),
+        models: Some("mock_model".to_string()),
+        repo_root_override: Some(repo_root()),
+        ..Default::default()
+    };
+    let mismatch_err = run_live_bench(&cfg_mismatch, &UnobservedHostTelemetry::new())
+        .expect_err("explicit --ctx-size conflicting with /props n_ctx must fail closed");
+    assert!(
+        mismatch_err.contains("mismatches explicit --ctx-size"),
+        "unexpected error: {mismatch_err}"
+    );
+
+    // 3. External endpoint omitting n_ctx from /props without --ctx-size must report null
+    //    (Lacuna::Unobserved), never fabricating 8192.
+    let server_unobs = MockLlamaServer::start(MockBehavior {
+        props_n_ctx: None,
+        ..MockBehavior::default()
+    });
+    let cfg_unobs = LiveRunConfig {
+        mode: "diag".to_string(),
+        run_id: Some("ext_ctx_unobserved".to_string()),
+        output_dir: Some(tmp.path.to_string_lossy().into_owned()),
+        endpoint: Some(server_unobs.endpoint_str()),
+        models: Some("mock_model".to_string()),
+        repo_root_override: Some(repo_root()),
+        ..Default::default()
+    };
+    let _ = run_live_bench(&cfg_unobs, &UnobservedHostTelemetry::new())
+        .expect("external diag with unobserved n_ctx");
+    let summary_unobs = parse_json(
+        &fs::read_to_string(
+            tmp.path
+                .join("diag")
+                .join("ext_ctx_unobserved")
+                .join("summary.json"),
+        )
+        .expect("read unobserved summary"),
+    )
+    .expect("parse unobserved summary");
+    let dec_unobs = summary_unobs
+        .get("decoding_config")
+        .expect("decoding_config");
+    assert_eq!(dec_unobs.get("ctx_size"), Some(&JsonValue::Null));
+    assert_eq!(
+        dec_unobs
+            .get("effective_ctx_by_track")
+            .and_then(|m| m.get("diag")),
+        Some(&JsonValue::Null)
+    );
+    let phase_ctx = summary_unobs
+        .get("models")
+        .and_then(|m| m.get("mock_model"))
+        .and_then(|m| m.get("server_phases"))
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(|p| p.get("ctx_size"));
+    assert_eq!(phase_ctx, Some(&JsonValue::Null));
+}
+
+#[test]
+fn test_mock_track_c_resume_rejects_meta_mismatch_missing_or_corrupt() {
+    let server = MockLlamaServer::start(MockBehavior::default());
+    let tmp = TempScratchDir::new("resume_meta");
+    let spec = load_track_c_spec(&repo_root().join("tools/bench/packs/track_c_base.json"))
+        .expect("load spec");
+    let sched = build_tier1_schedule(&spec, None);
+    let mut session = DirectBenchSession::open(&DirectSessionConfig {
+        endpoint: LoopbackEndpoint::parse(&server.endpoint_str()).expect("endpoint"),
+        ablation_stage: ShadowAblationStage::FramePartition,
+        attach_runtime: true,
+        evaluation_tier: EvaluationTier::BaseVanilla,
+        enable_arbiter: false,
+        connect_timeout_ms: 5_000,
+        read_timeout_ms: 15_000,
+        turn_deadline_ms: 10_000,
+    })
+    .expect("open session");
+
+    let base_params = TrackCStageParams {
+        tier_name: "tier1_100t".to_string(),
+        stage: "2-retained".to_string(),
+        system_prompt: spec.system_prompt.clone(),
+        model_alias: "mock_model".to_string(),
+        max_tokens: 128,
+        seed: 42,
+        temperature_milli: 0,
+        evaluation_tier: "base_vanilla".to_string(),
+        ctx_size: Some(4_096),
+        resume: false,
+        flush_every_turns: 8,
+        enforce_pii_audit: true,
+        extra_pii_tokens: Vec::new(),
+    };
+    let ckpt_path = tmp.path.join("valid_c1.ndjson");
+    let _ = run_track_c_stage(
+        &mut session,
+        &sched,
+        &ckpt_path,
+        &base_params,
+        &UnobservedHostTelemetry::new(),
+        None,
+    )
+    .expect("seed valid checkpoint");
+    let valid_lines: Vec<String> = fs::read_to_string(&ckpt_path)
+        .expect("read valid ckpt")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(valid_lines.len() > 10);
+
+    let mut resume_base = base_params.clone();
+    resume_base.resume = true;
+
+    // 1. Parameter mismatches against checkpoint_meta must fail closed.
+    let mut bad_seed = resume_base.clone();
+    bad_seed.seed = 43;
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &ckpt_path,
+            &bad_seed,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("seed mismatch must fail")
+        .contains("seed")
+    );
+
+    let mut bad_temp = resume_base.clone();
+    bad_temp.temperature_milli = 100;
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &ckpt_path,
+            &bad_temp,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("temperature_milli mismatch must fail")
+        .contains("temperature_milli")
+    );
+
+    let mut bad_max_tok = resume_base.clone();
+    bad_max_tok.max_tokens = 256;
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &ckpt_path,
+            &bad_max_tok,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("max_tokens mismatch must fail")
+        .contains("max_tokens")
+    );
+
+    let mut bad_ctx = resume_base.clone();
+    bad_ctx.ctx_size = Some(8_192);
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &ckpt_path,
+            &bad_ctx,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("ctx_size mismatch must fail")
+        .contains("ctx_size")
+    );
+
+    let mut bad_prompt = resume_base.clone();
+    bad_prompt.system_prompt = "Altered system prompt.".to_string();
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &ckpt_path,
+            &bad_prompt,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("system_prompt mismatch must fail")
+        .contains("system_prompt_sha256")
+    );
+
+    let mut bad_flush = resume_base.clone();
+    bad_flush.flush_every_turns = 4;
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &ckpt_path,
+            &bad_flush,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("flush_every_turns mismatch must fail")
+        .contains("flush_every_turns")
+    );
+
+    let mut bad_model = resume_base.clone();
+    bad_model.model_alias = "other_model".to_string();
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &ckpt_path,
+            &bad_model,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("model_alias mismatch must fail")
+        .contains("model_alias")
+    );
+
+    // 2. Missing checkpoint_meta header (legacy/headerless file) must fail closed.
+    let no_header_path = tmp.path.join("no_header.ndjson");
+    fs::write(&no_header_path, valid_lines[1..].join("\n")).expect("write headerless");
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &no_header_path,
+            &resume_base,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("headerless checkpoint must fail")
+        .contains("checkpoint_meta")
+    );
+
+    // 3. Empty (0-byte) checkpoint file on disk must fail closed.
+    let empty_path = tmp.path.join("empty.ndjson");
+    fs::write(&empty_path, b"").expect("write empty");
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &empty_path,
+            &resume_base,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("empty checkpoint must fail")
+        .contains("checkpoint_meta")
+    );
+
+    // 4. Missing field & wrong JSON type inside checkpoint_meta must fail closed.
+    let missing_seed_path = tmp.path.join("missing_seed.ndjson");
+    let mut meta_obj = parse_json(&valid_lines[0])
+        .expect("parse meta")
+        .as_object()
+        .expect("meta obj")
+        .clone();
+    meta_obj.remove("seed");
+    let mut bad_lines = valid_lines.clone();
+    bad_lines[0] = JsonValue::Object(meta_obj.clone()).to_compact_json();
+    fs::write(&missing_seed_path, bad_lines.join("\n")).expect("write missing seed");
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &missing_seed_path,
+            &resume_base,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("missing seed field must fail")
+        .contains("seed")
+    );
+
+    let wrong_type_path = tmp.path.join("wrong_type.ndjson");
+    meta_obj.insert("seed".to_string(), JsonValue::Str("42".to_string()));
+    bad_lines[0] = JsonValue::Object(meta_obj).to_compact_json();
+    fs::write(&wrong_type_path, bad_lines.join("\n")).expect("write wrong type");
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &wrong_type_path,
+            &resume_base,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("string seed field must fail")
+        .contains("seed")
+    );
+
+    // 5. Turn record missing mandatory `tier` field must fail closed (no `if let Some` bypass).
+    let missing_turn_tier_path = tmp.path.join("missing_turn_tier.ndjson");
+    let mut turn_obj = parse_json(&valid_lines[1])
+        .expect("parse turn 1")
+        .as_object()
+        .expect("turn 1 obj")
+        .clone();
+    turn_obj.remove("tier");
+    let mut bad_turn_lines = valid_lines.clone();
+    bad_turn_lines[1] = JsonValue::Object(turn_obj).to_compact_json();
+    fs::write(&missing_turn_tier_path, bad_turn_lines.join("\n")).expect("write bad turn");
+    assert!(
+        run_track_c_stage(
+            &mut session,
+            &sched,
+            &missing_turn_tier_path,
+            &resume_base,
+            &UnobservedHostTelemetry::new(),
+            None
+        )
+        .expect_err("turn missing tier must fail")
+        .contains("tier")
+    );
 }

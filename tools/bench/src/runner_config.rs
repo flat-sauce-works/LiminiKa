@@ -409,11 +409,21 @@ pub(crate) fn host_sample_to_json(sample: &HostResourceSample) -> JsonValue {
 #[derive(Debug, Clone)]
 pub(crate) struct ServerPhasePlan {
     pub(crate) label: String,
-    pub(crate) ctx_size: u32,
+    pub(crate) tracks: Vec<String>,
+    pub(crate) ctx_size: Option<u32>,
     pub(crate) run_a: bool,
     pub(crate) run_b: bool,
     pub(crate) run_c1: bool,
     pub(crate) run_c2: bool,
+}
+
+pub(crate) fn extract_props_n_ctx(props: &JsonValue) -> Option<u32> {
+    let raw = props
+        .get("default_generation_settings")
+        .and_then(|d| d.get("n_ctx"))
+        .and_then(JsonValue::as_u64)?;
+    let ctx = u32::try_from(raw).ok()?;
+    (ctx > 0).then_some(ctx)
 }
 
 fn resolve_track_ctx(track: &str, cli_ctx: Option<u32>, tc_spec: Option<&TrackCSpec>) -> u32 {
@@ -432,14 +442,20 @@ pub(crate) fn plan_server_phases(
     track: &str,
     cli_ctx: Option<u32>,
     tc_spec: Option<&TrackCSpec>,
-) -> (Vec<ServerPhasePlan>, BTreeMap<String, u32>) {
-    let mut ctx_map = BTreeMap::new();
+    is_external_endpoint: bool,
+) -> (Vec<ServerPhasePlan>, BTreeMap<String, Option<u32>>) {
+    let mut ctx_map: BTreeMap<String, Option<u32>> = BTreeMap::new();
     if mode == "diag" {
-        let ctx = resolve_track_ctx("diag", cli_ctx, tc_spec);
+        let ctx = if is_external_endpoint {
+            cli_ctx
+        } else {
+            Some(resolve_track_ctx("diag", cli_ctx, tc_spec))
+        };
         ctx_map.insert("diag".to_string(), ctx);
         return (
             vec![ServerPhasePlan {
                 label: "diag".to_string(),
+                tracks: vec!["diag".to_string()],
                 ctx_size: ctx,
                 run_a: false,
                 run_b: false,
@@ -464,18 +480,35 @@ pub(crate) fn plan_server_phases(
         }
     }
 
+    if is_external_endpoint {
+        for &tk in &wanted {
+            ctx_map.insert(tk.to_string(), cli_ctx);
+        }
+        let phase = ServerPhasePlan {
+            label: wanted.join("+"),
+            tracks: wanted.iter().map(|&s| s.to_string()).collect(),
+            ctx_size: cli_ctx,
+            run_a: wanted.iter().any(|&tk| matches!(tk, "a" | "ab")),
+            run_b: wanted.iter().any(|&tk| matches!(tk, "b" | "ab")),
+            run_c1: wanted.contains(&"c1"),
+            run_c2: wanted.contains(&"c2"),
+        };
+        return (vec![phase], ctx_map);
+    }
+
     let mut phases: Vec<ServerPhasePlan> = Vec::new();
     for tk in wanted {
         let ctx = resolve_track_ctx(tk, cli_ctx, tc_spec);
-        ctx_map.insert(tk.to_string(), ctx);
+        ctx_map.insert(tk.to_string(), Some(ctx));
         let run_a = matches!(tk, "a" | "ab");
         let run_b = matches!(tk, "b" | "ab");
         let run_c1 = tk == "c1";
         let run_c2 = tk == "c2";
         if let Some(last) = phases.last_mut()
-            && last.ctx_size == ctx
+            && last.ctx_size == Some(ctx)
         {
             last.label = format!("{}+{tk}", last.label);
+            last.tracks.push(tk.to_string());
             last.run_a |= run_a;
             last.run_b |= run_b;
             last.run_c1 |= run_c1;
@@ -483,7 +516,8 @@ pub(crate) fn plan_server_phases(
         } else {
             phases.push(ServerPhasePlan {
                 label: tk.to_string(),
-                ctx_size: ctx,
+                tracks: vec![tk.to_string()],
+                ctx_size: Some(ctx),
                 run_a,
                 run_b,
                 run_c1,

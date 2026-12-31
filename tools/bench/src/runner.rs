@@ -30,9 +30,9 @@ use crate::provenance::{
     probe_power_plan, resolve_env_for_bench,
 };
 use crate::runner_config::{
-    BENCH_SCHEMA_VERSION, ModelRunTarget, default_inference_bin_rel, find_repo_root,
-    host_sample_to_json, load_managed_targets, parse_csv_filter, plan_server_phases,
-    resolve_path_relative_to_repo, utc_now_iso, utc_run_id,
+    BENCH_SCHEMA_VERSION, ModelRunTarget, default_inference_bin_rel, extract_props_n_ctx,
+    find_repo_root, host_sample_to_json, load_managed_targets, parse_csv_filter,
+    plan_server_phases, resolve_path_relative_to_repo, utc_now_iso, utc_run_id,
 };
 pub use crate::runner_config::{LiveRunConfig, parse_run_args, validate_run_config};
 use crate::session::{
@@ -258,8 +258,13 @@ pub fn run_live_bench(
     } else {
         None
     };
-    let (server_phases, effective_ctx_by_track) =
-        plan_server_phases(&cfg.mode, &cfg.track, cfg.ctx_size, tc_spec.as_ref());
+    let (server_phases, mut effective_ctx_by_track) = plan_server_phases(
+        &cfg.mode,
+        &cfg.track,
+        cfg.ctx_size,
+        tc_spec.as_ref(),
+        external_endpoint.is_some(),
+    );
 
     let run_id = cfg.run_id.clone().unwrap_or_else(|| utc_run_id(&cfg.mode));
     let data_slot = (
@@ -371,6 +376,7 @@ pub fn run_live_bench(
     let mut summary_models: BTreeMap<String, JsonValue> = BTreeMap::new();
     let mut diagnostics_by_model: BTreeMap<String, JsonValue> = BTreeMap::new();
     let mut all_ndjson: Vec<JsonValue> = Vec::new();
+    let mut observed_external_ctx: Option<Option<u32>> = None;
 
     for model_target in &models {
         let model_id = &model_target.model_id;
@@ -386,8 +392,29 @@ pub fn run_live_bench(
         let mut diag_payload: Option<JsonValue> = None;
 
         for (phase_idx, phase) in server_phases.iter().enumerate() {
-            let mut sidecar = if let Some(ref ep) = external_endpoint {
-                SidecarHandle::connect_external(ep.clone(), read_timeout_ms)?
+            let (mut sidecar, effective_phase_ctx) = if let Some(ref ep) = external_endpoint {
+                let sc = SidecarHandle::connect_external(ep.clone(), read_timeout_ms)?;
+                let observed_ctx = extract_props_n_ctx(sc.sanitized_props());
+                if let (Some(explicit_ctx), Some(obs_ctx)) = (cfg.ctx_size, observed_ctx)
+                    && explicit_ctx != obs_ctx
+                {
+                    return Err(format!(
+                        "external endpoint /props n_ctx ({obs_ctx}) mismatches explicit --ctx-size ({explicit_ctx})"
+                    ));
+                }
+                let eff_ctx = observed_ctx.or(cfg.ctx_size);
+                if let Some(prev_ctx) = observed_external_ctx
+                    && prev_ctx != eff_ctx
+                {
+                    return Err(format!(
+                        "external endpoint /props n_ctx changed across models ({prev_ctx:?} -> {eff_ctx:?})"
+                    ));
+                }
+                observed_external_ctx = Some(eff_ctx);
+                for tk in &phase.tracks {
+                    effective_ctx_by_track.insert(tk.clone(), eff_ctx);
+                }
+                (sc, eff_ctx)
             } else {
                 let inf_bin = inference_bin_opt
                     .as_ref()
@@ -396,24 +423,28 @@ pub fn run_live_bench(
                     .model_file
                     .as_ref()
                     .ok_or_else(|| "missing managed model file".to_string())?;
+                let managed_ctx = phase
+                    .ctx_size
+                    .ok_or_else(|| "missing managed phase ctx_size".to_string())?;
                 let suffix = if server_phases.len() == 1 {
                     String::new()
                 } else {
                     format!("_{}", phase.label.replace('+', "_"))
                 };
-                SidecarHandle::start_managed(ManagedSidecarConfig {
+                let sc = SidecarHandle::start_managed(ManagedSidecarConfig {
                     inference_bin: inf_bin.clone(),
                     model_path: mfile.clone(),
                     model_alias: model_id.clone(),
                     log_path: resolved_out
                         .path
                         .join(format!("{model_id}{suffix}_llama_server.log")),
-                    ctx_size: phase.ctx_size,
+                    ctx_size: managed_ctx,
                     n_gpu_layers: cfg.gpu_layers,
                     parallel: 1,
                     startup_timeout_ms: 120_000,
                     custom_args: None,
-                })?
+                })?;
+                (sc, Some(managed_ctx))
             };
 
             let (sample_after, warm_axis) = sample_live_host_axis(telemetry_port);
@@ -453,7 +484,7 @@ pub fn run_live_bench(
             p_rec.insert("phase".to_string(), JsonValue::Str(phase.label.clone()));
             p_rec.insert(
                 "ctx_size".to_string(),
-                JsonValue::Int(i64::from(phase.ctx_size)),
+                effective_phase_ctx.map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
             );
             p_rec.insert(
                 "server_launch_flags".to_string(),
@@ -595,6 +626,7 @@ pub fn run_live_bench(
                             seed: cfg.seed,
                             temperature_milli: cfg.temperature_milli,
                             evaluation_tier: cfg.evaluation_tier.clone(),
+                            ctx_size: effective_phase_ctx,
                             resume: cfg.resume,
                             flush_every_turns: 8,
                             enforce_pii_audit: true,
@@ -630,6 +662,7 @@ pub fn run_live_bench(
                             seed: cfg.seed,
                             temperature_milli: cfg.temperature_milli,
                             evaluation_tier: cfg.evaluation_tier.clone(),
+                            ctx_size: effective_phase_ctx,
                             resume: cfg.resume,
                             flush_every_turns: spec.tier2_flush_every_turns,
                             enforce_pii_audit: true,
@@ -708,8 +741,10 @@ pub fn run_live_bench(
         summary_models.insert(model_id.clone(), JsonValue::Object(ms));
     }
 
-    let unique_ctx: BTreeSet<u32> = effective_ctx_by_track.values().copied().collect();
-    let ctx_scalar = if unique_ctx.len() == 1 {
+    let all_ctx_known =
+        !effective_ctx_by_track.is_empty() && effective_ctx_by_track.values().all(Option::is_some);
+    let unique_ctx: BTreeSet<u32> = effective_ctx_by_track.values().filter_map(|&v| v).collect();
+    let ctx_scalar = if all_ctx_known && unique_ctx.len() == 1 {
         unique_ctx
             .iter()
             .next()
@@ -719,7 +754,12 @@ pub fn run_live_bench(
     };
     let ctx_map_json: BTreeMap<String, JsonValue> = effective_ctx_by_track
         .iter()
-        .map(|(k, &v)| (k.clone(), JsonValue::Int(i64::from(v))))
+        .map(|(k, &v)| {
+            (
+                k.clone(),
+                v.map_or(JsonValue::Null, |c| JsonValue::Int(i64::from(c))),
+            )
+        })
         .collect();
     let mut dec_cfg = BTreeMap::new();
     dec_cfg.insert(

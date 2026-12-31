@@ -98,6 +98,22 @@ fn print_run_help() {
     );
 }
 
+fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn has_run_help_flag(args: &[String]) -> bool {
     const RUN_VALUE_FLAGS: &[&str] = &[
         "--mode",
@@ -127,23 +143,11 @@ fn has_run_help_flag(args: &[String]) -> bool {
         "--model-path",
         "--inference-bin",
     ];
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if matches!(arg, "-h" | "--help") {
-            return true;
-        }
-        if RUN_VALUE_FLAGS.contains(&arg) {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    false
+    has_help_flag(args, RUN_VALUE_FLAGS)
 }
 
 fn check_stdin_subcommand_args(name: &str, rest: &[String]) -> Result<bool, String> {
-    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+    if has_help_flag(rest, &[]) {
         println!("Usage: liminika-bench {name} < request.json");
         return Ok(true);
     }
@@ -363,30 +367,36 @@ fn cmd_stats_eval() -> Result<JsonValue, String> {
             Ok(wilson_ci_95(k, n)?.to_json())
         }
         "mcnemar" => {
-            let b: Vec<bool> = req
+            let b_raw = req
                 .get("baseline")
                 .and_then(JsonValue::as_array)
-                .ok_or("missing `baseline`")?
-                .iter()
-                .map(|v| v.as_bool().unwrap_or(false))
-                .collect();
-            let c: Vec<bool> = req
+                .ok_or("missing `baseline`")?;
+            let c_raw = req
                 .get("candidate")
                 .and_then(JsonValue::as_array)
-                .ok_or("missing `candidate`")?
-                .iter()
-                .map(|v| v.as_bool().unwrap_or(false))
-                .collect();
+                .ok_or("missing `candidate`")?;
+            let mut b = Vec::with_capacity(b_raw.len());
+            for v in b_raw {
+                b.push(v.as_bool().ok_or("`baseline` elements must be booleans")?);
+            }
+            let mut c = Vec::with_capacity(c_raw.len());
+            for v in c_raw {
+                c.push(v.as_bool().ok_or("`candidate` elements must be booleans")?);
+            }
             Ok(mcnemar_exact_two_sided(&b, &c)?.to_json())
         }
         "distribution" => {
-            let vals: Vec<f64> = req
+            let raw_vals = req
                 .get("values")
                 .and_then(JsonValue::as_array)
-                .ok_or("missing `values`")?
-                .iter()
-                .filter_map(JsonValue::as_f64)
-                .collect();
+                .ok_or("missing `values`")?;
+            let mut vals = Vec::with_capacity(raw_vals.len());
+            for v in raw_vals {
+                vals.push(
+                    v.as_f64()
+                        .ok_or("`values` elements must be finite numbers")?,
+                );
+            }
             Ok(summarize_distribution(&vals).to_json())
         }
         "latin_square" => {
@@ -780,24 +790,30 @@ fn cmd_track_c_eval() -> Result<JsonValue, String> {
             } else {
                 None
             };
-            let req_groups: Option<Vec<Vec<String>>> = req
-                .get("required_term_groups")
-                .and_then(JsonValue::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|g| {
-                            g.as_array()
-                                .map(|items| {
-                                    items
-                                        .iter()
-                                        .filter_map(JsonValue::as_str)
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                });
+            let req_groups: Option<Vec<Vec<String>>> = match req.get("required_term_groups") {
+                None | Some(JsonValue::Null) => None,
+                Some(raw_groups) => {
+                    let arr = raw_groups
+                        .as_array()
+                        .ok_or("`required_term_groups` must be an array of string arrays")?;
+                    let mut groups = Vec::with_capacity(arr.len());
+                    for g in arr {
+                        let items = g
+                            .as_array()
+                            .ok_or("`required_term_groups` entries must be arrays")?;
+                        let mut grp = Vec::with_capacity(items.len());
+                        for item in items {
+                            grp.push(
+                                item.as_str()
+                                    .ok_or("`required_term_groups` elements must be strings")?
+                                    .to_string(),
+                            );
+                        }
+                        groups.push(grp);
+                    }
+                    Some(groups)
+                }
+            };
             let forb = json_str_list(&req, "forbidden_terms")?;
             let error = req.get("error").and_then(JsonValue::as_str);
             let error_kind = req.get("error_kind").and_then(JsonValue::as_str);
@@ -850,7 +866,16 @@ fn run(argv: &[String]) -> Result<(), String> {
             let telemetry = NativeHostTelemetry::new();
             run_live_bench(&cfg, &telemetry)?
         }
-        "validate-packs" => cmd_validate_packs(rest)?,
+        "validate-packs" => {
+            if has_help_flag(rest, &["--manifest", "--track-c", "--topics", "--langs"]) {
+                println!(
+                    "Usage: liminika-bench validate-packs [--manifest <PATH>] \
+                     [--track-c <PATH> | --no-track-c] [--topics <CSV>] [--langs <CSV>]"
+                );
+                return Ok(());
+            }
+            cmd_validate_packs(rest)?
+        }
         "score-case" => {
             if check_stdin_subcommand_args("score-case", rest)? {
                 return Ok(());
@@ -863,10 +888,62 @@ fn run(argv: &[String]) -> Result<(), String> {
             }
             cmd_stats_eval()?
         }
-        "audit-json" => cmd_audit_json(rest)?,
-        "resolve-output" => cmd_resolve_output(rest)?,
-        "probe-static" => cmd_probe_static(rest)?,
-        "track-c-plan" => cmd_track_c_plan(rest)?,
+        "audit-json" => {
+            if has_help_flag(
+                rest,
+                &["--extra-token", "--extract-basename", "--check-license"],
+            ) {
+                println!(
+                    "Usage: liminika-bench audit-json [PATH|-] [--extra-token <TOK>] \
+                     [--no-host-env] [--sanitize-props] [--powercfg-ascii-stdin] \
+                     [--extract-basename <PATH>] [--check-license <SPDX>]"
+                );
+                return Ok(());
+            }
+            cmd_audit_json(rest)?
+        }
+        "resolve-output" => {
+            if has_help_flag(
+                rest,
+                &[
+                    "--repo-root",
+                    "--mode",
+                    "--run-id",
+                    "--output-dir",
+                    "--data-dir",
+                    "--data-origin",
+                    "--cwd",
+                ],
+            ) {
+                println!(
+                    "Usage: liminika-bench resolve-output --repo-root <PATH> \
+                     --mode <dev|eval|diag> --run-id <ID> [--output-dir <PATH>] \
+                     [--data-dir <PATH>] [--data-origin <ORIGIN>] [--cwd <PATH>] [--resume]"
+                );
+                return Ok(());
+            }
+            cmd_resolve_output(rest)?
+        }
+        "probe-static" => {
+            if has_help_flag(rest, &["--repo-root"]) {
+                println!("Usage: liminika-bench probe-static [--repo-root <PATH>]");
+                return Ok(());
+            }
+            cmd_probe_static(rest)?
+        }
+        "track-c-plan" => {
+            if has_help_flag(
+                rest,
+                &["--spec", "--tier", "--total-turns", "--checkpoints"],
+            ) {
+                println!(
+                    "Usage: liminika-bench track-c-plan [--spec <PATH>] [--tier <c1|c2>] \
+                     [--total-turns <N>] [--checkpoints <N>]"
+                );
+                return Ok(());
+            }
+            cmd_track_c_plan(rest)?
+        }
         "track-c-eval" => {
             if check_stdin_subcommand_args("track-c-eval", rest)? {
                 return Ok(());

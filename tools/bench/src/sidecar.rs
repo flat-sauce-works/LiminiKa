@@ -182,6 +182,10 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| format!("invalid chunk size `{hex_part}`"))?;
         pos += rel_end + 2;
         if chunk_len == 0 {
+            let tail = &raw[pos..];
+            if !tail.starts_with(b"\r\n") && !tail.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Err("truncated chunked body: missing terminal trailer CRLF".to_string());
+            }
             return Ok(out);
         }
         let end = pos
@@ -233,10 +237,16 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, JsonValue), String> {
                 && val.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
-            } else if key.eq_ignore_ascii_case("content-length")
-                && let Ok(n) = val.parse::<usize>()
-            {
-                content_len = Some(n);
+            } else if key.eq_ignore_ascii_case("content-length") {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid HTTP Content-Length `{val}`"))?;
+                if let Some(prev) = content_len
+                    && prev != parsed
+                {
+                    return Err("conflicting duplicate HTTP Content-Length headers".to_string());
+                }
+                content_len = Some(parsed);
             }
         }
     }
