@@ -166,6 +166,69 @@ pub struct PublicRetainedIrExpansion {
     pub skipped_records: usize,
 }
 
+/// Strictly public, fixed-width (`Copy`, `0 alloc`, `0 float`, `INV-09`) snapshot of `4^d`
+/// folded retained store state and optional per-turn public expansion counts.
+///
+/// Captures exclusively [`PublicRetainedStore`] and public autonomous constraint index counters
+/// (`0` confined node counts, `0` confined expansion telemetry, `0` payload bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct PublicRetainedStatsSnapshot {
+    /// Total persisted public `.lmnkb` cold nodes across all depths (`leaves + rollups`).
+    pub total_nodes_stored: u64,
+    /// Total persisted public depth-0 cold leaf nodes tracked in the store.
+    pub cold_leaf_count: u64,
+    /// Total persisted public folded internal rollup nodes (`depth >= 1`).
+    pub folded_rollup_nodes: u64,
+    /// Currently buffered records inside the public active leaf (`0..leaf_record_capacity`).
+    pub active_leaf_records: u32,
+    /// Cumulative public opaque records appended across this store's lifetime.
+    pub total_records_appended: u64,
+    /// Current active `O(log_4 T)` frontier node references across depths `0..=8`.
+    pub frontier_ref_count: u16,
+    /// Highest active `4^d` hierarchy depth containing at least one frontier node (`0..=8`).
+    pub max_active_depth: u8,
+    /// Active non-revoked public constraint scopes tracked in the autonomous index.
+    pub active_constraint_scopes: u32,
+    /// Cold public `.lmnkb` nodes expanded for this turn (`0` when no expansion ran).
+    pub turn_expanded_nodes: u16,
+    /// Bounded public [`RetainedContextSlot`] entries admitted into this turn.
+    pub turn_admitted_slots: u16,
+    /// Public records structurally filtered out by revocation or superseding on this turn.
+    pub turn_filtered_out_records: u32,
+}
+
+impl PublicRetainedStatsSnapshot {
+    /// Stamps per-turn public expansion counts onto this snapshot (`0 alloc`, `Copy`).
+    #[inline]
+    #[must_use]
+    pub const fn with_turn_expansion(
+        mut self,
+        expanded_nodes: u16,
+        admitted_slots: u16,
+        filtered_out_records: u32,
+    ) -> Self {
+        self.turn_expanded_nodes = expanded_nodes;
+        self.turn_admitted_slots = admitted_slots;
+        self.turn_filtered_out_records = filtered_out_records;
+        self
+    }
+
+    /// Derives per-turn expansion counts from a strictly public [`PublicRetainedIrExpansion`].
+    #[inline]
+    #[must_use]
+    pub fn with_public_expansion(
+        self,
+        expansion: &PublicRetainedIrExpansion,
+        total_admitted_slots: usize,
+    ) -> Self {
+        let expanded =
+            u16::try_from(expansion.expansion.expanded_node_refs.len()).unwrap_or(u16::MAX);
+        let admitted = u16::try_from(total_admitted_slots).unwrap_or(u16::MAX);
+        let filtered = u32::try_from(expansion.expansion.filtered_out_count).unwrap_or(u32::MAX);
+        self.with_turn_expansion(expanded, admitted, filtered)
+    }
+}
+
 /// Deterministic index entry tracking the latest surviving public `Constraint` for one non-zero
 /// `scope_key` and the cold leaf `.lmnkb` digest holding it (`None` while buffered in active leaf).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,6 +696,33 @@ impl ShadowRetainedSession {
     #[must_use]
     pub fn active_constraint_scope_count(&self) -> usize {
         self.active_scope_constraints.len()
+    }
+
+    /// Captures an `O(1)`, zero-allocation [`PublicRetainedStatsSnapshot`] from the strictly
+    /// public `4^d` retained store and public autonomous constraint index (`INV-09`: zero access
+    /// to confined state).
+    #[inline]
+    #[must_use]
+    pub fn public_retained_stats(&self) -> PublicRetainedStatsSnapshot {
+        let total_nodes_stored = self.public_retained.total_nodes_stored() as u64;
+        let cold_leaf_count = self.public_retained.leaf_refs().len() as u64;
+        let folded_rollup_nodes = total_nodes_stored.saturating_sub(cold_leaf_count);
+        PublicRetainedStatsSnapshot {
+            total_nodes_stored,
+            cold_leaf_count,
+            folded_rollup_nodes,
+            active_leaf_records: u32::try_from(self.public_retained.active_leaf_len())
+                .unwrap_or(u32::MAX),
+            total_records_appended: self.public_retained.total_records_appended(),
+            frontier_ref_count: u16::try_from(self.public_retained.frontier_ref_count())
+                .unwrap_or(u16::MAX),
+            max_active_depth: self.public_retained.max_active_depth(),
+            active_constraint_scopes: u32::try_from(self.active_scope_constraints.len())
+                .unwrap_or(u32::MAX),
+            turn_expanded_nodes: 0,
+            turn_admitted_slots: 0,
+            turn_filtered_out_records: 0,
+        }
     }
 
     /// Deterministically selects and expands up to `max_leaves` (`<= 4`) cold public `.lmnkb`
@@ -1117,6 +1207,7 @@ const _: () = {
     assert_send_sync::<RetainedReleaseDepth>();
     assert_send_sync::<ConfinedRetainedZone>();
     assert_send_sync::<PublicRetainedIrExpansion>();
+    assert_send_sync::<PublicRetainedStatsSnapshot>();
     assert_send_sync::<ShadowRetainedSession>();
 };
 

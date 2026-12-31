@@ -13,6 +13,9 @@ use liminika_platform_process::WindowsSystem32AclEnforcer;
 
 use crate::error::KitError;
 use crate::shadow::telemetry::format::ColdTelemetrySink;
+use crate::shadow::telemetry::host::{
+    DeviceMemorySample, HostMemorySample, HostResourceSample, HostTelemetryPort,
+};
 
 /// Default maximum total byte ceiling for [`FsNdjsonTelemetrySink`] (`16 MiB`).
 pub const DEFAULT_TELEMETRY_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -90,7 +93,53 @@ impl ColdTelemetrySink for FsNdjsonTelemetrySink {
     }
 }
 
+/// Default native [`HostTelemetryPort`] aggregating zero-`unsafe`, pure-ASCII physical probes
+/// from `liminika-platform-fs` (Linux `/proc/meminfo`) and `liminika-platform-process` (macOS
+/// `sysctl -n hw.memsize`, Windows/Linux trusted `nvidia-smi`).
+///
+/// Hides all operating-system branching from callers and keeps every unavailable or unsupported
+/// axis strictly `None` (`Lacuna::Unobserved`). Wrap with [`crate::OverrideHostTelemetry`] to
+/// inject host-supplied metrics (such as Windows system RAM) without introducing `unsafe` code
+/// into `platform/*`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeHostTelemetry;
+
+impl NativeHostTelemetry {
+    /// Constructs a [`NativeHostTelemetry`] port.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl HostTelemetryPort for NativeHostTelemetry {
+    fn sample_host_resources(&self) -> HostResourceSample {
+        let fs_mem = liminika_platform_fs::probe_host_memory_mib();
+        let proc_total_mib = liminika_platform_process::probe_host_memory_total_mib();
+        let host_memory = HostMemorySample {
+            total_mib: fs_mem.total_mib.or(proc_total_mib),
+            available_mib: fs_mem.available_mib,
+        }
+        .normalize();
+
+        let dev = liminika_platform_process::probe_device_memory_mib();
+        let device_memory = DeviceMemorySample {
+            free_mib: dev.free_mib,
+            total_mib: dev.total_mib,
+        }
+        .normalize();
+
+        HostResourceSample {
+            host_memory,
+            device_memory,
+            host_temp_c: None,
+        }
+    }
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<FsNdjsonTelemetrySink>();
+    assert_send_sync::<NativeHostTelemetry>();
 };

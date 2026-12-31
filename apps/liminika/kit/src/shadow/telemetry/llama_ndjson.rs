@@ -33,6 +33,17 @@
 //!     let _ = format_unified_llama_turn_ndjson(&input);
 //! }
 //! ```
+//!
+//! ```compile_fail,E0308
+//! use liminika_kit::{ConfinedRetainedZone, ShadowLlamaTurnOutcome, UnifiedLlamaTurnTelemetry};
+//!
+//! fn reject_confined_retained_zone(
+//!     outcome: &ShadowLlamaTurnOutcome,
+//!     zone: &ConfinedRetainedZone,
+//! ) {
+//!     let _ = UnifiedLlamaTurnTelemetry::new(outcome).with_retained_stats(zone);
+//! }
+//! ```
 
 use core::fmt::Write as _;
 
@@ -40,7 +51,10 @@ use liminika_llama::LlamaClientError;
 use liminika_runtime::Level1ReplayReport;
 
 use crate::error::KitError;
-use crate::shadow::control::{PublicHostAxisSnapshot, ShadowAblationStage, ShadowLlamaTurnOutcome};
+use crate::shadow::control::{
+    PublicHostAxisSnapshot, PublicRetainedStatsSnapshot, ShadowAblationStage,
+    ShadowLlamaTurnOutcome,
+};
 use crate::shadow::telemetry::format::ColdTelemetrySink;
 
 /// Current schema version for unified public `Shadow` x `Llama` NDJSON telemetry records (`1`).
@@ -114,6 +128,8 @@ pub struct UnifiedLlamaTurnTelemetry<'a> {
     pub replay_report: Option<&'a Level1ReplayReport>,
     /// Optional anonymous numeric public host-axis reading (`0` device names, `0` PII).
     pub host_axis: Option<&'a PublicHostAxisSnapshot>,
+    /// Optional strictly public `4^d` folded retained store statistics (`0` confined bits).
+    pub retained_stats: Option<&'a PublicRetainedStatsSnapshot>,
 }
 
 impl<'a> UnifiedLlamaTurnTelemetry<'a> {
@@ -127,6 +143,7 @@ impl<'a> UnifiedLlamaTurnTelemetry<'a> {
             evaluation_tier: EvaluationTier::BaseVanilla,
             replay_report: None,
             host_axis: None,
+            retained_stats: None,
         }
     }
 
@@ -151,6 +168,17 @@ impl<'a> UnifiedLlamaTurnTelemetry<'a> {
     #[must_use]
     pub const fn with_host_axis(mut self, host_axis: &'a PublicHostAxisSnapshot) -> Self {
         self.host_axis = Some(host_axis);
+        self
+    }
+
+    /// Attaches optional strictly public `4^d` retained store statistics (`INV-09`: public only).
+    #[inline]
+    #[must_use]
+    pub const fn with_retained_stats(
+        mut self,
+        retained_stats: &'a PublicRetainedStatsSnapshot,
+    ) -> Self {
+        self.retained_stats = Some(retained_stats);
         self
     }
 }
@@ -376,6 +404,30 @@ pub fn format_unified_llama_turn_ndjson(input: &UnifiedLlamaTurnTelemetry<'_>) -
     push_opt_u32(&mut out, host.and_then(|h| h.ram_used_mib));
     out.push_str(",\"host_ram_total_mib\":");
     push_opt_u32(&mut out, host.and_then(|h| h.ram_total_mib));
+
+    let ret = input.retained_stats;
+    out.push_str(",\"retained_total_nodes_stored\":");
+    push_opt_u64(&mut out, ret.map(|r| r.total_nodes_stored));
+    out.push_str(",\"retained_cold_leaf_count\":");
+    push_opt_u64(&mut out, ret.map(|r| r.cold_leaf_count));
+    out.push_str(",\"retained_folded_rollup_nodes\":");
+    push_opt_u64(&mut out, ret.map(|r| r.folded_rollup_nodes));
+    out.push_str(",\"retained_active_leaf_records\":");
+    push_opt_u32(&mut out, ret.map(|r| r.active_leaf_records));
+    out.push_str(",\"retained_total_records_appended\":");
+    push_opt_u64(&mut out, ret.map(|r| r.total_records_appended));
+    out.push_str(",\"retained_frontier_ref_count\":");
+    push_opt_u16(&mut out, ret.map(|r| r.frontier_ref_count));
+    out.push_str(",\"retained_max_active_depth\":");
+    push_opt_u8(&mut out, ret.map(|r| r.max_active_depth));
+    out.push_str(",\"retained_active_constraint_scopes\":");
+    push_opt_u32(&mut out, ret.map(|r| r.active_constraint_scopes));
+    out.push_str(",\"retained_turn_expanded_nodes\":");
+    push_opt_u16(&mut out, ret.map(|r| r.turn_expanded_nodes));
+    out.push_str(",\"retained_turn_admitted_slots\":");
+    push_opt_u16(&mut out, ret.map(|r| r.turn_admitted_slots));
+    out.push_str(",\"retained_turn_filtered_out_records\":");
+    push_opt_u32(&mut out, ret.map(|r| r.turn_filtered_out_records));
 
     out.push('}');
     out

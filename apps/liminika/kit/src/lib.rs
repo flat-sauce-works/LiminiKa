@@ -12,10 +12,11 @@
 //!   HTTP/1.1 Keep-Alive/SSE reference engine with [`gateway::MemoryGatewayPort`]), and
 //!   [`shadow`] (three-mode `control`, `telemetry`, and `verify` composition: 6-stage colorless
 //!   ablation composite board, non-LLM `Shadow` gateway handler, pure NDJSON telemetry
-//!   formatter/sink port, and seeded conformance verification engine).
+//!   formatter/sink port, portable host resource telemetry port with external override
+//!   composition, and seeded conformance verification engine).
 //! - `native`: adds `platform/{fs,crypto,process}` for `session`, `slot_seal`, `process_guard`,
-//!   owner-only NDJSON telemetry sink, separated Bearer token files, and disk/AEAD
-//!   [`verify_replay`] workflows (`0` LLM, `0` net).
+//!   owner-only NDJSON telemetry sink, zero-`unsafe` native host resource telemetry, separated
+//!   Bearer token files, and disk/AEAD [`verify_replay`] workflows (`0` LLM, `0` net).
 //! - `serve`: adds `platform/net` for `gateway::LoopbackGatewayPort` physical loopback serving
 //!   (`0` LLM, `0` fs/crypto/process).
 //! - `llama` (included in `default = ["native", "serve", "llama"]`): adds `local_llama`

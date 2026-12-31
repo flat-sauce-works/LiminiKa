@@ -129,3 +129,112 @@ impl VerifiedProcessLauncher {
             .map_err(|e| ProcessError::SpawnFailed(e.kind()))
     }
 }
+
+/// Spawns a pre-validated absolute probe executable directly (no shell, cleared environment with
+/// Windows `SystemRoot`/`WINDIR` bootstrap only, `stdin`/`stderr` routed to null) and captures at
+/// most `max_stdout_bytes` within a bounded polling timeout (`0 std::time` clocks).
+///
+/// Fails closed (`None`) on executable validation failure, spawn error, timeout, non-zero exit
+/// status, stdout ceiling overflow, or reader thread error.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn run_bounded_ascii_probe(
+    executable: &Path,
+    args: &[&str],
+    timeout_ms: u32,
+    max_stdout_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    const POLL_INTERVAL_MS: u64 = 10;
+
+    validate_executable_path(executable).ok()?;
+
+    let mut cmd = Command::new(executable);
+    cmd.env_clear();
+    #[cfg(windows)]
+    {
+        for (key, val) in crate::acl::windows_probe_bootstrap_env() {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout = child.stdout.take()?;
+    let cap_plus_one = (max_stdout_bytes as u64).saturating_add(1);
+    let reader = std::thread::spawn(move || -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        stdout.take(cap_plus_one).read_to_end(&mut buf).ok()?;
+        if buf.len() > max_stdout_bytes {
+            return None;
+        }
+        Some(buf)
+    });
+
+    let max_polls = u64::from(timeout_ms).div_ceil(POLL_INTERVAL_MS).max(1);
+    let mut exit_status = None;
+    for poll in 0..=max_polls {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                break;
+            }
+            Ok(None) if poll < max_polls => {
+                std::thread::sleep(core::time::Duration::from_millis(POLL_INTERVAL_MS));
+            }
+            _ => break,
+        }
+    }
+
+    if exit_status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return None;
+    }
+
+    let bytes = reader.join().ok().flatten()?;
+    if !exit_status?.success() {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_ascii_probe_rejects_relative_and_missing_paths_fail_closed() {
+        assert_eq!(
+            run_bounded_ascii_probe(Path::new("nvidia-smi"), &[], 500, 1024),
+            None
+        );
+        assert_eq!(run_bounded_ascii_probe(Path::new(""), &[], 500, 1024), None);
+        #[cfg(windows)]
+        assert_eq!(
+            run_bounded_ascii_probe(
+                Path::new(r"C:\Windows\System32\lmnk_nonexistent_probe_tool.exe"),
+                &[],
+                500,
+                1024,
+            ),
+            None
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            run_bounded_ascii_probe(
+                Path::new("/usr/bin/lmnk_nonexistent_probe_tool"),
+                &[],
+                500,
+                1024,
+            ),
+            None
+        );
+    }
+}

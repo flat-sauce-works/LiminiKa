@@ -27,6 +27,7 @@ pub use self::control::llm_lowering::*;
 pub use self::control::serve_runner::*;
 pub use self::control::{ablation::*, board::*, handler::*, mediation_ir::*, retained_session::*};
 pub use self::telemetry::format::*;
+pub use self::telemetry::host::*;
 #[cfg(feature = "llama")]
 pub use self::telemetry::llama_ndjson::*;
 #[cfg(feature = "native")]

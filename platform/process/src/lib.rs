@@ -14,8 +14,11 @@
 
 /// Windows System32 owner-only ACL realization of [`liminika_codec::FileAclEnforcer`].
 pub mod acl;
+/// Pure-ASCII, zero-`unsafe` host physical resource subprocess probes (`sysctl`, `nvidia-smi`).
+pub mod host_probe;
 /// Verified non-shell child-process launcher consuming [`liminika_codec::VerifiedLaunchPermit`].
 pub mod launcher;
 
 pub use self::acl::*;
+pub use self::host_probe::*;
 pub use self::launcher::*;
