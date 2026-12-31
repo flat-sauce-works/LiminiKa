@@ -17,11 +17,14 @@
 
 /// Physical local filesystem I/O shell (`std::fs` confined here and in [`path_guard`]).
 pub mod fs_io;
+/// Pure-ASCII, zero-`unsafe` host system memory parser and Linux `/proc/meminfo` probe.
+pub mod host_memory;
 /// Local OS path guard and confined-directory symlink/reparse sanitizer.
 pub mod path_guard;
 /// Physical [`FsSlotStore`] realization of `RawSlotStore` and `LocalBlobStore`.
 pub mod slot_store;
 
 pub use self::fs_io::*;
+pub use self::host_memory::*;
 pub use self::path_guard::*;
 pub use self::slot_store::*;

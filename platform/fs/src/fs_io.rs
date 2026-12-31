@@ -1278,6 +1278,38 @@ pub(crate) fn sweep_orphan_temps_in_confined_dir(
     Ok(removed)
 }
 
+/// Hard byte ceiling (`64 KiB`) when reading Linux `/proc/meminfo`.
+pub(crate) const MAX_PROC_MEMINFO_BYTES: u64 = 64 * 1024;
+
+/// Reads up to `max_bytes` from Linux `/proc/meminfo` without panicking, confining `std::fs` to
+/// `platform/fs/src/fs_io.rs` (`EA-01`). Returns `None` on non-Linux targets, I/O errors, or
+/// ceiling overflow.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_proc_meminfo_bounded(max_bytes: u64) -> Option<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let file = opts.open("/proc/meminfo").ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub(crate) fn read_linux_proc_meminfo_bounded(_max_bytes: u64) -> Option<Vec<u8>> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

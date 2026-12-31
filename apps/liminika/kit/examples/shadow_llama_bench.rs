@@ -863,6 +863,8 @@ impl DriverSession {
             return Err("arbiter_not_configured".to_string().into());
         }
 
+        let mut turn_expanded_nodes = 0u16;
+        let mut turn_filtered_out_records = 0u32;
         if retained_auto_expand {
             let backend = WasmDeterministicCryptoBackend;
             let expansion = self
@@ -876,6 +878,10 @@ impl DriverSession {
                     &backend,
                 )
                 .map_err(|e| format!("{e:?}"))?;
+            turn_expanded_nodes =
+                u16::try_from(expansion.expansion.expanded_node_refs.len()).unwrap_or(u16::MAX);
+            turn_filtered_out_records =
+                u32::try_from(expansion.expansion.filtered_out_count).unwrap_or(u32::MAX);
             input.retained_slots.extend(expansion.slots);
         } else if !expand_digests.is_empty() || include_active_leaf {
             let backend = WasmDeterministicCryptoBackend;
@@ -890,9 +896,18 @@ impl DriverSession {
                     &backend,
                 )
                 .map_err(|e| format!("{e:?}"))?;
+            turn_expanded_nodes =
+                u16::try_from(expansion.expansion.expanded_node_refs.len()).unwrap_or(u16::MAX);
+            turn_filtered_out_records =
+                u32::try_from(expansion.expansion.filtered_out_count).unwrap_or(u32::MAX);
             input.retained_slots.extend(expansion.slots);
         }
         input.retained_slots.extend(explicit_slots);
+        let retained_stats = self.session.public_retained_stats().with_turn_expansion(
+            turn_expanded_nodes,
+            u16::try_from(input.retained_slots.len()).unwrap_or(u16::MAX),
+            turn_filtered_out_records,
+        );
 
         let mut step_out = self.step_public_outcome()?;
         let clearance = step_out
@@ -944,8 +959,9 @@ impl DriverSession {
             None
         };
 
-        let mut tel =
-            UnifiedLlamaTurnTelemetry::new(&outcome).with_evaluation_tier(self.evaluation_tier);
+        let mut tel = UnifiedLlamaTurnTelemetry::new(&outcome)
+            .with_evaluation_tier(self.evaluation_tier)
+            .with_retained_stats(&retained_stats);
         if let Some(ref rep) = replay_rep {
             tel = tel.with_replay_report(rep);
         }

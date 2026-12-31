@@ -227,6 +227,21 @@ pub(crate) fn windows_minimal_bootstrap_env() -> Vec<(&'static str, std::ffi::Os
     vars
 }
 
+/// Returns the Windows bootstrap environment for read-only physical resource probes:
+/// [`windows_minimal_bootstrap_env`] plus a validated local-disk `ProgramFiles` directory (needed
+/// by vendor device-management libraries to locate their installation directory). Keeps
+/// `std::env` strictly confined to `platform/process/src/acl.rs` (`EA-01`).
+#[cfg(windows)]
+pub(crate) fn windows_probe_bootstrap_env() -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut vars = windows_minimal_bootstrap_env();
+    if let Some(val) = std::env::var_os("ProgramFiles")
+        && is_valid_windows_bootstrap_dir(&val)
+    {
+        vars.push(("ProgramFiles", val));
+    }
+    vars
+}
+
 #[cfg(windows)]
 fn reject_reparse_at(path: &Path, depth: usize) -> Result<(), AclEnforceError> {
     match std::fs::symlink_metadata(path) {
@@ -1068,6 +1083,39 @@ impl FileAclEnforcer for WindowsSystem32AclEnforcer {
     fn verify_owner_only(&self, _path: &Path) -> Result<(), AclEnforceError> {
         Err(AclEnforceError::ToolMissing)
     }
+}
+
+/// Resolves a trusted Windows `nvidia-smi.exe` executable strictly under verified
+/// `%SystemRoot%\System32` or `%ProgramFiles%\NVIDIA Corporation\NVSMI`, never falling back to
+/// `PATH` or the current working directory (CWE-426 defense).
+#[cfg(windows)]
+pub(crate) fn resolve_trusted_nvidia_smi() -> Option<PathBuf> {
+    if let Ok(path) = resolve_system32_tool("nvidia-smi.exe") {
+        return Some(path);
+    }
+    let prog_files = std::env::var_os("ProgramFiles")?;
+    if !is_valid_windows_bootstrap_dir(&prog_files) {
+        return None;
+    }
+    let candidate = Path::new(&prog_files)
+        .join("NVIDIA Corporation")
+        .join("NVSMI")
+        .join("nvidia-smi.exe");
+    validate_executable_path(&candidate).ok()?;
+    Some(candidate)
+}
+
+/// Resolves the first existing trusted absolute Unix probe executable from fixed OS locations,
+/// rejecting relative paths, `PATH` lookups, traversal, and leaf symlinks (CWE-426 defense).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn resolve_trusted_unix_probe(candidates: &[&str]) -> Option<PathBuf> {
+    for &raw in candidates {
+        let path = Path::new(raw);
+        if validate_executable_path(path).is_ok() {
+            return Some(path.to_path_buf());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
