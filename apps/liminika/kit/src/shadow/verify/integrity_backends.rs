@@ -332,12 +332,12 @@ impl IntegrityTargetBackend for WasmDeterministicCryptoBackend {
 }
 
 /// Real `platform/crypto` (`AuditedCryptoProvider`) backend using genuine BLAKE3, Ed25519
-/// `verify_strict`, and XChaCha20-Poly1305 (`feature = "native"`).
-#[cfg(feature = "native")]
+/// `verify_strict`, and XChaCha20-Poly1305 (`feature = "crypto"`).
+#[cfg(feature = "crypto")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NativeAuditedCryptoBackend;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 impl NativeAuditedCryptoBackend {
     /// Constructs a [`NativeAuditedCryptoBackend`].
     #[must_use]
@@ -346,7 +346,7 @@ impl NativeAuditedCryptoBackend {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 impl DigestPort for NativeAuditedCryptoBackend {
     fn digest_chunks(
         &self,
@@ -358,7 +358,7 @@ impl DigestPort for NativeAuditedCryptoBackend {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 impl SignatureVerifierPort for NativeAuditedCryptoBackend {
     fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
         liminika_platform_crypto::AuditedCryptoProvider::new().validate_public_key(scheme, pk)
@@ -376,7 +376,7 @@ impl SignatureVerifierPort for NativeAuditedCryptoBackend {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 impl AeadCipherPort for NativeAuditedCryptoBackend {
     fn seal_in_place(
         &self,
@@ -405,7 +405,7 @@ impl AeadCipherPort for NativeAuditedCryptoBackend {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 impl IntegrityTargetBackend for NativeAuditedCryptoBackend {
     fn signing_key_for_seed(&self, seed: u64) -> Result<Box<dyn SigningKeyPort>, CryptoError> {
         let mut rng = SplitMix64::new(seed ^ 0x4E41_5449_5645_4B45);

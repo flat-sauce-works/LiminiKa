@@ -9,7 +9,7 @@
 //! non-collision, `unknown_env_keys`, two-tier symlink policy, exhaustive `EnvironmentError`
 //! variant firing, and PII-zero `RedactedEnvironmentView` serialization.
 
-#[cfg(feature = "native")]
+#[cfg(feature = "fs")]
 mod fs_common;
 
 use liminika_kit::{
@@ -471,7 +471,6 @@ fn home_isolation_minimal_container_precedence_and_secret_key_rules() {
     );
 }
 
-#[cfg(feature = "llama")]
 #[test]
 fn layer2_inference_resolution_artifact_helper_and_redaction_are_pii_free() {
     let mut snap = EnvironmentSnapshot::empty(HostPlatform::Linux);
@@ -554,7 +553,7 @@ fn layer2_inference_resolution_artifact_helper_and_redaction_are_pii_free() {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "fs")]
 #[test]
 fn native_fs_probing_enforces_explicit_existence_kind_and_two_tier_symlinks() {
     use std::fs;
@@ -693,7 +692,6 @@ fn native_fs_probing_enforces_explicit_existence_kind_and_two_tier_symlinks() {
     }
 
     // Exercise native Layer 1+2 `resolve_environment` with real files on disk.
-    #[cfg(feature = "llama")]
     {
         let model_stub = base.join("sample_model.gguf");
         let bin_stub = base.join("inference_engine.exe");
@@ -785,7 +783,6 @@ fn all_environment_error_variants_format_without_host_paths_and_wrap_into_kit_er
     );
 }
 
-#[cfg(feature = "llama")]
 #[test]
 fn manually_constructed_resolved_environment_redacts_trailing_sep_unc_drive_and_control_paths() {
     use liminika_kit::{

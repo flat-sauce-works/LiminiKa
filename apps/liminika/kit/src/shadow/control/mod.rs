@@ -12,7 +12,7 @@
 //! - [`mediation_ir`]: Modality-agnostic four-lane mediation IR (`0` LLM dependency).
 //! - [`retained_session`]: Dual-zone `4^d` retained session with `0x0405` trace and lockout.
 //! - `serve_runner`: Physical numeric-loopback serve runner (`feature = "serve"`).
-//! - `llama_bridge` / `llm_lowering`: Thin `Shadow` x `Llama` bridge and lowering (`feature = "llama"`).
+//! - `llama_bridge` / `llm_lowering`: Thin `Shadow` x `Llama` bridge and lowering (`feature = "llm"`, WASM-compatible).
 
 /// Six-stage colorless ablation selector, profile, and composite turn request/outcome types.
 pub mod ablation;
@@ -21,13 +21,14 @@ pub mod board;
 mod exclusion_profile;
 /// Non-LLM `Shadow` HTTP/1.1 and finite safe SSE [`crate::GatewayHandler`] implementation.
 pub mod handler;
-/// Thin `Shadow` x `Llama` 6-stage composite bridge (`feature = "llama"`).
-#[cfg(feature = "llama")]
+/// Thin `Shadow` x `Llama` 6-stage composite bridge (`feature = "llm"`, WASM-compatible).
+#[cfg(feature = "llm")]
 pub mod llama_bridge;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 mod llama_projection;
-/// Lightweight bracket-free LLM lowering for [`mediation_ir::PublicMediationIr`] (`feature = "llama"`).
-#[cfg(feature = "llama")]
+/// Lightweight bracket-free LLM lowering for [`mediation_ir::PublicMediationIr`]
+/// (`feature = "llm"`, WASM-compatible).
+#[cfg(feature = "llm")]
 pub mod llm_lowering;
 /// Modality-agnostic WASM-compatible in-memory four-lane mediation IR (`0` LLM dependency).
 pub mod mediation_ir;
@@ -39,9 +40,9 @@ pub mod serve_runner;
 pub use self::ablation::*;
 pub use self::board::*;
 pub use self::handler::*;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::llama_bridge::*;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::llm_lowering::*;
 pub use self::mediation_ir::*;
 pub use self::retained_session::*;

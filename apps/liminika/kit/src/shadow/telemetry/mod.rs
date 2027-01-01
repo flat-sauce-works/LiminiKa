@@ -9,8 +9,8 @@
 pub mod format;
 /// Portable host physical resource telemetry samples, [`HostTelemetryPort`], and override wrapper.
 pub mod host;
-/// Unified public `Shadow` x `Llama` RFC 8259 NDJSON telemetry formatter (`feature = "llama"`).
-#[cfg(feature = "llama")]
+/// Unified public `Shadow` x `Llama` RFC 8259 NDJSON telemetry formatter (`feature = "llm"`).
+#[cfg(feature = "llm")]
 pub mod llama_ndjson;
 /// Physical bounded owner-only NDJSON [`ColdTelemetrySink`] and [`NativeHostTelemetry`]
 /// (`feature = "native"`).
@@ -19,7 +19,7 @@ pub mod native;
 
 pub use self::format::*;
 pub use self::host::*;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::llama_ndjson::*;
 #[cfg(feature = "native")]
 pub use self::native::*;

@@ -21,7 +21,7 @@ flowchart TD
   end
   subgraph Adapters["adapters/ (Pure Domain-Translation Adapters)"]
     AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs, WASM, 0 ext deps, 1823 prod LOC)"]
-    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 fs, WASM, 0 ext deps, 16913 prod LOC)"]
+    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 fs, WASM, 0 ext deps, 17018 prod LOC)"]
     AdapterShadow["Adapter Shadow liminika-shadow<br/>(std, 0 unsafe, 0 float, 0 fs, WASM, 0 ext deps, 7380 prod LOC)"]
   end
   subgraph Platform["platform/ (Environment-Isolation Capability Realization)"]
@@ -31,12 +31,12 @@ flowchart TD
     PlatformProcess["Platform Process liminika-platform-process<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1679 prod LOC)"]
   end
   subgraph Apps["apps/liminika/ (Official Application Shells)"]
-    AppCli["App CLI liminika-cli<br/>(std, 0 unsafe, 0 float, 0 ext deps, 2767 prod LOC)"]
-    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, WASM, 0 ext deps, 23130 prod LOC)"]
-    AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs, 0 ext deps, 3268 prod LOC)"]
+    AppCli["App CLI liminika-cli<br/>(std, 0 unsafe, 0 float, 0 ext deps, 2781 prod LOC)"]
+    AppKit["App Kit liminika-kit<br/>(std, 0 unsafe, 0 float, WASM, 0 ext deps, 23360 prod LOC)"]
+    AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs, WASM, 0 ext deps, 3417 prod LOC)"]
   end
   ToolsBench["Envelope Tool liminika-bench<br/>(std, 0 unsafe, 0 ext deps, 13021 prod LOC)"]
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 32423 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 32490 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -110,18 +110,18 @@ flowchart TD
 | Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 Runtime | `liminika-runtime` | `substrate/interpretation/runtime` | 19695 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Pure Substrate (`substrate/`) | `Interpretation` | Lv.3 FFI | `liminika-ffi` | `substrate/interpretation/ffi` | 4736 | 0 | `std`, `audited FFI unsafe`, `0 float`, `0 std::fs` |
 | Pure Adapter (`adapters/`) | `Abstraction` | Adapter Projection | `liminika-projection` | `adapters/projection` | 1823 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
-| Pure Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 16913 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Pure Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 17018 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Pure Adapter (`adapters/`) | `Interpretation` | Adapter Shadow | `liminika-shadow` | `adapters/shadow` | 7380 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Platform Layer (`platform/`) | `Realization` | Platform FS | `liminika-platform-fs` | `platform/fs` | 2726 | 0 | `std`, `0 unsafe`, `0 float` |
 | Platform Layer (`platform/`) | `Realization` | Platform Crypto | `liminika-platform-crypto` | `platform/crypto` | 404 | 6 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Net | `liminika-platform-net` | `platform/net` | 1196 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Process | `liminika-platform-process` | `platform/process` | 1679 | 0 | `std`, `0 unsafe`, `0 float` |
-| Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 2767 | 0 | `std`, `0 unsafe`, `0 float` |
-| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 23130 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
-| Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 3268 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
+| Official App (`apps/liminika/`) | `Realization` | App CLI | `liminika-cli` | `apps/liminika/cli` | 2781 | 0 | `std`, `0 unsafe`, `0 float` |
+| Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 23360 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
+| Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 3417 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Tooling (`xtask/`, `tools/`) | `Envelope` | Envelope Tool | `liminika-bench` | `tools/bench` | 13021 | 0 | `std`, `0 unsafe` |
-| Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 32423 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **19 crates** | — | **166884** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
+| Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 32490 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **19 crates** | — | **167449** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -181,7 +181,7 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R1 (Interpretation)` | `r1/runtime` | 47 |
 | `System R1 (Interpretation)` | `r1/shadow` | 18 |
 | `System R1 (Interpretation)` | `r1/spec` | 6 |
-| `System R2 (Realization)` | `app/cli` | 18 |
+| `System R2 (Realization)` | `app/cli` | 19 |
 | `System R2 (Realization)` | `app/kit` | 62 |
 | `System R2 (Realization)` | `app/llama` | 18 |
 | `System R2 (Realization)` | `app/models` | 1 |
@@ -189,7 +189,7 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R2 (Realization)` | `r2/fs` | 8 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 5 |
-| **Total** | **32 circular paths** | **517** |
+| **Total** | **32 circular paths** | **518** |
 
 ## Polyglot Terminal Inventory (`ffi/` Only)
 

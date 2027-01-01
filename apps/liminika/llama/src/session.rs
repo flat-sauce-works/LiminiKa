@@ -5,6 +5,7 @@
 //! public/confined per-session state structs for [`crate::client::LlamaSidecarClient`]
 //! (`0 std::net`, `0 std::time`, `0 unsafe`, `0` float, `0` external deps).
 
+use liminika_liminal::Lacuna;
 use liminika_llm::diagnostics::{
     LatencyPressureConfig, LatencyPressureFilter, LatencyPressureSample,
 };
@@ -13,7 +14,7 @@ use liminika_llm::json_stream::{FinishReason, ServerTimings, TokenEvent};
 use liminika_llm::packer::{BudgetHint, PackCandidate, PublicPackedContext};
 use liminika_llm::stream_arbiter::ArbiterAbortReason;
 use liminika_llm::wire::{ConfinedOutboundBearerToken, PublicCompletionRequest};
-use liminika_llm::wire_error::WireDialect;
+use liminika_llm::wire_error::{WireDialect, WireDialectCapabilities};
 use liminika_runtime::{
     AxisId, EgressPermit, LoopbackCleanupPermit, LoopbackEndpoint, LoopbackPrimaryPermit,
     scrub_slot_in_place,
@@ -314,6 +315,9 @@ pub struct SidecarClientConfig {
     pub resume_mode: CompletionResumeMode,
     /// Space identifier stamped into client-level [`liminika_llm::diagnostics::SanitizedEvent`] records.
     pub space_id_raw: u32,
+    /// Server wire capabilities governing pre-I/O fail-closed checks for confined turns and
+    /// physical KV slot erasure (defaults to [`WireDialect::NativeCompletion`]'s capabilities).
+    pub wire_capabilities: WireDialectCapabilities,
 }
 
 impl SidecarClientConfig {
@@ -328,7 +332,28 @@ impl SidecarClientConfig {
             latency_axis,
             resume_mode: CompletionResumeMode::RestartFromScratch,
             space_id_raw: 1,
+            wire_capabilities: WireDialect::NativeCompletion.capabilities(),
         }
+    }
+
+    /// Overrides the declared server [`WireDialectCapabilities`].
+    #[inline]
+    #[must_use]
+    pub const fn with_wire_capabilities(
+        mut self,
+        wire_capabilities: WireDialectCapabilities,
+    ) -> Self {
+        self.wire_capabilities = wire_capabilities;
+        self
+    }
+
+    /// Constructs a configuration for strictly standard OpenAI `/v1/chat/completions` endpoints
+    /// where server-side physical cache suppression and KV slot erasure are [`Lacuna::Unobserved`].
+    #[inline]
+    #[must_use]
+    pub const fn for_standard_openai(latency_axis: AxisId) -> Self {
+        Self::new(latency_axis)
+            .with_wire_capabilities(WireDialect::OpenAiChatCompletionsStandard.capabilities())
     }
 }
 
@@ -357,13 +382,26 @@ impl PublicSessionState {
     }
 }
 
+/// Monotonic KV taint latch preventing cross-slot taint clearing across turns.
+#[derive(Clone, Copy, Default)]
+enum KvTaintLatch {
+    /// No confined KV taint is active.
+    #[default]
+    Clean,
+    /// Exactly one dedicated server slot holds unverified/unerased confined KV state; erasing a
+    /// *different* slot can never clear taint on this slot.
+    SingleSlot(u32),
+    /// Multiple distinct slots, an unknown/unverified slot, or an extended OpenAI opt-in confined
+    /// turn was tainted; single-slot erasure can no longer clear taint.
+    Permanent,
+}
+
 /// Physically isolated confined-zone state inside [`crate::client::LlamaSidecarClient`] holding
 /// the fail-closed KV taint latches and confined-partition latency/epoch tracking (`0` derives,
 /// non-cloneable, non-comparable per `EA-04-2`).
 pub(crate) struct ConfinedSessionState {
     pub(crate) latency_filter: LatencyPressureFilter,
-    pub(crate) kv_tainted_by_confined: bool,
-    pub(crate) kv_taint_permanent: bool,
+    taint_state: KvTaintLatch,
     pub(crate) turn_epoch: u32,
 }
 
@@ -372,9 +410,52 @@ impl ConfinedSessionState {
     pub(crate) const fn new(latency_config: LatencyPressureConfig) -> Self {
         Self {
             latency_filter: LatencyPressureFilter::new(latency_config),
-            kv_tainted_by_confined: false,
-            kv_taint_permanent: false,
+            taint_state: KvTaintLatch::Clean,
             turn_epoch: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_tainted(&self) -> bool {
+        !matches!(self.taint_state, KvTaintLatch::Clean)
+    }
+
+    #[inline]
+    pub(crate) const fn is_permanent(&self) -> bool {
+        matches!(self.taint_state, KvTaintLatch::Permanent)
+    }
+
+    #[inline]
+    pub(crate) fn latch_for_turn(&mut self, dialect: WireDialect, dedicated_slot_id: Option<u32>) {
+        if dialect.capabilities().slot_control != Lacuna::Interior {
+            self.taint_state = KvTaintLatch::Permanent;
+            return;
+        }
+        let Some(slot_id) = dedicated_slot_id else {
+            self.taint_state = KvTaintLatch::Permanent;
+            return;
+        };
+        self.taint_state = match self.taint_state {
+            KvTaintLatch::Clean => KvTaintLatch::SingleSlot(slot_id),
+            KvTaintLatch::SingleSlot(prev) if prev == slot_id => KvTaintLatch::SingleSlot(slot_id),
+            KvTaintLatch::SingleSlot(_) | KvTaintLatch::Permanent => KvTaintLatch::Permanent,
+        };
+    }
+
+    #[inline]
+    pub(crate) fn escalate_permanent(&mut self) {
+        self.taint_state = KvTaintLatch::Permanent;
+    }
+
+    #[inline]
+    pub(crate) const fn can_clear_slot(&self, slot_id: u32) -> bool {
+        matches!(self.taint_state, KvTaintLatch::SingleSlot(s) if s == slot_id)
+    }
+
+    #[inline]
+    pub(crate) fn clear_if_matching_slot(&mut self, slot_id: u32) {
+        if self.can_clear_slot(slot_id) {
+            self.taint_state = KvTaintLatch::Clean;
         }
     }
 
@@ -385,8 +466,7 @@ impl ConfinedSessionState {
             &mut self.latency_filter,
             LatencyPressureFilter::new(LatencyPressureConfig::default()),
         );
-        scrub_slot_in_place(&mut self.kv_tainted_by_confined, false);
-        scrub_slot_in_place(&mut self.kv_taint_permanent, false);
+        scrub_slot_in_place(&mut self.taint_state, KvTaintLatch::Clean);
         scrub_slot_in_place(&mut self.turn_epoch, 0);
     }
 }

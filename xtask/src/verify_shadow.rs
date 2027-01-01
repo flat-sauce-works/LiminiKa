@@ -193,7 +193,7 @@ pub(crate) fn run_verify_shadow_steps(root: &Path, results: &mut Vec<StepResult>
         || {
             run_cargo_line(
                 root,
-                "test --locked --release -p liminika-kit \
+                "test --locked --release -p liminika-kit --all-features \
                  --test verify_conformance_controls \
                  --test gateway_contract_and_tcp_e2e \
                  --test shadow_composite_gateway_e2e \

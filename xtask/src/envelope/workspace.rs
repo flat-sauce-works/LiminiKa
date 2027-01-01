@@ -754,6 +754,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         allowed_internal_deps: &[
             "liminika-liminal", "liminika-kernel", "liminika-runtime", "liminika-llm", "liminika-platform-net",
         ],
+        wasm_compatible: true, wasm_no_default_features: true,
         thin_shell_src_files: &["apps/liminika/llama/src/transport.rs"],
         vocab_policy: VocabPolicy::AdapterGlobalOnly,
     },

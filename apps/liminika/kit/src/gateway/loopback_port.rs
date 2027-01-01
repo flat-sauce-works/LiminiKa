@@ -8,13 +8,37 @@ use std::io::{self, Read, Write};
 
 use liminika_platform_net::{
     LoopbackAcceptEvent, LoopbackAcceptedConnection, LoopbackBindSpec, LoopbackEndpoint,
-    LoopbackListenerConfig, LoopbackShutdownHandle, TcpLoopbackListener,
+    LoopbackListenerConfig, LoopbackShutdownHandle, LoopbackTransportConfig, TcpLoopbackConnector,
+    TcpLoopbackListener,
 };
+use liminika_runtime::{Action, Clearance, JunctionMatchInfo};
 
+use crate::error::KitError;
 use crate::gateway::GatewayError;
 use crate::gateway::http1::SATURATED_503_RESPONSE;
 use crate::gateway::port::{InboundAccept, InboundGatewayPort, InboundStream};
 use crate::gateway::security::ExpectedLoopbackHost;
+use crate::session::mint_verified_egress_permit;
+
+/// Probes reachability of a verified numeric loopback endpoint strictly by consuming an authentic
+/// `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] and opening a permit-gated loopback TCP
+/// connection via `platform/net` (`feature = "serve"`, `0` LLM dependency).
+///
+/// # Errors
+/// Returns [`KitError::Net`] on denied clearance, invalid endpoint, or connection failure.
+pub fn probe_verified_loopback_endpoint(
+    endpoint: LoopbackEndpoint,
+    clearance: Clearance<Action, JunctionMatchInfo>,
+    topology_crc32: u32,
+    public_only: bool,
+    transport_config: LoopbackTransportConfig,
+) -> Result<(), KitError> {
+    let permit = mint_verified_egress_permit(clearance, topology_crc32, public_only)?;
+    let connector = TcpLoopbackConnector::new(transport_config);
+    let stream = connector.connect_with_permit(endpoint, permit)?;
+    stream.shutdown_both();
+    Ok(())
+}
 
 /// Accepted physical loopback TCP stream adapting [`LoopbackAcceptedConnection`] onto
 /// [`InboundStream`] while keeping its RAII concurrency permit and monotonic deadlines intact.

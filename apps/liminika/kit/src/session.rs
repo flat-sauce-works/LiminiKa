@@ -22,17 +22,19 @@ use liminika_platform_fs::{
 #[cfg(all(feature = "native", windows))]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    AeadCipherPort, DecayUnitSec, DigestPort, GraphBlueprint, IntegrityPolicy, PersistenceMode,
-    PublicSealReport, RawSlotStore, Runtime, SealedSlotPipeline, SignatureVerifierPort,
-    TempNonceSource, WallClockSec, verify_lmnkp_bytes_with_port, verify_lmnkp_public_seal,
+    Action, AeadCipherPort, Clearance, DecayUnitSec, DigestPort, EgressPermit, GraphBlueprint,
+    IntegrityError, IntegrityPolicy, JunctionMatchInfo, LoopbackConfinedPermit, PersistenceMode,
+    PublicSealReport, RawSlotStore, Runtime, SEAL_SCHEME_XCHACHA20_POLY1305, SealedSlotPipeline,
+    SignatureVerifierPort, SigningKeyPort, SlotSealError, TempNonceSource, WallClockSec,
+    verify_lmnkp_bytes_with_port, verify_lmnkp_public_seal,
 };
 #[cfg(feature = "native")]
 use liminika_runtime::{
     EXT_BLUEPRINT, HashScheme, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, MAX_PUBLIC_KEY_BYTES,
-    SigningKeyPort, SpaceId, SpecCompileError, StorageError, TopologyGraph, VerifiedPackage,
-    VerifyingPublicKey, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual, digest_to_hex, find_host_path_fragment,
-    pack_lmnk_with_loader_and_port, scrub_vec_capacity, verify_lmnkp_with_port,
+    SpaceId, SpecCompileError, StorageError, TopologyGraph, VerifiedPackage, VerifyingPublicKey,
+    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
+    find_host_path_fragment, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
+    verify_lmnkp_with_port,
 };
 #[cfg(feature = "native")]
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
@@ -502,8 +504,62 @@ pub fn hash_bounded_file_blake3(input: &Path) -> Result<[u8; 32], KitError> {
     Ok(out)
 }
 
-/// Runtime paging and wall-clock parameters for [`open_persistent_runtime_session_with_ports`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Mints a single-use [`EgressPermit`] strictly by consuming an authentic caller-provided `Lv.1`
+/// [`Clearance<Action, JunctionMatchInfo>`] (rejecting `SECRET` / `LOCAL_ONLY` / `NO_EGRESS` /
+/// zero `topology_crc32` fail-closed; `0` OS I/O, `0` LLM deps, WASM-compatible).
+///
+/// # Errors
+/// Returns [`KitError::Net`] (`EgressDenied`) when clearance validation fails.
+pub fn mint_verified_egress_permit(
+    clearance: Clearance<Action, JunctionMatchInfo>,
+    topology_crc32: u32,
+    public_only: bool,
+) -> Result<EgressPermit, KitError> {
+    Ok(EgressPermit::from_action_clearance(
+        clearance,
+        topology_crc32,
+        public_only,
+    )?)
+}
+
+/// Mints a single-use [`LoopbackConfinedPermit`] strictly by consuming an authentic caller-provided
+/// `Lv.1` [`Clearance<Action, JunctionMatchInfo>`] (admitting local confined clearances carrying
+/// `SECRET`, `LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or `RESTRICT_NO_EGRESS` while rejecting
+/// malformed junction info or zero `topology_crc32` fail-closed; `0` OS I/O, `0` LLM deps,
+/// WASM-compatible).
+///
+/// # Errors
+/// Returns [`KitError::Net`] (`EgressDenied`) when clearance validation fails.
+pub fn mint_verified_confined_loopback_permit(
+    clearance: Clearance<Action, JunctionMatchInfo>,
+    topology_crc32: u32,
+) -> Result<LoopbackConfinedPermit, KitError> {
+    Ok(LoopbackConfinedPermit::from_action_clearance(
+        clearance,
+        topology_crc32,
+    )?)
+}
+
+/// Runtime paging, wall-clock, and slot-seal integrity parameters for
+/// [`open_persistent_runtime_session_with_ports`] (`0` OS I/O, WASM-compatible).
+///
+/// Integrity policy, signing key, and minimum seal scheme members are sealed private so callers
+/// cannot bypass non-downgrade validation (rejecting [`IntegrityPolicy::AllowUnsigned`] and
+/// `min_seal_scheme == 0` fail-closed):
+///
+/// ```compile_fail,E0451
+/// use liminika_kit::PersistentRuntimeOptions;
+/// use liminika_runtime::{DecayUnitSec, IntegrityPolicy, WallClockSec};
+///
+/// let _ = PersistentRuntimeOptions {
+///     lru_capacity: 8,
+///     default_decay_unit: DecayUnitSec::new(60),
+///     start_unix_sec: WallClockSec::new(1_700_000_000),
+///     integrity_policy: IntegrityPolicy::AllowUnsigned,
+///     signing_key: None,
+///     min_seal_scheme: 0,
+/// };
+/// ```
 pub struct PersistentRuntimeOptions {
     /// Maximum resident space count in the runtime LRU pager.
     pub lru_capacity: usize,
@@ -511,6 +567,84 @@ pub struct PersistentRuntimeOptions {
     pub default_decay_unit: DecayUnitSec,
     /// Initial wall-clock timestamp in Unix seconds.
     pub start_unix_sec: WallClockSec,
+    integrity_policy: IntegrityPolicy,
+    signing_key: Option<Box<dyn SigningKeyPort>>,
+    min_seal_scheme: u16,
+}
+
+impl PersistentRuntimeOptions {
+    /// Constructs default fail-closed persistent runtime options
+    /// (`IntegrityPolicy::RequireContentHash`, `min_seal_scheme = 1`, unsigned writes).
+    #[must_use]
+    pub fn new(
+        lru_capacity: usize,
+        default_decay_unit: DecayUnitSec,
+        start_unix_sec: WallClockSec,
+    ) -> Self {
+        Self {
+            lru_capacity,
+            default_decay_unit,
+            start_unix_sec,
+            integrity_policy: IntegrityPolicy::RequireContentHash,
+            signing_key: None,
+            min_seal_scheme: SEAL_SCHEME_XCHACHA20_POLY1305,
+        }
+    }
+
+    /// Configures the [`IntegrityPolicy`] enforced on persisted slot loads, rejecting any
+    /// downgrade to [`IntegrityPolicy::AllowUnsigned`] fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`KitError::Integrity`] (`PolicyRequirementUnmet`) when `policy` is
+    /// [`IntegrityPolicy::AllowUnsigned`].
+    pub fn with_integrity_policy(mut self, policy: IntegrityPolicy) -> Result<Self, KitError> {
+        if matches!(policy, IntegrityPolicy::AllowUnsigned) {
+            return Err(KitError::Integrity(IntegrityError::PolicyRequirementUnmet));
+        }
+        self.integrity_policy = policy;
+        Ok(self)
+    }
+
+    /// Attaches a [`SigningKeyPort`] used to sign newly persisted `LMSL` slot frames.
+    #[must_use]
+    pub fn with_signing_key(mut self, signing_key: Box<dyn SigningKeyPort>) -> Self {
+        self.signing_key = Some(signing_key);
+        self
+    }
+
+    /// Sets the minimum accepted `LMSL` seal scheme (`>= 1`, e.g., `2` to require opaque-wrap
+    /// scheme 2 and reject scheme 1 fail-closed).
+    ///
+    /// # Errors
+    /// Returns [`KitError::SlotSeal`] (`UnsupportedSealScheme(0)`) when `min_seal_scheme == 0`.
+    pub fn with_min_seal_scheme(mut self, min_seal_scheme: u16) -> Result<Self, KitError> {
+        if min_seal_scheme == 0 {
+            return Err(KitError::SlotSeal(SlotSealError::UnsupportedSealScheme(0)));
+        }
+        self.min_seal_scheme = min_seal_scheme;
+        Ok(self)
+    }
+
+    /// Borrows the configured non-downgraded [`IntegrityPolicy`].
+    #[inline]
+    #[must_use]
+    pub const fn integrity_policy(&self) -> &IntegrityPolicy {
+        &self.integrity_policy
+    }
+
+    /// Returns the configured minimum accepted `LMSL` seal scheme (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn min_seal_scheme(&self) -> u16 {
+        self.min_seal_scheme
+    }
+
+    /// Returns `true` when an outbound signing key is configured.
+    #[inline]
+    #[must_use]
+    pub fn has_signing_key(&self) -> bool {
+        self.signing_key.is_some()
+    }
 }
 
 /// Paired persistent [`Runtime`] and shared `Arc<SealedSlotPipeline<S, C, N>>` handle returned
@@ -523,7 +657,7 @@ pub type PersistentRuntimeSession<S, C, N> = (Runtime, Arc<SealedSlotPipeline<S,
 /// key-lifecycle operations (`0` OS I/O, WASM-compatible).
 ///
 /// # Errors
-/// Returns [`KitError`] on runtime construction failure.
+/// Returns [`KitError`] on policy downgrade, invalid seal scheme, or runtime construction failure.
 pub fn open_persistent_runtime_session_with_ports<S, C, N, K>(
     blueprint: &GraphBlueprint,
     store: S,
@@ -538,14 +672,25 @@ where
     N: TempNonceSource + 'static,
     K: liminika_runtime::DekWrapPort + 'static,
 {
-    let pipeline = Arc::new(open_sealed_pipeline_with_ports(
+    if matches!(options.integrity_policy, IntegrityPolicy::AllowUnsigned) {
+        return Err(KitError::Integrity(IntegrityError::PolicyRequirementUnmet));
+    }
+    if options.min_seal_scheme == 0 {
+        return Err(KitError::SlotSeal(SlotSealError::UnsupportedSealScheme(0)));
+    }
+    let mut pipeline = open_sealed_pipeline_with_ports(
         store,
         crypto,
         nonce_source,
         key_wrap,
         PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    ));
+        options.integrity_policy,
+    )
+    .with_min_seal_scheme(options.min_seal_scheme);
+    if let Some(sk) = options.signing_key {
+        pipeline = pipeline.with_signing_key(sk);
+    }
+    let pipeline = Arc::new(pipeline);
     let runtime = Runtime::new(
         blueprint,
         Box::new(Arc::clone(&pipeline)),
@@ -554,6 +699,40 @@ where
         options.start_unix_sec,
     )?;
     Ok((runtime, pipeline))
+}
+
+/// Compiles a `.lmnk 1.0` blueprint file and opens a persistent Per-File Slot Seal [`Runtime`]
+/// session configured via [`PersistentRuntimeOptions`] (allowing `IntegrityPolicy::RequireSignature`,
+/// signing keys, and `min_seal_scheme` injection; `feature = "native"`).
+///
+/// # Errors
+/// Returns [`KitError`] on blueprint compilation, path guard, policy validation, or runtime
+/// construction failure.
+#[cfg(feature = "native")]
+pub fn open_persistent_runtime_session_with_options<K: liminika_runtime::DekWrapPort + 'static>(
+    blueprint_path: &Path,
+    state_root: &Path,
+    key_wrap: K,
+    options: PersistentRuntimeOptions,
+) -> Result<
+    (
+        CheckedBlueprint,
+        Runtime,
+        Arc<crate::slot_seal::PhysicalSlotSealPipeline>,
+    ),
+    KitError,
+> {
+    let checked = check_blueprint_file(blueprint_path, false)?;
+    let store = open_fs_slot_store(state_root)?;
+    let (runtime, pipeline) = open_persistent_runtime_session_with_ports(
+        &checked.blueprint,
+        store,
+        AuditedCryptoProvider,
+        OsNonceSource::new(),
+        key_wrap,
+        options,
+    )?;
+    Ok((checked, runtime, pipeline))
 }
 
 /// Compiles a `.lmnk 1.0` blueprint file and opens a persistent Per-File Slot Seal [`Runtime`]
@@ -580,19 +759,10 @@ pub fn open_persistent_runtime_session<K: liminika_runtime::DekWrapPort + 'stati
     ),
     KitError,
 > {
-    let checked = check_blueprint_file(blueprint_path, false)?;
-    let store = open_fs_slot_store(state_root)?;
-    let (runtime, pipeline) = open_persistent_runtime_session_with_ports(
-        &checked.blueprint,
-        store,
-        AuditedCryptoProvider,
-        OsNonceSource::new(),
+    open_persistent_runtime_session_with_options(
+        blueprint_path,
+        state_root,
         key_wrap,
-        PersistentRuntimeOptions {
-            lru_capacity,
-            default_decay_unit,
-            start_unix_sec,
-        },
-    )?;
-    Ok((checked, runtime, pipeline))
+        PersistentRuntimeOptions::new(lru_capacity, default_decay_unit, start_unix_sec),
+    )
 }

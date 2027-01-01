@@ -17,22 +17,17 @@ name = "liminika_kit"
 path = "src/lib.rs"
 
 [features]
-default = ["native", "serve", "llama"]
-native = [
-    "dep:liminika-platform-crypto",
-    "dep:liminika-platform-fs",
-    "dep:liminika-platform-process",
-]
+default = []
+crypto = ["dep:liminika-platform-crypto"]
+fs = ["dep:liminika-platform-fs"]
+process = ["dep:liminika-platform-process"]
+native = ["crypto", "fs", "process"]
 serve = ["dep:liminika-platform-net"]
-llama = [
-    "native",
-    "dep:liminika-llama",
-    "dep:liminika-llm",
-    "dep:liminika-platform-net",
-]
+llm = ["dep:liminika-llm", "dep:liminika-llama"]
+llama = ["native", "serve", "llm", "liminika-llama/native"]
 
 [dependencies]
-liminika-llama = { version = "0.10.0", path = "../llama", optional = true }
+liminika-llama = { version = "0.10.0", path = "../llama", default-features = false, optional = true }
 liminika-llm = { version = "0.10.0", path = "../../../adapters/llm", optional = true }
 liminika-platform-crypto = { version = "0.10.0", path = "../../../platform/crypto", optional = true }
 liminika-platform-fs = { version = "0.10.0", path = "../../../platform/fs", optional = true }
@@ -41,6 +36,26 @@ liminika-platform-process = { version = "0.10.0", path = "../../../platform/proc
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 liminika-shadow = { version = "0.10.0", path = "../../../adapters/shadow" }
 liminika-spec = { version = "0.10.0", path = "../../../substrate/interpretation/spec" }
+
+[[test]]
+name = "app_sandbox_runtime_e2e"
+required-features = ["llama"]
+
+[[test]]
+name = "kit_facades_e2e"
+required-features = ["native"]
+
+[[test]]
+name = "retained_physical_fs_e2e"
+required-features = ["native"]
+
+[[test]]
+name = "shadow_llama_composite_e2e"
+required-features = ["llama"]
+
+[[test]]
+name = "shadow_llama_retained_e2e"
+required-features = ["llama"]
 
 [package.metadata.liminika]
 role = "app_shell"

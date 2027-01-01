@@ -1,7 +1,7 @@
 // name: apps/liminika/kit/src/shadow/control/llama_projection.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure `feature = "llama"` projection from `ShadowCompositeBoard` outcomes (`PartitionPlan`,
+//! Pure `feature = "llm"` projection from `ShadowCompositeBoard` outcomes (`PartitionPlan`,
 //! 3+1 lane mediation, width-4/depth-2 frontier winners, Box-Pareto ranking, and `Sector` prior)
 //! via [`PublicMediationIr`] onto `PublicCompletionRequest` and `PublicStablePrefixHint`
 //! (`0` float, `0` direct OS I/O, `0` new `declassify`, UTF-8 char-boundary safe phrase excision).
@@ -227,6 +227,7 @@ pub(crate) fn project_shadow_plan_to_request_with_ir(
                     0,
                     input.shared_kv_slot_id,
                 )?),
+                WireDialect::OpenAiChatCompletionsStandard => None,
             }
         } else {
             None

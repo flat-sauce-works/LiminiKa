@@ -150,11 +150,11 @@ impl ColdTelemetrySink for SharedMemorySink {
 }
 
 pub(super) fn level1_cipher() -> &'static dyn DigestPort {
-    #[cfg(feature = "native")]
+    #[cfg(feature = "crypto")]
     {
         &liminika_platform_crypto::AuditedCryptoProvider
     }
-    #[cfg(not(feature = "native"))]
+    #[cfg(not(feature = "crypto"))]
     {
         &crate::shadow::verify::WasmDeterministicCryptoBackend
     }
@@ -734,7 +734,7 @@ mod tests {
         assert!(!contains_synthetic_canary("{\"winner_branch_tag\":42}"));
     }
 
-    #[cfg(not(feature = "native"))]
+    #[cfg(not(feature = "crypto"))]
     #[test]
     fn wasm_digest_cipher_is_chunk_boundary_invariant() {
         let cipher = crate::shadow::verify::WasmDeterministicCryptoBackend::new();

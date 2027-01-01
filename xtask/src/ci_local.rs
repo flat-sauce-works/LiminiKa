@@ -365,6 +365,12 @@ fn run_no_std_and_wasm_checks(root: &Path) -> Result<(), String> {
             let min_args: Vec<&str> = min_line.split_ascii_whitespace().collect();
             run_cmd_checked(&cargo, &min_args, root, &[], true)?;
         }
+        if spec.pkg_name == "liminika-kit" {
+            let llm_line = "rustc --locked --target wasm32-unknown-unknown -p liminika-kit \
+                            --no-default-features --features llm --lib --crate-type rlib -- -D warnings";
+            let llm_args: Vec<&str> = llm_line.split_ascii_whitespace().collect();
+            run_cmd_checked(&cargo, &llm_args, root, &[], true)?;
+        }
     }
     Ok(())
 }
@@ -534,9 +540,14 @@ fn run_workspace_clippy_core(root: &Path, include_xtask: bool) -> Result<(), Str
         "clippy --locked --workspace --exclude xtask --all-targets --all-features -- -D warnings",
         "clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings",
         "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
+        "clippy --locked -p liminika-llama --no-default-features --all-targets -- -D warnings",
         "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
+        "clippy --locked -p liminika-kit --no-default-features --features crypto --all-targets -- -D warnings",
+        "clippy --locked -p liminika-kit --no-default-features --features fs --all-targets -- -D warnings",
+        "clippy --locked -p liminika-kit --no-default-features --features process --all-targets -- -D warnings",
         "clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings",
         "clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings",
+        "clippy --locked -p liminika-kit --no-default-features --features llm --all-targets -- -D warnings",
     ];
     if include_xtask {
         lines.push(
@@ -557,9 +568,14 @@ fn run_workspace_tests_core(root: &Path, include_doc_and_xtask: bool) -> Result<
     lines.extend([
         "test --locked -p liminika-shadow --no-default-features",
         "test --locked -p liminika-llm --no-default-features",
+        "test --locked -p liminika-llama --no-default-features",
         "test --locked -p liminika-kit --no-default-features",
+        "test --locked -p liminika-kit --no-default-features --features crypto",
+        "test --locked -p liminika-kit --no-default-features --features fs",
+        "test --locked -p liminika-kit --no-default-features --features process",
         "test --locked -p liminika-kit --no-default-features --features serve",
         "test --locked -p liminika-kit --no-default-features --features native",
+        "test --locked -p liminika-kit --no-default-features --features llm",
     ]);
     if include_doc_and_xtask {
         lines.push("test --locked -p xtask --target-dir target/xtask-self");
@@ -620,7 +636,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
         println!("[ci-local] [SKIP] cargo deny (--skip-deny)");
     }
 
-    run_step(&mut results, "#![no_std] (3) + wasm32 (10) builds", || {
+    run_step(&mut results, "#![no_std] (3) + wasm32 (11) builds", || {
         run_no_std_and_wasm_checks(root)
     });
 
@@ -661,9 +677,11 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 "doc --locked --no-deps --workspace --exclude xtask --all-features -j 1",
                 "doc --locked --no-deps -p liminika-shadow --no-default-features -j 1",
                 "doc --locked --no-deps -p liminika-llm --no-default-features -j 1",
+                "doc --locked --no-deps -p liminika-llama --no-default-features -j 1",
                 "doc --locked --no-deps -p liminika-kit --no-default-features -j 1",
                 "doc --locked --no-deps -p liminika-kit --no-default-features --features serve -j 1",
                 "doc --locked --no-deps -p liminika-kit --no-default-features --features native -j 1",
+                "doc --locked --no-deps -p liminika-kit --no-default-features --features llm -j 1",
                 "doc --locked --no-deps -p xtask --target-dir target/xtask-self -j 1",
             ] {
                 run_cargo_line(root, line, doc_env)?;
@@ -763,14 +781,14 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
     }
     plan.push("cargo fmt --check");
     if impact.core_low {
-        plan.push("no_std (3) + wasm32 (10)");
-        plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
-        plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
+        plan.push("no_std (3) + wasm32 (11)");
+        plan.push("clippy workspace (excl. xtask) + shadow/llm/llama/kit minimal");
+        plan.push("test workspace (excl. xtask) + shadow/llm/llama/kit minimal");
         plan.push("deep: zero_alloc + Miri + C-ABI CTest (run `--ci-local --full`)");
     } else if impact.runtime_platform_apps || impact.adapters {
-        plan.push("no_std (3) + wasm32 (10)");
-        plan.push("clippy workspace (excl. xtask) + shadow/llm/kit minimal");
-        plan.push("test workspace (excl. xtask) + shadow/llm/kit minimal");
+        plan.push("no_std (3) + wasm32 (11)");
+        plan.push("clippy workspace (excl. xtask) + shadow/llm/llama/kit minimal");
+        plan.push("test workspace (excl. xtask) + shadow/llm/llama/kit minimal");
     }
     if impact.eval {
         plan.push("archive/eval/candle_eval clippy + offline tests");
@@ -834,7 +852,7 @@ pub fn run_verify_diff(
     });
 
     if impact.core_low || impact.runtime_platform_apps || impact.adapters {
-        run_step(&mut results, "#![no_std] (3) + wasm32 (10) builds", || {
+        run_step(&mut results, "#![no_std] (3) + wasm32 (11) builds", || {
             run_no_std_and_wasm_checks(root)
         });
         run_step(
@@ -932,14 +950,18 @@ mod tests {
         assert!(core_change.core_low);
         let core_plan = plan_steps_for_impact(core_change);
         assert!(core_plan.iter().any(|s| s.contains("Miri")));
-        assert!(core_plan.iter().any(|s| s.contains("llm/kit minimal")));
+        assert!(
+            core_plan
+                .iter()
+                .any(|s| s.contains("llm/llama/kit minimal"))
+        );
 
         let kit_change = DiffImpact::from_paths(&["apps/liminika/kit/src/lib.rs"]);
         assert!(kit_change.runtime_platform_apps);
         assert!(
             plan_steps_for_impact(kit_change)
                 .iter()
-                .any(|s| s.contains("llm/kit minimal"))
+                .any(|s| s.contains("llm/llama/kit minimal"))
         );
 
         let combined = DiffImpact::from_paths(&[

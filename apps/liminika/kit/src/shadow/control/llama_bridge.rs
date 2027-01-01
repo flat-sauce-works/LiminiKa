@@ -1,11 +1,11 @@
 // name: apps/liminika/kit/src/shadow/control/llama_bridge.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Thin `feature = "llama"` composition wiring the domain-agnostic [`ShadowCompositeBoard`]
+//! Thin `feature = "llm"` composition wiring the domain-agnostic [`ShadowCompositeBoard`]
 //! (6-stage ablation, 3+1 directionless lane mounting, `StablePrefix` / `DynamicTail`
 //! partitioning, tree search, `Sector` folding, Box-Pareto, and generic NDJSON telemetry) onto
 //! [`LlamaSidecarClient`] (`0` float, `0` direct OS I/O, `0` new `declassify`, `0` duplicated
-//! partitioner or LLM-specific telemetry schema).
+//! partitioner or LLM-specific telemetry schema, WASM-compatible).
 
 use liminika_llama::{
     ConfinedTurnResult, LlamaClientError, LlamaSidecarClient, LoopbackTarget,
@@ -602,9 +602,14 @@ where
     }
 }
 
-fn prevalidate_confined_request(request: &LoopbackConfinedRequest) -> Result<(), KitError> {
-    if request.dialect == WireDialect::OpenAiChatCompletions
-        && !request.allow_unverified_openai_dialect
+fn prevalidate_confined_request<T: StreamTransport>(
+    client: &LlamaSidecarClient<T>,
+    request: &LoopbackConfinedRequest,
+) -> Result<(), KitError> {
+    if client.config_wire_capabilities().cache_suppression == liminika_runtime::Lacuna::Unobserved
+        || !request
+            .dialect
+            .allows_confined_turn(request.allow_unverified_openai_dialect)
     {
         return Err(KitError::Llama(
             LlamaClientError::ConfinedDialectUnsupported,
@@ -644,7 +649,7 @@ where
     S: EventSink,
 {
     let permit = mint_verified_confined_loopback_permit(clearance, topology_crc32)?;
-    prevalidate_confined_request(input.request)?;
+    prevalidate_confined_request(client, input.request)?;
     let shadow_plan = board.step_confined_isolated(
         input.root_spec,
         input.children,
@@ -686,7 +691,7 @@ where
 {
     session.enforce_not_broadcast_locked()?;
     let permit = mint_verified_confined_loopback_permit(call.clearance, call.topology_crc32)?;
-    prevalidate_confined_request(input.request)?;
+    prevalidate_confined_request(client, input.request)?;
     let shadow_plan = session.step_confined_isolated(
         input.root_spec,
         input.children,

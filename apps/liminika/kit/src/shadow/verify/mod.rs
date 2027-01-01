@@ -23,13 +23,13 @@ mod integrity_base_checks;
 mod integrity_retained_checks;
 /// Port-injected WASM-compatible cryptographic integrity and tamper-evidence conformance target
 /// (`VerifyTargetPort`, `0` float, `0` OS I/O; supports live `AuditedCryptoProvider` under
-/// `feature = "native"`).
+/// `feature = "crypto"`).
 pub mod integrity_target;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 mod llama_matrix;
-/// Upward `feature = "llama"` `Shadow` x `LlamaSidecarClient` conformance target
-/// (`VerifyTargetPort`, `0` float, `0` OS I/O, deterministic mock `StreamTransport`).
-#[cfg(feature = "llama")]
+/// Upward `feature = "llm"` `Shadow` x `LlamaSidecarClient` conformance target
+/// (`VerifyTargetPort`, `0` float, `0` OS I/O, deterministic mock `StreamTransport`, WASM-compatible).
+#[cfg(feature = "llm")]
 pub mod llama_target;
 /// Built-in `Runtime` conformance target and shared helpers (`VerifyTargetPort`).
 pub mod runtime_target;
@@ -50,7 +50,7 @@ pub use self::app_sandbox::*;
 pub use self::format::*;
 pub use self::gateway_target::*;
 pub use self::integrity_target::*;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::llama_target::*;
 pub use self::runtime_target::*;
 pub use self::shadow_target::*;
@@ -594,9 +594,9 @@ pub fn run_builtin_conformance_suite(
     let runtime_target = RuntimeMirrorTarget::new();
     let shadow_target = ShadowBoardTarget::new();
     let gateway_target = GatewayMemoryTarget::new();
-    #[cfg(feature = "native")]
+    #[cfg(feature = "crypto")]
     let integrity_target = IntegrityVerifyTarget::native();
-    #[cfg(not(feature = "native"))]
+    #[cfg(not(feature = "crypto"))]
     let integrity_target = IntegrityVerifyTarget::wasm_deterministic();
 
     let mut seeds_done = 0u64;

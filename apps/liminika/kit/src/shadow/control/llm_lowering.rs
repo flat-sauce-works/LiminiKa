@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Lightweight, bracket-free, language-neutral LLM natural-language lowering for
-//! [`PublicMediationIr`] (`feature = "llama"`, `0` float, `0` direct OS I/O, `0` external deps,
-//! `0` model-name or topic hardcoding).
+//! [`PublicMediationIr`] (`feature = "llm"`, WASM-compatible, `0` float, `0` direct OS I/O,
+//! `0` external deps, `0` model-name or topic hardcoding).
 //!
 //! Strictly depends one-way on modality-agnostic [`crate::shadow::control::mediation_ir`] so
 //! `PublicMediationIr` compiles and runs in non-LLM WASM profiles (`--no-default-features`),
@@ -82,7 +82,7 @@ pub struct LlmLoweringOutput {
 }
 
 impl PublicMediationIr {
-    /// Convenience constructor building [`PublicMediationIr`] from a `feature = "llama"`
+    /// Convenience constructor building [`PublicMediationIr`] from a `feature = "llm"`
     /// [`ShadowLlamaTurnInput`] and [`CompositeTurnOutcome`].
     #[must_use]
     pub fn from_llama_turn(input: &ShadowLlamaTurnInput, shadow: &CompositeTurnOutcome) -> Self {
@@ -569,14 +569,15 @@ fn split_non_ascii_content_spans(clause: &str) -> Vec<&str> {
 }
 
 /// Extracts high-signal public exclusion terms from [`PublicMediationIr::exclusion_profile`] for
-/// zero-allocation registration into `PublicStreamArbiter::upward_mut().register_deny_term`.
+/// zero-allocation registration into `PublicStreamArbiter::upward_mut().register_deny_term`
+/// (`feature = "llm"`, WASM-compatible).
 ///
 /// Computes a domain-agnostic set difference against admissible `Anchor` and `Pull` texts so
-/// shared homographs and admissible vocabulary never false-fire, while decomposing compressed
-/// clauses into orthographic identifiers/acronyms, TitleCase proper-noun runs, compact phrases,
-/// and non-ASCII particle-free content spans.
+/// shared homographs and admissible vocabulary never false-fire (never reading untrusted user
+/// prompts), while decomposing compressed clauses into orthographic identifiers/acronyms,
+/// TitleCase proper-noun runs, compact phrases, and non-ASCII particle-free content spans.
 #[must_use]
-pub(crate) fn collect_public_deny_terms(ir: &PublicMediationIr) -> Vec<String> {
+pub fn collect_public_deny_terms(ir: &PublicMediationIr) -> Vec<String> {
     let Some(profile) = ir.exclusion_profile() else {
         return Vec::new();
     };

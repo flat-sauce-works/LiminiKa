@@ -225,7 +225,7 @@ fn wasm_integrity_target_four_pillars_and_custom_selector_fail_closed() {
     );
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 #[test]
 fn native_audited_crypto_integrity_conformance_suite_and_controls() {
     use liminika_kit::run_native_integrity_conformance_suite;
@@ -254,7 +254,7 @@ fn native_audited_crypto_integrity_conformance_suite_and_controls() {
     assert_1_minimal(&broken, 3, &r);
 }
 
-#[cfg(feature = "llama")]
+#[cfg(all(feature = "llm", feature = "crypto"))]
 #[test]
 fn lmnkc_calibration_tamper_evidence_closed_on_both_verified_and_crc_paths() {
     use liminika_llm::{
@@ -739,7 +739,7 @@ fn wasm_and_native_crypto_backends_share_identical_error_and_scrub_contracts() {
     let wasm = liminika_kit::WasmDeterministicCryptoBackend::new();
     assert_crypto_backend_contract(&wasm);
 
-    #[cfg(feature = "native")]
+    #[cfg(feature = "crypto")]
     {
         let native = liminika_kit::NativeAuditedCryptoBackend::new();
         assert_crypto_backend_contract(&native);

@@ -297,6 +297,11 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings",
         ),
         (
+            "clippy (liminika-llama minimal)",
+            false,
+            "clippy --locked -p liminika-llama --no-default-features --all-targets -- -D warnings",
+        ),
+        (
             "clippy (liminika-kit minimal)",
             false,
             "clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings",
@@ -310,6 +315,11 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "clippy (liminika-kit native)",
             false,
             "clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings",
+        ),
+        (
+            "clippy (liminika-kit llm)",
+            false,
+            "clippy --locked -p liminika-kit --no-default-features --features llm --all-targets -- -D warnings",
         ),
         (
             "rustdoc (workspace)",
@@ -327,6 +337,11 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "doc --locked --no-deps -p liminika-llm --no-default-features -j 1",
         ),
         (
+            "rustdoc (liminika-llama minimal)",
+            true,
+            "doc --locked --no-deps -p liminika-llama --no-default-features -j 1",
+        ),
+        (
             "rustdoc (liminika-kit minimal)",
             true,
             "doc --locked --no-deps -p liminika-kit --no-default-features -j 1",
@@ -340,6 +355,11 @@ fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
             "rustdoc (liminika-kit native)",
             true,
             "doc --locked --no-deps -p liminika-kit --no-default-features --features native -j 1",
+        ),
+        (
+            "rustdoc (liminika-kit llm)",
+            true,
+            "doc --locked --no-deps -p liminika-kit --no-default-features --features llm -j 1",
         ),
     ];
     for &(label, set_rustdocflags, cmd_line) in steps {
@@ -412,6 +432,10 @@ fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
             step("-p liminika-llm --no-default-features --all-targets"),
         ),
         (
+            "liminika-llama minimal",
+            step("-p liminika-llama --no-default-features --all-targets"),
+        ),
+        (
             "liminika-kit minimal",
             step("-p liminika-kit --no-default-features --all-targets"),
         ),
@@ -423,8 +447,18 @@ fn build_msrv_check_steps(msrv: &str) -> Vec<(&'static str, Vec<String>)> {
             "liminika-kit serve (0 LLM)",
             step("-p liminika-kit --no-default-features --features serve --all-targets"),
         ),
+        (
+            "liminika-kit llm (pure WASM lowering)",
+            step("-p liminika-kit --no-default-features --features llm --all-targets"),
+        ),
         ("wasm32-unknown-unknown crates (default)", wasm_args),
         ("wasm32-unknown-unknown crates (minimal)", wasm_min_args),
+        (
+            "wasm32-unknown-unknown liminika-kit (llm)",
+            step(
+                "--target wasm32-unknown-unknown -p liminika-kit --no-default-features --features llm",
+            ),
+        ),
     ]
 }
 
@@ -1125,10 +1159,14 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         );
 
         let steps = build_msrv_check_steps("1.100.0");
-        assert_eq!(steps.len(), 9);
+        assert_eq!(steps.len(), 12);
         assert!(steps.iter().any(|(_, argv)| {
             argv.windows(3)
                 .any(|w| w == ["--no-default-features", "--features", "native"])
+        }));
+        assert!(steps.iter().any(|(_, argv)| {
+            argv.windows(3)
+                .any(|w| w == ["--no-default-features", "--features", "llm"])
         }));
         for (label, argv) in &steps {
             assert_eq!(argv[0], "+1.100.0", "step `{label}` must target +1.100.0");
@@ -1146,7 +1184,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
             .iter()
             .filter(|c| c.wasm_compatible)
             .count();
-        let actual_wasm: usize = steps[7..9]
+        let actual_wasm: usize = steps[9..11]
             .iter()
             .map(|(_, argv)| argv.iter().filter(|a| a.as_str() == "-p").count())
             .sum();

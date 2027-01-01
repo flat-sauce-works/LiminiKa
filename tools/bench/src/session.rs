@@ -10,15 +10,16 @@
 use std::collections::BTreeMap;
 
 use liminika_codec::EgressPermit;
+use liminika_kit::NativeAuditedCryptoBackend;
 use liminika_kit::{
     EvaluationTier, HostResourceSample, HostTelemetryPort, KitError, PublicHostAxisSnapshot,
     PublicRetainedStatsSnapshot, SandboxContractConfig, ShadowAblationStage,
     ShadowBoardSandboxTarget, ShadowCompositeBoard, ShadowLaneFragment, ShadowLlamaCallContext,
     ShadowLlamaConfinedInput, ShadowLlamaTurnInput, ShadowRetainedSession,
-    UnifiedLlamaTurnTelemetry, WasmDeterministicCryptoBackend,
-    erase_shadow_llama_public_retained_kv_slot, execute_shadow_llama_confined_retained_turn,
-    execute_shadow_llama_public_retained_turn, format_sandbox_contract_report_json,
-    format_unified_llama_turn_ndjson, mint_verified_egress_permit, open_loopback_llama_client,
+    UnifiedLlamaTurnTelemetry, erase_shadow_llama_public_retained_kv_slot,
+    execute_shadow_llama_confined_retained_turn, execute_shadow_llama_public_retained_turn,
+    format_sandbox_contract_report_json, format_unified_llama_turn_ndjson,
+    mint_verified_egress_permit, open_loopback_llama_client,
     reset_shadow_llama_public_retained_session, run_app_sandbox_contract,
     verify_board_level1_replay,
 };
@@ -607,6 +608,7 @@ pub struct DirectBenchSession {
     arbiter: Option<PublicStreamArbiter>,
     client: LlamaSidecarClient<TcpLoopbackTransport>,
     llm_sink: CoalescingEventRing<64>,
+    confined_llm_sink: CoalescingEventRing<64>,
 }
 
 impl DirectBenchSession {
@@ -678,7 +680,7 @@ impl DirectBenchSession {
             .ok_or_else(|| "missing_confined_space".to_string())?
             .topology_crc32;
         let mut confined_binding = [0u8; 32];
-        let _ = WasmDeterministicCryptoBackend
+        let _ = NativeAuditedCryptoBackend
             .digest_chunks(
                 HashScheme::Blake3,
                 &[&confined_crc.to_le_bytes()],
@@ -725,6 +727,7 @@ impl DirectBenchSession {
             arbiter,
             client,
             llm_sink: CoalescingEventRing::new(),
+            confined_llm_sink: CoalescingEventRing::new(),
         })
     }
 
@@ -839,7 +842,6 @@ impl DirectBenchSession {
     /// # Errors
     /// Propagates retained store append errors.
     pub fn append_retained(&mut self, rec: &RetainedAppendRecord) -> Result<usize, String> {
-        let backend = WasmDeterministicCryptoBackend;
         let refs = self
             .session
             .append_public_retained_record(
@@ -852,7 +854,7 @@ impl DirectBenchSession {
                     payload: rec.text.as_bytes(),
                 },
                 &self.blob_store,
-                &backend,
+                &NativeAuditedCryptoBackend,
                 None,
             )
             .map_err(|e| format!("retained_append failed: {e:?}"))?;
@@ -864,10 +866,9 @@ impl DirectBenchSession {
     /// # Errors
     /// Propagates retained store flush errors.
     pub fn flush_retained(&mut self) -> Result<usize, String> {
-        let backend = WasmDeterministicCryptoBackend;
         let refs = self
             .session
-            .flush_public_retained_leaf(&self.blob_store, &backend, None)
+            .flush_public_retained_leaf(&self.blob_store, &NativeAuditedCryptoBackend, None)
             .map_err(|e| format!("retained_flush failed: {e:?}"))?;
         Ok(refs.len())
     }
@@ -987,14 +988,13 @@ impl DirectBenchSession {
         let mut turn_expanded_nodes = 0u16;
         let mut turn_filtered_out = 0u32;
         if params.retained_auto_expand {
-            let backend = WasmDeterministicCryptoBackend;
             match self.session.expand_public_retained_autonomous(
                 params.retained_max_leaves,
                 params.include_active_retained_leaf,
                 &self.blob_store,
                 &BaseArtifactPolicy::RequireContentHash,
-                &backend,
-                &backend,
+                &NativeAuditedCryptoBackend,
+                &NativeAuditedCryptoBackend,
             ) {
                 Ok(exp) => {
                     turn_expanded_nodes =
@@ -1173,7 +1173,7 @@ impl DirectBenchSession {
                 clearance,
                 topology_crc32: confined_crc32,
             },
-            &mut self.llm_sink,
+            &mut self.confined_llm_sink,
         )
         .map_err(|e| format!("confined_diag_turn failed: {e:?}"))?;
         let outcome = ConfinedDiagOutcome {

@@ -193,19 +193,30 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         self.auth_token.is_some()
     }
 
+    /// Returns the declared server [`liminika_llm::wire_error::WireDialectCapabilities`]
+    /// governing pre-I/O fail-closed checks on this client.
+    #[inline]
+    #[must_use]
+    pub const fn config_wire_capabilities(
+        &self,
+    ) -> liminika_llm::wire_error::WireDialectCapabilities {
+        self.config.wire_capabilities
+    }
+
     /// Returns `true` while a prior confined turn keeps the fail-closed KV taint latch active.
     #[inline]
     #[must_use]
     pub const fn is_kv_tainted(&self) -> bool {
-        self.confined_session.kv_tainted_by_confined
+        self.confined_session.is_tainted()
     }
 
-    /// Returns `true` when an explicit OpenAI-dialect confined turn permanently locked the KV
-    /// taint latch so `/slots/{id}?action=erase` can no longer clear it.
+    /// Returns `true` when an explicit OpenAI-dialect confined turn, an unverified/unknown slot,
+    /// or multiple distinct tainted slots permanently locked the KV taint latch so single-slot
+    /// `/slots/{id}?action=erase` can no longer clear it.
     #[inline]
     #[must_use]
     pub const fn is_kv_taint_permanent(&self) -> bool {
-        self.confined_session.kv_taint_permanent
+        self.confined_session.is_permanent()
     }
 
     /// Returns the currently tracked public 1-slot `StablePrefix` digest (`None` when cold,
@@ -278,6 +289,9 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         permit: EgressPermit,
         sink: &mut S,
     ) -> Result<u16, LlamaClientError> {
+        if self.config.wire_capabilities.slot_control == Lacuna::Unobserved {
+            return Err(LlamaClientError::ConfinedDialectUnsupported);
+        }
         if !permit.is_public_only() {
             return Err(LlamaClientError::FailClosedAborted);
         }
@@ -546,8 +560,10 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         permit: LoopbackConfinedPermit,
         sink: &mut S,
     ) -> Result<ConfinedTurnResult, LlamaClientError> {
-        if request.dialect == WireDialect::OpenAiChatCompletions
-            && !request.allow_unverified_openai_dialect
+        if self.config.wire_capabilities.cache_suppression == Lacuna::Unobserved
+            || !request
+                .dialect
+                .allows_confined_turn(request.allow_unverified_openai_dialect)
         {
             return Err(LlamaClientError::ConfinedDialectUnsupported);
         }
@@ -557,10 +573,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         // Invalidate any tracked Public `StablePrefix` KV reuse state immediately before I/O so
         // `Confined -> Public` prefix reuse is structurally impossible even after slot erasure.
         self.public_session.kv_prefix.invalidate();
-        self.confined_session.kv_tainted_by_confined = true;
-        if request.dialect == WireDialect::OpenAiChatCompletions {
-            self.confined_session.kv_taint_permanent = true;
-        }
+        self.confined_session
+            .latch_for_turn(request.dialect, request.dedicated_slot_id);
         let latch_epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
         sink.record(SanitizedEvent::new(
             self.config.space_id_raw,
@@ -595,13 +609,22 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 &outcome,
                 Ok((_, _, timing)) if timing.stream.id_slot_consistent
             );
-        let allow_clear = !self.confined_session.kv_taint_permanent
-            && request.dialect == WireDialect::NativeCompletion
-            && slot_verified;
 
         // Best-effort cleanup slot includes any server-reported non-negative slot observed prior
         // to a mid-stream failure, while `allow_clear` stays strictly `false`.
         let cleanup_slot = observed_slot.or(last_observed_slot);
+        if let Some(actual_slot) = cleanup_slot
+            && request.dedicated_slot_id != Some(actual_slot)
+        {
+            self.confined_session.escalate_permanent();
+        }
+        let allow_clear = self.config.wire_capabilities.slot_control != Lacuna::Unobserved
+            && request.dialect.capabilities().slot_control == Lacuna::Interior
+            && slot_verified
+            && request
+                .dedicated_slot_id
+                .is_some_and(|slot_id| self.confined_session.can_clear_slot(slot_id));
+
         if let Some(slot_id) = request.dedicated_slot_id {
             if let Some(actual_slot) = cleanup_slot
                 && actual_slot != slot_id
@@ -637,7 +660,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             rewinds_performed: 0,
             elapsed_ms: timing.elapsed_ms,
             latency_sample: sample,
-            kv_tainted_by_confined: self.confined_session.kv_tainted_by_confined,
+            kv_tainted_by_confined: self.confined_session.is_tainted(),
             cache_prompt_forced_off: true,
         })
     }
@@ -917,13 +940,28 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         sink: &mut S,
     ) {
         let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
+        if self.config.wire_capabilities.slot_control == Lacuna::Unobserved {
+            self.confined_session.escalate_permanent();
+            sink.record(
+                SanitizedEvent::new(
+                    self.config.space_id_raw,
+                    epoch,
+                    Lacuna::Unobserved,
+                    TensionKind::None,
+                    PackScope::LocalInclusive,
+                    DiagnosticEventCode::KvSlotEraseUnavailable,
+                )
+                .with_metrics(0, 0, slot_id),
+            );
+            return;
+        }
         let erase_res =
             self.transport
                 .post_slot_erase(endpoint, slot_id, self.auth_token.as_ref(), permit);
         match erase_res {
             Ok(status) if (200..=299).contains(&status) => {
                 if allow_clear {
-                    self.confined_session.kv_tainted_by_confined = false;
+                    self.confined_session.clear_if_matching_slot(slot_id);
                 }
                 sink.record(
                     SanitizedEvent::new(
@@ -951,7 +989,6 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             }
             Ok(status) => {
                 // `404` / `405` or non-2xx: preserve fail-closed taint latch without failing turn.
-                self.confined_session.kv_tainted_by_confined = true;
                 sink.record(
                     SanitizedEvent::new(
                         self.config.space_id_raw,
@@ -965,7 +1002,6 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 );
             }
             Err(_) => {
-                self.confined_session.kv_tainted_by_confined = true;
                 sink.record(
                     SanitizedEvent::new(
                         self.config.space_id_raw,
