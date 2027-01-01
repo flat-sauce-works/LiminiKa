@@ -8,15 +8,15 @@
 use std::sync::{Arc, Barrier};
 
 use liminika_codec::{
-    AeadCipherPort, AeadScheme, CoreCryptoError, CounterNonceSource, DecayUnitSec, DigestPort,
-    DormantSpaceState, HashScheme, HumanExportWitness, IntegrityPolicy, KEYWRAP_FLAG_RECOVERY,
-    KeyProvider, KeyWrapEntry, LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES, LMSL_MAX_FRAME_BYTES,
-    LmslHeader, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP,
-    RawSlotStore, RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
-    SealedSlotPipeline, SigScheme, SignatureVerifierPort, SlotHealth, SlotId, SlotKek, SlotKeyRing,
-    SlotRecoveryAction, SlotSealError, SpaceStateMeta, SpaceStateStore, StateIoError,
-    StateLoadExpectation, WallClockSec, compute_space_binding_blake3, scrub_bytes,
-    unseal_slot_bytes,
+    AeadCipherPort, AeadScheme, CoreCryptoError, CounterNonceSource, DecayUnitSec, DekWrapPort,
+    DigestPort, DormantSpaceState, HashScheme, HumanExportWitness, IntegrityPolicy,
+    KEYWRAP_FLAG_RECOVERY, KeyWrapEntry, LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES,
+    LMSL_MAX_FRAME_BYTES, LmslHeader, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES,
+    RUNTIME_TRACE_CAP, RawSlotStore, RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL,
+    STATE_META_FLAG_LOCAL_ONLY, SealedSlotPipeline, SigScheme, SignatureVerifierPort, SlotHealth,
+    SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceStateMeta,
+    SpaceStateStore, StateIoError, StateLoadExpectation, WallClockSec,
+    compute_space_binding_blake3, scrub_bytes, unseal_slot_bytes,
 };
 use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
 use liminika_kernel::{KernelState, PhysicalBoundSpec};
@@ -215,7 +215,7 @@ fn mk_ring(p: u8, r: Option<u8>) -> SlotKeyRing {
     SlotKeyRing::new(make_kek(p), r.map(make_kek)).unwrap()
 }
 
-fn mk_pipe<St: RawSlotStore>(store: St, nonce: u64, keys: Box<dyn KeyProvider>) -> Pipe<St> {
+fn mk_pipe<St: RawSlotStore>(store: St, nonce: u64, keys: Box<dyn DekWrapPort>) -> Pipe<St> {
     SealedSlotPipeline::new(
         store,
         TestAuthCipher,

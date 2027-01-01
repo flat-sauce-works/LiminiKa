@@ -776,6 +776,7 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = err_enums! {
     strict("substrate/interpretation/codec/src/ports.rs", "ProcessError");
     strict("substrate/interpretation/codec/src/ports.rs", "NetError");
     strict("substrate/interpretation/codec/src/framing.rs", "FramingReject");
+    strict("substrate/interpretation/codec/src/key_wrap.rs", "DekWrapError");
     strict("substrate/interpretation/codec/src/integrity_codec.rs", "IntegrityError");
     strict("substrate/interpretation/codec/src/package.rs", "LmnkPackageError");
     allow_str("substrate/interpretation/codec/src/spec_compiler.rs", "SpecCompileError");

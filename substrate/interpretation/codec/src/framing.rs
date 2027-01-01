@@ -401,11 +401,15 @@ pub struct SealFramePolicy {
     pub magic: [u8; 4],
     /// Expected `format_version: u16` at `@4..6` (`1`).
     pub expected_version: u16,
-    /// Active audited `seal_scheme_id: u16` at `@6..8` (`1 = XChaCha20-Poly1305`).
+    /// Active fixed-header `seal_scheme_id: u16` at `@6..8` (`1 = XChaCha20-Poly1305`).
     pub active_scheme: u16,
     /// Exact outer header byte length required for `active_scheme` (`224` for `LMSL`, `160` for
     /// `LMSR` and `LMSN`).
     pub active_header_bytes: usize,
+    /// Optional active variable-length opaque-wrap scheme (`Some(2)`).
+    pub opaque_wrap_scheme: Option<u16>,
+    /// Minimum aligned outer header byte length required for `opaque_wrap_scheme` (`96 B`).
+    pub opaque_wrap_min_header_bytes: usize,
     /// When `true`, enforces `@10..12` (`flags: u16`) strictly equal to `0` (`LMSR` / `LMSN`).
     pub require_zero_flags: bool,
     /// Minimum acceptable `seal_scheme_id` enforced before scheme support check.
@@ -414,8 +418,67 @@ pub struct SealFramePolicy {
     pub bucket_alignment: usize,
     /// Hard upper bound on ciphertext bucket bytes (`64 MiB` for `LMSL`, `4 MiB` for `LMSR`/`LMSN`).
     pub max_bucket_bytes: usize,
-    /// Detached AEAD authentication tag byte length for `active_scheme` (`16 B`).
+    /// Detached AEAD authentication tag byte length for active schemes (`16 B`).
     pub tag_bytes: usize,
+}
+
+impl SealFramePolicy {
+    /// Canonical `LMSL` framing policy covering fixed scheme `1` and variable-length opaque-wrap
+    /// scheme `2` under `min_seal_scheme`.
+    #[must_use]
+    pub const fn for_lmsl(min_seal_scheme: u16) -> Self {
+        Self {
+            magic: crate::seal::LMSL_MAGIC,
+            expected_version: crate::seal::LMSL_FORMAT_VERSION_V1,
+            active_scheme: crate::seal::SEAL_SCHEME_XCHACHA20_POLY1305,
+            active_header_bytes: crate::seal::LMSL_HEADER_BYTES,
+            opaque_wrap_scheme: Some(crate::key_wrap::SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305),
+            opaque_wrap_min_header_bytes: crate::key_wrap::OPAQUE_WRAP_MIN_HEADER_BYTES,
+            require_zero_flags: false,
+            min_seal_scheme,
+            bucket_alignment: crate::seal::LMSL_BUCKET_ALIGNMENT,
+            max_bucket_bytes: crate::seal::LMSL_MAX_BUCKET_BYTES,
+            tag_bytes: crate::seal::LMSL_TAG_BYTES,
+        }
+    }
+
+    /// Canonical `LMSR` framing policy covering fixed scheme `1` and variable-length opaque-wrap
+    /// scheme `2` under `min_seal_scheme`.
+    #[must_use]
+    pub const fn for_lmsr(min_seal_scheme: u16) -> Self {
+        Self {
+            magic: crate::replay_codec::LMSR_MAGIC,
+            expected_version: crate::replay_codec::LMSR_FORMAT_VERSION_V1,
+            active_scheme: crate::replay_codec::LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+            active_header_bytes: crate::replay_codec::LMSR_HEADER_BYTES,
+            opaque_wrap_scheme: Some(crate::key_wrap::SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305),
+            opaque_wrap_min_header_bytes: crate::key_wrap::OPAQUE_WRAP_MIN_HEADER_BYTES,
+            require_zero_flags: true,
+            min_seal_scheme,
+            bucket_alignment: crate::replay_codec::LMSR_BUCKET_ALIGNMENT,
+            max_bucket_bytes: crate::replay_codec::LMSR_MAX_BUCKET_BYTES,
+            tag_bytes: crate::replay_codec::LMSR_TAG_BYTES,
+        }
+    }
+
+    /// Canonical `LMSN` framing policy covering fixed scheme `1` and variable-length opaque-wrap
+    /// scheme `2` under `min_seal_scheme`.
+    #[must_use]
+    pub const fn for_lmsn(min_seal_scheme: u16) -> Self {
+        Self {
+            magic: crate::retained_seal::LMSN_MAGIC,
+            expected_version: crate::retained_seal::LMSN_FORMAT_VERSION_V1,
+            active_scheme: crate::retained_seal::LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+            active_header_bytes: crate::retained_seal::LMSN_HEADER_BYTES,
+            opaque_wrap_scheme: Some(crate::key_wrap::SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305),
+            opaque_wrap_min_header_bytes: crate::key_wrap::OPAQUE_WRAP_MIN_HEADER_BYTES,
+            require_zero_flags: true,
+            min_seal_scheme,
+            bucket_alignment: crate::retained_seal::LMSN_BUCKET_ALIGNMENT,
+            max_bucket_bytes: crate::retained_seal::LMSN_MAX_BUCKET_BYTES,
+            tag_bytes: crate::retained_seal::LMSN_TAG_BYTES,
+        }
+    }
 }
 
 /// Validated `Lacuna::Interior` self-framed AEAD frame slices unlocked via
@@ -502,11 +565,18 @@ fn inspect_seal_bytes(raw: &[u8], policy: SealFramePolicy) -> SealInspect {
     // Classify unknown future PQ or fork-band AEAD schemes as `Lacuna::Exterior` strictly BEFORE
     // checking active-scheme `header_bytes` and `tag_bytes` (`16 B`) so PQ schemes with 32 B / 64 B
     // authentication tags are never misclassified as `Malformed (Undefined)`.
-    if seal_scheme_id != policy.active_scheme {
+    if seal_scheme_id == policy.active_scheme {
+        if header_usize != policy.active_header_bytes || observed_tag_len != policy.tag_bytes {
+            return SealInspect::Undefined(FramingReject::Malformed);
+        }
+    } else if policy.opaque_wrap_scheme == Some(seal_scheme_id) {
+        if header_usize < policy.opaque_wrap_min_header_bytes
+            || observed_tag_len != policy.tag_bytes
+        {
+            return SealInspect::Undefined(FramingReject::Malformed);
+        }
+    } else {
         return SealInspect::Exterior(seal_scheme_id);
-    }
-    if header_usize != policy.active_header_bytes || observed_tag_len != policy.tag_bytes {
-        return SealInspect::Undefined(FramingReject::Malformed);
     }
     SealInspect::Interior {
         format_version,
@@ -710,28 +780,18 @@ mod tests {
 
     #[test]
     fn seal_frame_gate_separates_future_pq_exterior_from_undefined_and_downgrade() {
-        let policy = SealFramePolicy {
-            magic: *b"LMSR",
-            expected_version: 1,
-            active_scheme: 1,
-            active_header_bytes: 160,
-            require_zero_flags: true,
-            min_seal_scheme: 1,
-            bucket_alignment: 4_096,
-            max_bucket_bytes: 4 * 1024 * 1024,
-            tag_bytes: 16,
-        };
+        let policy = SealFramePolicy::for_lmsr(1);
 
-        // Future PQ expanded header with 16 B, 32 B, and 64 B tags -> Exterior (never Malformed).
+        // Future PQ expanded header (scheme 3) with 16 B, 32 B, and 64 B tags -> Exterior.
         for pq_tag_len in [16usize, 32, MAX_AEAD_TAG_BYTES] {
             let mut future_pq = vec![0u8; 2048 + 4096 + pq_tag_len];
             future_pq[0..4].copy_from_slice(b"LMSR");
             future_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
-            future_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
+            future_pq[6..8].copy_from_slice(&3u16.to_le_bytes());
             future_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
             future_pq[12..16].copy_from_slice(&4096u32.to_le_bytes());
             let pq_err = classify_seal_frame(Unclassified::new(&future_pq), policy).unwrap_err();
-            assert_eq!(pq_err, FramingReject::UnsupportedScheme(2));
+            assert_eq!(pq_err, FramingReject::UnsupportedScheme(3));
             assert_eq!(pq_err.lacuna(), Lacuna::Exterior);
 
             // Fork band 0x8001 -> Exterior.
@@ -746,7 +806,7 @@ mod tests {
             let mut bad_pq = vec![0u8; 2048 + 4096 + bad_tag_len];
             bad_pq[0..4].copy_from_slice(b"LMSR");
             bad_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
-            bad_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
+            bad_pq[6..8].copy_from_slice(&3u16.to_le_bytes());
             bad_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
             bad_pq[12..16].copy_from_slice(&4096u32.to_le_bytes());
             let err = classify_seal_frame(Unclassified::new(&bad_pq), policy).unwrap_err();
@@ -758,11 +818,42 @@ mod tests {
         let mut unaligned = vec![0u8; 2050 + 4096 + 16];
         unaligned[0..4].copy_from_slice(b"LMSR");
         unaligned[4..6].copy_from_slice(&1u16.to_le_bytes());
-        unaligned[6..8].copy_from_slice(&2u16.to_le_bytes());
+        unaligned[6..8].copy_from_slice(&3u16.to_le_bytes());
         unaligned[8..10].copy_from_slice(&2050u16.to_le_bytes());
         unaligned[12..16].copy_from_slice(&4096u32.to_le_bytes());
         assert_eq!(
             classify_seal_frame(Unclassified::new(&unaligned), policy).unwrap_err(),
+            FramingReject::Malformed
+        );
+
+        // Active scheme 2 (variable-length opaque wrap) accepts aligned header >= 96 B with 16 B tag.
+        let mut scheme2 = vec![0u8; 240 + 4096 + 16];
+        scheme2[0..4].copy_from_slice(b"LMSR");
+        scheme2[4..6].copy_from_slice(&1u16.to_le_bytes());
+        scheme2[6..8].copy_from_slice(&2u16.to_le_bytes());
+        scheme2[8..10].copy_from_slice(&240u16.to_le_bytes());
+        scheme2[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        let s2_frame = classify_seal_frame(Unclassified::new(&scheme2), policy)
+            .expect("scheme 2 interior")
+            .into_inner();
+        assert_eq!(s2_frame.seal_scheme_id, 2);
+        assert_eq!(s2_frame.header.len(), 240);
+
+        // Scheme 2 with undersized header (< 96 B) or 32 B tag fails closed as Malformed.
+        let mut s2_short = vec![0u8; 88 + 4096 + 16];
+        s2_short[0..4].copy_from_slice(b"LMSR");
+        s2_short[4..6].copy_from_slice(&1u16.to_le_bytes());
+        s2_short[6..8].copy_from_slice(&2u16.to_le_bytes());
+        s2_short[8..10].copy_from_slice(&88u16.to_le_bytes());
+        s2_short[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(
+            classify_seal_frame(Unclassified::new(&s2_short), policy).unwrap_err(),
+            FramingReject::Malformed
+        );
+        let mut s2_bad_tag = vec![0u8; 240 + 4096 + 32];
+        s2_bad_tag[..16].copy_from_slice(&scheme2[..16]);
+        assert_eq!(
+            classify_seal_frame(Unclassified::new(&s2_bad_tag), policy).unwrap_err(),
             FramingReject::Malformed
         );
 

@@ -475,7 +475,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
         "CELL-17", "cell-r1-r2-port-codecs",
         "R1 Per-File Slot Seal (.a/.b.lmnkl) & .lmnkp Codecs Over Copy 0-String Ports",
         R1R2 / Gate @ (SystemR1, 0, 3), "Interpret (R1)", "State", "liminika-codec",
-        "36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject",
+        "64-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject",
         concat!(
             "Admits authenticated A/B sealed slots and portable archives over abstract ports; ",
             "rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries"

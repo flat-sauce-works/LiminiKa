@@ -30,7 +30,7 @@ use liminika_runtime::{
     ConfinedRetainedStore, DigestPort, LocalBlobStore, OpaqueRetainedRecord,
     PublicRetainedExpansion, PublicRetainedSigner, PublicRetainedStore, RETAINED_STORE_WIDTH,
     RetainedNodeDigest, RetainedNodeRef, RetainedRecordInput, RetainedRecordKind,
-    RetainedStoreError, SignatureVerifierPort, SlotKek, SpaceId, TempNonceSource,
+    RetainedStoreError, SignatureVerifierPort, SpaceId, TempNonceSource,
 };
 use liminika_shadow::{
     ConfinedContinuationPlan, ConfinedFoldLog, ConfinedSectorTree, ContextProvider, LocalFrameSpec,
@@ -401,13 +401,23 @@ impl ShadowRetainedSession {
         }
     }
 
+    fn latch_broadcast_lockout(&mut self) {
+        self.broadcast_locked = true;
+        if let Some(zone) = self.confined_zone.as_mut() {
+            zone.store.lock_broadcast_irreversible();
+            zone.sectors.zero_scrub();
+            zone.folds.zero_scrub();
+            if zone.store.persisted_blob_count() == 0
+                && let Some(mut dropped) = self.confined_zone.take()
+            {
+                dropped.zero_scrub();
+            }
+        }
+    }
+
     fn enforce_confined_mutable(&mut self) -> Result<&mut ConfinedRetainedZone, KitError> {
         if self.is_broadcast_locked() {
-            if let Some(mut zone) = self.confined_zone.take() {
-                zone.store.lock_broadcast_irreversible();
-                zone.zero_scrub();
-            }
-            self.broadcast_locked = true;
+            self.latch_broadcast_lockout();
             return Err(KitError::Retained(
                 RetainedStoreError::BroadcastLockoutActive,
             ));
@@ -418,17 +428,14 @@ impl ShadowRetainedSession {
     }
 
     /// Irreversibly locks this session and any attached `Runtime` into `PublicOnly` broadcast
-    /// lockout (`0` unlock path): scrubs and drops [`ConfinedRetainedZone`], latches
-    /// `broadcast_locked = true`, and returns the affine [`BroadcastProfile`] witness when a
-    /// `Runtime` is attached.
+    /// lockout (`0` unlock path): scrubs confined RAM/sector/fold state immediately, latches
+    /// `broadcast_locked = true`, preserves cold purge key paths when cold `LMSN` blobs remain so
+    /// a follow-up Depth-3 `release_confined_retained` can erase them without orphans, and returns
+    /// the affine [`BroadcastProfile`] witness when a `Runtime` is attached.
     #[must_use]
     pub fn lock_broadcast_irreversible(&mut self) -> Option<BroadcastProfile> {
         let profile = self.board.lock_runtime_broadcast_profile();
-        if let Some(mut zone) = self.confined_zone.take() {
-            zone.store.lock_broadcast_irreversible();
-            zone.zero_scrub();
-        }
-        self.broadcast_locked = true;
+        self.latch_broadcast_lockout();
         profile
     }
 
@@ -1002,7 +1009,7 @@ impl ShadowRetainedSession {
         &mut self,
         input: RetainedRecordInput<'_>,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn liminika_runtime::DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
@@ -1010,7 +1017,7 @@ impl ShadowRetainedSession {
         let zone = self.enforce_confined_mutable()?;
         Ok(zone
             .store
-            .append_record(input, store, kek, aead, digest_port, nonce_source)?)
+            .append_record(input, store, keys, aead, digest_port, nonce_source)?)
     }
 
     /// Explicitly flushes buffered confined records into an orthogonal `LMSN` cold blob.
@@ -1020,7 +1027,7 @@ impl ShadowRetainedSession {
     pub fn flush_confined_retained_leaf(
         &mut self,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn liminika_runtime::DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
@@ -1028,7 +1035,7 @@ impl ShadowRetainedSession {
         let zone = self.enforce_confined_mutable()?;
         Ok(zone
             .store
-            .flush_active_leaf(store, kek, aead, digest_port, nonce_source)?)
+            .flush_active_leaf(store, keys, aead, digest_port, nonce_source)?)
     }
 
     /// Atomically verifies and decrypts confined `LMSN` retained nodes inside a move-only
@@ -1041,7 +1048,7 @@ impl ShadowRetainedSession {
         &self,
         target_digests: &[[u8; 32]],
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn liminika_runtime::DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
     ) -> Result<ConfinedExpansionBatch, KitError> {
@@ -1055,7 +1062,7 @@ impl ShadowRetainedSession {
         ))?;
         Ok(zone
             .store
-            .expand_nodes(target_digests, store, kek, aead, digest_port)?)
+            .expand_nodes(target_digests, store, keys, aead, digest_port)?)
     }
 
     /// Executes 3-depth `Release` over [`ConfinedRetainedZone`] (`ScopeMask`, `RamScrub`, or
@@ -1063,7 +1070,9 @@ impl ShadowRetainedSession {
     ///
     /// For [`RetainedReleaseDepth::ColdBlobDeleteAndScrub`], cold `LMSN` blobs are deleted via
     /// `LocalBlobStore::delete_blob` **before** RAM buffers, [`ConfinedSectorTree`], and
-    /// [`ConfinedFoldLog`] are scrubbed in place.
+    /// [`ConfinedFoldLog`] are scrubbed in place. Remains callable after broadcast lockout so
+    /// cold `LMSN` blobs are never orphaned; on partial storage failure, remaining purge keys are
+    /// retained for retry.
     ///
     /// # Errors
     /// Returns [`KitError::Retained`] on broadcast lockout, missing `store` for Depth 3, or
@@ -1089,11 +1098,7 @@ impl ShadowRetainedSession {
             zone.sectors.zero_scrub();
             zone.folds.zero_scrub();
             if was_locked {
-                if let Some(mut dropped_zone) = self.confined_zone.take() {
-                    dropped_zone.store.lock_broadcast_irreversible();
-                    dropped_zone.zero_scrub();
-                }
-                self.broadcast_locked = true;
+                self.latch_broadcast_lockout();
             }
             return Ok(purge_res?);
         }
@@ -1124,11 +1129,7 @@ impl ShadowRetainedSession {
         now_unix_sec: u64,
     ) -> Result<ConfinedContinuationPlan, KitError> {
         if self.is_broadcast_locked() {
-            if let Some(mut zone) = self.confined_zone.take() {
-                zone.store.lock_broadcast_irreversible();
-                zone.zero_scrub();
-            }
-            self.broadcast_locked = true;
+            self.latch_broadcast_lockout();
             return Err(KitError::Retained(
                 RetainedStoreError::BroadcastLockoutActive,
             ));
@@ -1266,7 +1267,7 @@ const _: () = {
 mod tests {
     use liminika_runtime::{
         CounterNonceSource, DecayUnitSec, MemoryBlobStore, NoopStateStore, RetainedRecordKind,
-        RetainedStoreConfig, Runtime, WallClockSec, compile_spec_to_blueprint,
+        RetainedStoreConfig, Runtime, SlotKek, WallClockSec, compile_spec_to_blueprint,
         default_runtime_bounds, default_runtime_residual,
     };
     use liminika_shadow::{ExpansionPolicy, NullContextProvider, ObservationSignal};

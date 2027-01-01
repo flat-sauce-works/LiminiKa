@@ -1,7 +1,7 @@
 // name: substrate/interpretation/codec/src/seal/pipeline_tests.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unit tests for the 2-slot 36-state Per-File Slot Seal pipeline (`CELL-17` positive witness).
+//! Unit tests for the 2-slot 64-state Per-File Slot Seal pipeline (`CELL-17` positive witness).
 
 #![cfg(test)]
 
@@ -18,10 +18,11 @@ use crate::framing::{
     SignatureVerifierPort,
 };
 use crate::integrity_codec::IntegrityPolicy;
+use crate::key_wrap::DekWrapPort;
 use crate::path_policy::ValidatedRelKey;
 use crate::ports::{
-    AclEnforceError, CounterNonceSource, CryptoError, KeyProvider, MemorySlotStore, RawSlotStore,
-    SlotKek, SlotKeyRing, StorageError, ct_is_zero_32,
+    AclEnforceError, CounterNonceSource, CryptoError, MemorySlotStore, RawSlotStore, SlotKek,
+    SlotKeyRing, StorageError, ct_is_zero_32,
 };
 use crate::seal::frame::{seal_slot_bytes, unseal_slot_bytes};
 use crate::seal::{
@@ -303,7 +304,7 @@ fn make_kek(byte: u8) -> SlotKek {
     kek
 }
 
-fn make_ring(p: u8, r: Option<u8>) -> Box<dyn KeyProvider> {
+fn make_ring(p: u8, r: Option<u8>) -> Box<dyn DekWrapPort> {
     Box::new(mk_ring(p, r))
 }
 
@@ -340,7 +341,7 @@ fn rc(slot: SlotId, save_seq: u64) -> SaveReceipt {
 fn mk_pipe<S: RawSlotStore>(
     store: S,
     nonce: u64,
-    keys: Box<dyn KeyProvider>,
+    keys: Box<dyn DekWrapPort>,
 ) -> SealedSlotPipeline<S, TestAuthCipher, CounterNonceSource> {
     SealedSlotPipeline::new(
         store,
@@ -575,7 +576,7 @@ fn slot_seal_error_matrix_fires_every_monitored_variant_and_enforces_high_water_
     assert_eq!(es, SlotSealError::UnsupportedSealScheme(9));
 
     let ring = mk_ring(0x11, Some(0x22));
-    for ext_scheme in [2u16, 0x8001u16] {
+    for ext_scheme in [3u16, 0x8001u16] {
         let mut pq = vec![0u8; 2048 + LMSL_BUCKET_ALIGNMENT + 32];
         pq[0..4].copy_from_slice(&LMSL_MAGIC);
         pq[4..6].copy_from_slice(&LMSL_FORMAT_VERSION_V1.to_le_bytes());
@@ -866,7 +867,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let ring = make_ring(0x51, None);
     let pipe = mk_pipe(FaultStore::default(), 0x5100, ring);
     let nonces = CounterNonceSource::new(0x51AA);
-    let seal_raw = |inner: &[u8], slot: SlotId, seq: u64, b: [u8; 32], r: &dyn KeyProvider| {
+    let seal_raw = |inner: &[u8], slot: SlotId, seq: u64, b: [u8; 32], r: &dyn DekWrapPort| {
         seal_slot_bytes(inner, slot, seq, b, r, &TestAuthCipher, &nonces).expect("seal")
     };
 

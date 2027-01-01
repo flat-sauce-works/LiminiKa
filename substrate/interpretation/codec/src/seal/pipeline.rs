@@ -1,7 +1,7 @@
 // name: substrate/interpretation/codec/src/seal/pipeline.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict 2-slot (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) 36-state Per-File Slot Seal pipeline
+//! Strict 2-slot (`<stem>.a.lmnkl` / `<stem>.b.lmnkl`) 64-state Per-File Slot Seal pipeline
 //! (`0` external deps, `0 std::fs`, `0 unsafe`, WASM).
 
 use std::collections::BTreeMap;
@@ -10,15 +10,14 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::framing::{AeadCipherPort, DigestPort, SignatureVerifierPort};
 use crate::integrity_codec::IntegrityPolicy;
+use crate::key_wrap::{DekWrapPort, WrapKeyRole};
 use crate::path_policy::{MAX_ARCHIVE_PATH_BYTES, ValidatedRelKey, derive_physical_slot_paths};
-use crate::ports::{
-    AclEnforceError, KeyProvider, RawSlotStore, SigningKeyPort, SlotKeyRing, StorageError,
-    TempNonceSource,
-};
-use crate::seal::frame::{LmslHeader, seal_slot_bytes, unseal_slot_bytes};
+use crate::ports::{AclEnforceError, RawSlotStore, SigningKeyPort, StorageError, TempNonceSource};
+use crate::seal::frame::{peek_lmsl_release_save_seq, seal_slot_bytes, unseal_slot_bytes};
 use crate::seal::{
     HumanExportWitness, LMSL_MAX_FRAME_BYTES, SEAL_SCHEME_XCHACHA20_POLY1305, SaveReceipt,
-    SealedExportLease, SlotHealth, SlotId, SlotSealError, compute_space_binding_blake3,
+    SealedExportLease, SlotHealth, SlotId, SlotQuarantineEligibility, SlotSealError,
+    compute_space_binding_blake3,
 };
 use crate::state_io::{
     decode_lmnkl_structural_with_port, encode_lmnkl_with_port, validate_state_load_expectation,
@@ -40,9 +39,29 @@ pub(super) enum SlotProbe {
     Absent,
     Valid(Box<LoadedSlot>),
     Corrupt(SlotSealError),
+    NonCorruptFailClosed(SlotSealError),
+    KeyProviderUnavailable,
     KeyUnwrapFailed,
     Acl(AclEnforceError),
     TransientIo(std::io::ErrorKind),
+}
+
+impl SlotProbe {
+    /// Routes any unseal or inner-decode failure through [`SlotSealError::quarantine_eligibility`]
+    /// so non-corrupt errors (temporary key-provider outage, key mismatch, future PQ scheme) can
+    /// never enter `SlotProbe::Corrupt` or trigger degraded fallback / `.corrupt` quarantine.
+    fn from_slot_error(err: SlotSealError) -> Self {
+        match err {
+            SlotSealError::Acl(e) => Self::Acl(e),
+            SlotSealError::TransientIo(kind) => Self::TransientIo(kind),
+            SlotSealError::KeyProviderUnavailable => Self::KeyProviderUnavailable,
+            SlotSealError::KeyUnwrapFailed => Self::KeyUnwrapFailed,
+            other => match other.quarantine_eligibility() {
+                SlotQuarantineEligibility::ConfirmedCorrupt => Self::Corrupt(other),
+                SlotQuarantineEligibility::DoNotQuarantine => Self::NonCorruptFailClosed(other),
+            },
+        }
+    }
 }
 
 struct SealWriteTarget<'a> {
@@ -97,7 +116,7 @@ enum ReleaseDeleteRank {
     ValidHeaderSeq(u64),
 }
 
-/// Pure `6 x 6 = 36`-state deterministic A/B slot resolver.
+/// Pure `8 x 8 = 64`-state deterministic A/B slot resolver.
 ///
 /// Enforces a strict monotonic severity precedence:
 /// 1. Any `Acl` (11 cells) fails closed unconditionally with `SlotSealError::Acl` (confirmed
@@ -125,9 +144,20 @@ pub(super) fn resolve_slot_pair(
     if let SlotProbe::TransientIo(kind) = slot_b {
         return Err(SlotSealError::TransientIo(kind));
     }
+    if matches!(slot_a, SlotProbe::KeyProviderUnavailable)
+        || matches!(slot_b, SlotProbe::KeyProviderUnavailable)
+    {
+        return Err(SlotSealError::KeyProviderUnavailable);
+    }
     if matches!(slot_a, SlotProbe::KeyUnwrapFailed) || matches!(slot_b, SlotProbe::KeyUnwrapFailed)
     {
         return Err(SlotSealError::KeyUnwrapFailed);
+    }
+    if let SlotProbe::NonCorruptFailClosed(err) = slot_a {
+        return Err(err);
+    }
+    if let SlotProbe::NonCorruptFailClosed(err) = slot_b {
+        return Err(err);
     }
 
     match (slot_a, slot_b) {
@@ -199,8 +229,12 @@ pub(super) fn resolve_slot_pair(
         | (_, SlotProbe::TransientIo(_))
         | (SlotProbe::Acl(_), _)
         | (_, SlotProbe::Acl(_))
+        | (SlotProbe::KeyProviderUnavailable, _)
+        | (_, SlotProbe::KeyProviderUnavailable)
         | (SlotProbe::KeyUnwrapFailed, _)
-        | (_, SlotProbe::KeyUnwrapFailed) => Err(SlotSealError::IntegrityUndefined),
+        | (_, SlotProbe::KeyUnwrapFailed)
+        | (SlotProbe::NonCorruptFailClosed(_), _)
+        | (_, SlotProbe::NonCorruptFailClosed(_)) => Err(SlotSealError::IntegrityUndefined),
     }
 }
 
@@ -212,7 +246,7 @@ pub(super) fn resolve_slot_pair(
 /// `export_sealed_capsule`, `import_sealed_export`, `persistent_release_space`, `replace_keys`)
 /// acquires the lock at most once without re-entrant self-deadlock.
 struct PipelineState {
-    keys: Box<dyn KeyProvider>,
+    keys: Box<dyn DekWrapPort>,
     high_water_save_seq: BTreeMap<String, u64>,
     last_active_slot: BTreeMap<String, (SlotId, u64)>,
 }
@@ -240,8 +274,8 @@ impl<S, C, N> fmt::Debug for SealedSlotPipeline<S, C, N> {
                 self.mode,
                 self.integrity_policy,
                 self.min_seal_scheme,
-                st.keys.primary_kek().is_some(),
-                st.keys.recovery_kek().is_some(),
+                st.keys.supports_role(WrapKeyRole::Primary),
+                st.keys.supports_role(WrapKeyRole::Recovery),
                 self.signing_key.is_some()
             ),
             Err(_) => write!(
@@ -269,7 +303,7 @@ where
         slots: S,
         crypto: C,
         nonce_source: N,
-        keys: Box<dyn KeyProvider>,
+        keys: Box<dyn DekWrapPort>,
         mode: PersistenceMode,
         integrity_policy: IntegrityPolicy,
     ) -> Self {
@@ -324,24 +358,22 @@ where
             .map_err(|_| SlotSealError::IntegrityUndefined)
     }
 
-    /// Atomically replaces the active [`SlotKeyRing`] via shared reference (`&self`, safe across
+    /// Atomically replaces the active [`DekWrapPort`] via shared reference (`&self`, safe across
     /// `Arc<SealedSlotPipeline>`) while preserving process-local monotonic `high_water_save_seq`
     /// anti-rollback tracking.
     ///
-    /// - The previous key provider is dropped immediately, zero-scrubbing prior KEK bytes via
-    ///   [`Drop`].
+    /// - The previous key-wrap port is dropped immediately, zero-scrubbing any local KEK bytes
+    ///   via [`Drop`].
     /// - Cached `last_active_slot` entries are cleared so the next [`Self::save`] re-authenticates
-    ///   on-disk slots under the replacement key ring.
-    /// - Replacing with a Recovery-only key ring immediately enforces
+    ///   on-disk slots under the replacement port.
+    /// - Replacing with a Recovery-only port immediately enforces
     ///   [`SlotSealError::PrimaryKekRequired`] on [`Self::save`] and
-    ///   [`Self::heal_degraded_slot`]; replacing with a key ring carrying a Primary KEK enables
-    ///   normal saves and degraded-slot healing on slots sealed under that Primary KEK.
+    ///   [`Self::heal_degraded_slot`].
     ///
     /// # Errors
     /// Returns [`SlotSealError::IntegrityUndefined`] fail-closed if the internal serialization
-    /// lock was poisoned by an earlier backing-store panic (still dropping and scrubbing
-    /// `new_keys`).
-    pub fn replace_keys(&self, new_keys: SlotKeyRing) -> Result<(), SlotSealError> {
+    /// lock was poisoned by an earlier backing-store panic (still dropping `new_keys`).
+    pub fn replace_keys<K: DekWrapPort + 'static>(&self, new_keys: K) -> Result<(), SlotSealError> {
         let mut st = self.lock_state()?;
         st.keys = Box::new(new_keys);
         st.last_active_slot.clear();
@@ -373,7 +405,7 @@ where
         raw: &[u8],
         expected_slot: SlotId,
         expected_space_binding: [u8; 32],
-        keys: &dyn KeyProvider,
+        keys: &dyn DekWrapPort,
     ) -> SlotProbe {
         let unsealed = match unseal_slot_bytes(
             raw,
@@ -384,8 +416,7 @@ where
             &self.crypto,
         ) {
             Ok(u) => u,
-            Err(SlotSealError::KeyUnwrapFailed) => return SlotProbe::KeyUnwrapFailed,
-            Err(err) => return SlotProbe::Corrupt(err),
+            Err(err) => return SlotProbe::from_slot_error(err),
         };
 
         match decode_lmnkl_structural_with_port(
@@ -399,7 +430,7 @@ where
                 save_seq: unsealed.header.save_seq,
                 used_recovery_only: unsealed.used_recovery_only,
             })),
-            Err(e) => SlotProbe::Corrupt(SlotSealError::StateIo(e)),
+            Err(e) => SlotProbe::from_slot_error(SlotSealError::StateIo(e)),
         }
     }
 
@@ -408,7 +439,7 @@ where
         phys_path: &ValidatedRelKey,
         expected_slot: SlotId,
         expected_space_binding: [u8; 32],
-        keys: &dyn KeyProvider,
+        keys: &dyn DekWrapPort,
     ) -> Result<SlotProbe, SlotSealError> {
         let raw = match self.read_raw_slot(phys_path)? {
             Ok(raw) => raw,
@@ -424,8 +455,8 @@ where
         phys_path: &ValidatedRelKey,
         expected_slot: SlotId,
         expected_space_binding: [u8; 32],
-        preferred_keys: &dyn KeyProvider,
-        fallback_keys: &dyn KeyProvider,
+        preferred_keys: &dyn DekWrapPort,
+        fallback_keys: &dyn DekWrapPort,
     ) -> Result<SlotProbe, SlotSealError> {
         let raw = match self.read_raw_slot(phys_path)? {
             Ok(raw) => raw,
@@ -504,7 +535,7 @@ where
         &self,
         target: SealWriteTarget<'_>,
         state: &DormantSpaceState,
-        keys: &dyn KeyProvider,
+        keys: &dyn DekWrapPort,
     ) -> Result<(), SlotSealError> {
         let inner = ScrubVecGuard::new(encode_lmnkl_with_port(
             state,
@@ -571,12 +602,16 @@ where
             SlotHealth::Healthy { active_slot, .. }
             | SlotHealth::DegradedCorruptPeer { active_slot, .. } => active_slot,
         };
-        st.last_active_slot
-            .insert(rel_path.to_string(), (active_slot, loaded.save_seq));
+        if loaded.used_recovery_only {
+            st.last_active_slot.remove(rel_path);
+        } else {
+            st.last_active_slot
+                .insert(rel_path.to_string(), (active_slot, loaded.save_seq));
+        }
         Ok(Some((loaded.state, health)))
     }
 
-    /// Strictly read-only 36-state load over `<stem>.a.lmnkl` and `<stem>.b.lmnkl` (`0` writes,
+    /// Strictly read-only 64-state load over `<stem>.a.lmnkl` and `<stem>.b.lmnkl` (`0` writes,
     /// `0` quarantines, `0` deletes; safe on read-only mounts and deterministic under `INV-10`).
     ///
     /// # Errors
@@ -610,7 +645,7 @@ where
             return Err(SlotSealError::EphemeralPersistDenied);
         }
         let mut st = self.lock_state()?;
-        if st.keys.primary_kek().is_none() {
+        if !st.keys.supports_role(WrapKeyRole::Primary) {
             return Err(SlotSealError::PrimaryKekRequired);
         }
         let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
@@ -643,6 +678,9 @@ where
                     (SlotId::SlotA, next_seq)
                 }
                 Some((loaded, health)) => {
+                    if loaded.used_recovery_only {
+                        return Err(SlotSealError::PrimaryKekRequired);
+                    }
                     Self::enforce_high_water_locked(&mut st, rel_path, loaded.save_seq)?;
                     let active_slot = match health {
                         SlotHealth::Healthy { active_slot, .. }
@@ -699,7 +737,7 @@ where
             return Err(SlotSealError::EphemeralPersistDenied);
         }
         let mut st = self.lock_state()?;
-        if st.keys.primary_kek().is_none() {
+        if !st.keys.supports_role(WrapKeyRole::Primary) {
             return Err(SlotSealError::PrimaryKekRequired);
         }
         let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
@@ -788,13 +826,13 @@ where
         &self,
         rel_path: &str,
         expect: StateLoadExpectation,
-        old_keys: &dyn KeyProvider,
-        new_keys: &dyn KeyProvider,
+        old_keys: &dyn DekWrapPort,
+        new_keys: &dyn DekWrapPort,
     ) -> Result<SaveReceipt, SlotSealError> {
         if self.mode == PersistenceMode::Ephemeral {
             return Err(SlotSealError::EphemeralPersistDenied);
         }
-        if new_keys.primary_kek().is_none() {
+        if !new_keys.supports_role(WrapKeyRole::Primary) {
             return Err(SlotSealError::PrimaryKekRequired);
         }
         let mut st = self.lock_state()?;
@@ -890,7 +928,7 @@ where
             return Err(SlotSealError::SpaceBindingMismatch);
         }
         let mut st = self.lock_state()?;
-        if st.keys.recovery_kek().is_none() {
+        if !st.keys.supports_role(WrapKeyRole::Recovery) {
             return Err(SlotSealError::RecoveryKekRequired);
         }
         let Some((state, health)) = self.load_with_health_locked(&mut st, rel_path, expect)? else {
@@ -940,10 +978,10 @@ where
             return Err(SlotSealError::EphemeralPersistDenied);
         }
         let mut st = self.lock_state()?;
-        if st.keys.primary_kek().is_none() {
+        if !st.keys.supports_role(WrapKeyRole::Primary) {
             return Err(SlotSealError::PrimaryKekRequired);
         }
-        if st.keys.recovery_kek().is_none() {
+        if !st.keys.supports_role(WrapKeyRole::Recovery) {
             return Err(SlotSealError::RecoveryKekRequired);
         }
         let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
@@ -1012,9 +1050,9 @@ where
         {
             Ok(Some(bytes)) => {
                 let raw = ScrubVecGuard::new(bytes);
-                match LmslHeader::decode(&raw) {
-                    Ok(h) if h.save_seq > 0 => Ok(ReleaseDeleteRank::ValidHeaderSeq(h.save_seq)),
-                    _ => Ok(ReleaseDeleteRank::AbsentOrCorrupt),
+                match peek_lmsl_release_save_seq(&raw) {
+                    Some(seq) => Ok(ReleaseDeleteRank::ValidHeaderSeq(seq)),
+                    None => Ok(ReleaseDeleteRank::AbsentOrCorrupt),
                 }
             }
             Ok(None) | Err(StorageError::Acl(_)) | Err(StorageError::LimitExceeded) => {
@@ -1039,6 +1077,9 @@ where
         let rel_key = ValidatedRelKey::parse(rel_path)?;
         let stem_key = ValidatedRelKey::parse(&rel_path[..rel_path.len() - 6])?;
         if self.mode == PersistenceMode::Ephemeral {
+            let mut st = self.lock_state()?;
+            st.high_water_save_seq.remove(rel_path);
+            st.last_active_slot.remove(rel_path);
             return Ok(());
         }
         let mut st = self.lock_state()?;

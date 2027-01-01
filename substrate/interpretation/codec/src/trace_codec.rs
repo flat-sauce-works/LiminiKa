@@ -124,7 +124,9 @@ pub enum TraceCodecError {
         /// Lower scheme identifier observed on the wire.
         found: u16,
     },
-    /// Level-2 DEK unwrap failed under the supplied [`crate::ports::SlotKek`].
+    /// External key-wrap provider was temporarily unavailable (`Lacuna::Unobserved`).
+    KeyProviderUnavailable,
+    /// Level-2 DEK unwrap failed under the supplied [`crate::key_wrap::DekWrapPort`].
     KeyUnwrapFailed,
     /// Level-2 payload AEAD authentication or zero-padding verification failed.
     AuthenticationFailed,
@@ -158,6 +160,9 @@ impl fmt::Display for TraceCodecError {
                 f,
                 "LMSR seal scheme downgrade rejected: found {found} < min {min_required}"
             ),
+            Self::KeyProviderUnavailable => {
+                f.write_str("LMSR key-wrap provider temporarily unavailable")
+            }
             Self::KeyUnwrapFailed => f.write_str("LMSR DEK unwrap failed"),
             Self::AuthenticationFailed => f.write_str("LMSR payload authentication failed"),
             Self::LimitExceeded => f.write_str("trace or replay payload ceiling exceeded"),

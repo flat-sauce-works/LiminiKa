@@ -16,8 +16,7 @@ use liminika_runtime::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
     CONTAINER_PROFILE_TRACE, ContainerError, ContainerView, CryptoFrameKind, CryptoFramePolicy,
     FramingReject, HashScheme, IngressEventKind, IngressSkeletonEntry, IntegrityError,
-    IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE, LMSL_BUCKET_ALIGNMENT,
-    LMSL_HEADER_BYTES, LMSL_MAGIC, LMSL_MAX_BUCKET_BYTES, LMSL_TAG_BYTES,
+    IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE, LMSL_HEADER_BYTES, LMSL_MAGIC,
     LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Lacuna, Level1ShadowTraceBundle, Level1TraceBundle,
     Level2ReplayPayload, LmnkPackageBuilder, SEAL_SCHEME_XCHACHA20_POLY1305,
     SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
@@ -51,17 +50,7 @@ use crate::shadow::verify::{
     VerifyTargetSelector, VerifyViolation, run_conformance_for_target_with_hits,
 };
 
-const LMSL_FRAME_POLICY_MIN1: SealFramePolicy = SealFramePolicy {
-    magic: LMSL_MAGIC,
-    expected_version: 1,
-    active_scheme: SEAL_SCHEME_XCHACHA20_POLY1305,
-    active_header_bytes: LMSL_HEADER_BYTES,
-    require_zero_flags: false,
-    min_seal_scheme: 1,
-    bucket_alignment: LMSL_BUCKET_ALIGNMENT,
-    max_bucket_bytes: LMSL_MAX_BUCKET_BYTES,
-    tag_bytes: LMSL_TAG_BYTES,
-};
+const LMSL_FRAME_POLICY_MIN1: SealFramePolicy = SealFramePolicy::for_lmsl(1);
 
 /// Verifier-side synthetic fault modes for positive-control self-tests (`0` production toggles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -618,14 +607,14 @@ impl<B: IntegrityTargetBackend> IntegrityVerifyTarget<B> {
         let mut pq_lmsl = vec![0u8; LMSL_HEADER_BYTES + 4_096 + 32];
         pq_lmsl[0..4].copy_from_slice(&LMSL_MAGIC);
         pq_lmsl[4..6].copy_from_slice(&1u16.to_le_bytes());
-        pq_lmsl[6..8].copy_from_slice(&2u16.to_le_bytes());
+        pq_lmsl[6..8].copy_from_slice(&3u16.to_le_bytes());
         pq_lmsl[8..10].copy_from_slice(&(LMSL_HEADER_BYTES as u16).to_le_bytes());
         pq_lmsl[12..16].copy_from_slice(&4_096u32.to_le_bytes());
         let lmsl_res = classify_seal_frame(
             Unclassified::new(pq_lmsl.as_slice()),
             LMSL_FRAME_POLICY_MIN1,
         );
-        if !matches!(lmsl_res, Err(FramingReject::UnsupportedScheme(2)))
+        if !matches!(lmsl_res, Err(FramingReject::UnsupportedScheme(3)))
             || lmsl_res.err().map(FramingReject::lacuna) != Some(Lacuna::Exterior)
         {
             return Err(fail(
@@ -636,9 +625,9 @@ impl<B: IntegrityTargetBackend> IntegrityVerifyTarget<B> {
             ));
         }
 
-        let mut min3_policy = LMSL_FRAME_POLICY_MIN1;
-        min3_policy.min_seal_scheme = 3;
-        let dg_lac = classify_seal_frame(Unclassified::new(pq_lmsl.as_slice()), min3_policy)
+        let mut min4_policy = LMSL_FRAME_POLICY_MIN1;
+        min4_policy.min_seal_scheme = 4;
+        let dg_lac = classify_seal_frame(Unclassified::new(pq_lmsl.as_slice()), min4_policy)
             .err()
             .map(FramingReject::lacuna);
         let mut bad_zero = pq_lmsl;

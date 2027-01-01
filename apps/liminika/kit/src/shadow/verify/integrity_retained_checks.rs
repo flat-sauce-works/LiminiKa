@@ -503,11 +503,11 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
         ));
     }
 
-    // Future PQ `LMSN` (`seal_scheme_id = 2`, valid 4 KiB bucket + 32 B PQ tag) -> `Exterior`.
+    // Future PQ `LMSN` (`seal_scheme_id = 3`, valid 4 KiB bucket + 32 B PQ tag) -> `Exterior`.
     let mut pq_lmsn = vec![0u8; LMSN_HEADER_BYTES + 4_096 + 32];
     pq_lmsn[0..4].copy_from_slice(&LMSN_MAGIC);
     pq_lmsn[4..6].copy_from_slice(&1u16.to_le_bytes());
-    pq_lmsn[6..8].copy_from_slice(&2u16.to_le_bytes());
+    pq_lmsn[6..8].copy_from_slice(&3u16.to_le_bytes());
     pq_lmsn[8..10].copy_from_slice(&(LMSN_HEADER_BYTES as u16).to_le_bytes());
     pq_lmsn[12..16].copy_from_slice(&4_096u32.to_le_bytes());
     let pq_err = unseal_confined_retained_node(
@@ -520,7 +520,7 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
         backend,
     )
     .err();
-    if pq_err != Some(RetainedStoreError::UnsupportedSealScheme(2))
+    if pq_err != Some(RetainedStoreError::UnsupportedSealScheme(3))
         || pq_err.map(RetainedStoreError::lacuna) != Some(Lacuna::Exterior)
     {
         return Err(fail(

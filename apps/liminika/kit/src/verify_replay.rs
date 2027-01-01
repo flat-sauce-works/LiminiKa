@@ -14,7 +14,7 @@ use std::sync::Arc;
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 use liminika_runtime::{
     AeadCipherPort, ConfinedReplaySnapshot, DigestPort, GraphBlueprint, Level1ReplayReport,
-    Level2ReplayPayload, LocalBlobStore, Runtime, SimulationReport, SlotKek, TelemetryScope,
+    Level2ReplayPayload, LocalBlobStore, Runtime, SimulationReport, TelemetryScope,
     TempNonceSource, TopologyGraph, encode_level1_shadow_trace_container, format_ddmin_map_json,
     format_ddmin_map_mermaid, replay_level1_skeleton, replay_level2_sealed_snapshot,
     store_level2_replay_blob,
@@ -219,7 +219,7 @@ pub fn verify_board_level1_replay(
 }
 
 /// Seals and persists an opt-in Level-2 `LMSR` two-tier DEK-wrap AEAD replay snapshot into any
-/// [`LocalBlobStore`] using injected `cipher` and `nonce_source` (WASM-compatible).
+/// [`LocalBlobStore`] using injected `keys`, `cipher`, and `nonce_source` (WASM-compatible).
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] on sealing, `PathGuard`, ACL, or storage failure.
@@ -227,7 +227,7 @@ pub fn store_level2_snapshot_with_ports(
     store: &dyn LocalBlobStore,
     blob_key: &str,
     payload: &Level2ReplayPayload<'_>,
-    kek: &SlotKek,
+    keys: &dyn liminika_runtime::DekWrapPort,
     cipher: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<usize, KitError> {
@@ -235,7 +235,7 @@ pub fn store_level2_snapshot_with_ports(
         store,
         blob_key,
         payload,
-        kek,
+        keys,
         cipher,
         nonce_source,
     )?)
@@ -252,37 +252,38 @@ pub fn store_level2_snapshot(
     store: &dyn LocalBlobStore,
     blob_key: &str,
     payload: &Level2ReplayPayload<'_>,
-    kek: &SlotKek,
+    keys: &dyn liminika_runtime::DekWrapPort,
 ) -> Result<usize, KitError> {
     store_level2_snapshot_with_ports(
         store,
         blob_key,
         payload,
-        kek,
+        keys,
         &AuditedCryptoProvider,
         &OsNonceSource::new(),
     )
 }
 
 /// Runs Level-1 skeleton Replay and verifies + decrypts the bound opt-in Level-2 `LMSR` AEAD
-/// snapshot stored in any [`LocalBlobStore`] using injected `crypto` (WASM-compatible).
+/// snapshot stored in any [`LocalBlobStore`] using injected `keys` and `crypto`
+/// (WASM-compatible).
 ///
 /// # Errors
-/// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
-/// cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` mismatch.
+/// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong key-wrap
+/// provider, cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` mismatch.
 pub fn replay_level2_snapshot_with_ports<C>(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],
     store: &dyn LocalBlobStore,
     blob_key: &str,
-    kek: &SlotKek,
+    keys: &dyn liminika_runtime::DekWrapPort,
     crypto: &C,
 ) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), KitError>
 where
     C: DigestPort + AeadCipherPort,
 {
     Ok(replay_level2_sealed_snapshot(
-        blueprint, l1_bytes, store, blob_key, kek, crypto,
+        blueprint, l1_bytes, store, blob_key, keys, crypto,
     )?)
 }
 
@@ -291,22 +292,22 @@ where
 /// (`feature = "native"`).
 ///
 /// # Errors
-/// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
-/// cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` mismatch.
+/// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong key-wrap
+/// provider, cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` mismatch.
 #[cfg(feature = "native")]
 pub fn replay_level2_snapshot(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],
     store: &dyn LocalBlobStore,
     blob_key: &str,
-    kek: &SlotKek,
+    keys: &dyn liminika_runtime::DekWrapPort,
 ) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), KitError> {
     replay_level2_snapshot_with_ports(
         blueprint,
         l1_bytes,
         store,
         blob_key,
-        kek,
+        keys,
         &AuditedCryptoProvider,
     )
 }

@@ -23,7 +23,7 @@
 //! - [`state_io`]: Pure `R1` inner `.lmnkl` container codec (`encode_lmnkl_with_port` /
 //!   `decode_lmnkl_for_space_with_port`).
 //! - [`seal`]: Pure `R1` Per-File Slot Seal (`224 B` `LMSL` frame, `KeyWrap[2]`, 4 KiB
-//!   buckets, 36-state [`SealedSlotPipeline`], [`SealedExportLease`]).
+//!   buckets, 64-state [`SealedSlotPipeline`], [`SealedExportLease`]).
 //! - [`blueprint`]: Static graph blueprint types, deterministic CRC32 digests, public-eligibility
 //!   predicate, and fail-closed [`audit_blueprint`] SSOT producing [`AuditedBlueprint`].
 //! - [`spec_compiler`]: Pure `R1` `.lmnk` specification compiler to [`GraphBlueprint`] and
@@ -57,6 +57,8 @@ pub mod confined_retained_store;
 pub mod framing;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
 pub mod integrity_codec;
+/// Pure `R1` non-exposed envelope key-wrapping port and boundary value types (`LMSL`/`LMSR`/`LMSN`).
+pub mod key_wrap;
 /// Pure `R1` strict numeric loopback host, endpoint, and bind-spec value types (`0 std::net`).
 pub mod loopback;
 /// Pure `R1` PKZIP Store-only `.lmnkp` package builder and three-stage verifier.
@@ -75,7 +77,7 @@ pub mod retained_checkpoint;
 pub mod retained_seal;
 /// Pure `R1` domain-agnostic `4^d` opaque folded retained store over `.lmnkb` / `LMSN`.
 pub mod retained_store;
-/// Pure `R1` Per-File Slot Seal (`224 B` `LMSL` frame, 36-state `SealedSlotPipeline`).
+/// Pure `R1` Per-File Slot Seal (`LMSL` frame, 64-state `SealedSlotPipeline`).
 pub mod seal;
 /// Pure `R1` `.lmnk` specification compiler to `GraphBlueprint` and `AuditedBlueprint`.
 pub mod spec_compiler;
@@ -107,12 +109,14 @@ pub const EXT_BASE: &str = "lmnkb";
 
 pub use liminika_spec::{LMNK_SPEC_MAX_IDENT_LEN, SpecDocument};
 
+pub use self::aead_seal::SealDek;
 pub use self::base_artifact::*;
 pub use self::blueprint::*;
 pub use self::clock::*;
 pub use self::confined_retained_store::*;
 pub use self::framing::*;
 pub use self::integrity_codec::*;
+pub use self::key_wrap::*;
 pub use self::loopback::*;
 pub use self::package::*;
 pub use self::path_policy::*;

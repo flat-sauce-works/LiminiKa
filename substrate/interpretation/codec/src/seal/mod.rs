@@ -8,7 +8,7 @@
 //! - Natural 8-byte-aligned `224 B` `LMSL` outer frame with `KeyWrap[2]` (Primary Device KEK +
 //!   optional Recovery Portable KEK), double-AAD XChaCha20-Poly1305 sealing, and 4 KiB padded
 //!   payload buckets hiding all space names, paths, `topology_crc32`, and wall-clock timestamps.
-//! - Exhaustive 36-state (`6 x 6`) strictly read-only [`SealedSlotPipeline::load_with_health`],
+//! - Exhaustive 64-state (`8 x 8`) strictly read-only [`SealedSlotPipeline::load_with_health`],
 //!   unconditionally fail-closed on `TransientIo` and `KeyUnwrapFailed` (defeating unauthenticated
 //!   `save_seq` rollback attacks).
 //! - Explicit `N + 1` [`SealedSlotPipeline::heal_degraded_slot`], crash-resumable 2-slot
@@ -21,7 +21,7 @@ use std::fmt;
 use liminika_core::MAX_CONTAINER_BYTES;
 
 use crate::blueprint::RootDomain;
-use crate::framing::{DigestPort, HashScheme};
+use crate::framing::{DigestPort, HashScheme, MAX_SEAL_HEADER_BYTES};
 use crate::path_policy::PathGuardError;
 use crate::ports::{AclEnforceError, CryptoError, StorageError, ct_eq_32, ct_is_zero_32};
 use crate::state_io::StateIoError;
@@ -31,7 +31,7 @@ use crate::state_store::{
 
 /// Low-level `LMSL` `224 B` seal framing, 4 KiB bucket padding, and double-AAD seal/unseal.
 pub mod frame;
-/// Strict 2-slot 36-state `SealedSlotPipeline` implementing [`crate::state_store::SpaceStateStore`].
+/// Strict 2-slot 64-state `SealedSlotPipeline` implementing [`crate::state_store::SpaceStateStore`].
 pub mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
@@ -55,9 +55,9 @@ pub const LMSL_TAG_BYTES: usize = 16;
 pub const LMSL_BUCKET_ALIGNMENT: usize = 4096;
 /// Maximum allowed ciphertext bucket size (`64 MiB`, exact multiple of `4,096 B`).
 pub const LMSL_MAX_BUCKET_BYTES: usize = MAX_CONTAINER_BYTES;
-/// Maximum allowed total `LMSL` frame size (`224 B + 64 MiB + 16 B`).
+/// Maximum allowed total `LMSL` frame size (`8,192 B` max header + `64 MiB` bucket + `16 B` tag).
 pub const LMSL_MAX_FRAME_BYTES: u64 =
-    (LMSL_HEADER_BYTES + LMSL_MAX_BUCKET_BYTES + LMSL_TAG_BYTES) as u64;
+    (MAX_SEAL_HEADER_BYTES + LMSL_MAX_BUCKET_BYTES + LMSL_TAG_BYTES) as u64;
 
 /// `keywrap_flags` bit `0`: `KeyWrap[0]` (Primary Device KEK) is present.
 pub const KEYWRAP_FLAG_PRIMARY: u8 = 0b01;
@@ -202,9 +202,15 @@ pub struct SaveReceipt {
 ///     consume(w);
 /// }
 /// ```
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct HumanExportWitness {
     space_binding_blake3: [u8; 32],
+}
+
+impl fmt::Debug for HumanExportWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HumanExportWitness([REDACTED])")
+    }
 }
 
 impl HumanExportWitness {
@@ -332,6 +338,22 @@ impl fmt::Display for SlotRecoveryAction {
     }
 }
 
+/// Single-SSOT quarantine eligibility classification derived from [`SlotSealError`].
+///
+/// Only confirmed structural, cryptographic, or inner semantic corruption (`ConfirmedCorrupt`)
+/// may downgrade a peer slot to [`SlotHealth::DegradedCorruptPeer`] or be quarantined.
+/// Transient backing-store I/O, temporary external key-provider unavailability
+/// ([`liminika_liminal::Lacuna::Unobserved`]), key-unwrap mismatches, OS ACL failures, and
+/// unsupported future format/scheme versions ([`liminika_liminal::Lacuna::Exterior`]) strictly
+/// classify as `DoNotQuarantine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotQuarantineEligibility {
+    /// Confirmed corruption eligible for degraded peer reporting and explicit quarantine.
+    ConfirmedCorrupt,
+    /// Non-corrupt operational, key-provider, ACL, or future-version failure; never quarantine.
+    DoNotQuarantine,
+}
+
 /// Structured fail-closed error returned across the Per-File Slot Seal boundary (`Copy`, zero
 /// raw strings; satisfies `EA-04` `NoRawStringInSecurityError`).
 #[non_exhaustive]
@@ -343,6 +365,9 @@ pub enum SlotSealError {
     PathGuard(PathGuardError),
     /// Transient backing-store OS I/O error (`ErrorKind` only; never falls back to older slot).
     TransientIo(std::io::ErrorKind),
+    /// External key-wrap provider was temporarily unavailable (`Lacuna::Unobserved`; fail-closed
+    /// without fallback or `.corrupt` quarantine).
+    KeyProviderUnavailable,
     /// Owner-only OS ACL enforcement or verification failed (persistent tamper/misconfiguration;
     /// fail-closed without falling back to the peer slot).
     Acl(AclEnforceError),
@@ -357,7 +382,7 @@ pub enum SlotSealError {
     AuthenticationFailed,
     /// Outer `LMSL` `format_version` was unsupported (`!= 1`).
     UnsupportedFormatVersion(u16),
-    /// Outer `LMSL` `seal_scheme_id` was unsupported (`!= 1`).
+    /// Outer `LMSL` `seal_scheme_id` was unsupported (`>= 3`).
     UnsupportedSealScheme(u16),
     /// Slot used a `seal_scheme_id` below the configured `min_seal_scheme` floor.
     SealSchemeDowngrade {
@@ -375,8 +400,8 @@ pub enum SlotSealError {
     },
     /// Outer `LMSL` `space_binding_blake3` disagreed with the target space's expected binding.
     SpaceBindingMismatch,
-    /// All present `KeyWrap` entries failed unwrap with the active `KeyProvider` (unconditionally
-    /// fail-closed without trusting unauthenticated `save_seq`).
+    /// All present `KeyWrap` entries failed unwrap with the active [`crate::key_wrap::DekWrapPort`]
+    /// (unconditionally fail-closed without trusting unauthenticated `save_seq`).
     KeyUnwrapFailed,
     /// Slot pair violated A/B state-machine integrity (e.g., `Valid(N) == Valid(N)` clone or
     /// both slots corrupt).
@@ -406,15 +431,55 @@ pub enum SlotSealError {
 }
 
 impl SlotSealError {
+    /// Single-SSOT decision determining whether this error represents confirmed slot corruption
+    /// eligible for degraded peer reporting or quarantine versus a non-corrupt failure.
+    #[inline]
+    #[must_use]
+    pub const fn quarantine_eligibility(&self) -> SlotQuarantineEligibility {
+        match self {
+            Self::MalformedFrame
+            | Self::AuthenticationFailed
+            | Self::SealSchemeDowngrade { .. }
+            | Self::SlotIdMismatch { .. }
+            | Self::SpaceBindingMismatch
+            | Self::IntegrityUndefined
+            | Self::RollbackDetected { .. }
+            | Self::Crypto(
+                CryptoError::AeadAuthFailed
+                | CryptoError::SignatureVerificationFailed
+                | CryptoError::MalformedPayload,
+            ) => SlotQuarantineEligibility::ConfirmedCorrupt,
+            Self::StateIo(StateIoError::UnsupportedSchema(_)) => {
+                SlotQuarantineEligibility::DoNotQuarantine
+            }
+            Self::StateIo(_) => SlotQuarantineEligibility::ConfirmedCorrupt,
+            Self::EphemeralPersistDenied
+            | Self::PathGuard(_)
+            | Self::TransientIo(_)
+            | Self::KeyProviderUnavailable
+            | Self::Acl(_)
+            | Self::KeyUnwrapFailed
+            | Self::UnsupportedFormatVersion(_)
+            | Self::UnsupportedSealScheme(_)
+            | Self::SaveSeqOverflow
+            | Self::PrimaryKekRequired
+            | Self::RecoveryKekRequired
+            | Self::NoDegradedSlot
+            | Self::AlreadyExists
+            | Self::NotFound
+            | Self::Crypto(_) => SlotQuarantineEligibility::DoNotQuarantine,
+        }
+    }
+
     /// Classifies this structured slot-seal failure into an actionable [`SlotRecoveryAction`]
     /// suitable for caller workflows and machine-readable diagnostics.
     #[inline]
     #[must_use]
     pub const fn recovery_action(&self) -> SlotRecoveryAction {
         match self {
-            Self::TransientIo(_) | Self::Crypto(CryptoError::RngFailed) => {
-                SlotRecoveryAction::RetryTransientIo
-            }
+            Self::TransientIo(_)
+            | Self::KeyProviderUnavailable
+            | Self::Crypto(CryptoError::RngFailed) => SlotRecoveryAction::RetryTransientIo,
             Self::KeyUnwrapFailed | Self::PrimaryKekRequired | Self::RecoveryKekRequired => {
                 SlotRecoveryAction::RecoveryKeyRequired
             }
@@ -454,6 +519,9 @@ impl fmt::Display for SlotSealError {
             Self::EphemeralPersistDenied => f.write_str("slot seal write denied in ephemeral mode"),
             Self::PathGuard(e) => write!(f, "slot seal path guard error: {e}"),
             Self::TransientIo(kind) => write!(f, "slot seal transient I/O error: {kind:?}"),
+            Self::KeyProviderUnavailable => {
+                f.write_str("slot seal key-wrap provider temporarily unavailable")
+            }
             Self::Acl(e) => write!(f, "slot seal ACL verification/enforcement error: {e}"),
             Self::Crypto(e) => write!(f, "slot seal crypto error: {e}"),
             Self::StateIo(e) => write!(f, "slot seal inner state error: {e}"),
@@ -542,6 +610,7 @@ impl From<SlotSealError> for StateStoreError {
             SlotSealError::EphemeralPersistDenied => Self::EphemeralPersistDenied,
             SlotSealError::PathGuard(e) => Self::PathGuard(e),
             SlotSealError::TransientIo(kind) => Self::Io(kind),
+            SlotSealError::KeyProviderUnavailable => Self::Io(std::io::ErrorKind::NotConnected),
             SlotSealError::AlreadyExists => Self::Io(std::io::ErrorKind::AlreadyExists),
             SlotSealError::StateIo(e) => Self::from(e),
             SlotSealError::SpaceBindingMismatch => {
