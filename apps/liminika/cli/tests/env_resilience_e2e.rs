@@ -189,11 +189,12 @@ fn japanese_and_space_path_works_across_slot_store_append_log_and_serve_e2e() {
     let store = open_fs_slot_store(&store_root).expect("open FsSlotStore in jp+space dir");
 
     let payload = b"LMNK_SLOT_ENV_RESILIENCE_PAYLOAD_01";
+    let alpha_key = liminika_runtime::ValidatedRelKey::parse("spaces/alpha.lmnkl").expect("key");
     store
-        .write_confined_slot_atomic("spaces/alpha.lmnkl", payload, true)
+        .write_confined_slot_atomic(&alpha_key, payload)
         .expect("write slot in jp+space dir");
     let loaded = store
-        .read_confined_slot("spaces/alpha.lmnkl", 4096)
+        .read_confined_slot(&alpha_key, 4096)
         .expect("read slot in jp+space dir")
         .expect("slot present");
     assert_eq!(loaded, payload);

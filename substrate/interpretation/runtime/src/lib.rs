@@ -75,9 +75,9 @@ pub mod window_frame;
 
 pub use liminika_codec::{
     EXT_BASE, EXT_BLUEPRINT, EXT_CACHE, EXT_LOCAL_STATE, EXT_PACKAGE, RUNTIME_BOUND_AXES,
-    base_artifact, blueprint, clock, confined_retained_store, framing, integrity_codec, package,
-    path_policy, ports, provenance, retained_checkpoint, retained_seal, retained_store, seal,
-    spec_compiler, state_io, state_store, trace_codec,
+    base_artifact, blueprint, clock, confined_retained_store, framing, integrity_codec, loopback,
+    package, path_policy, ports, provenance, retained_checkpoint, retained_seal, retained_store,
+    seal, spec_compiler, state_io, state_store, trace_codec,
 };
 
 pub use liminika_codec::LMNK_SPEC_MAX_IDENT_LEN;
@@ -87,6 +87,7 @@ pub use liminika_codec::clock::*;
 pub use liminika_codec::confined_retained_store::*;
 pub use liminika_codec::framing::*;
 pub use liminika_codec::integrity_codec::*;
+pub use liminika_codec::loopback::*;
 pub use liminika_codec::package::*;
 pub use liminika_codec::path_policy::*;
 pub use liminika_codec::ports::*;

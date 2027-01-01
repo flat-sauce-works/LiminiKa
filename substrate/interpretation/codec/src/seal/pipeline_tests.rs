@@ -18,6 +18,7 @@ use crate::framing::{
     SignatureVerifierPort,
 };
 use crate::integrity_codec::IntegrityPolicy;
+use crate::path_policy::ValidatedRelKey;
 use crate::ports::{
     AclEnforceError, CounterNonceSource, CryptoError, KeyProvider, MemorySlotStore, RawSlotStore,
     SlotKek, SlotKeyRing, StorageError, ct_is_zero_32,
@@ -201,7 +202,12 @@ struct FaultStore {
 }
 
 impl RawSlotStore for FaultStore {
-    fn read_confined_slot(&self, rel: &str, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
+    fn read_confined_slot(
+        &self,
+        rel_key: &ValidatedRelKey,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let rel = rel_key.as_str();
         self.read_calls.fetch_add(1, Ordering::SeqCst);
         if self.arm_panic.load(Ordering::SeqCst) {
             panic!("intentional mock store panic to poison pipeline mutex");
@@ -212,39 +218,36 @@ impl RawSlotStore for FaultStore {
         if self.fail_slot_b_io.load(Ordering::SeqCst) && rel.ends_with(".b.lmnkl") {
             return Err(StorageError::TransientIo(std::io::ErrorKind::WouldBlock));
         }
-        self.inner.read_confined_slot(rel, max)
+        self.inner.read_confined_slot(rel_key, max)
     }
 
     fn write_confined_slot_atomic(
         &self,
-        rel: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
         let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
         let target = self.fail_on_write.load(Ordering::SeqCst);
         if target != 0 && n == target {
             return Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted));
         }
-        self.inner
-            .write_confined_slot_atomic(rel, bytes, owner_only)
+        self.inner.write_confined_slot_atomic(rel_key, bytes)
     }
 
     fn write_confined_slot_create_new(
         &self,
-        rel: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
-        self.inner
-            .write_confined_slot_create_new(rel, bytes, owner_only)
+        self.inner.write_confined_slot_create_new(rel_key, bytes)
     }
 
-    fn quarantine_corrupt(&self, rel: &str) {
-        self.inner.quarantine_corrupt(rel);
+    fn quarantine_corrupt(&self, rel_key: &ValidatedRelKey) {
+        self.inner.quarantine_corrupt(rel_key);
     }
 
-    fn delete_slot(&self, rel: &str) -> Result<(), StorageError> {
+    fn delete_slot(&self, rel_key: &ValidatedRelKey) -> Result<(), StorageError> {
+        let rel = rel_key.as_str();
         if !rel.ends_with(".corrupt") {
             let n = self.slot_deletes.fetch_add(1, Ordering::SeqCst) + 1;
             let fail_at = self.fail_on_delete.load(Ordering::SeqCst);
@@ -253,11 +256,11 @@ impl RawSlotStore for FaultStore {
             }
             self.delete_log.lock().unwrap().push(rel.to_string());
         }
-        self.inner.delete_slot(rel)
+        self.inner.delete_slot(rel_key)
     }
 
-    fn sweep_orphan_temps(&self, rel: &str) -> Result<usize, StorageError> {
-        self.inner.sweep_orphan_temps(rel)
+    fn sweep_orphan_temps(&self, rel_key: &ValidatedRelKey) -> Result<usize, StorageError> {
+        self.inner.sweep_orphan_temps(rel_key)
     }
 }
 
@@ -362,14 +365,18 @@ fn mk_exp(crc: u32, bind: [u8; 32]) -> StateLoadExpectation {
     }
 }
 
+fn rk(raw: &str) -> ValidatedRelKey {
+    ValidatedRelKey::parse(raw).expect("valid test rel key")
+}
+
 fn rd(s: &impl RawSlotStore, rel: &str) -> Vec<u8> {
-    s.read_confined_slot(rel, LMSL_MAX_FRAME_BYTES)
+    s.read_confined_slot(&rk(rel), LMSL_MAX_FRAME_BYTES)
         .unwrap()
         .unwrap()
 }
 
 fn wr(s: &impl RawSlotStore, rel: &str, bytes: &[u8]) {
-    s.write_confined_slot_atomic(rel, bytes, true).unwrap();
+    s.write_confined_slot_atomic(&rk(rel), bytes).unwrap();
 }
 
 type Pipe<S> = SealedSlotPipeline<S, TestAuthCipher, CounterNonceSource>;
@@ -399,7 +406,7 @@ fn uns_e(raw: &[u8], slot: S, bind: [u8; 32], min: u16, ring: &SlotKeyRing) -> E
         .unwrap()
 }
 fn del(s: &impl RawSlotStore, rel: &str) {
-    s.delete_slot(rel).unwrap();
+    s.delete_slot(&rk(rel)).unwrap();
 }
 
 #[test]
@@ -687,8 +694,8 @@ fn persistent_release_deletes_older_slot_first_defeating_crash_resurrection_and_
     pipe.raw_store().fail_on_delete.store(0, Ordering::SeqCst);
     pipe.persistent_release_space(rel).unwrap();
     assert!(pipe.load_with_health(rel, exp).unwrap().is_none());
-    let k1 = pipe.raw_store().read_confined_slot(keep1, 64).unwrap();
-    let k2 = pipe.raw_store().read_confined_slot(keep2, 64).unwrap();
+    let k1 = pipe.raw_store().read_confined_slot(&rk(keep1), 64).unwrap();
+    let k2 = pipe.raw_store().read_confined_slot(&rk(keep2), 64).unwrap();
     assert_eq!(
         (k1, k2),
         (
@@ -736,7 +743,7 @@ fn rotate_kek_reads_each_slot_strictly_once_under_dual_key_probe() {
     for (path, k1, k2, kind) in cases {
         pipe.raw_store().read_calls.store(0, Ordering::SeqCst);
         let p = pipe
-            .probe_single_slot_dual_keys(path, S::SlotA, bind, k1, k2)
+            .probe_single_slot_dual_keys(&rk(path), S::SlotA, bind, k1, k2)
             .unwrap();
         assert_eq!(pipe.raw_store().read_calls.load(Ordering::SeqCst), 1);
         assert!(match kind {
@@ -854,8 +861,8 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let bind = mk_bind("bp_svf", "s0");
     let exp = mk_exp(0x5151, bind);
     let rel = "spaces/svf.lmnkl";
-    let slot_a = "spaces/svf.a.lmnkl";
-    let slot_b = "spaces/svf.b.lmnkl";
+    let slot_a = &rk("spaces/svf.a.lmnkl");
+    let slot_b = &rk("spaces/svf.b.lmnkl");
     let ring = make_ring(0x51, None);
     let pipe = mk_pipe(FaultStore::default(), 0x5100, ring);
     let nonces = CounterNonceSource::new(0x51AA);
@@ -877,10 +884,10 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let eq_a = seal_raw(&valid_inner, SlotId::SlotA, 5, bind, dup_ring.as_ref());
     let eq_b = seal_raw(&valid_inner, SlotId::SlotB, 5, bind, dup_ring.as_ref());
     pipe.raw_store()
-        .write_confined_slot_atomic(slot_a, &eq_a, true)
+        .write_confined_slot_atomic(slot_a, &eq_a)
         .unwrap();
     pipe.raw_store()
-        .write_confined_slot_atomic(slot_b, &eq_b, true)
+        .write_confined_slot_atomic(slot_b, &eq_b)
         .unwrap();
     assert_eq!(
         pipe.load_with_health(rel, exp).unwrap_err(),
@@ -922,7 +929,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let corrupt_a = seal_raw(&bad_domain, SlotId::SlotA, 1, bind, dup_ring.as_ref());
     unsigned_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &corrupt_a, true)
+        .write_confined_slot_atomic(slot_a, &corrupt_a)
         .unwrap();
     assert_eq!(
         unsigned_pipe.load_state(rel, exp).unwrap_err(),
@@ -957,7 +964,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let no_hash_a = seal_raw(&no_hash, SlotId::SlotA, 1, bind, dup_ring.as_ref());
     strict_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &no_hash_a, true)
+        .write_confined_slot_atomic(slot_a, &no_hash_a)
         .unwrap();
     assert_eq!(
         strict_pipe.load_state(rel, exp).unwrap_err(),
@@ -979,7 +986,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let mf_a = seal_raw(&missing_flag, SlotId::SlotA, 1, bind, dup_ring.as_ref());
     unsigned_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &mf_a, true)
+        .write_confined_slot_atomic(slot_a, &mf_a)
         .unwrap();
     assert_eq!(
         unsigned_pipe.load_state(rel, exp).unwrap_err(),
@@ -990,7 +997,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let bad_sec_a = seal_raw(&no_hash, SlotId::SlotA, 1, bind, dup_ring.as_ref());
     unsigned_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &bad_sec_a, true)
+        .write_confined_slot_atomic(slot_a, &bad_sec_a)
         .unwrap();
     assert_eq!(
         unsigned_pipe.load_state(rel, exp).unwrap_err(),
@@ -1005,7 +1012,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let bs_a = seal_raw(&bad_schema_inner, SlotId::SlotA, 1, bind, dup_ring.as_ref());
     unsigned_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &bs_a, true)
+        .write_confined_slot_atomic(slot_a, &bs_a)
         .unwrap();
     assert_eq!(
         unsigned_pipe.load_state(rel, exp).unwrap_err(),
@@ -1021,7 +1028,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let br_a = seal_raw(&bad_res_inner, SlotId::SlotA, 1, bind, dup_ring.as_ref());
     unsigned_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &br_a, true)
+        .write_confined_slot_atomic(slot_a, &br_a)
         .unwrap();
     assert_eq!(
         unsigned_pipe.load_state(rel, exp).unwrap_err(),
@@ -1031,7 +1038,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     // 8. TopologyCrcMismatch, SpaceBindingMismatch, ConfidentialDowngradeDenied, KeyUnwrapFailed.
     let good_a = seal_raw(&valid_inner, SlotId::SlotA, 1, bind, dup_ring.as_ref());
     pipe.raw_store()
-        .write_confined_slot_atomic(slot_a, &good_a, true)
+        .write_confined_slot_atomic(slot_a, &good_a)
         .unwrap();
     assert_eq!(
         pipe.load_state(rel, mk_exp(0x9999, bind)).unwrap_err(),
@@ -1052,7 +1059,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     let wrong_kek_pipe = mk_pipe(FaultStore::default(), 0x5300, make_ring(0x77, None));
     wrong_kek_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &good_a, true)
+        .write_confined_slot_atomic(slot_a, &good_a)
         .unwrap();
     assert_eq!(
         wrong_kek_pipe.load_state(rel, exp).unwrap_err(),
@@ -1072,7 +1079,7 @@ fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
     rb_pipe.raw_store().delete_slot(slot_b).unwrap();
     rb_pipe
         .raw_store()
-        .write_confined_slot_atomic(slot_a, &stale_a, true)
+        .write_confined_slot_atomic(slot_a, &stale_a)
         .unwrap();
     assert_eq!(
         rb_pipe.load_state(rel, exp).unwrap_err(),

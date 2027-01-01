@@ -452,15 +452,23 @@ struct FailFirstDeleteStore {
 }
 
 impl LocalBlobStore for FailFirstDeleteStore {
-    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+    fn put_blob(
+        &self,
+        key: &liminika_codec::ValidatedRelKey,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
         self.inner.put_blob(key, bytes)
     }
 
-    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_blob(
+        &self,
+        key: &liminika_codec::ValidatedRelKey,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner.get_blob(key, max_bytes)
     }
 
-    fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+    fn delete_blob(&self, key: &liminika_codec::ValidatedRelKey) -> Result<(), StorageError> {
         if self.deletes.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted));
         }

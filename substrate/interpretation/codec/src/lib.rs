@@ -57,6 +57,8 @@ pub mod confined_retained_store;
 pub mod framing;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.
 pub mod integrity_codec;
+/// Pure `R1` strict numeric loopback host, endpoint, and bind-spec value types (`0 std::net`).
+pub mod loopback;
 /// Pure `R1` PKZIP Store-only `.lmnkp` package builder and three-stage verifier.
 pub mod package;
 /// OS-independent pure-string POSIX relative path sanitizer (zero `std::fs`).
@@ -111,6 +113,7 @@ pub use self::clock::*;
 pub use self::confined_retained_store::*;
 pub use self::framing::*;
 pub use self::integrity_codec::*;
+pub use self::loopback::*;
 pub use self::package::*;
 pub use self::path_policy::*;
 pub use self::ports::*;

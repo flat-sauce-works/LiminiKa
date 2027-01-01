@@ -22,8 +22,9 @@ use liminika_llm::wire::{
     ConfinedOutboundBearerToken, ConfinedWireBody, LoopbackConfinedRequest, PublicCompletionRequest,
 };
 use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
-use liminika_platform_net::LoopbackEndpoint;
-use liminika_runtime::{AxisReading, EgressPermit, LoopbackCleanupPermit, LoopbackConfinedPermit};
+use liminika_runtime::{
+    AxisReading, EgressPermit, LoopbackCleanupPermit, LoopbackConfinedPermit, LoopbackEndpoint,
+};
 
 use crate::error::{HttpError, LlamaClientError};
 use crate::kv_prefix::PublicStablePrefixHint;

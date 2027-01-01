@@ -235,14 +235,18 @@ fn mk_exp(crc: u32, bind: [u8; 32]) -> StateLoadExpectation {
     }
 }
 
+fn rk(raw: &str) -> liminika_codec::ValidatedRelKey {
+    liminika_codec::ValidatedRelKey::parse(raw).expect("valid test rel key")
+}
+
 fn rd(s: &impl RawSlotStore, rel: &str) -> Vec<u8> {
-    s.read_confined_slot(rel, LMSL_MAX_FRAME_BYTES)
+    s.read_confined_slot(&rk(rel), LMSL_MAX_FRAME_BYTES)
         .unwrap()
         .unwrap()
 }
 
 fn wr(s: &impl RawSlotStore, rel: &str, bytes: &[u8]) {
-    s.write_confined_slot_atomic(rel, bytes, true).unwrap();
+    s.write_confined_slot_atomic(&rk(rel), bytes).unwrap();
 }
 
 #[test]
@@ -308,7 +312,7 @@ fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recov
 
     pipe.replace_keys(mk_ring(0x33, Some(0x22))).unwrap();
     let (a3, b4) = (rd(pipe.raw_store(), fa), rd(pipe.raw_store(), fb));
-    pipe.raw_store().delete_slot(fa).unwrap();
+    pipe.raw_store().delete_slot(&rk(fa)).unwrap();
     wr(pipe.raw_store(), fb, &old_b);
     let rb = pipe.load_with_health(rel, exp).unwrap_err();
     assert_eq!(
@@ -398,7 +402,7 @@ fn high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
         probe.load_with_health(rel, exp_pub),
         Err(E::StateIo(StateIoError::ConfidentialDowngradeDenied))
     ));
-    store.delete_slot(fb).unwrap();
+    store.delete_slot(&rk(fb)).unwrap();
     assert_eq!(
         probe
             .load_with_health(rel, exp1)
@@ -411,8 +415,8 @@ fn high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
     );
 
     pipe.replace_keys(mk_ring(0x41, Some(0x42))).unwrap();
-    store.delete_slot(fa).unwrap();
-    store.delete_slot(fb).unwrap();
+    store.delete_slot(&rk(fa)).unwrap();
+    store.delete_slot(&rk(fb)).unwrap();
     assert_eq!(
         pipe.save(rel, bind, &make_state(0x1111_2222, 3))
             .unwrap()
@@ -429,8 +433,8 @@ fn high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
         LogicalEpoch::new(3)
     );
 
-    store.delete_slot(fa).unwrap();
-    store.delete_slot(fb).unwrap();
+    store.delete_slot(&rk(fa)).unwrap();
+    store.delete_slot(&rk(fb)).unwrap();
     assert_eq!(
         pipe.import_sealed_export(rel, lease1.as_bytes(), exp1)
             .unwrap_err(),

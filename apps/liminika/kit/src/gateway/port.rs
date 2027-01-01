@@ -67,6 +67,15 @@ pub trait InboundGatewayPort {
     /// Requests clean shutdown of the port.
     fn request_shutdown(&self);
 
+    /// Requests graceful drain shutdown: stops accepting new connections and idle keep-alive
+    /// turns while allowing already-authorized in-flight responses (including finite SSE
+    /// snapshots) to finish writing cleanly.
+    ///
+    /// Defaults to [`Self::request_shutdown`] for transports without a separate drain latch.
+    fn request_drain_shutdown(&self) {
+        self.request_shutdown();
+    }
+
     /// Returns `true` once shutdown has been requested.
     fn is_shutdown(&self) -> bool;
 }
@@ -224,6 +233,7 @@ pub struct MemoryGatewayPort {
     expected_host: ExpectedLoopbackHost,
     queue: Mutex<VecDeque<QueuedMemoryEvent>>,
     shutdown: AtomicBool,
+    drain_shutdown: AtomicBool,
 }
 
 impl MemoryGatewayPort {
@@ -234,7 +244,15 @@ impl MemoryGatewayPort {
             expected_host,
             queue: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
+            drain_shutdown: AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` if [`InboundGatewayPort::request_drain_shutdown`] was invoked on this port.
+    #[inline]
+    #[must_use]
+    pub fn is_drain_shutdown(&self) -> bool {
+        self.drain_shutdown.load(Ordering::Acquire)
     }
 
     /// Enqueues one scripted client byte stream and returns its [`MemoryExchangeHandle`].
@@ -286,6 +304,11 @@ impl InboundGatewayPort for MemoryGatewayPort {
     }
 
     fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    fn request_drain_shutdown(&self) {
+        self.drain_shutdown.store(true, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
     }
 

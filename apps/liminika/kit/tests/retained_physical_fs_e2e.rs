@@ -117,7 +117,11 @@ impl FaultInjectingFsBlobStore {
 }
 
 impl LocalBlobStore for FaultInjectingFsBlobStore {
-    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+    fn put_blob(
+        &self,
+        key: &liminika_runtime::ValidatedRelKey,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
         let step = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
         if step == self.fail_on_put {
             self.fired.store(true, Ordering::SeqCst);
@@ -126,11 +130,15 @@ impl LocalBlobStore for FaultInjectingFsBlobStore {
         self.inner.put_blob(key, bytes)
     }
 
-    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_blob(
+        &self,
+        key: &liminika_runtime::ValidatedRelKey,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner.get_blob(key, max_bytes)
     }
 
-    fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+    fn delete_blob(&self, key: &liminika_runtime::ValidatedRelKey) -> Result<(), StorageError> {
         self.inner.delete_blob(key)
     }
 }
@@ -235,7 +243,7 @@ fn physical_fs_retained_public_and_confined_rollup_reopen_acl_purge_and_non_asci
 
     let depth2_root = session.public_retained().frontier_at_depth(2)[0].node_blake3;
     let pub_leaf0 = session.public_retained().leaf_refs()[0].node_blake3;
-    let pub_leaf0_disk = unicode_root.join(public_retained_blob_key(&pub_leaf0));
+    let pub_leaf0_disk = unicode_root.join(public_retained_blob_key(&pub_leaf0).to_os_rel_path());
     assert_owner_only_on_disk(&pub_leaf0_disk);
 
     // 2. Append 16 confined records (8 leaves -> 2 depth-1 rollups) + watermark onto real disk.
@@ -557,9 +565,10 @@ fn physical_fs_retained_paired_world_ni_and_real_disk_fault_atomicity_e2e() {
     // Every physical public `.lmnkb` file on disk in World A and World B must be bit-identical.
     for leaf in world_a.public_retained().leaf_refs() {
         let key = public_retained_blob_key(&leaf.node_blake3);
+        let rel_path = key.to_os_rel_path();
         assert_eq!(
-            fs::read(dir_a.path().join(&key)).expect("read a"),
-            fs::read(dir_b.path().join(&key)).expect("read b"),
+            fs::read(dir_a.path().join(&rel_path)).expect("read a"),
+            fs::read(dir_b.path().join(&rel_path)).expect("read b"),
             "INV-09 violation: physical public .lmnkb bytes differed on {key}"
         );
     }

@@ -139,7 +139,7 @@ impl StreamTransport for DeterministicMockTransport {
 
     fn post_slot_erase(
         &mut self,
-        _endpoint: liminika_platform_net::LoopbackEndpoint,
+        _endpoint: liminika_llama::LoopbackEndpoint,
         _slot_id: u32,
         _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
         _permit: LoopbackCleanupPermit,
@@ -149,7 +149,7 @@ impl StreamTransport for DeterministicMockTransport {
 
     fn post_public_slot_erase(
         &mut self,
-        _endpoint: liminika_platform_net::LoopbackEndpoint,
+        _endpoint: liminika_llama::LoopbackEndpoint,
         _slot_id: u32,
         _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
         _permit: EgressPermit,

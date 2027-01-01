@@ -185,6 +185,10 @@ fn pick_op_bucket(rng: &mut SplitMix64, weights: [usize; 7]) -> usize {
     weights.len() - 1
 }
 
+fn rk(raw: &str) -> liminika_codec::ValidatedRelKey {
+    liminika_codec::ValidatedRelKey::parse(raw).expect("valid test rel key")
+}
+
 /// Runs a deterministic seeded differential workload comparing `reference` (`MemorySlotStore`)
 /// against `candidate` (any [`RawSlotStore`] realization such as [`FsSlotStore`]), asserting
 /// step-by-step return-value/error parity and final state equivalence across all live keys.
@@ -202,44 +206,45 @@ fn assert_slot_store_differential_contract(
         let op = pick_op_bucket(&mut rng, weights);
         match op {
             0 => {
-                // Atomic write (including occasional owner_only=false negative control).
+                // Atomic write (unconditionally owner-only under RawSlotStore contract).
                 let key = if rng.gen_range(5) == 0 {
                     ORPHAN_TEMP_SLOTS[rng.gen_range(ORPHAN_TEMP_SLOTS.len())]
                 } else {
                     CANONICAL_SLOTS[rng.gen_range(CANONICAL_SLOTS.len())]
                 };
+                let rel_key = rk(key);
                 let payload = rng.gen_payload(192);
-                let owner_only = rng.gen_range(12) != 0;
-                let r_res = reference.write_confined_slot_atomic(key, &payload, owner_only);
-                let c_res = candidate.write_confined_slot_atomic(key, &payload, owner_only);
+                let r_res = reference.write_confined_slot_atomic(&rel_key, &payload);
+                let c_res = candidate.write_confined_slot_atomic(&rel_key, &payload);
                 assert_eq!(
                     r_res, c_res,
-                    "seed={seed} profile={profile:?} step={step} atomic_write({key}, owner_only={owner_only})"
+                    "seed={seed} profile={profile:?} step={step} atomic_write({key})"
                 );
             }
             1 => {
                 // Exclusive create_new.
                 let key = CANONICAL_SLOTS[rng.gen_range(CANONICAL_SLOTS.len())];
+                let rel_key = rk(key);
                 let payload = rng.gen_payload(128);
-                let owner_only = rng.gen_range(12) != 0;
-                let r_res = reference.write_confined_slot_create_new(key, &payload, owner_only);
-                let c_res = candidate.write_confined_slot_create_new(key, &payload, owner_only);
+                let r_res = reference.write_confined_slot_create_new(&rel_key, &payload);
+                let c_res = candidate.write_confined_slot_create_new(&rel_key, &payload);
                 assert_eq!(
                     r_res, c_res,
-                    "seed={seed} profile={profile:?} step={step} create_new({key}, owner_only={owner_only})"
+                    "seed={seed} profile={profile:?} step={step} create_new({key})"
                 );
             }
             2 => {
                 // Bounded read (both generous cap and tight cap exercising LimitExceeded).
                 let key = CANONICAL_SLOTS[rng.gen_range(CANONICAL_SLOTS.len())];
+                let rel_key = rk(key);
                 let max_bytes = match rng.gen_range(4) {
                     0 => 0u64,
                     1 => 16u64,
                     2 => 64u64,
                     _ => 4_096u64,
                 };
-                let r_res = reference.read_confined_slot(key, max_bytes);
-                let c_res = candidate.read_confined_slot(key, max_bytes);
+                let r_res = reference.read_confined_slot(&rel_key, max_bytes);
+                let c_res = candidate.read_confined_slot(&rel_key, max_bytes);
                 assert_eq!(
                     r_res, c_res,
                     "seed={seed} profile={profile:?} step={step} read({key}, max={max_bytes})"
@@ -249,13 +254,14 @@ fn assert_slot_store_differential_contract(
                 // Delete slot (clean both active slot and any `.corrupt` sibling to preserve
                 // identical namespace availability across physical and in-memory realizations).
                 let key = CANONICAL_SLOTS[rng.gen_range(CANONICAL_SLOTS.len())];
-                let r_res = reference.delete_slot(key);
-                let c_res = candidate.delete_slot(key);
+                let rel_key = rk(key);
+                let r_res = reference.delete_slot(&rel_key);
+                let c_res = candidate.delete_slot(&rel_key);
                 assert_eq!(
                     r_res, c_res,
                     "seed={seed} profile={profile:?} step={step} delete({key})"
                 );
-                let corrupt_key = format!("{key}.corrupt");
+                let corrupt_key = rk(&format!("{key}.corrupt"));
                 let r_c = reference.delete_slot(&corrupt_key);
                 let c_c = candidate.delete_slot(&corrupt_key);
                 assert_eq!(
@@ -266,10 +272,11 @@ fn assert_slot_store_differential_contract(
             4 => {
                 // Quarantine corrupt slot.
                 let key = CANONICAL_SLOTS[rng.gen_range(CANONICAL_SLOTS.len())];
-                reference.quarantine_corrupt(key);
-                candidate.quarantine_corrupt(key);
-                let r_after = reference.read_confined_slot(key, 4_096);
-                let c_after = candidate.read_confined_slot(key, 4_096);
+                let rel_key = rk(key);
+                reference.quarantine_corrupt(&rel_key);
+                candidate.quarantine_corrupt(&rel_key);
+                let r_after = reference.read_confined_slot(&rel_key, 4_096);
+                let c_after = candidate.read_confined_slot(&rel_key, 4_096);
                 assert_eq!(
                     r_after, c_after,
                     "seed={seed} profile={profile:?} step={step} post-quarantine read({key})"
@@ -283,36 +290,20 @@ fn assert_slot_store_differential_contract(
                     1 => "spaces/alpha_2.a.lmnkl",
                     _ => "spaces/beta.b.lmnkl",
                 };
-                let r_res = reference.sweep_orphan_temps(target);
-                let c_res = candidate.sweep_orphan_temps(target);
+                let rel_target = rk(target);
+                let r_res = reference.sweep_orphan_temps(&rel_target);
+                let c_res = candidate.sweep_orphan_temps(&rel_target);
                 assert_eq!(
                     r_res, c_res,
                     "seed={seed} profile={profile:?} step={step} sweep_orphan_temps({target})"
                 );
             }
             _ => {
-                // Adversarial path-guard and case-collision rejection parity.
+                // Adversarial path-guard syntax rejection (single point via ValidatedRelKey).
                 let bad = ADVERSARIAL_PATHS[rng.gen_range(ADVERSARIAL_PATHS.len())];
-                let r_w = reference.write_confined_slot_atomic(bad, b"x", true);
-                let c_w = candidate.write_confined_slot_atomic(bad, b"x", true);
                 assert!(
-                    matches!(r_w, Err(StorageError::PathGuard(_)))
-                        && matches!(c_w, Err(StorageError::PathGuard(_))),
-                    "seed={seed} step={step} adversarial write({bad:?}): ref={r_w:?} cand={c_w:?}"
-                );
-                let r_r = reference.read_confined_slot(bad, 64);
-                let c_r = candidate.read_confined_slot(bad, 64);
-                assert!(
-                    matches!(r_r, Err(StorageError::PathGuard(_)))
-                        && matches!(c_r, Err(StorageError::PathGuard(_))),
-                    "seed={seed} step={step} adversarial read({bad:?}): ref={r_r:?} cand={c_r:?}"
-                );
-                let r_d = reference.delete_slot(bad);
-                let c_d = candidate.delete_slot(bad);
-                assert!(
-                    matches!(r_d, Err(StorageError::PathGuard(_)))
-                        && matches!(c_d, Err(StorageError::PathGuard(_))),
-                    "seed={seed} step={step} adversarial delete({bad:?}): ref={r_d:?} cand={c_d:?}"
+                    liminika_codec::ValidatedRelKey::parse(bad).is_err(),
+                    "seed={seed} step={step} adversarial key({bad:?}) must be rejected at parse"
                 );
             }
         }
@@ -320,9 +311,10 @@ fn assert_slot_store_differential_contract(
 
     // Final full-state equivalence sweep across all canonical + orphan keys.
     for &key in CANONICAL_SLOTS.iter().chain(ORPHAN_TEMP_SLOTS.iter()) {
+        let rel_key = rk(key);
         assert_eq!(
-            reference.read_confined_slot(key, 65_536),
-            candidate.read_confined_slot(key, 65_536),
+            reference.read_confined_slot(&rel_key, 65_536),
+            candidate.read_confined_slot(&rel_key, 65_536),
             "final state divergence on key {key} (seed={seed}, profile={profile:?})"
         );
     }
@@ -346,49 +338,43 @@ fn assert_blob_store_differential_contract(
     for step in 0..steps {
         match rng.gen_range(4) {
             0 => {
-                let k = keys[rng.gen_range(keys.len())];
+                let k = rk(keys[rng.gen_range(keys.len())]);
                 let data = rng.gen_payload(256);
                 assert_eq!(
-                    reference.put_blob(k, &data),
-                    candidate.put_blob(k, &data),
+                    reference.put_blob(&k, &data),
+                    candidate.put_blob(&k, &data),
                     "blob put mismatch seed={seed} step={step} key={k}"
                 );
             }
             1 => {
-                let k = keys[rng.gen_range(keys.len())];
+                let k = rk(keys[rng.gen_range(keys.len())]);
                 let cap = if rng.gen_range(3) == 0 { 16 } else { 1024 };
                 assert_eq!(
-                    reference.get_blob(k, cap),
-                    candidate.get_blob(k, cap),
+                    reference.get_blob(&k, cap),
+                    candidate.get_blob(&k, cap),
                     "blob get mismatch seed={seed} step={step} key={k} cap={cap}"
                 );
             }
             2 => {
-                let k = keys[rng.gen_range(keys.len())];
+                let k = rk(keys[rng.gen_range(keys.len())]);
                 assert_eq!(
-                    reference.delete_blob(k),
-                    candidate.delete_blob(k),
+                    reference.delete_blob(&k),
+                    candidate.delete_blob(&k),
                     "blob delete mismatch seed={seed} step={step} key={k}"
                 );
             }
             _ => {
                 let bad = ADVERSARIAL_PATHS[rng.gen_range(ADVERSARIAL_PATHS.len())];
-                assert!(matches!(
-                    reference.put_blob(bad, b"z"),
-                    Err(StorageError::PathGuard(_))
-                ));
-                assert!(matches!(
-                    candidate.put_blob(bad, b"z"),
-                    Err(StorageError::PathGuard(_))
-                ));
+                assert!(liminika_codec::ValidatedRelKey::parse(bad).is_err());
             }
         }
     }
 
     for &k in &keys {
+        let rel_k = rk(k);
         assert_eq!(
-            reference.get_blob(k, 65_536),
-            candidate.get_blob(k, 65_536),
+            reference.get_blob(&rel_k, 65_536),
+            candidate.get_blob(&rel_k, 65_536),
             "final blob state divergence on {k} (seed={seed})"
         );
     }
@@ -405,29 +391,32 @@ fn memory_equals_fs_slot_store_differential_across_seeded_workload_profiles() {
         assert_slot_store_differential_contract(&mem, &fs, seed, profile, 80);
     }
 
-    // Explicitly verify quarantined case-collision parity and owner_only=false parity.
+    // Explicitly verify quarantined case-collision parity across MemorySlotStore and FsSlotStore.
     let dir = TempDirGuard::new("collision_and_acl");
     let mem = MemorySlotStore::new();
     let fs = open_test_fs_store(dir.path().to_path_buf(), 999);
+    let orig_key = rk("CaseDir/slot.lmnkl");
+    let collide_key = rk("casedir/other.lmnkl");
+    let legacy_tmp_key = rk("spaces/legacy_parity.a.lmnkl.tmp");
+    let legacy_target_key = rk("spaces/legacy_parity.a.lmnkl");
     for store in [&mem as &dyn RawSlotStore, &fs as &dyn RawSlotStore] {
-        assert_eq!(
-            store.write_confined_slot_atomic("zones/a.lmnkl", b"x", false),
-            Err(StorageError::Acl(
-                liminika_codec::AclEnforceError::VerificationFailed
-            ))
-        );
-        assert_eq!(
-            store.write_confined_slot_create_new("zones/a.lmnkl", b"x", false),
-            Err(StorageError::Acl(
-                liminika_codec::AclEnforceError::VerificationFailed
-            ))
-        );
         store
-            .write_confined_slot_atomic("CaseDir/slot.lmnkl", b"secret", true)
+            .write_confined_slot_atomic(&legacy_tmp_key, b"stale-tmp")
+            .expect("seed legacy tmp");
+        store
+            .write_confined_slot_atomic(&legacy_target_key, b"fresh-target")
+            .expect("atomic write cleans legacy tmp");
+        assert_eq!(store.read_confined_slot(&legacy_tmp_key, 64).unwrap(), None);
+        store
+            .write_confined_slot_atomic(&orig_key, b"secret")
             .expect("seed CaseDir");
-        store.quarantine_corrupt("CaseDir/slot.lmnkl");
+        store.quarantine_corrupt(&orig_key);
         assert!(matches!(
-            store.write_confined_slot_atomic("casedir/other.lmnkl", b"collide", true),
+            store.write_confined_slot_atomic(&collide_key, b"collide"),
+            Err(StorageError::PathGuard(_))
+        ));
+        assert!(matches!(
+            store.sweep_orphan_temps(&collide_key),
             Err(StorageError::PathGuard(_))
         ));
     }

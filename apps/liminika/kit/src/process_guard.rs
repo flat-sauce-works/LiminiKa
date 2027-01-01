@@ -82,6 +82,24 @@ impl Drop for VerifiedChildGuard {
     }
 }
 
+/// Mints a single-use [`VerifiedLaunchPermit`] strictly by consuming an authentic caller-provided
+/// `Lv.1` [`Clearance<Commit, JunctionMatchInfo>`] (rejecting untrusted, ephemeral, or zero
+/// `topology_crc32` clearances fail-closed; `feature = "native"`, `0` LLM deps).
+///
+/// # Errors
+/// Returns [`KitError::Process`] (`InvalidPermit`) when clearance validation fails.
+pub fn mint_verified_launch_permit(
+    clearance: Clearance<Commit, JunctionMatchInfo>,
+    topology_crc32: u32,
+    epoch_id: u32,
+) -> Result<VerifiedLaunchPermit, KitError> {
+    Ok(VerifiedLaunchPermit::from_commit_clearance(
+        clearance,
+        topology_crc32,
+        epoch_id,
+    )?)
+}
+
 /// Spawns a verified non-shell local executable strictly by consuming an authentic caller-provided
 /// `Lv.1` [`Clearance<Commit, JunctionMatchInfo>`] and wraps it in a Drop-safe
 /// [`VerifiedChildGuard`] (`feature = "native"`, `0` LLM deps, `0 std::process` in `kit/src/`).
@@ -95,7 +113,7 @@ pub fn spawn_guarded_verified_process(
     executable: &Path,
     args: &[&str],
 ) -> Result<VerifiedChildGuard, KitError> {
-    let permit = VerifiedLaunchPermit::from_commit_clearance(clearance, topology_crc32, epoch_id)?;
+    let permit = mint_verified_launch_permit(clearance, topology_crc32, epoch_id)?;
     let child = VerifiedProcessLauncher::new().spawn_verified_child(permit, executable, args)?;
     Ok(VerifiedChildGuard::from_child(child))
 }

@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::framing::{AeadCipherPort, DigestPort};
+use crate::path_policy::ValidatedRelKey;
 use crate::ports::{LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32};
 use crate::retained_checkpoint::{
     confined_retained_watermark_key, is_blob_absent, merge_watermarks_monotonic,
@@ -38,8 +39,7 @@ use crate::retained_store::{
     confined_retained_blob_key, encoded_record_frame_bytes, update_watermarks_from_meta,
 };
 use crate::state_store::{
-    ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_string_capacity, scrub_vec_capacity,
-    scrub_vec_full_capacity,
+    ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_vec_capacity, scrub_vec_full_capacity,
 };
 
 struct ExpandWalkState<'a> {
@@ -188,7 +188,7 @@ pub struct ConfinedRetainedStore {
     active_leaf: Vec<ConfinedRecordSlot>,
     frontier: Vec<Vec<RetainedNodeRef>>,
     leaf_index: Vec<RetainedNodeRef>,
-    persisted_blob_keys: Vec<String>,
+    persisted_blob_keys: Vec<ValidatedRelKey>,
     scope_watermarks: BTreeMap<u64, ScopeWatermark>,
     watermarks_dirty: bool,
     total_nodes_stored: usize,
@@ -474,9 +474,9 @@ impl ConfinedRetainedStore {
 
         struct FlushStagingGuard {
             frontier: Vec<Vec<RetainedNodeRef>>,
-            blobs: Vec<(String, Vec<u8>, RetainedNodeRef)>,
+            blobs: Vec<(ValidatedRelKey, Vec<u8>, RetainedNodeRef)>,
             watermarks: BTreeMap<u64, ScopeWatermark>,
-            wm_blob: Option<(String, Vec<u8>)>,
+            wm_blob: Option<(ValidatedRelKey, Vec<u8>)>,
         }
         impl Drop for FlushStagingGuard {
             fn drop(&mut self) {
@@ -484,14 +484,14 @@ impl ConfinedRetainedStore {
                     scrub_vec_full_capacity(level, RetainedNodeRef::ZEROED);
                 }
                 for (key, bytes, node_ref) in &mut self.blobs {
-                    scrub_string_capacity(key);
+                    key.zero_scrub();
                     scrub_vec_capacity(bytes);
                     scrub_slot_in_place(node_ref, RetainedNodeRef::ZEROED);
                 }
                 self.blobs.clear();
                 scrub_watermark_map(&mut self.watermarks);
                 if let Some((mut k, mut b)) = self.wm_blob.take() {
-                    scrub_string_capacity(&mut k);
+                    k.zero_scrub();
                     scrub_vec_capacity(&mut b);
                 }
             }
@@ -630,7 +630,7 @@ impl ConfinedRetainedStore {
             staging.wm_blob = Some((wm_key, wm_bytes));
         }
 
-        let mut newly_created_keys: Vec<&str> = Vec::with_capacity(staging.blobs.len());
+        let mut newly_created_keys: Vec<&ValidatedRelKey> = Vec::with_capacity(staging.blobs.len());
         for (key, bytes, _) in &staging.blobs {
             let absent_before = is_blob_absent(store, key);
             if let Err(err) = store.put_blob(key, bytes) {
@@ -640,7 +640,7 @@ impl ConfinedRetainedStore {
                 return Err(RetainedStoreError::from(err));
             }
             if absent_before {
-                newly_created_keys.push(key.as_str());
+                newly_created_keys.push(key);
             }
         }
         if let Some((ref wm_key, ref wm_bytes)) = staging.wm_blob
@@ -1113,7 +1113,7 @@ impl ConfinedRetainedStore {
             match store.delete_blob(&key) {
                 Ok(()) => {
                     deleted = deleted.saturating_add(1);
-                    scrub_string_capacity(&mut key);
+                    key.zero_scrub();
                 }
                 Err(err) => {
                     if first_err.is_none() {
@@ -1167,7 +1167,7 @@ impl ConfinedRetainedStore {
     pub fn zero_scrub(&mut self) {
         self.zero_scrub_ram_only();
         for key in &mut self.persisted_blob_keys {
-            scrub_string_capacity(key);
+            key.zero_scrub();
         }
         self.persisted_blob_keys.clear();
     }
@@ -1305,13 +1305,13 @@ mod tests {
 
     struct FailingDeleteStore;
     impl LocalBlobStore for FailingDeleteStore {
-        fn put_blob(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+        fn put_blob(&self, _: &ValidatedRelKey, _: &[u8]) -> Result<(), StorageError> {
             Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted))
         }
-        fn get_blob(&self, _: &str, _: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        fn get_blob(&self, _: &ValidatedRelKey, _: u64) -> Result<Option<Vec<u8>>, StorageError> {
             Err(StorageError::TransientIo(std::io::ErrorKind::NotFound))
         }
-        fn delete_blob(&self, _: &str) -> Result<(), StorageError> {
+        fn delete_blob(&self, _: &ValidatedRelKey) -> Result<(), StorageError> {
             Err(StorageError::PathGuard(
                 crate::path_policy::PathGuardError::EmptyPath,
             ))
@@ -1324,17 +1324,21 @@ mod tests {
         puts: AtomicUsize,
     }
     impl LocalBlobStore for FailOnNthPutStore {
-        fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        fn put_blob(&self, key: &ValidatedRelKey, bytes: &[u8]) -> Result<(), StorageError> {
             let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
             if n == self.fail_on {
                 return Err(StorageError::TransientIo(std::io::ErrorKind::WriteZero));
             }
             self.inner.put_blob(key, bytes)
         }
-        fn get_blob(&self, key: &str, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        fn get_blob(
+            &self,
+            key: &ValidatedRelKey,
+            max: u64,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
             self.inner.get_blob(key, max)
         }
-        fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+        fn delete_blob(&self, key: &ValidatedRelKey) -> Result<(), StorageError> {
             self.inner.delete_blob(key)
         }
     }

@@ -18,7 +18,7 @@ use core::fmt;
 use core::hint::black_box;
 use std::io::Read;
 
-use liminika_runtime::{scrub_bytes, scrub_slot_in_place, scrub_vec_capacity};
+use liminika_runtime::{LoopbackEndpoint, scrub_bytes, scrub_slot_in_place, scrub_vec_capacity};
 
 use crate::gateway::GatewayError;
 
@@ -30,6 +30,9 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Hard upper ceiling on configurable request body size (`1 MiB`).
 pub const HARD_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum permitted length in bytes for an origin-form inbound request target (`1 KiB`).
+pub const MAX_INBOUND_TARGET_BYTES: usize = 1_024;
 
 /// Mandatory security headers attached unconditionally to every gateway response.
 pub const MANDATORY_SECURITY_HEADERS: &[(&str, &str)] = &[
@@ -77,6 +80,20 @@ impl SecurityReject {
             Self::PayloadTooLarge => "Payload Too Large",
         }
     }
+
+    /// Returns the required `WWW-Authenticate` challenge header value when applicable (`Some("Bearer")`
+    /// on `401 Unauthorized`, `None` otherwise) so external HTTP adapters emit identical headers.
+    #[inline]
+    #[must_use]
+    pub const fn www_authenticate(self) -> Option<&'static str> {
+        match self {
+            Self::Unauthorized => Some("Bearer"),
+            Self::ForbiddenHost
+            | Self::CrossSiteOrigin
+            | Self::CrossSiteFetchMetadata
+            | Self::PayloadTooLarge => None,
+        }
+    }
 }
 
 impl fmt::Display for SecurityReject {
@@ -93,18 +110,12 @@ impl fmt::Display for SecurityReject {
 
 impl std::error::Error for SecurityReject {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ExpectedHostKind {
-    V4([u8; 4]),
-    V6,
-}
-
 /// Validated numeric loopback `Host` expectation (`127.x.y.z:<port>` or `[::1]:<port>`,
-/// `port != 0`), keeping zero differential interpretation against `platform/net::LoopbackEndpoint`.
+/// `port != 0`), transparently delegating all parsing and formatting to the pure `R1`
+/// [`LoopbackEndpoint`] SSOT with zero duplicate parsers and zero differential interpretation.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExpectedLoopbackHost {
-    kind: ExpectedHostKind,
-    port: u16,
+    inner: LoopbackEndpoint,
 }
 
 impl ExpectedLoopbackHost {
@@ -114,7 +125,10 @@ impl ExpectedLoopbackHost {
     /// Returns [`GatewayError::InvalidEndpoint`] when `port == 0`.
     #[inline]
     pub const fn ipv4_loopback(port: u16) -> Result<Self, GatewayError> {
-        Self::from_ipv4_octets([127, 0, 0, 1], port)
+        match LoopbackEndpoint::ipv4_loopback(port) {
+            Ok(inner) => Ok(Self { inner }),
+            Err(_) => Err(GatewayError::InvalidEndpoint),
+        }
     }
 
     /// Constructs an expected `[::1]:<port>` numeric loopback host (`port != 0`).
@@ -123,13 +137,10 @@ impl ExpectedLoopbackHost {
     /// Returns [`GatewayError::InvalidEndpoint`] when `port == 0`.
     #[inline]
     pub const fn ipv6_loopback(port: u16) -> Result<Self, GatewayError> {
-        if port == 0 {
-            return Err(GatewayError::InvalidEndpoint);
+        match LoopbackEndpoint::ipv6_loopback(port) {
+            Ok(inner) => Ok(Self { inner }),
+            Err(_) => Err(GatewayError::InvalidEndpoint),
         }
-        Ok(Self {
-            kind: ExpectedHostKind::V6,
-            port,
-        })
     }
 
     /// Constructs an expected `127.x.y.z:<port>` numeric loopback host (`octets[0] == 127 && port != 0`).
@@ -138,110 +149,75 @@ impl ExpectedLoopbackHost {
     /// Returns [`GatewayError::InvalidEndpoint`] on non-loopback octets or port `0`.
     #[inline]
     pub const fn from_ipv4_octets(octets: [u8; 4], port: u16) -> Result<Self, GatewayError> {
-        if octets[0] != 127 || port == 0 {
-            return Err(GatewayError::InvalidEndpoint);
+        match LoopbackEndpoint::from_ipv4_octets(octets, port) {
+            Ok(inner) => Ok(Self { inner }),
+            Err(_) => Err(GatewayError::InvalidEndpoint),
         }
-        Ok(Self {
-            kind: ExpectedHostKind::V4(octets),
-            port,
-        })
     }
 
-    /// Projects a verified physical `LoopbackEndpoint` without re-parsing (`feature = "serve"`).
+    /// Projects a verified pure `R1` [`LoopbackEndpoint`] without re-parsing (WASM-compatible).
     ///
     /// # Errors
     /// Returns [`GatewayError::InvalidEndpoint`] if endpoint invariants fail closed.
-    #[cfg(feature = "serve")]
     #[inline]
-    pub const fn from_loopback_endpoint(
-        ep: liminika_platform_net::LoopbackEndpoint,
-    ) -> Result<Self, GatewayError> {
-        match ep.host().ipv4_octets() {
-            Some(octets) => Self::from_ipv4_octets(octets, ep.port()),
-            None => Self::ipv6_loopback(ep.port()),
+    pub const fn from_loopback_endpoint(ep: LoopbackEndpoint) -> Result<Self, GatewayError> {
+        if ep.port() == 0 {
+            return Err(GatewayError::InvalidEndpoint);
         }
+        Ok(Self { inner: ep })
     }
 
-    /// Parses a literal numeric loopback host (`127.x.y.z:<port>` or `[::1]:<port>`) with the
-    /// exact grammar enforced by `platform/net::LoopbackEndpoint::parse_numeric_loopback`.
+    /// Returns the underlying pure `R1` [`LoopbackEndpoint`].
+    #[inline]
+    #[must_use]
+    pub const fn into_loopback_endpoint(self) -> LoopbackEndpoint {
+        self.inner
+    }
+
+    /// Parses a literal numeric loopback host (`127.x.y.z:<port>` or `[::1]:<port>`) via the
+    /// single-source-of-truth [`LoopbackEndpoint::parse_numeric_loopback`] parser.
     ///
     /// # Errors
     /// Returns [`GatewayError::InvalidEndpoint`] on hostnames (`localhost`), wildcards, LAN/public
     /// IPs, schemes, userinfo, port `0`, leading zeros, or control bytes.
     pub fn parse_numeric_loopback(raw: &str) -> Result<Self, GatewayError> {
-        if raw.is_empty()
-            || raw
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-            || raw.contains('/')
-            || raw.contains('@')
-        {
-            return Err(GatewayError::InvalidEndpoint);
-        }
-
-        if let Some(rest) = raw.strip_prefix('[') {
-            let Some((ip_part, port_part)) = rest.split_once("]:") else {
-                return Err(GatewayError::InvalidEndpoint);
-            };
-            let port = parse_nonzero_port(port_part)?;
-            if ip_part == "::1"
-                || ip_part == "0:0:0:0:0:0:0:1"
-                || ip_part == "0000:0000:0000:0000:0000:0000:0000:0001"
-            {
-                return Self::ipv6_loopback(port);
-            }
-            return Err(GatewayError::InvalidEndpoint);
-        }
-
-        let Some((ip_part, port_part)) = raw.rsplit_once(':') else {
-            return Err(GatewayError::InvalidEndpoint);
-        };
-        if ip_part.contains(':') {
-            return Err(GatewayError::InvalidEndpoint);
-        }
-        let port = parse_nonzero_port(port_part)?;
-        let octets = parse_ipv4_loopback_octets(ip_part)?;
-        Self::from_ipv4_octets(octets, port)
+        LoopbackEndpoint::parse_numeric_loopback(raw)
+            .map(|inner| Self { inner })
+            .map_err(|_| GatewayError::InvalidEndpoint)
     }
 
     /// Returns IPv4 octets when IPv4 loopback, or `None` for IPv6 `[::1]`.
     #[inline]
     #[must_use]
     pub const fn ipv4_octets(self) -> Option<[u8; 4]> {
-        match self.kind {
-            ExpectedHostKind::V4(octets) => Some(octets),
-            ExpectedHostKind::V6 => None,
-        }
+        self.inner.ipv4_octets()
     }
 
     /// Returns `true` when this expected host is IPv6 `[::1]`.
     #[inline]
     #[must_use]
     pub const fn is_ipv6(self) -> bool {
-        matches!(self.kind, ExpectedHostKind::V6)
+        self.inner.is_ipv6()
     }
 
     /// Returns the non-zero port number.
     #[inline]
     #[must_use]
     pub const fn port(self) -> u16 {
-        self.port
+        self.inner.port()
     }
 
     /// Formats the canonical HTTP/1.1 `Host` header value (`127.0.0.1:8080` or `[::1]:8080`).
     #[must_use]
     pub fn canonical_host_header(self) -> String {
-        match self.kind {
-            ExpectedHostKind::V4([a, b, c, d]) => format!("{a}.{b}.{c}.{d}:{}", self.port),
-            ExpectedHostKind::V6 => format!("[::1]:{}", self.port),
-        }
+        self.inner.authority_string()
     }
 
     /// Returns `true` strictly when `raw_host` parses as the exact expected numeric loopback host
     /// and port (rejecting DNS names, leading zeros, mismatched ports, or extra characters).
     #[must_use]
     pub fn matches_host_header(self, raw_host: &str) -> bool {
-        Self::parse_numeric_loopback(raw_host) == Ok(self)
+        self.inner.matches_host_header(raw_host)
     }
 }
 
@@ -518,11 +494,43 @@ pub struct InboundRequestMeta<'a> {
     pub content_length: usize,
 }
 
-/// Sealed zero-size witness minted strictly by [`InboundSecurityPolicy::authorize_request`] once
-/// `Host`, cross-site defenses, constant-time Bearer auth, and body ceiling all pass.
+/// Sealed witness minted strictly by [`InboundSecurityPolicy::authorize_request`] once `Host`,
+/// cross-site defenses, constant-time Bearer auth, and body ceiling all pass.
+///
+/// Carries the policy's enforced `max_body_bytes` ceiling so downstream pure-sync dispatchers
+/// verify actual buffered payload lengths fail-closed even outside the built-in HTTP/1.1 engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthorizedRequestGuard {
-    _sealed: (),
+    max_body_bytes: usize,
+}
+
+impl AuthorizedRequestGuard {
+    /// Returns the maximum request body size enforced when this guard was minted.
+    #[inline]
+    #[must_use]
+    pub const fn max_body_bytes(self) -> usize {
+        self.max_body_bytes
+    }
+}
+
+/// Validates an origin-form HTTP request target (`/path...`, `<= MAX_INBOUND_TARGET_BYTES`, no
+/// `//`, `#`, `\`, whitespace, or control/non-ASCII bytes).
+///
+/// Shared SSOT between the built-in HTTP/1.1 parser and external synchronous dispatch callers.
+///
+/// # Errors
+/// Returns [`GatewayError::MalformedRequest`] when `target` violates origin-form grammar.
+pub fn validate_inbound_target(target: &str) -> Result<(), GatewayError> {
+    if target.is_empty()
+        || target.len() > MAX_INBOUND_TARGET_BYTES
+        || !target.starts_with('/')
+        || target.starts_with("//")
+        || target.contains('#')
+        || target.bytes().any(|b| b <= 0x20 || b >= 0x7F || b == b'\\')
+    {
+        return Err(GatewayError::MalformedRequest);
+    }
+    Ok(())
 }
 
 /// Reusable pre-body security policy decoupled from HTTP wire parsing.
@@ -607,7 +615,9 @@ impl InboundSecurityPolicy {
         if meta.content_length > self.max_body_bytes {
             return Err(SecurityReject::PayloadTooLarge);
         }
-        Ok(AuthorizedRequestGuard { _sealed: () })
+        Ok(AuthorizedRequestGuard {
+            max_body_bytes: self.max_body_bytes,
+        })
     }
 }
 
@@ -713,45 +723,6 @@ pub fn validate_sse_data(raw: &str) -> Result<(), GatewayError> {
         return Err(GatewayError::HeaderInjection);
     }
     Ok(())
-}
-
-fn parse_nonzero_port(raw: &str) -> Result<u16, GatewayError> {
-    if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(GatewayError::InvalidEndpoint);
-    }
-    if raw.len() > 1 && raw.starts_with('0') {
-        return Err(GatewayError::InvalidEndpoint);
-    }
-    let port = raw
-        .parse::<u16>()
-        .map_err(|_| GatewayError::InvalidEndpoint)?;
-    if port == 0 {
-        return Err(GatewayError::InvalidEndpoint);
-    }
-    Ok(port)
-}
-
-fn parse_ipv4_loopback_octets(raw: &str) -> Result<[u8; 4], GatewayError> {
-    let mut octets = [0u8; 4];
-    let mut count = 0usize;
-    for part in raw.split('.') {
-        if count >= 4
-            || part.is_empty()
-            || part.len() > 3
-            || !part.bytes().all(|b| b.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return Err(GatewayError::InvalidEndpoint);
-        }
-        octets[count] = part
-            .parse::<u8>()
-            .map_err(|_| GatewayError::InvalidEndpoint)?;
-        count += 1;
-    }
-    if count != 4 || octets[0] != 127 {
-        return Err(GatewayError::InvalidEndpoint);
-    }
-    Ok(octets)
 }
 
 #[cfg(test)]

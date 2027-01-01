@@ -691,16 +691,18 @@ impl LlmSlotCache {
         if !cache_rel_path.to_ascii_lowercase().ends_with(&expected_ext) {
             return Err(LlmRuntimeError::InvalidCacheExtension);
         }
+        let rel_key = liminika_runtime::ValidatedRelKey::parse(cache_rel_path)
+            .map_err(|e| map_storage_err(StorageError::from(e), None))?;
         let encoded = artifact
             .encode()
             .map_err(|error| LlmRuntimeError::SharedCalibration { error })?;
         self.slot_store
-            .write_confined_slot_atomic(cache_rel_path, &encoded, true)
+            .write_confined_slot_atomic(&rel_key, &encoded)
             .map_err(|e| map_storage_err(e, None))
     }
 
-    /// Encodes `artifact` and writes it to the confined `.lmnkc` slot registered for `slot` with
-    /// owner-only ACL enforcement (`owner_only: true`, matching `FsSlotStore::read_confined_slot`).
+    /// Encodes `artifact` and writes it to the confined `.lmnkc` slot registered for `slot`
+    /// under unconditional owner-only ACL enforcement (`RawSlotStore` contract).
     ///
     /// # Errors
     /// Returns [`LlmRuntimeError`] if `slot` is unregistered, encoding fails, or I/O fails.
@@ -716,11 +718,13 @@ impl LlmSlotCache {
                 space: None,
                 slot: Some(slot),
             })?;
+        let rel_key = liminika_runtime::ValidatedRelKey::parse(rel)
+            .map_err(|e| map_storage_err(StorageError::from(e), Some(slot)))?;
         let encoded = artifact
             .encode()
             .map_err(|error| LlmRuntimeError::Calibration { slot, error })?;
         self.slot_store
-            .write_confined_slot_atomic(rel, &encoded, true)
+            .write_confined_slot_atomic(&rel_key, &encoded)
             .map_err(|e| map_storage_err(e, Some(slot)))
     }
 
@@ -826,9 +830,11 @@ impl LlmSlotCache {
                 slot: Some(slot),
             })?;
 
+        let rel_key = liminika_runtime::ValidatedRelKey::parse(&rel)
+            .map_err(|e| map_storage_err(StorageError::from(e), Some(slot)))?;
         let raw = self
             .slot_store
-            .read_confined_slot(&rel, MAX_LMNKC_BYTES as u64)
+            .read_confined_slot(&rel_key, MAX_LMNKC_BYTES as u64)
             .map_err(|e| map_storage_err(e, Some(slot)))?
             .ok_or(LlmRuntimeError::Io {
                 kind: std::io::ErrorKind::NotFound,
@@ -1132,55 +1138,57 @@ mod tests {
     }
 
     #[test]
-    fn lmnkc_cache_writes_enforce_owner_only_acl_flag_for_confined_and_shared_slots() {
-        struct RecordingOwnerOnlyStore {
+    fn lmnkc_cache_writes_route_confined_and_shared_slots_through_validated_rel_keys() {
+        struct RecordingKeyStore {
             inner: MemorySlotStore,
-            owner_flags: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+            written_keys: Arc<std::sync::Mutex<Vec<String>>>,
         }
 
-        impl RawSlotStore for RecordingOwnerOnlyStore {
+        impl RawSlotStore for RecordingKeyStore {
             fn read_confined_slot(
                 &self,
-                rel_path: &str,
+                rel_key: &liminika_runtime::ValidatedRelKey,
                 max_bytes: u64,
             ) -> Result<Option<Vec<u8>>, StorageError> {
-                self.inner.read_confined_slot(rel_path, max_bytes)
+                self.inner.read_confined_slot(rel_key, max_bytes)
             }
 
             fn write_confined_slot_atomic(
                 &self,
-                rel_path: &str,
+                rel_key: &liminika_runtime::ValidatedRelKey,
                 bytes: &[u8],
-                owner_only: bool,
             ) -> Result<(), StorageError> {
-                self.owner_flags
+                self.written_keys
                     .lock()
                     .unwrap()
-                    .push((rel_path.to_string(), owner_only));
-                self.inner
-                    .write_confined_slot_atomic(rel_path, bytes, owner_only)
+                    .push(rel_key.as_str().to_string());
+                self.inner.write_confined_slot_atomic(rel_key, bytes)
             }
 
             fn write_confined_slot_create_new(
                 &self,
-                rel_path: &str,
+                rel_key: &liminika_runtime::ValidatedRelKey,
                 bytes: &[u8],
-                owner_only: bool,
             ) -> Result<(), StorageError> {
-                self.inner
-                    .write_confined_slot_create_new(rel_path, bytes, owner_only)
+                self.inner.write_confined_slot_create_new(rel_key, bytes)
             }
 
-            fn quarantine_corrupt(&self, rel_path: &str) {
-                self.inner.quarantine_corrupt(rel_path);
+            fn quarantine_corrupt(&self, rel_key: &liminika_runtime::ValidatedRelKey) {
+                self.inner.quarantine_corrupt(rel_key);
             }
 
-            fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-                self.inner.delete_slot(rel_path)
+            fn delete_slot(
+                &self,
+                rel_key: &liminika_runtime::ValidatedRelKey,
+            ) -> Result<(), StorageError> {
+                self.inner.delete_slot(rel_key)
             }
 
-            fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-                self.inner.sweep_orphan_temps(rel_path)
+            fn sweep_orphan_temps(
+                &self,
+                rel_key: &liminika_runtime::ValidatedRelKey,
+            ) -> Result<usize, StorageError> {
+                self.inner.sweep_orphan_temps(rel_key)
             }
         }
 
@@ -1205,11 +1213,11 @@ mod tests {
         let profile =
             calibrate_from_probes(&[probes], &texts, fp, geom, CalibrationConfig::default())
                 .expect("calibrate");
-        let flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut cache = LlmSlotCache::new(
-            Box::new(RecordingOwnerOnlyStore {
+            Box::new(RecordingKeyStore {
                 inner: MemorySlotStore::new(),
-                owner_flags: Arc::clone(&flags),
+                written_keys: Arc::clone(&written),
             }),
             fp,
             SlotMatchConfig::default(),
@@ -1225,12 +1233,12 @@ mod tests {
             .write_shared_cache("shared/model.lmnkc", &profile)
             .expect("write shared lmnkc");
 
-        let recorded = flags.lock().unwrap().clone();
+        let recorded = written.lock().unwrap().clone();
         assert_eq!(
             recorded,
             vec![
-                ("confined/space.lmnkc".to_string(), true),
-                ("shared/model.lmnkc".to_string(), true),
+                "confined/space.lmnkc".to_string(),
+                "shared/model.lmnkc".to_string(),
             ]
         );
         let loaded = cache

@@ -1045,7 +1045,10 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
 
     assert!(rt.llm_cache_mut().evict_slot(ExecutorSlotId(1)));
     child_slots
-        .write_confined_slot_atomic("caches/child_corrupt.lmnkc", b"CORRUPTED", true)
+        .write_confined_slot_atomic(
+            &liminika_runtime::ValidatedRelKey::parse("caches/child_corrupt.lmnkc").unwrap(),
+            b"CORRUPTED",
+        )
         .unwrap();
     let fail_in = llm_turn("failing turn", novel_q, false, false, false);
     let fail_err = rt

@@ -23,7 +23,6 @@ pub mod verify;
 pub use self::control::llama_bridge::*;
 #[cfg(feature = "llama")]
 pub use self::control::llm_lowering::*;
-#[cfg(feature = "serve")]
 pub use self::control::serve_runner::*;
 pub use self::control::{ablation::*, board::*, handler::*, mediation_ir::*, retained_session::*};
 pub use self::telemetry::format::*;

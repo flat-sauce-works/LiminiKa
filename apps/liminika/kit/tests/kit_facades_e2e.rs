@@ -37,7 +37,7 @@ use liminika_kit::{
 use liminika_kit::{
     VerifiedChildGuard, execute_confined_loopback_turn, execute_public_loopback_turn,
     mint_verified_egress_permit, mint_verified_launch_permit, open_loopback_llama_client,
-    probe_verified_loopback_target, spawn_verified_local_process,
+    probe_verified_loopback_target,
 };
 #[cfg(feature = "llama")]
 use liminika_llama::SidecarClientConfig;
@@ -531,8 +531,9 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         .err(),
         Some(TraceCodecError::MalformedFrame)
     );
+    let lmsr_key = liminika_runtime::ValidatedRelKey::parse("replay/snap.lmsr").expect("key");
     let raw_lmsr = blob_store
-        .get_blob("replay/snap.lmsr", 1_048_576)
+        .get_blob(&lmsr_key, 1_048_576)
         .expect("read raw LMSR")
         .expect("LMSR present");
     assert_eq!(
@@ -553,7 +554,7 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     let last_off = tampered_lmsr.len() - 32;
     tampered_lmsr[last_off] ^= 0x01;
     blob_store
-        .put_blob("replay/snap.lmsr", &tampered_lmsr)
+        .put_blob(&lmsr_key, &tampered_lmsr)
         .expect("overwrite tampered LMSR");
     assert_eq!(
         replay_level2_snapshot(
@@ -713,11 +714,15 @@ fn full_key_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2
     )
     .expect("replace_keys succeeds");
     let seq4_slot_b = fs::read(&slot_b_path).expect("read seq4 slot B");
+    let slot_a_key = liminika_runtime::ValidatedRelKey::parse("spaces/confined_space.a.lmnkl")
+        .expect("slot a key");
+    let slot_b_key = liminika_runtime::ValidatedRelKey::parse("spaces/confined_space.b.lmnkl")
+        .expect("slot b key");
     pipe.raw_store()
-        .delete_slot("spaces/confined_space.a.lmnkl")
+        .delete_slot(&slot_a_key)
         .expect("temporarily remove slot A");
     pipe.raw_store()
-        .write_confined_slot_atomic("spaces/confined_space.b.lmnkl", &old_slot_b_bytes, true)
+        .write_confined_slot_atomic(&slot_b_key, &old_slot_b_bytes)
         .expect("inject rollback seq2 with owner-only ACL");
     let rb_err = pipe
         .load_with_health(rel, expect)
@@ -738,14 +743,10 @@ fn full_key_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2
     // 4. Restore seq=4 SlotB and corrupt SlotA again: under new Primary #2 (replace_keys),
     //    load_with_health reports used_recovery_only = false and heal_degraded_slot succeeds (seq=5).
     pipe.raw_store()
-        .write_confined_slot_atomic("spaces/confined_space.b.lmnkl", &seq4_slot_b, true)
+        .write_confined_slot_atomic(&slot_b_key, &seq4_slot_b)
         .expect("restore seq4 slot B with owner-only ACL");
     pipe.raw_store()
-        .write_confined_slot_atomic(
-            "spaces/confined_space.a.lmnkl",
-            b"corrupt-after-rotate",
-            true,
-        )
+        .write_confined_slot_atomic(&slot_a_key, b"corrupt-after-rotate")
         .expect("corrupt slot A post-rotate with owner-only ACL");
     let (_, health_post) = pipe
         .load_with_health(rel, expect)
@@ -1044,7 +1045,7 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
 
     // 3. Verified non-shell process launch via authentic Commit clearance (`0 std::process` in kit).
     let (bin_path, bin_args) = resolve_verified_os_binary();
-    let mut child = spawn_verified_local_process(
+    let mut guarded = spawn_guarded_verified_process(
         pub_commit.expect("public commit clearance"),
         crc,
         commit_epoch,
@@ -1052,21 +1053,22 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
         bin_args,
     )
     .expect("verified process launch");
-    assert!(child.id() > 0);
-    let _ = child.try_wait_code();
-    let exit_code = child.wait_code().expect("wait verified child");
+    assert!(guarded.id().is_some());
+    let _ = guarded.try_wait_code();
+    let exit_code = guarded.wait_code().expect("wait verified child");
     assert_eq!(exit_code, 0);
 
     // Verify that `VerifiedChildGuard::from_child` wraps and cleans up a `VerifiedChild`.
     let guard_step = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 2_045);
-    let child_for_guard = spawn_verified_local_process(
+    let permit_for_guard = mint_verified_launch_permit(
         guard_step.commit.expect("commit for guard"),
         crc,
         guard_step.epoch,
-        &bin_path,
-        bin_args,
     )
-    .expect("spawn child for guard");
+    .expect("mint launch permit");
+    let child_for_guard = liminika_platform_process::VerifiedProcessLauncher::new()
+        .spawn_verified_child(permit_for_guard, &bin_path, bin_args)
+        .expect("spawn child for guard");
     let mut wrapped = VerifiedChildGuard::from_child(child_for_guard);
     assert!(wrapped.id().is_some());
     wrapped.terminate_and_wait().expect("terminate wrapped");

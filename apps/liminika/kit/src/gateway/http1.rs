@@ -16,8 +16,9 @@ use crate::gateway::GatewayError;
 use crate::gateway::port::InboundStream;
 use crate::gateway::security::{
     AuthorizedRequestGuard, ConfinedByteBuffer, InboundRequestMeta, InboundSecurityPolicy,
-    MANDATORY_SECURITY_HEADERS, is_rfc9110_tchar, validate_outbound_header,
-    validate_outbound_header_value, validate_sse_data, validate_sse_label,
+    MANDATORY_SECURITY_HEADERS, is_rfc9110_tchar, validate_inbound_target,
+    validate_outbound_header, validate_outbound_header_value, validate_sse_data,
+    validate_sse_label,
 };
 
 /// Default maximum request-line length in bytes (`2 KiB`).
@@ -31,9 +32,6 @@ pub const DEFAULT_MAX_HEADER_BLOCK_BYTES: usize = 8_192;
 
 /// Default maximum sequential Keep-Alive requests on one connection (`64`).
 pub const DEFAULT_MAX_KEEPALIVE_REQUESTS: usize = 64;
-
-/// Maximum permitted origin-form request target length (`1 KiB`).
-const MAX_TARGET_BYTES: usize = 1_024;
 
 /// Pre-formatted non-blocking `503 Service Unavailable` response emitted when the concurrency
 /// ceiling is saturated (never spawns a worker thread, includes mandatory security headers).
@@ -734,15 +732,7 @@ fn parse_http1_headers(raw: &[u8], config: Http1Config) -> Result<ParsedHeaders<
         _ => return Err(GatewayError::MethodNotAllowed),
     };
 
-    if target.is_empty()
-        || target.len() > MAX_TARGET_BYTES
-        || !target.starts_with('/')
-        || target.starts_with("//")
-        || target.contains('#')
-        || target.bytes().any(|b| b <= 0x20 || b >= 0x7F || b == b'\\')
-    {
-        return Err(GatewayError::MalformedRequest);
-    }
+    validate_inbound_target(target)?;
 
     if version != "HTTP/1.1" {
         if version.starts_with("HTTP/") {

@@ -1,9 +1,9 @@
 // name: apps/liminika/kit/src/verify_replay.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bounded in-memory simulation, Level-1 `LMNK` (`profile = 3`) and opt-in Level-2
-//! `LMSR` AEAD Replay (`feature = "native"`), and single-run `ddmin --map` diagnostics
-//! (`0 std::fs`, `0 unsafe`, renderers WASM-compatible).
+//! Bounded in-memory simulation, generic and `native` Level-1 `LMNK` (`profile = 3`) / opt-in
+//! Level-2 `LMSR` AEAD Replay, and single-run `ddmin --map` diagnostics (`0 std::fs`, `0 unsafe`,
+//! generic cores and renderers WASM-compatible).
 
 #[cfg(feature = "native")]
 use std::path::Path;
@@ -12,21 +12,19 @@ use std::sync::Arc;
 
 #[cfg(feature = "native")]
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
-#[cfg(feature = "native")]
-use liminika_platform_fs::FsSlotStore;
-#[cfg(feature = "native")]
 use liminika_runtime::{
-    ConfinedReplaySnapshot, GraphBlueprint, IntegrityPolicy, Level1ReplayReport,
-    Level2ReplayPayload, Runtime, SlotKek, VerifiedPackage, encode_level1_shadow_trace_container,
-    replay_level1_skeleton, replay_level2_sealed_snapshot, simulate_lmnk_source_with_graph,
-    simulate_verified_package, store_level2_replay_blob, verify_lmnkp_bytes_with_port,
+    AeadCipherPort, ConfinedReplaySnapshot, DigestPort, GraphBlueprint, Level1ReplayReport,
+    Level2ReplayPayload, LocalBlobStore, Runtime, SimulationReport, SlotKek, TelemetryScope,
+    TempNonceSource, TopologyGraph, encode_level1_shadow_trace_container, format_ddmin_map_json,
+    format_ddmin_map_mermaid, replay_level1_skeleton, replay_level2_sealed_snapshot,
+    store_level2_replay_blob,
 };
+#[cfg(feature = "native")]
 use liminika_runtime::{
-    SimulationReport, TelemetryScope, TopologyGraph, format_ddmin_map_json,
-    format_ddmin_map_mermaid,
+    IntegrityPolicy, VerifiedPackage, simulate_lmnk_source_with_graph, simulate_verified_package,
+    verify_lmnkp_bytes_with_port,
 };
 
-#[cfg(feature = "native")]
 use crate::error::KitError;
 #[cfg(feature = "native")]
 use crate::session::{
@@ -112,22 +110,44 @@ pub fn simulate_package_file(
 
 /// Captures the public-zone trace store and automatically recorded public ingress skeleton ring
 /// (including optional `0x0403` width-4 public shadow ingress) from `runtime` and encodes a
-/// BLAKE3-sealed Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container without requiring
-/// callers to assemble ingress vectors manually.
+/// Level-1 `LMNK` (`CONTAINER_PROFILE_TRACE = 3`) container via `digest` (WASM-compatible).
+///
+/// # Errors
+/// Returns [`KitError::TraceCodec`] if record ceilings or wire validation fail.
+pub fn seal_level1_trace_from_runtime_with_port(
+    runtime: &Runtime,
+    digest: &dyn DigestPort,
+) -> Result<Vec<u8>, KitError> {
+    let bundle = runtime.to_level1_shadow_trace_bundle();
+    Ok(encode_level1_shadow_trace_container(&bundle, digest)?)
+}
+
+/// Captures the public-zone trace store and automatically recorded public ingress skeleton ring
+/// from `runtime` and encodes a BLAKE3-sealed Level-1 `LMNK` container (`feature = "native"`).
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] if record ceilings or wire validation fail.
 #[cfg(feature = "native")]
 pub fn seal_level1_trace_from_runtime(runtime: &Runtime) -> Result<Vec<u8>, KitError> {
-    let bundle = runtime.to_level1_shadow_trace_bundle();
-    Ok(encode_level1_shadow_trace_container(
-        &bundle,
-        &AuditedCryptoProvider,
-    )?)
+    seal_level1_trace_from_runtime_with_port(runtime, &AuditedCryptoProvider)
+}
+
+/// Decodes a sealed Level-1 `LMNK` (`profile = 3`) container via `digest` and runs deterministic
+/// offline skeleton Replay against `blueprint` (WASM-compatible).
+///
+/// # Errors
+/// Returns [`KitError::Verify`] on container corruption, `public_base_crc32` mismatch, or replay
+/// failure.
+pub fn replay_level1_container_with_port(
+    blueprint: &GraphBlueprint,
+    l1_bytes: &[u8],
+    digest: &dyn DigestPort,
+) -> Result<Level1ReplayReport, KitError> {
+    Ok(replay_level1_skeleton(blueprint, l1_bytes, digest)?)
 }
 
 /// Decodes a BLAKE3-sealed Level-1 `LMNK` (`profile = 3`) container and runs deterministic
-/// offline skeleton Replay against `blueprint`.
+/// offline skeleton Replay against `blueprint` (`feature = "native"`).
 ///
 /// # Errors
 /// Returns [`KitError::Verify`] on container corruption, `public_base_crc32` mismatch, or replay
@@ -137,18 +157,25 @@ pub fn replay_level1_container(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],
 ) -> Result<Level1ReplayReport, KitError> {
-    Ok(replay_level1_skeleton(
-        blueprint,
-        l1_bytes,
-        &AuditedCryptoProvider,
-    )?)
+    replay_level1_container_with_port(blueprint, l1_bytes, &AuditedCryptoProvider)
 }
 
 /// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
-/// verification directly over `runtime` against `blueprint`.
+/// verification directly over `runtime` against `blueprint` using `digest` (WASM-compatible).
 ///
-/// Intended for off-timer post-run verification after `commit_runtime: true` turns complete so
-/// verification stays strictly off timed execution paths.
+/// # Errors
+/// Returns [`KitError::TraceCodec`] or [`KitError::Verify`] if sealing or replay fails.
+pub fn verify_runtime_level1_replay_with_port(
+    blueprint: &GraphBlueprint,
+    runtime: &Runtime,
+    digest: &dyn DigestPort,
+) -> Result<Level1ReplayReport, KitError> {
+    let l1_bytes = seal_level1_trace_from_runtime_with_port(runtime, digest)?;
+    replay_level1_container_with_port(blueprint, &l1_bytes, digest)
+}
+
+/// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
+/// verification directly over `runtime` against `blueprint` (`feature = "native"`).
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] or [`KitError::Verify`] if sealing or replay fails.
@@ -157,12 +184,28 @@ pub fn verify_runtime_level1_replay(
     blueprint: &GraphBlueprint,
     runtime: &Runtime,
 ) -> Result<Level1ReplayReport, KitError> {
-    let l1_bytes = seal_level1_trace_from_runtime(runtime)?;
-    replay_level1_container(blueprint, &l1_bytes)
+    verify_runtime_level1_replay_with_port(blueprint, runtime, &AuditedCryptoProvider)
 }
 
 /// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
-/// verification over the [`Runtime`] attached to `board` against `blueprint`.
+/// verification over the [`Runtime`] attached to `board` using `digest` (WASM-compatible).
+///
+/// # Errors
+/// Returns [`KitError::Verify`] (`EmptyIngress`) if no [`Runtime`] is attached to `board` or if
+/// replay fails, or [`KitError::TraceCodec`] if sealing fails.
+pub fn verify_board_level1_replay_with_port(
+    blueprint: &GraphBlueprint,
+    board: &crate::shadow::ShadowCompositeBoard,
+    digest: &dyn DigestPort,
+) -> Result<Level1ReplayReport, KitError> {
+    let rt = board.runtime().ok_or(KitError::Verify(
+        liminika_runtime::VerifyError::EmptyIngress,
+    ))?;
+    verify_runtime_level1_replay_with_port(blueprint, rt, digest)
+}
+
+/// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
+/// verification over the [`Runtime`] attached to `board` against `blueprint` (`feature = "native"`).
 ///
 /// # Errors
 /// Returns [`KitError::Verify`] (`EmptyIngress`) if no [`Runtime`] is attached to `board` or if
@@ -172,36 +215,80 @@ pub fn verify_board_level1_replay(
     blueprint: &GraphBlueprint,
     board: &crate::shadow::ShadowCompositeBoard,
 ) -> Result<Level1ReplayReport, KitError> {
-    let rt = board.runtime().ok_or(KitError::Verify(
-        liminika_runtime::VerifyError::EmptyIngress,
-    ))?;
-    verify_runtime_level1_replay(blueprint, rt)
+    verify_board_level1_replay_with_port(blueprint, board, &AuditedCryptoProvider)
 }
 
-/// Seals and persists an opt-in Level-2 `LMSR` two-tier DEK-wrap AEAD replay snapshot into a
-/// confined [`FsSlotStore`] via `AuditedCryptoProvider` and `OsNonceSource`.
+/// Seals and persists an opt-in Level-2 `LMSR` two-tier DEK-wrap AEAD replay snapshot into any
+/// [`LocalBlobStore`] using injected `cipher` and `nonce_source` (WASM-compatible).
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] on sealing, `PathGuard`, ACL, or storage failure.
-#[cfg(feature = "native")]
-pub fn store_level2_snapshot(
-    store: &FsSlotStore,
+pub fn store_level2_snapshot_with_ports(
+    store: &dyn LocalBlobStore,
     blob_key: &str,
     payload: &Level2ReplayPayload<'_>,
     kek: &SlotKek,
+    cipher: &dyn AeadCipherPort,
+    nonce_source: &dyn TempNonceSource,
 ) -> Result<usize, KitError> {
     Ok(store_level2_replay_blob(
         store,
         blob_key,
         payload,
         kek,
+        cipher,
+        nonce_source,
+    )?)
+}
+
+/// Seals and persists an opt-in Level-2 `LMSR` two-tier DEK-wrap AEAD replay snapshot into any
+/// [`LocalBlobStore`] (such as `FsSlotStore` or an external KV store) via `AuditedCryptoProvider`
+/// and `OsNonceSource` (`feature = "native"`).
+///
+/// # Errors
+/// Returns [`KitError::TraceCodec`] on sealing, `PathGuard`, ACL, or storage failure.
+#[cfg(feature = "native")]
+pub fn store_level2_snapshot(
+    store: &dyn LocalBlobStore,
+    blob_key: &str,
+    payload: &Level2ReplayPayload<'_>,
+    kek: &SlotKek,
+) -> Result<usize, KitError> {
+    store_level2_snapshot_with_ports(
+        store,
+        blob_key,
+        payload,
+        kek,
         &AuditedCryptoProvider,
         &OsNonceSource::new(),
+    )
+}
+
+/// Runs Level-1 skeleton Replay and verifies + decrypts the bound opt-in Level-2 `LMSR` AEAD
+/// snapshot stored in any [`LocalBlobStore`] using injected `crypto` (WASM-compatible).
+///
+/// # Errors
+/// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
+/// cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` mismatch.
+pub fn replay_level2_snapshot_with_ports<C>(
+    blueprint: &GraphBlueprint,
+    l1_bytes: &[u8],
+    store: &dyn LocalBlobStore,
+    blob_key: &str,
+    kek: &SlotKek,
+    crypto: &C,
+) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), KitError>
+where
+    C: DigestPort + AeadCipherPort,
+{
+    Ok(replay_level2_sealed_snapshot(
+        blueprint, l1_bytes, store, blob_key, kek, crypto,
     )?)
 }
 
 /// Runs Level-1 skeleton Replay and verifies + decrypts the bound opt-in Level-2 `LMSR` AEAD
-/// snapshot stored in `store` under `blob_key`.
+/// snapshot stored in any [`LocalBlobStore`] under `blob_key` via `AuditedCryptoProvider`
+/// (`feature = "native"`).
 ///
 /// # Errors
 /// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
@@ -210,18 +297,18 @@ pub fn store_level2_snapshot(
 pub fn replay_level2_snapshot(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],
-    store: &FsSlotStore,
+    store: &dyn LocalBlobStore,
     blob_key: &str,
     kek: &SlotKek,
 ) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), KitError> {
-    Ok(replay_level2_sealed_snapshot(
+    replay_level2_snapshot_with_ports(
         blueprint,
         l1_bytes,
         store,
         blob_key,
         kek,
         &AuditedCryptoProvider,
-    )?)
+    )
 }
 
 /// Renders bounded single-run `ddmin --map` coordinate JSON (`0` host paths).

@@ -24,7 +24,7 @@ use liminika_liminal::{
 
 use crate::framing::{CoreCryptoError, SigScheme};
 use crate::path_policy::{
-    PathCollisionIndex, PathGuardError, is_orphan_temp_for_target, validate_archive_relative_path,
+    PathCollisionIndex, PathGuardError, ValidatedRelKey, is_orphan_temp_for_target,
 };
 use crate::state_store::{scrub_bytes, scrub_vec_capacity};
 
@@ -813,104 +813,104 @@ pub trait FileAclEnforcer: Send + Sync {
 
 /// Abstract confined byte-slot storage port (`MemorySlotStore` for pure/WASM; `FsSlotStore` in
 /// `platform/fs` for physical disk realization).
+///
+/// Every method accepts a pre-validated [`ValidatedRelKey`], enforces owner-only confinement on
+/// every write unconditionally, and defaults [`Self::sweep_orphan_temps`] to `Ok(0)` so non-FS
+/// backing stores do not need filesystem-specific temp cleanup logic.
 pub trait RawSlotStore: Send + Sync {
-    /// Reads bounded bytes from confined relative path `rel_path`, returning `Ok(None)` when absent.
+    /// Reads bounded bytes from confined relative key `rel_key`, returning `Ok(None)` when absent.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation, byte-ceiling overflow, or I/O error.
+    /// Returns [`StorageError`] on path collision/symlink violation, byte-ceiling overflow, ACL
+    /// failure, or I/O error.
     fn read_confined_slot(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, StorageError>;
 
-    /// Atomically writes `bytes` to confined relative path `rel_path`.
-    ///
-    /// When `owner_only` is `true`, implementations must apply owner-only permissions/ACLs before
-    /// exposing the file.
+    /// Atomically writes `bytes` to confined relative key `rel_key` under unconditional
+    /// owner-only permissions/ACLs before exposing the slot.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation, ACL failure, or I/O error.
+    /// Returns [`StorageError`] on path collision/symlink violation, ACL failure, or I/O error.
     fn write_confined_slot_atomic(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError>;
 
-    /// Atomically creates a brand-new confined slot at `rel_path`, failing closed with
-    /// [`StorageError::AlreadyExists`] if the target already exists (never overwriting).
-    ///
-    /// When `owner_only` is `true`, implementations must apply owner-only permissions/ACLs before
-    /// publishing the file via atomic link/create-new.
+    /// Atomically creates a brand-new confined slot at `rel_key` under unconditional owner-only
+    /// permissions/ACLs, failing closed with [`StorageError::AlreadyExists`] if the target already
+    /// exists (never overwriting).
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation, existing target (`AlreadyExists`), ACL
-    /// failure, or I/O error.
+    /// Returns [`StorageError`] on path collision/symlink violation, existing target
+    /// (`AlreadyExists`), ACL failure, or I/O error.
     fn write_confined_slot_create_new(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError>;
 
-    /// Quarantines a corrupted slot at `rel_path` fail-closed (best-effort on missing slots).
-    fn quarantine_corrupt(&self, rel_path: &str);
+    /// Quarantines a corrupted slot at `rel_key` fail-closed (best-effort on missing slots).
+    fn quarantine_corrupt(&self, rel_key: &ValidatedRelKey);
 
-    /// Permanently deletes and scrubs a confined slot at `rel_path` (idempotent when absent).
+    /// Permanently deletes and scrubs a confined slot at `rel_key` (idempotent when absent).
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation, symlink/reparse point, or OS I/O error.
-    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError>;
+    /// Returns [`StorageError`] on path collision/symlink violation or OS I/O error.
+    fn delete_slot(&self, rel_key: &ValidatedRelKey) -> Result<(), StorageError>;
 
     /// Sweeps strictly matching orphan sibling temporary files (`.<target>.tmp.*` and
-    /// `<target>.tmp`) belonging to confined relative path `rel_path`, returning the count removed.
+    /// `<target>.tmp`) belonging to confined relative key `rel_key`, returning the count removed.
     ///
     /// Must never follow symlinks or reparse points and must never touch sibling spaces sharing a
-    /// bare name prefix (e.g., `alpha` vs `alpha_2` or `alpha_backup`).
+    /// bare name prefix (e.g., `alpha` vs `alpha_2` or `alpha_backup`). Backing stores without
+    /// sibling temp files inherit the default `Ok(0)` implementation.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation, symlink/reparse point, or OS I/O error.
-    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError>;
+    /// Returns [`StorageError`] on path collision/symlink violation or OS I/O error.
+    fn sweep_orphan_temps(&self, _rel_key: &ValidatedRelKey) -> Result<usize, StorageError> {
+        Ok(0)
+    }
 }
 
 impl<T: RawSlotStore + ?Sized> RawSlotStore for std::sync::Arc<T> {
     fn read_confined_slot(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        (**self).read_confined_slot(rel_path, max_bytes)
+        (**self).read_confined_slot(rel_key, max_bytes)
     }
 
     fn write_confined_slot_atomic(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
-        (**self).write_confined_slot_atomic(rel_path, bytes, owner_only)
+        (**self).write_confined_slot_atomic(rel_key, bytes)
     }
 
     fn write_confined_slot_create_new(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
-        (**self).write_confined_slot_create_new(rel_path, bytes, owner_only)
+        (**self).write_confined_slot_create_new(rel_key, bytes)
     }
 
-    fn quarantine_corrupt(&self, rel_path: &str) {
-        (**self).quarantine_corrupt(rel_path);
+    fn quarantine_corrupt(&self, rel_key: &ValidatedRelKey) {
+        (**self).quarantine_corrupt(rel_key);
     }
 
-    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-        (**self).delete_slot(rel_path)
+    fn delete_slot(&self, rel_key: &ValidatedRelKey) -> Result<(), StorageError> {
+        (**self).delete_slot(rel_key)
     }
 
-    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-        (**self).sweep_orphan_temps(rel_path)
+    fn sweep_orphan_temps(&self, rel_key: &ValidatedRelKey) -> Result<usize, StorageError> {
+        (**self).sweep_orphan_temps(rel_key)
     }
 }
 
@@ -951,10 +951,10 @@ impl MemorySlotStore {
 impl RawSlotStore for MemorySlotStore {
     fn read_confined_slot(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        validate_archive_relative_path(rel_path)?;
+        let rel_path = rel_key.as_str();
         let guard = self
             .state
             .lock()
@@ -972,19 +972,20 @@ impl RawSlotStore for MemorySlotStore {
 
     fn write_confined_slot_atomic(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
-        validate_archive_relative_path(rel_path)?;
+        let rel_path = rel_key.as_str();
         let mut guard = self
             .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
         guard.slot_index.check_allows_upsert(rel_path)?;
         guard.quarantined_index.check_allows_upsert(rel_path)?;
-        if !owner_only {
-            return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
+        let legacy_tmp = format!("{rel_path}.tmp");
+        if let Some(mut old_tmp) = guard.slots.remove(&legacy_tmp) {
+            scrub_vec_capacity(&mut old_tmp);
+            let _ = guard.slot_index.remove(&legacy_tmp);
         }
         guard.slot_index.upsert(rel_path)?;
         if let Some(mut prev) = guard.slots.insert(rel_path.to_string(), bytes.to_vec()) {
@@ -995,20 +996,16 @@ impl RawSlotStore for MemorySlotStore {
 
     fn write_confined_slot_create_new(
         &self,
-        rel_path: &str,
+        rel_key: &ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
-        validate_archive_relative_path(rel_path)?;
+        let rel_path = rel_key.as_str();
         let mut guard = self
             .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
         guard.slot_index.check_allows_upsert(rel_path)?;
         guard.quarantined_index.check_allows_upsert(rel_path)?;
-        if !owner_only {
-            return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
-        }
         if guard.slots.contains_key(rel_path) {
             return Err(StorageError::AlreadyExists);
         }
@@ -1017,10 +1014,8 @@ impl RawSlotStore for MemorySlotStore {
         Ok(())
     }
 
-    fn quarantine_corrupt(&self, rel_path: &str) {
-        if validate_archive_relative_path(rel_path).is_err() {
-            return;
-        }
+    fn quarantine_corrupt(&self, rel_key: &ValidatedRelKey) {
+        let rel_path = rel_key.as_str();
         if let Ok(mut guard) = self.state.lock() {
             if guard.slot_index.check_allows_upsert(rel_path).is_err()
                 || guard
@@ -1040,8 +1035,8 @@ impl RawSlotStore for MemorySlotStore {
         }
     }
 
-    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-        validate_archive_relative_path(rel_path)?;
+    fn delete_slot(&self, rel_key: &ValidatedRelKey) -> Result<(), StorageError> {
+        let rel_path = rel_key.as_str();
         let mut guard = self
             .state
             .lock()
@@ -1065,16 +1060,15 @@ impl RawSlotStore for MemorySlotStore {
         Ok(())
     }
 
-    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-        validate_archive_relative_path(rel_path)?;
-        let (target_dir, target_name) = match rel_path.rsplit_once('/') {
-            Some((dir, name)) => (dir, name),
-            None => ("", rel_path),
-        };
+    fn sweep_orphan_temps(&self, rel_key: &ValidatedRelKey) -> Result<usize, StorageError> {
+        let rel_path = rel_key.as_str();
+        let (target_dir, target_name) = rel_key.parent_and_file_name();
         let mut guard = self
             .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        guard.slot_index.check_allows_upsert(rel_path)?;
+        guard.quarantined_index.check_allows_upsert(rel_path)?;
         let matching: Vec<String> = guard
             .slots
             .keys()
@@ -1276,25 +1270,50 @@ impl KeyProvider for SlotKeyRing {
     }
 }
 
-/// Optional Level-2 deterministic replay blob storage port (active `R1` contract).
+/// Optional content-addressed and replay blob storage port (active `R1` contract).
+///
+/// Every key is a pre-validated [`ValidatedRelKey`]; physical implementations enforce owner-only
+/// confinement uniformly across all stored blobs.
 pub trait LocalBlobStore: Send + Sync {
-    /// Stores an opaque sealed replay blob under `key`.
+    /// Stores an opaque sealed blob under `key`.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation or backing-store failure.
-    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Returns [`StorageError`] on path collision/symlink violation, ACL failure, or I/O error.
+    fn put_blob(&self, key: &ValidatedRelKey, bytes: &[u8]) -> Result<(), StorageError>;
 
-    /// Loads a bounded replay blob for `key`, returning `Ok(None)` when absent.
+    /// Loads a bounded blob for `key`, returning `Ok(None)` when absent.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation, ceiling overflow, or I/O failure.
-    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError>;
+    /// Returns [`StorageError`] on path collision/symlink violation, ceiling overflow, or I/O error.
+    fn get_blob(
+        &self,
+        key: &ValidatedRelKey,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError>;
 
-    /// Deletes and scrubs a replay blob for `key`.
+    /// Deletes and scrubs a blob for `key`.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on path guard violation or I/O failure.
-    fn delete_blob(&self, key: &str) -> Result<(), StorageError>;
+    /// Returns [`StorageError`] on path collision/symlink violation or I/O error.
+    fn delete_blob(&self, key: &ValidatedRelKey) -> Result<(), StorageError>;
+}
+
+impl<T: LocalBlobStore + ?Sized> LocalBlobStore for std::sync::Arc<T> {
+    fn put_blob(&self, key: &ValidatedRelKey, bytes: &[u8]) -> Result<(), StorageError> {
+        (**self).put_blob(key, bytes)
+    }
+
+    fn get_blob(
+        &self,
+        key: &ValidatedRelKey,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        (**self).get_blob(key, max_bytes)
+    }
+
+    fn delete_blob(&self, key: &ValidatedRelKey) -> Result<(), StorageError> {
+        (**self).delete_blob(key)
+    }
 }
 
 /// Pure in-memory [`LocalBlobStore`] implementation for offline tests and WASM runtimes.
@@ -1312,15 +1331,19 @@ impl MemoryBlobStore {
 }
 
 impl LocalBlobStore for MemoryBlobStore {
-    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.inner.write_confined_slot_atomic(key, bytes, true)
+    fn put_blob(&self, key: &ValidatedRelKey, bytes: &[u8]) -> Result<(), StorageError> {
+        self.inner.write_confined_slot_atomic(key, bytes)
     }
 
-    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_blob(
+        &self,
+        key: &ValidatedRelKey,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         self.inner.read_confined_slot(key, max_bytes)
     }
 
-    fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+    fn delete_blob(&self, key: &ValidatedRelKey) -> Result<(), StorageError> {
         self.inner.delete_slot(key)
     }
 }
@@ -1329,61 +1352,98 @@ impl LocalBlobStore for MemoryBlobStore {
 mod tests {
     use super::*;
 
+    fn rk(raw: &str) -> ValidatedRelKey {
+        ValidatedRelKey::parse(raw).expect("valid test rel key")
+    }
+
     #[test]
     fn memory_slot_and_blob_stores_enforce_path_guard_limits_and_quarantine() {
+        assert!(ValidatedRelKey::parse("../escape.bin").is_err());
         let store = MemorySlotStore::new();
-        assert!(matches!(
-            store.write_confined_slot_atomic("../escape.bin", b"x", true),
-            Err(StorageError::PathGuard(_))
-        ));
+        let slot_a = rk("slots/a.lmnkl");
         store
-            .write_confined_slot_atomic("slots/a.lmnkl", b"0123456789", true)
+            .write_confined_slot_atomic(&slot_a, b"0123456789")
             .expect("write slot");
         assert_eq!(store.slot_count(), 1);
         assert_eq!(
-            store.read_confined_slot("slots/a.lmnkl", 16).unwrap(),
+            store.read_confined_slot(&slot_a, 16).unwrap(),
             Some(b"0123456789".to_vec())
         );
         assert!(matches!(
-            store.read_confined_slot("slots/a.lmnkl", 4),
+            store.read_confined_slot(&slot_a, 4),
             Err(StorageError::LimitExceeded)
         ));
-        store.quarantine_corrupt("slots/a.lmnkl");
+        store.quarantine_corrupt(&slot_a);
         assert_eq!(store.slot_count(), 0);
         assert_eq!(store.quarantined_count(), 1);
-        // Case-folding collision against quarantined entry fails closed on delete_slot.
+        // Case-folding collision against quarantined entry fails closed on delete_slot and sweep.
         assert!(matches!(
-            store.delete_slot("slots/A.lmnkl"),
+            store.delete_slot(&rk("slots/A.lmnkl")),
+            Err(StorageError::PathGuard(_))
+        ));
+        assert!(matches!(
+            store.sweep_orphan_temps(&rk("slots/A.lmnkl")),
             Err(StorageError::PathGuard(_))
         ));
         assert_eq!(store.quarantined_count(), 1);
         // Exact-case delete_slot removes and scrubs quarantined residue as well.
         store
-            .delete_slot("slots/a.lmnkl")
+            .delete_slot(&slot_a)
             .expect("delete scrubs quarantined slot");
         assert_eq!(store.quarantined_count(), 0);
 
         // Overwriting an existing quarantined slot scrubs the older quarantined payload cleanly.
+        let slot_b = rk("slots/b.lmnkl");
         store
-            .write_confined_slot_atomic("slots/b.lmnkl", b"first-corrupt", true)
+            .write_confined_slot_atomic(&slot_b, b"first-corrupt")
             .expect("write b1");
-        store.quarantine_corrupt("slots/b.lmnkl");
+        store.quarantine_corrupt(&slot_b);
         store
-            .write_confined_slot_atomic("slots/b.lmnkl", b"second-corrupt", true)
+            .write_confined_slot_atomic(&slot_b, b"second-corrupt")
             .expect("write b2");
-        store.quarantine_corrupt("slots/b.lmnkl");
+        store.quarantine_corrupt(&slot_b);
         assert_eq!(store.quarantined_count(), 1);
-        store.delete_slot("slots/b.lmnkl").expect("delete b");
+        store.delete_slot(&slot_b).expect("delete b");
         assert_eq!(store.quarantined_count(), 0);
 
-        let blobs = MemoryBlobStore::new();
-        blobs.put_blob("replay/b0.bin", b"sealed").expect("put");
-        assert_eq!(
-            blobs.get_blob("replay/b0.bin", 32).unwrap(),
-            Some(b"sealed".to_vec())
-        );
-        blobs.delete_blob("replay/b0.bin").expect("delete");
-        assert_eq!(blobs.get_blob("replay/b0.bin", 32).unwrap(), None);
+        // Default sweep_orphan_temps returns Ok(0) for non-FS backing stores.
+        struct MinimalKvStore;
+        impl RawSlotStore for MinimalKvStore {
+            fn read_confined_slot(
+                &self,
+                _: &ValidatedRelKey,
+                _: u64,
+            ) -> Result<Option<Vec<u8>>, StorageError> {
+                Ok(None)
+            }
+            fn write_confined_slot_atomic(
+                &self,
+                _: &ValidatedRelKey,
+                _: &[u8],
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn write_confined_slot_create_new(
+                &self,
+                _: &ValidatedRelKey,
+                _: &[u8],
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn quarantine_corrupt(&self, _: &ValidatedRelKey) {}
+            fn delete_slot(&self, _: &ValidatedRelKey) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+        let kv = MinimalKvStore;
+        assert_eq!(kv.sweep_orphan_temps(&slot_a).unwrap(), 0);
+
+        let blobs = std::sync::Arc::new(MemoryBlobStore::new());
+        let b0 = rk("replay/b0.bin");
+        blobs.put_blob(&b0, b"sealed").expect("put");
+        assert_eq!(blobs.get_blob(&b0, 32).unwrap(), Some(b"sealed".to_vec()));
+        blobs.delete_blob(&b0).expect("delete");
+        assert_eq!(blobs.get_blob(&b0, 32).unwrap(), None);
     }
 
     #[test]
@@ -1434,14 +1494,15 @@ mod tests {
 
         // MemorySlotStore::write_confined_slot_create_new fails closed on duplicate.
         let mem = MemorySlotStore::new();
-        mem.write_confined_slot_create_new("slots/new.a.lmnkl", b"first", true)
+        let new_slot = rk("slots/new.a.lmnkl");
+        mem.write_confined_slot_create_new(&new_slot, b"first")
             .expect("create_new first");
         assert_eq!(
-            mem.write_confined_slot_create_new("slots/new.a.lmnkl", b"second", true),
+            mem.write_confined_slot_create_new(&new_slot, b"second"),
             Err(StorageError::AlreadyExists)
         );
         assert_eq!(
-            mem.read_confined_slot("slots/new.a.lmnkl", 32).unwrap(),
+            mem.read_confined_slot(&new_slot, 32).unwrap(),
             Some(b"first".to_vec())
         );
 

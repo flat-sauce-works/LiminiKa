@@ -21,18 +21,17 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use liminika_codec::{
-    AclEnforceError, AeadCipherPort, AeadScheme, BaseArtifactPolicy, ConfinedRetainedStore,
-    CoreCryptoError, CounterNonceSource, DecayUnitSec, DigestPort, DormantSpaceState, EgressPermit,
-    HashScheme, HumanExportWitness, IntegrityPolicy, KeyProvider, LMNKL_SCHEMA_VERSION,
-    LMSN_MAX_SEAL_BYTES, LocalBlobStore, LoopbackConfinedPermit, NetError, PathCollisionIndex,
-    PersistenceMode, ProcessError, PublicRetainedStore, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP,
-    RawSlotStore, RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig, RetainedStoreError,
-    RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SealedSlotPipeline,
-    SigScheme, SignatureVerifierPort, SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotSealError,
-    SpaceStateMeta, StateLoadExpectation, StorageError, VerifiedLaunchPermit, WallClockSec,
+    AeadCipherPort, AeadScheme, BaseArtifactPolicy, ConfinedRetainedStore, CoreCryptoError,
+    CounterNonceSource, DecayUnitSec, DigestPort, DormantSpaceState, EgressPermit, HashScheme,
+    HumanExportWitness, IntegrityPolicy, KeyProvider, LMNKL_SCHEMA_VERSION, LMSN_MAX_SEAL_BYTES,
+    LocalBlobStore, LoopbackConfinedPermit, NetError, PathCollisionIndex, PersistenceMode,
+    ProcessError, PublicRetainedStore, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RawSlotStore,
+    RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig, RetainedStoreError, RootDomain,
+    STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SealedSlotPipeline, SigScheme,
+    SignatureVerifierPort, SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceStateMeta,
+    StateLoadExpectation, StorageError, VerifiedLaunchPermit, WallClockSec,
     compute_space_binding_blake3, confined_retained_blob_key, derive_physical_slot_paths,
     is_orphan_temp_for_target, public_retained_blob_key, scrub_bytes, scrub_vec_capacity,
-    validate_archive_relative_path,
 };
 use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
 use liminika_kernel::{
@@ -331,10 +330,10 @@ impl FaultInjectingStore {
 impl RawSlotStore for FaultInjectingStore {
     fn read_confined_slot(
         &self,
-        rel_path: &str,
+        rel_key: &liminika_codec::ValidatedRelKey,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        validate_archive_relative_path(rel_path)?;
+        let rel_path = rel_key.as_str();
         let g = self.state.lock().expect("lock");
         let (slot_idx, q_idx) = g.rebuild_indices();
         slot_idx.check_allows_upsert(rel_path)?;
@@ -350,18 +349,14 @@ impl RawSlotStore for FaultInjectingStore {
 
     fn write_confined_slot_atomic(
         &self,
-        rel_path: &str,
+        rel_key: &liminika_codec::ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
-        validate_archive_relative_path(rel_path)?;
+        let rel_path = rel_key.as_str();
         let mut g = self.state.lock().expect("lock");
         let (slot_idx, q_idx) = g.rebuild_indices();
         slot_idx.check_allows_upsert(rel_path)?;
         q_idx.check_allows_upsert(rel_path)?;
-        if !owner_only {
-            return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
-        }
         g.record_mutation_step()?;
         if let Some(mut prev) = g.slots.insert(rel_path.to_string(), bytes.to_vec()) {
             scrub_vec_capacity(&mut prev);
@@ -371,18 +366,14 @@ impl RawSlotStore for FaultInjectingStore {
 
     fn write_confined_slot_create_new(
         &self,
-        rel_path: &str,
+        rel_key: &liminika_codec::ValidatedRelKey,
         bytes: &[u8],
-        owner_only: bool,
     ) -> Result<(), StorageError> {
-        validate_archive_relative_path(rel_path)?;
+        let rel_path = rel_key.as_str();
         let mut g = self.state.lock().expect("lock");
         let (slot_idx, q_idx) = g.rebuild_indices();
         slot_idx.check_allows_upsert(rel_path)?;
         q_idx.check_allows_upsert(rel_path)?;
-        if !owner_only {
-            return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
-        }
         if g.slots.contains_key(rel_path) {
             return Err(StorageError::AlreadyExists);
         }
@@ -391,10 +382,8 @@ impl RawSlotStore for FaultInjectingStore {
         Ok(())
     }
 
-    fn quarantine_corrupt(&self, rel_path: &str) {
-        if validate_archive_relative_path(rel_path).is_err() {
-            return;
-        }
+    fn quarantine_corrupt(&self, rel_key: &liminika_codec::ValidatedRelKey) {
+        let rel_path = rel_key.as_str();
         let mut g = self.state.lock().expect("lock");
         if g.record_mutation_step().is_err() {
             return;
@@ -404,8 +393,8 @@ impl RawSlotStore for FaultInjectingStore {
         }
     }
 
-    fn delete_slot(&self, rel_path: &str) -> Result<(), StorageError> {
-        validate_archive_relative_path(rel_path)?;
+    fn delete_slot(&self, rel_key: &liminika_codec::ValidatedRelKey) -> Result<(), StorageError> {
+        let rel_path = rel_key.as_str();
         let mut g = self.state.lock().expect("lock");
         g.record_mutation_step()?;
         if let Some(mut old) = g.slots.remove(rel_path) {
@@ -422,12 +411,11 @@ impl RawSlotStore for FaultInjectingStore {
         Ok(())
     }
 
-    fn sweep_orphan_temps(&self, rel_path: &str) -> Result<usize, StorageError> {
-        validate_archive_relative_path(rel_path)?;
-        let (target_dir, target_name) = match rel_path.rsplit_once('/') {
-            Some((dir, name)) => (dir, name),
-            None => ("", rel_path),
-        };
+    fn sweep_orphan_temps(
+        &self,
+        rel_key: &liminika_codec::ValidatedRelKey,
+    ) -> Result<usize, StorageError> {
+        let (target_dir, target_name) = rel_key.parent_and_file_name();
         let mut g = self.state.lock().expect("lock");
         g.record_mutation_step()?;
         let matching: Vec<String> = g
@@ -453,15 +441,23 @@ impl RawSlotStore for FaultInjectingStore {
 }
 
 impl LocalBlobStore for FaultInjectingStore {
-    fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
-        self.write_confined_slot_atomic(key, bytes, true)
+    fn put_blob(
+        &self,
+        key: &liminika_codec::ValidatedRelKey,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.write_confined_slot_atomic(key, bytes)
     }
 
-    fn get_blob(&self, key: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get_blob(
+        &self,
+        key: &liminika_codec::ValidatedRelKey,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         self.read_confined_slot(key, max_bytes)
     }
 
-    fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+    fn delete_blob(&self, key: &liminika_codec::ValidatedRelKey) -> Result<(), StorageError> {
         self.delete_slot(key)
     }
 }

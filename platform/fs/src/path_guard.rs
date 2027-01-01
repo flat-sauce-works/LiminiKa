@@ -13,8 +13,8 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use liminika_codec::StorageError;
 pub use liminika_codec::path_policy::{
-    MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, derive_physical_slot_paths,
-    is_windows_reserved_device_name, validate_archive_relative_path,
+    MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, ValidatedRelKey,
+    derive_physical_slot_paths, is_windows_reserved_device_name, validate_archive_relative_path,
     validate_logical_state_locator, validate_path_segment,
 };
 
@@ -381,17 +381,17 @@ fn check_dir_case_folding_collision(dir: &Path, segment: &str) -> Result<(), Pat
     Ok(())
 }
 
-/// Single-pass uncached confined relative path validator returning fresh existence metadata for
-/// internal `platform/fs` callers so they avoid redundant `symlink_metadata` / ancestor re-walks.
-pub(crate) fn validate_confined_relative_path_checked(
+/// Single-pass uncached confined relative key validator returning fresh existence metadata for
+/// internal `platform/fs` callers, constructing the OS [`PathBuf`] strictly segment-by-segment
+/// from [`ValidatedRelKey::segments`] so Windows ACL tools never observe raw `/` separators.
+pub(crate) fn validate_confined_rel_key_checked(
     root: &Path,
-    relative: &str,
+    key: &ValidatedRelKey,
 ) -> Result<ScopedPathCheck, PathGuardError> {
-    validate_archive_relative_path(relative)?;
     let (mut cur, mut cur_meta) =
-        validate_and_probe_confined_root(root, relative.len().saturating_add(1))?;
+        validate_and_probe_confined_root(root, key.as_str().len().saturating_add(1))?;
 
-    let mut segments = relative.split('/').enumerate().peekable();
+    let mut segments = key.segments().enumerate().peekable();
     let mut parent_exists_for_leaf = false;
     let mut target_exists = false;
 
@@ -463,6 +463,23 @@ pub(crate) fn validate_confined_relative_path_checked(
 /// Local OS Path Guard validation, any existing sibling or intermediate directory collides via
 /// ASCII case-folding or file/directory mismatch, or any existing component beneath `root` is a
 /// symlink/reparse point.
+/// Single-pass uncached confined relative path validator delegating to
+/// [`validate_confined_rel_key_checked`] after parsing `relative` into a [`ValidatedRelKey`].
+pub(crate) fn validate_confined_relative_path_checked(
+    root: &Path,
+    relative: &str,
+) -> Result<ScopedPathCheck, PathGuardError> {
+    let key = ValidatedRelKey::parse(relative)?;
+    validate_confined_rel_key_checked(root, &key)
+}
+
+/// Validates that `relative` satisfies the Archive-Relative Path Policy, that `root` and every
+/// ancestor/child component are free of symlinks/reparse points and cross-OS case-folding or
+/// file/directory collisions, and returns the component-normalized [`PathBuf`].
+///
+/// # Errors
+/// Returns [`PathGuardError`] (`Copy`, zero raw path strings) on syntax, traversal, symlink, or
+/// collision failure.
 pub fn validate_confined_relative_path(
     root: &Path,
     relative: &str,
