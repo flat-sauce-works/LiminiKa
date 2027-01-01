@@ -5,44 +5,59 @@
 //! hashing, and persistent [`liminika_runtime::Runtime`] session bootstrap (`0 std::fs`,
 //! `0 std::env`, `0 unsafe`).
 
+#[cfg(feature = "native")]
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "native")]
 use liminika_platform_crypto::{
     AuditedCryptoProvider, OsNonceSource, SigningKeyPair, validate_verifying_key_slice,
 };
+#[cfg(feature = "native")]
 use liminika_platform_fs::{
     are_distinct_output_paths, ensure_local_output_creatable, read_bounded_file,
     read_confined_bounded_file, read_secret_seed_into, validate_local_output_path,
     write_atomic_local_file, write_atomic_secret_seed_checked,
 };
-#[cfg(windows)]
+#[cfg(all(feature = "native", windows))]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    DecayUnitSec, DigestPort, EXT_BLUEPRINT, GraphBlueprint, HashScheme, IntegrityPolicy,
-    LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, MAX_PUBLIC_KEY_BYTES, PersistenceMode,
-    PublicSealReport, Runtime, SigningKeyPort, SlotKeyRing, SpaceId, SpecCompileError,
-    StorageError, TopologyGraph, VerifiedPackage, VerifyingPublicKey, WallClockSec,
-    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
-    find_host_path_fragment, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
-    verify_lmnkp_bytes_with_port, verify_lmnkp_public_seal, verify_lmnkp_with_port,
+    AeadCipherPort, DecayUnitSec, DigestPort, GraphBlueprint, IntegrityPolicy, PersistenceMode,
+    PublicSealReport, RawSlotStore, Runtime, SealedSlotPipeline, SignatureVerifierPort,
+    SlotKeyRing, TempNonceSource, WallClockSec, verify_lmnkp_bytes_with_port,
+    verify_lmnkp_public_seal,
 };
+#[cfg(feature = "native")]
+use liminika_runtime::{
+    EXT_BLUEPRINT, HashScheme, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, MAX_PUBLIC_KEY_BYTES,
+    SigningKeyPort, SpaceId, SpecCompileError, StorageError, TopologyGraph, VerifiedPackage,
+    VerifyingPublicKey, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, digest_to_hex, find_host_path_fragment,
+    pack_lmnk_with_loader_and_port, scrub_vec_capacity, verify_lmnkp_with_port,
+};
+#[cfg(feature = "native")]
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 
 use crate::error::KitError;
-use crate::slot_seal::open_sealed_pipeline;
+#[cfg(feature = "native")]
+use crate::slot_seal::open_fs_slot_store;
+use crate::slot_seal::open_sealed_pipeline_with_ports;
 
 /// Upper byte bound enforced when reading a `.lmnk` source file (`1 MiB`).
+#[cfg(feature = "native")]
 const MAX_LMNK_READ_BYTES: u64 = LMNK_SPEC_MAX_INPUT_BYTES as u64;
 
 /// Upper byte bound enforced when reading key files (`4 KiB`, PQ-ready `>= MAX_PUBLIC_KEY_BYTES`).
+#[cfg(feature = "native")]
 const MAX_KEY_FILE_BYTES: u64 = 4_096;
 
+#[cfg(feature = "native")]
 const _: () = {
     assert!(MAX_KEY_FILE_BYTES >= MAX_PUBLIC_KEY_BYTES as u64);
 };
 
 /// Result of checking and auditing a `.lmnk 1.0` blueprint file.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct CheckedBlueprint {
     /// Sanitized host-path-free logical file label.
@@ -60,6 +75,7 @@ pub struct CheckedBlueprint {
 }
 
 /// Parameters for packing a `.lmnk 1.0` blueprint into a 64B-aligned Store-ZIP `.lmnkp` package.
+#[cfg(feature = "native")]
 pub struct PackBlueprintOptions<'a> {
     /// Input `.lmnk` blueprint path.
     pub input: &'a Path,
@@ -76,6 +92,7 @@ pub struct PackBlueprintOptions<'a> {
 }
 
 /// Sanitized summary emitted after packing a `.lmnkp` package.
+#[cfg(feature = "native")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackSummary {
     /// Sanitized host-path-free input blueprint label.
@@ -93,6 +110,7 @@ pub struct PackSummary {
 }
 
 /// Sanitized summary emitted after verifying a `.lmnkp` package on disk.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct VerifiedPackageSummary {
     /// Sanitized host-path-free package label.
@@ -108,6 +126,7 @@ pub struct VerifiedPackageSummary {
 }
 
 /// Sanitized summary emitted after generating an Ed25519 keypair on disk.
+#[cfg(feature = "native")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeygenSummary {
     /// Sanitized host-path-free secret key filename label.
@@ -121,6 +140,7 @@ pub struct KeygenSummary {
 }
 
 /// Sanitized summary emitted after writing a starter `.lmnk 1.0` blueprint on disk.
+#[cfg(feature = "native")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitBlueprintSummary {
     /// Sanitized host-path-free target blueprint label.
@@ -134,6 +154,7 @@ pub struct InitBlueprintSummary {
 }
 
 /// Extracts a host-path-free basename label from `path`, falling back to `fallback`.
+#[cfg(feature = "native")]
 #[must_use]
 pub fn sanitized_logical_name(path: &Path, fallback: &str) -> String {
     let candidate = path
@@ -154,6 +175,7 @@ pub fn sanitized_logical_name(path: &Path, fallback: &str) -> String {
 }
 
 /// Extracts a sanitized `.lmnk` logical file label for `path`.
+#[cfg(feature = "native")]
 #[must_use]
 pub fn blueprint_rel_label(path: &Path) -> String {
     sanitized_logical_name(path, "source.lmnk")
@@ -165,6 +187,7 @@ pub fn blueprint_rel_label(path: &Path) -> String {
 /// # Errors
 /// Returns [`KitError::PathGuard`], [`KitError::FileLimitExceeded`], [`KitError::InvalidUtf8`],
 /// or [`KitError::Io`].
+#[cfg(feature = "native")]
 pub fn read_lmnk_file(path: &Path) -> Result<String, KitError> {
     let buf = read_bounded_file(path, MAX_LMNK_READ_BYTES)?;
     String::from_utf8(buf).map_err(|_| KitError::InvalidUtf8)
@@ -174,6 +197,7 @@ pub fn read_lmnk_file(path: &Path) -> Result<String, KitError> {
 ///
 /// # Errors
 /// Returns [`KitError::PathGuard`], [`KitError::Package`], or [`KitError::Io`].
+#[cfg(feature = "native")]
 pub fn read_lmnkp_file(path: &Path) -> Result<Vec<u8>, KitError> {
     read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
         StorageError::PathGuard(pg) => KitError::PathGuard(pg),
@@ -187,6 +211,7 @@ pub fn read_lmnkp_file(path: &Path) -> Result<Vec<u8>, KitError> {
 ///
 /// # Errors
 /// Returns [`KitError::Integrity`] on path guard, ACL, key-length, or weak-seed failure.
+#[cfg(feature = "native")]
 pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, KitError> {
     let mut raw = Vec::new();
     #[cfg(windows)]
@@ -208,6 +233,7 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, KitError> {
 ///
 /// # Errors
 /// Returns [`KitError::Integrity`] on path guard, limit, or invalid public-key bytes.
+#[cfg(feature = "native")]
 pub fn load_verifying_key_file(path: &Path) -> Result<VerifyingPublicKey, KitError> {
     let buf = read_bounded_file(path, MAX_KEY_FILE_BYTES).map_err(KitError::map_storage_for_key)?;
     validate_verifying_key_slice(&buf).map_err(KitError::Integrity)
@@ -217,6 +243,7 @@ pub fn load_verifying_key_file(path: &Path) -> Result<VerifyingPublicKey, KitErr
 ///
 /// # Errors
 /// Returns [`KitError`] on file I/O, UTF-8, `.lmnk` parsing, or `TopologyGraph` audit failure.
+#[cfg(feature = "native")]
 pub fn check_blueprint_file(
     input: &Path,
     detach_local: bool,
@@ -262,6 +289,7 @@ pub fn check_blueprint_file(
 /// # Errors
 /// Returns [`KitError`] on path guard, blueprint compilation, resource confinement, signing key,
 /// or atomic write failure.
+#[cfg(feature = "native")]
 pub fn pack_blueprint_file(opts: &PackBlueprintOptions<'_>) -> Result<PackSummary, KitError> {
     let raw = read_lmnk_file(opts.input)?;
     validate_local_output_path(opts.output)?;
@@ -318,6 +346,7 @@ pub fn pack_blueprint_file(opts: &PackBlueprintOptions<'_>) -> Result<PackSummar
 /// # Errors
 /// Returns [`KitError`] on path guard, key loading, cryptographic integrity, or blueprint audit
 /// failure.
+#[cfg(feature = "native")]
 pub fn verify_package_file(
     input: &Path,
     pubkey_path: Option<&Path>,
@@ -346,22 +375,38 @@ pub fn verify_package_file(
     })
 }
 
-/// Verifies raw `.lmnkp` package bytes via `platform/crypto` and audits the public distribution
-/// seal strictly through [`liminika_runtime::verify_lmnkp_public_seal`].
+/// Verifies raw `.lmnkp` package bytes via caller-supplied cryptographic ports and audits the
+/// public distribution seal strictly through [`liminika_runtime::verify_lmnkp_public_seal`]
+/// (WASM-compatible).
 ///
 /// # Errors
 /// Returns [`KitError::Package`] on framing, digest/signature, or spec validation failure.
+pub fn verify_package_public_seal_bytes_with_ports(
+    bytes: &[u8],
+    policy: &IntegrityPolicy,
+    digest: &dyn DigestPort,
+    verifier: &dyn SignatureVerifierPort,
+) -> Result<PublicSealReport, KitError> {
+    let verified = verify_lmnkp_bytes_with_port(bytes, policy, digest, verifier)?;
+    Ok(verify_lmnkp_public_seal(&verified))
+}
+
+/// Verifies raw `.lmnkp` package bytes via `platform/crypto` and audits the public distribution
+/// seal strictly through [`liminika_runtime::verify_lmnkp_public_seal`] (`feature = "native"`).
+///
+/// # Errors
+/// Returns [`KitError::Package`] on framing, digest/signature, or spec validation failure.
+#[cfg(feature = "native")]
 pub fn verify_package_public_seal_bytes(
     bytes: &[u8],
     policy: &IntegrityPolicy,
 ) -> Result<PublicSealReport, KitError> {
-    let verified = verify_lmnkp_bytes_with_port(
+    verify_package_public_seal_bytes_with_ports(
         bytes,
         policy,
         &AuditedCryptoProvider,
         &AuditedCryptoProvider,
-    )?;
-    Ok(verify_lmnkp_public_seal(&verified))
+    )
 }
 
 /// Generates a CSPRNG Ed25519 signing seed and verifying public key pair atomically on disk,
@@ -370,6 +415,7 @@ pub fn verify_package_public_seal_bytes(
 /// # Errors
 /// Returns [`KitError`] on aliased paths, path guard violations, existing files without `force`,
 /// RNG failure, ACL enforcement failure, or atomic write error.
+#[cfg(feature = "native")]
 pub fn generate_signing_keypair_files(
     secret_out: &Path,
     public_out: &Path,
@@ -417,6 +463,7 @@ pub fn generate_signing_keypair_files(
 /// # Errors
 /// Returns [`KitError`] on invalid extension, path guard rejection, spec validation error,
 /// existing file without `force`, or atomic write failure.
+#[cfg(feature = "native")]
 pub fn write_starter_blueprint_file(
     output: &Path,
     content: &str,
@@ -446,6 +493,7 @@ pub fn write_starter_blueprint_file(
 ///
 /// # Errors
 /// Returns [`KitError::PathGuard`], [`KitError::FileLimitExceeded`], or [`KitError::Io`].
+#[cfg(feature = "native")]
 pub fn hash_bounded_file_blake3(input: &Path) -> Result<[u8; 32], KitError> {
     let bytes = read_bounded_file(input, LMNKP_MAX_PACKAGE_BYTES as u64)?;
     let mut out = [0u8; 32];
@@ -455,14 +503,68 @@ pub fn hash_bounded_file_blake3(input: &Path) -> Result<[u8; 32], KitError> {
     Ok(out)
 }
 
+/// Runtime paging and wall-clock parameters for [`open_persistent_runtime_session_with_ports`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistentRuntimeOptions {
+    /// Maximum resident space count in the runtime LRU pager.
+    pub lru_capacity: usize,
+    /// Default decay interval unit in seconds.
+    pub default_decay_unit: DecayUnitSec,
+    /// Initial wall-clock timestamp in Unix seconds.
+    pub start_unix_sec: WallClockSec,
+}
+
+/// Paired persistent [`Runtime`] and shared `Arc<SealedSlotPipeline<S, C, N>>` handle returned
+/// by [`open_persistent_runtime_session_with_ports`].
+pub type PersistentRuntimeSession<S, C, N> = (Runtime, Arc<SealedSlotPipeline<S, C, N>>);
+
+/// Opens a persistent Per-File Slot Seal [`Runtime`] session over any [`RawSlotStore`],
+/// cryptographic port bundle, and [`TempNonceSource`], sharing a single
+/// `Arc<SealedSlotPipeline<S, C, N>>` between the runtime and host key-lifecycle operations
+/// (`0` OS I/O, WASM-compatible).
+///
+/// # Errors
+/// Returns [`KitError`] on runtime construction failure.
+pub fn open_persistent_runtime_session_with_ports<S, C, N>(
+    blueprint: &GraphBlueprint,
+    store: S,
+    crypto: C,
+    nonce_source: N,
+    key_ring: SlotKeyRing,
+    options: PersistentRuntimeOptions,
+) -> Result<PersistentRuntimeSession<S, C, N>, KitError>
+where
+    S: RawSlotStore + 'static,
+    C: DigestPort + AeadCipherPort + SignatureVerifierPort + 'static,
+    N: TempNonceSource + 'static,
+{
+    let pipeline = Arc::new(open_sealed_pipeline_with_ports(
+        store,
+        crypto,
+        nonce_source,
+        key_ring,
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    ));
+    let runtime = Runtime::new(
+        blueprint,
+        Box::new(Arc::clone(&pipeline)),
+        options.lru_capacity,
+        options.default_decay_unit,
+        options.start_unix_sec,
+    )?;
+    Ok((runtime, pipeline))
+}
+
 /// Compiles a `.lmnk 1.0` blueprint file and opens a persistent Per-File Slot Seal [`Runtime`]
 /// session sharing a single `Arc<PhysicalSlotSealPipeline>` between the runtime's backing
 /// [`liminika_runtime::SpaceStateStore`] and host key-lifecycle methods (`rotate_kek`,
 /// `replace_keys`, `load_with_health`, `heal_degraded_slot`, `export_sealed_capsule`),
-/// preventing split-brain KEK or stale-slot cache drift.
+/// preventing split-brain KEK or stale-slot cache drift (`feature = "native"`).
 ///
 /// # Errors
 /// Returns [`KitError`] on blueprint compilation, path guard, or runtime construction failure.
+#[cfg(feature = "native")]
 pub fn open_persistent_runtime_session(
     blueprint_path: &Path,
     state_root: &Path,
@@ -474,23 +576,23 @@ pub fn open_persistent_runtime_session(
     (
         CheckedBlueprint,
         Runtime,
-        std::sync::Arc<crate::slot_seal::PhysicalSlotSealPipeline>,
+        Arc<crate::slot_seal::PhysicalSlotSealPipeline>,
     ),
     KitError,
 > {
     let checked = check_blueprint_file(blueprint_path, false)?;
-    let pipeline = std::sync::Arc::new(open_sealed_pipeline(
-        state_root,
-        key_ring,
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )?);
-    let runtime = Runtime::new(
+    let store = open_fs_slot_store(state_root)?;
+    let (runtime, pipeline) = open_persistent_runtime_session_with_ports(
         &checked.blueprint,
-        Box::new(std::sync::Arc::clone(&pipeline)),
-        lru_capacity,
-        default_decay_unit,
-        start_unix_sec,
+        store,
+        AuditedCryptoProvider,
+        OsNonceSource::new(),
+        key_ring,
+        PersistentRuntimeOptions {
+            lru_capacity,
+            default_decay_unit,
+            start_unix_sec,
+        },
     )?;
     Ok((checked, runtime, pipeline))
 }

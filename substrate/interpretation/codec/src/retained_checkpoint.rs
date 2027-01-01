@@ -363,23 +363,26 @@ pub fn decode_public_retained_node_lmnkb(
 /// Derives the deterministic POSIX [`LocalBlobStore`] key for a public `.lmnkb` watermark
 /// checkpoint bound to `domain_tag`.
 #[must_use]
-pub fn public_retained_watermark_key(domain_tag: u64) -> String {
-    format!("ret/pub/wm_{domain_tag:016x}.lmnkb")
+pub fn public_retained_watermark_key(domain_tag: u64) -> crate::ValidatedRelKey {
+    crate::ValidatedRelKey::from_known_valid(format!("ret/pub/wm_{domain_tag:016x}.lmnkb"))
 }
 
 /// Derives the deterministic POSIX [`LocalBlobStore`] key for a confined `LMSN` watermark
 /// checkpoint bound to `(domain_tag, space_binding_blake3)`.
 #[must_use]
-pub fn confined_retained_watermark_key(domain_tag: u64, space_binding_blake3: &[u8; 32]) -> String {
-    format!(
+pub fn confined_retained_watermark_key(
+    domain_tag: u64,
+    space_binding_blake3: &[u8; 32],
+) -> crate::ValidatedRelKey {
+    crate::ValidatedRelKey::from_known_valid(format!(
         "ret/conf/wm_{domain_tag:016x}_{}.lmsn",
         encode_hex_32(space_binding_blake3)
-    )
+    ))
 }
 
 /// Returns `true` strictly when `key` is confirmed absent in `store` (`Ok(None)`), ensuring
 /// `INV-11` flush rollbacks never delete a pre-existing committed content-addressed blob.
-pub(crate) fn is_blob_absent(store: &dyn LocalBlobStore, key: &str) -> bool {
+pub(crate) fn is_blob_absent(store: &dyn LocalBlobStore, key: &crate::ValidatedRelKey) -> bool {
     matches!(store.get_blob(key, 0), Ok(None))
 }
 
@@ -852,17 +855,21 @@ mod tests {
     }
 
     impl LocalBlobStore for FailOnNthPutStore {
-        fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        fn put_blob(&self, key: &crate::ValidatedRelKey, bytes: &[u8]) -> Result<(), StorageError> {
             let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
             if n == self.fail_on {
                 return Err(StorageError::TransientIo(std::io::ErrorKind::WriteZero));
             }
             self.inner.put_blob(key, bytes)
         }
-        fn get_blob(&self, key: &str, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        fn get_blob(
+            &self,
+            key: &crate::ValidatedRelKey,
+            max: u64,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
             self.inner.get_blob(key, max)
         }
-        fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+        fn delete_blob(&self, key: &crate::ValidatedRelKey) -> Result<(), StorageError> {
             self.inner.delete_blob(key)
         }
     }

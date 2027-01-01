@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::framing::{AeadCipherPort, DigestPort, SignatureVerifierPort};
 use crate::integrity_codec::IntegrityPolicy;
-use crate::path_policy::{MAX_ARCHIVE_PATH_BYTES, derive_physical_slot_paths};
+use crate::path_policy::{MAX_ARCHIVE_PATH_BYTES, ValidatedRelKey, derive_physical_slot_paths};
 use crate::ports::{
     AclEnforceError, KeyProvider, RawSlotStore, SigningKeyPort, SlotKeyRing, StorageError,
     TempNonceSource,
@@ -46,7 +46,7 @@ pub(super) enum SlotProbe {
 }
 
 struct SealWriteTarget<'a> {
-    phys_path: &'a str,
+    phys_path: &'a ValidatedRelKey,
     slot_id: SlotId,
     save_seq: u64,
     space_binding_blake3: [u8; 32],
@@ -350,7 +350,7 @@ where
 
     fn read_raw_slot(
         &self,
-        phys_path: &str,
+        phys_path: &ValidatedRelKey,
     ) -> Result<Result<ScrubVecGuard, SlotProbe>, SlotSealError> {
         match self
             .slots
@@ -405,7 +405,7 @@ where
 
     fn probe_single_slot(
         &self,
-        phys_path: &str,
+        phys_path: &ValidatedRelKey,
         expected_slot: SlotId,
         expected_space_binding: [u8; 32],
         keys: &dyn KeyProvider,
@@ -421,7 +421,7 @@ where
 
     pub(super) fn probe_single_slot_dual_keys(
         &self,
-        phys_path: &str,
+        phys_path: &ValidatedRelKey,
         expected_slot: SlotId,
         expected_space_binding: [u8; 32],
         preferred_keys: &dyn KeyProvider,
@@ -523,13 +523,23 @@ where
         drop(inner);
         let write_res = if target.create_new {
             self.slots
-                .write_confined_slot_create_new(target.phys_path, &frame, true)
+                .write_confined_slot_create_new(target.phys_path, &frame)
         } else {
             self.slots
-                .write_confined_slot_atomic(target.phys_path, &frame, true)
+                .write_confined_slot_atomic(target.phys_path, &frame)
         };
         drop(frame);
         write_res.map_err(SlotSealError::from)
+    }
+
+    fn derive_physical_slot_keys(
+        rel_path: &str,
+    ) -> Result<(ValidatedRelKey, ValidatedRelKey), SlotSealError> {
+        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        Ok((
+            ValidatedRelKey::from_known_valid(path_a),
+            ValidatedRelKey::from_known_valid(path_b),
+        ))
     }
 
     fn load_with_health_locked(
@@ -538,7 +548,7 @@ where
         rel_path: &str,
         expect: StateLoadExpectation,
     ) -> Result<Option<(DormantSpaceState, SlotHealth)>, SlotSealError> {
-        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
         let probe_a = self.probe_single_slot(
             &path_a,
             SlotId::SlotA,
@@ -603,7 +613,7 @@ where
         if st.keys.primary_kek().is_none() {
             return Err(SlotSealError::PrimaryKekRequired);
         }
-        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
 
         let cached = st.last_active_slot.get(rel_path).copied();
 
@@ -692,7 +702,7 @@ where
         if st.keys.primary_kek().is_none() {
             return Err(SlotSealError::PrimaryKekRequired);
         }
-        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
         let Some((state, health)) = self.load_with_health_locked(&mut st, rel_path, expect)? else {
             return Err(SlotSealError::NoDegradedSlot);
         };
@@ -749,16 +759,16 @@ where
             return Err(SlotSealError::EphemeralPersistDenied);
         }
         let _st = self.lock_state()?;
-        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
         let phys = match slot {
             SlotId::SlotA => path_a,
             SlotId::SlotB => path_b,
             SlotId::Export => return Err(SlotSealError::MalformedFrame),
         };
-        if phys.len() + ".corrupt".len() > MAX_ARCHIVE_PATH_BYTES {
+        if phys.as_str().len() + ".corrupt".len() > MAX_ARCHIVE_PATH_BYTES {
             return Err(SlotSealError::PathGuard(
                 crate::path_policy::PathGuardError::LengthExceeded {
-                    len: phys.len() + ".corrupt".len(),
+                    len: phys.as_str().len() + ".corrupt".len(),
                     max: MAX_ARCHIVE_PATH_BYTES,
                 },
             ));
@@ -788,7 +798,7 @@ where
             return Err(SlotSealError::PrimaryKekRequired);
         }
         let mut st = self.lock_state()?;
-        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
         let probe_a = self.probe_single_slot_dual_keys(
             &path_a,
             SlotId::SlotA,
@@ -936,12 +946,12 @@ where
         if st.keys.recovery_kek().is_none() {
             return Err(SlotSealError::RecoveryKekRequired);
         }
-        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
 
         // Fail-closed symmetric mixed-slot check: probe BOTH `.a.lmnkl` and `.b.lmnkl` before
         // deciding so `(Valid, Acl)` and `(Acl, Valid)` obey identical `Acl > TransientIo >
         // AlreadyExists` precedence.
-        let probe_import = |phys: &str| match self.slots.read_confined_slot(phys, 1) {
+        let probe_import = |phys: &ValidatedRelKey| match self.slots.read_confined_slot(phys, 1) {
             Ok(None) => ImportSlotCheck::Absent,
             Ok(Some(_)) | Err(StorageError::LimitExceeded) => ImportSlotCheck::Exists,
             Err(StorageError::PathGuard(pg)) => ImportSlotCheck::PathGuard(pg),
@@ -994,7 +1004,7 @@ where
     /// - Valid `LMSL` header (`save_seq >= 1`) -> `ValidHeaderSeq(save_seq)` (lower deleted first)
     fn inspect_release_delete_rank(
         &self,
-        phys_path: &str,
+        phys_path: &ValidatedRelKey,
     ) -> Result<ReleaseDeleteRank, SlotSealError> {
         match self
             .slots
@@ -1025,7 +1035,9 @@ where
     /// Returns [`SlotSealError`] on invalid locator, transient I/O preventing safe order
     /// determination, or backing-store deletion failure.
     pub fn persistent_release_space(&self, rel_path: &str) -> Result<(), SlotSealError> {
-        let (path_a, path_b) = derive_physical_slot_paths(rel_path)?;
+        let (path_a, path_b) = Self::derive_physical_slot_keys(rel_path)?;
+        let rel_key = ValidatedRelKey::parse(rel_path)?;
+        let stem_key = ValidatedRelKey::parse(&rel_path[..rel_path.len() - 6])?;
         if self.mode == PersistenceMode::Ephemeral {
             return Ok(());
         }
@@ -1036,20 +1048,19 @@ where
         let rank_b = self.inspect_release_delete_rank(&path_b)?;
 
         // 2. Sweep strictly matching orphan temp files first (never touching sibling prefixes).
-        let stem_rel = &rel_path[..rel_path.len() - 6];
         let _ = self.slots.sweep_orphan_temps(&path_a)?;
         let _ = self.slots.sweep_orphan_temps(&path_b)?;
-        let _ = self.slots.sweep_orphan_temps(rel_path)?;
-        let _ = self.slots.sweep_orphan_temps(stem_rel)?;
+        let _ = self.slots.sweep_orphan_temps(&rel_key)?;
+        let _ = self.slots.sweep_orphan_temps(&stem_key)?;
 
         // 3. Remove quarantined `.corrupt` siblings before active slots.
         let corrupt_a = format!("{path_a}.corrupt");
-        if corrupt_a.len() <= MAX_ARCHIVE_PATH_BYTES {
-            self.slots.delete_slot(&corrupt_a)?;
+        if let Ok(corrupt_a_key) = ValidatedRelKey::parse(&corrupt_a) {
+            self.slots.delete_slot(&corrupt_a_key)?;
         }
         let corrupt_b = format!("{path_b}.corrupt");
-        if corrupt_b.len() <= MAX_ARCHIVE_PATH_BYTES {
-            self.slots.delete_slot(&corrupt_b)?;
+        if let Ok(corrupt_b_key) = ValidatedRelKey::parse(&corrupt_b) {
+            self.slots.delete_slot(&corrupt_b_key)?;
         }
 
         // 4. Delete absent/corrupt/ACL (rank 0) and older (`lower save_seq`) slot strictly BEFORE

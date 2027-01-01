@@ -132,6 +132,10 @@ impl InboundGatewayPort for LoopbackGatewayPort {
         self.listener.request_shutdown();
     }
 
+    fn request_drain_shutdown(&self) {
+        self.listener.request_drain_shutdown();
+    }
+
     fn is_shutdown(&self) -> bool {
         self.listener.is_shutdown()
     }

@@ -73,14 +73,20 @@ fn encode_hex_32(bytes: &[u8; 32]) -> String {
 
 /// Derives the deterministic POSIX [`LocalBlobStore`] key for a public `.lmnkb` retained node.
 #[must_use]
-pub fn public_retained_blob_key(node_blake3: &[u8; 32]) -> String {
-    format!("ret/pub/{}.lmnkb", encode_hex_32(node_blake3))
+pub fn public_retained_blob_key(node_blake3: &[u8; 32]) -> crate::ValidatedRelKey {
+    crate::ValidatedRelKey::from_known_valid(format!(
+        "ret/pub/{}.lmnkb",
+        encode_hex_32(node_blake3)
+    ))
 }
 
 /// Derives the deterministic POSIX [`LocalBlobStore`] key for a confined `LMSN` retained node.
 #[must_use]
-pub fn confined_retained_blob_key(node_blake3: &[u8; 32]) -> String {
-    format!("ret/conf/{}.lmsn", encode_hex_32(node_blake3))
+pub fn confined_retained_blob_key(node_blake3: &[u8; 32]) -> crate::ValidatedRelKey {
+    crate::ValidatedRelKey::from_known_valid(format!(
+        "ret/conf/{}.lmsn",
+        encode_hex_32(node_blake3)
+    ))
 }
 
 /// Bounded operational limits governing a [`PublicRetainedStore`] or
@@ -617,7 +623,7 @@ impl PublicRetainedStore {
         }
 
         let mut next_frontier = self.frontier.clone();
-        let mut staged_blobs: Vec<(String, Vec<u8>, RetainedNodeRef)> = Vec::new();
+        let mut staged_blobs: Vec<(crate::ValidatedRelKey, Vec<u8>, RetainedNodeRef)> = Vec::new();
         let mut next_total_nodes = self.total_nodes_stored;
 
         if next_total_nodes >= self.config.max_stored_nodes {
@@ -760,7 +766,8 @@ impl PublicRetainedStore {
                 None
             };
 
-        let mut newly_created_keys: Vec<&str> = Vec::with_capacity(staged_blobs.len());
+        let mut newly_created_keys: Vec<&crate::ValidatedRelKey> =
+            Vec::with_capacity(staged_blobs.len());
         for (key, bytes, _) in &staged_blobs {
             let absent_before = is_blob_absent(store, key);
             if let Err(err) = store.put_blob(key, bytes) {
@@ -770,7 +777,7 @@ impl PublicRetainedStore {
                 return Err(RetainedStoreError::from(err));
             }
             if absent_before {
-                newly_created_keys.push(key.as_str());
+                newly_created_keys.push(key);
             }
         }
         if let Some((ref wm_key, ref wm_bytes)) = staged_wm_blob
@@ -1267,13 +1274,17 @@ mod tests {
 
     struct FailingIoBlobStore;
     impl LocalBlobStore for FailingIoBlobStore {
-        fn put_blob(&self, _: &str, _: &[u8]) -> Result<(), StorageError> {
+        fn put_blob(&self, _: &crate::ValidatedRelKey, _: &[u8]) -> Result<(), StorageError> {
             Err(StorageError::TransientIo(std::io::ErrorKind::Interrupted))
         }
-        fn get_blob(&self, _: &str, _: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        fn get_blob(
+            &self,
+            _: &crate::ValidatedRelKey,
+            _: u64,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
             Err(StorageError::TransientIo(std::io::ErrorKind::NotFound))
         }
-        fn delete_blob(&self, _: &str) -> Result<(), StorageError> {
+        fn delete_blob(&self, _: &crate::ValidatedRelKey) -> Result<(), StorageError> {
             Err(StorageError::PathGuard(
                 crate::path_policy::PathGuardError::EmptyPath,
             ))
@@ -1287,17 +1298,21 @@ mod tests {
     }
 
     impl LocalBlobStore for FailOnNthPutStore {
-        fn put_blob(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        fn put_blob(&self, key: &crate::ValidatedRelKey, bytes: &[u8]) -> Result<(), StorageError> {
             let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
             if n == self.fail_on {
                 return Err(StorageError::TransientIo(std::io::ErrorKind::WriteZero));
             }
             self.inner.put_blob(key, bytes)
         }
-        fn get_blob(&self, key: &str, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
+        fn get_blob(
+            &self,
+            key: &crate::ValidatedRelKey,
+            max: u64,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
             self.inner.get_blob(key, max)
         }
-        fn delete_blob(&self, key: &str) -> Result<(), StorageError> {
+        fn delete_blob(&self, key: &crate::ValidatedRelKey) -> Result<(), StorageError> {
             self.inner.delete_blob(key)
         }
     }

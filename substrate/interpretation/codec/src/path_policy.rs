@@ -546,6 +546,134 @@ pub fn validate_archive_relative_path(path: &str) -> Result<(), PathGuardError> 
     Ok(())
 }
 
+/// Validated archive/confined relative storage key (`0 std::fs`, WASM-compatible).
+///
+/// Guarantees at construction time that the underlying key satisfies
+/// [`validate_archive_relative_path`]: non-empty, `<= MAX_ARCHIVE_PATH_BYTES` (`256`), strict
+/// printable ASCII (`0x20..=0x7E`), zero backslashes, no leading or trailing separators, no
+/// empty/`.`/`..` segments, no control/BiDi/forbidden characters, no trailing dot/space, and no
+/// Windows reserved device names.
+///
+/// Direct struct construction is rejected fail-closed (`E0451`):
+///
+/// ```compile_fail,E0451
+/// use liminika_codec::ValidatedRelKey;
+///
+/// let _ = ValidatedRelKey { raw: "../escape".to_string() };
+/// ```
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValidatedRelKey {
+    raw: String,
+}
+
+impl ValidatedRelKey {
+    /// Parses and validates a relative storage key against [`validate_archive_relative_path`].
+    ///
+    /// # Errors
+    /// Returns [`PathGuardError`] on any syntax, traversal, separator, control, or length hazard.
+    pub fn parse(raw: &str) -> Result<Self, PathGuardError> {
+        validate_archive_relative_path(raw)?;
+        Ok(Self {
+            raw: raw.to_string(),
+        })
+    }
+
+    /// Constructs a [`ValidatedRelKey`] from a crate-internal canonical key (e.g., hex-formatted
+    /// content-addressed retained keys) guaranteed by construction to satisfy
+    /// [`validate_archive_relative_path`].
+    #[inline]
+    pub(crate) fn from_known_valid(raw: String) -> Self {
+        debug_assert!(validate_archive_relative_path(&raw).is_ok());
+        Self { raw }
+    }
+
+    /// Materializes a component-normalized relative [`std::path::PathBuf`] using host OS path
+    /// separators so platform storage adapters never pass raw `/` strings directly to OS tools.
+    #[must_use]
+    pub fn to_os_rel_path(&self) -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::with_capacity(self.raw.len());
+        for seg in self.segments() {
+            out.push(seg);
+        }
+        out
+    }
+
+    /// Scrubs the underlying key buffer in place across full capacity (`EA-04` helper).
+    pub(crate) fn zero_scrub(&mut self) {
+        crate::state_store::scrub_string_capacity(&mut self.raw);
+    }
+
+    /// Returns the canonical normalized `/`-separated ASCII relative key slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Consumes the validated key and returns its underlying canonical `String`.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.raw
+    }
+
+    /// Iterates over the validated path segments (each guaranteed non-empty and OS-safe so OS
+    /// storage adapters can push segments onto `PathBuf` with native separators).
+    #[inline]
+    pub fn segments(&self) -> core::str::Split<'_, char> {
+        self.raw.split('/')
+    }
+
+    /// Splits the key into `(parent_dir, file_name)`, where `parent_dir` is `""` for root-level
+    /// keys and `file_name` is the final validated segment.
+    #[inline]
+    #[must_use]
+    pub fn parent_and_file_name(&self) -> (&str, &str) {
+        match self.raw.rsplit_once('/') {
+            Some((dir, name)) => (dir, name),
+            None => ("", &self.raw),
+        }
+    }
+}
+
+impl AsRef<str> for ValidatedRelKey {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for ValidatedRelKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ValidatedRelKey({:?})", self.raw)
+    }
+}
+
+impl fmt::Display for ValidatedRelKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+impl core::str::FromStr for ValidatedRelKey {
+    type Err = PathGuardError;
+
+    #[inline]
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for ValidatedRelKey {
+    type Error = PathGuardError;
+
+    #[inline]
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_archive_relative_path(&value)?;
+        Ok(Self { raw: value })
+    }
+}
+
 /// Validates a logical `.lmnkl` state locator before deriving physical `<stem>.a.lmnkl` and
 /// `<stem>.b.lmnkl` slot paths.
 ///
@@ -1104,6 +1232,48 @@ mod tests {
                 PathSyntaxReason::FileDirectoryCollision
             ))
         );
+    }
+
+    #[test]
+    fn validated_rel_key_enforces_single_point_syntax_and_segments() {
+        let key = ValidatedRelKey::parse("spaces/sub/slot.a.lmnkl").expect("valid rel key");
+        assert_eq!(key.as_str(), "spaces/sub/slot.a.lmnkl");
+        assert_eq!(key.as_ref(), "spaces/sub/slot.a.lmnkl");
+        assert_eq!(format!("{key}"), "spaces/sub/slot.a.lmnkl");
+        assert_eq!(
+            format!("{key:?}"),
+            "ValidatedRelKey(\"spaces/sub/slot.a.lmnkl\")"
+        );
+        let segs: Vec<&str> = key.segments().collect();
+        assert_eq!(segs, vec!["spaces", "sub", "slot.a.lmnkl"]);
+        assert_eq!(
+            key.to_os_rel_path(),
+            std::path::PathBuf::from("spaces")
+                .join("sub")
+                .join("slot.a.lmnkl")
+        );
+        assert_eq!(key.parent_and_file_name(), ("spaces/sub", "slot.a.lmnkl"));
+
+        let root_key = ValidatedRelKey::try_from("root.lmnkb".to_string()).expect("root key");
+        assert_eq!(root_key.parent_and_file_name(), ("", "root.lmnkb"));
+        assert_eq!(root_key.clone().into_inner(), "root.lmnkb");
+        assert_eq!("root.lmnkb".parse::<ValidatedRelKey>(), Ok(root_key));
+
+        for bad in [
+            "",
+            "../escape.lmnkl",
+            "/leading/slash",
+            "trailing/slash/",
+            r"win\backslash",
+            "zones/CON.lmnkl",
+            "zones/caf\u{00E9}.lmnkl",
+            "zones/bad\0null",
+        ] {
+            assert!(
+                ValidatedRelKey::parse(bad).is_err(),
+                "expected ValidatedRelKey rejection for `{bad:?}`"
+            );
+        }
     }
 
     #[test]

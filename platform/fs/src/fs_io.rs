@@ -18,14 +18,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use liminika_codec::FileAclEnforcer;
 use liminika_codec::{
-    IntegrityFailureKind, PathGuardError, StorageError, TempNonceSource, is_orphan_temp_for_target,
-    scrub_vec_capacity, slot_temp_file_prefix,
+    IntegrityFailureKind, PathGuardError, StorageError, TempNonceSource, ValidatedRelKey,
+    is_orphan_temp_for_target, scrub_vec_capacity, slot_temp_file_prefix,
 };
 
 use crate::path_guard::{
     is_symlink_or_reparse_point, reject_deepest_existing_ancestor_reparse,
-    reject_symlink_or_reparse_at, validate_confined_relative_path_checked,
-    validate_local_output_path,
+    reject_symlink_or_reparse_at, validate_confined_rel_key_checked,
+    validate_confined_relative_path_checked, validate_local_output_path,
 };
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -669,9 +669,9 @@ pub fn quarantine_corrupt_file(target: &Path) {
     }
 }
 
-/// Quarantines a confined relative file path under `root_dir` to `.corrupt` if it resolves safely.
-pub fn quarantine_corrupt_confined(root_dir: &Path, rel_path: &str) {
-    if let Ok(checked) = validate_confined_relative_path_checked(root_dir, rel_path)
+/// Quarantines a confined relative key under `root_dir` to `.corrupt` if it resolves safely.
+pub(crate) fn quarantine_corrupt_confined_key(root_dir: &Path, rel_key: &ValidatedRelKey) {
+    if let Ok(checked) = validate_confined_rel_key_checked(root_dir, rel_key)
         && checked.target_exists
     {
         quarantine_corrupt_file(&checked.path);
@@ -1114,11 +1114,11 @@ const _: () = {
 
 pub(crate) fn read_confined_slot_file(
     root_dir: &Path,
-    rel_path: &str,
+    rel_key: &ValidatedRelKey,
     max_bytes: u64,
     #[cfg(windows)] acl_enforcer: &dyn FileAclEnforcer,
 ) -> Result<Option<Vec<u8>>, StorageError> {
-    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    let checked = validate_confined_rel_key_checked(root_dir, rel_key)?;
     if !checked.target_exists {
         return Ok(None);
     }
@@ -1144,21 +1144,13 @@ pub(crate) fn read_confined_slot_file(
 
 pub(crate) fn write_confined_slot_file(
     root_dir: &Path,
-    rel_path: &str,
+    rel_key: &ValidatedRelKey,
     bytes: &[u8],
-    owner_only: bool,
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
     #[cfg(windows)] acl_enforcer: &dyn FileAclEnforcer,
 ) -> Result<(), StorageError> {
-    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
-    // `read_confined_slot_file` unconditionally requires owner-only permissions; reject
-    // non-owner-only confined slot writes fail-closed so world-readable slots can never be written.
-    if !owner_only {
-        return Err(StorageError::Acl(
-            liminika_codec::AclEnforceError::VerificationFailed,
-        ));
-    }
+    let checked = validate_confined_rel_key_checked(root_dir, rel_key)?;
     if !overwrite && checked.target_exists {
         return Err(StorageError::AlreadyExists);
     }
@@ -1189,32 +1181,28 @@ pub(crate) fn write_confined_slot_file(
     }
 
     #[cfg(windows)]
-    if owner_only {
-        return write_secret_seed_windows(
+    {
+        write_secret_seed_windows(
             parent_dir,
             target,
             bytes,
             overwrite,
             nonce_source,
             acl_enforcer,
-        );
+        )
     }
 
-    write_temp_and_publish(
-        parent_dir,
-        target,
-        bytes,
-        owner_only,
-        overwrite,
-        nonce_source,
-    )
+    #[cfg(not(windows))]
+    {
+        write_temp_and_publish(parent_dir, target, bytes, true, overwrite, nonce_source)
+    }
 }
 
 pub(crate) fn delete_confined_slot_file(
     root_dir: &Path,
-    rel_path: &str,
+    rel_key: &ValidatedRelKey,
 ) -> Result<(), StorageError> {
-    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    let checked = validate_confined_rel_key_checked(root_dir, rel_key)?;
     if !checked.target_exists {
         return Ok(());
     }
@@ -1230,9 +1218,9 @@ pub(crate) fn delete_confined_slot_file(
 
 pub(crate) fn sweep_orphan_temps_in_confined_dir(
     root_dir: &Path,
-    rel_path: &str,
+    rel_key: &ValidatedRelKey,
 ) -> Result<usize, StorageError> {
-    let checked = validate_confined_relative_path_checked(root_dir, rel_path)?;
+    let checked = validate_confined_rel_key_checked(root_dir, rel_key)?;
     let Some(target_name) = checked.path.file_name().and_then(|n| n.to_str()) else {
         return Err(StorageError::PathGuard(PathGuardError::MissingFileName));
     };

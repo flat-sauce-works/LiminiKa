@@ -599,7 +599,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     impl liminika_runtime::RawSlotStore for FaultIoSlotStore {
         fn read_confined_slot(
             &self,
-            _rel_path: &str,
+            _rel_key: &liminika_runtime::ValidatedRelKey,
             _max_bytes: u64,
         ) -> Result<Option<Vec<u8>>, liminika_runtime::StorageError> {
             Err(liminika_runtime::StorageError::TransientIo(
@@ -608,9 +608,8 @@ fn store_error_boundary_matrix_covers_all_variants() {
         }
         fn write_confined_slot_atomic(
             &self,
-            _rel_path: &str,
+            _rel_key: &liminika_runtime::ValidatedRelKey,
             _bytes: &[u8],
-            _owner_only: bool,
         ) -> Result<(), liminika_runtime::StorageError> {
             Err(liminika_runtime::StorageError::TransientIo(
                 std::io::ErrorKind::Interrupted,
@@ -618,23 +617,25 @@ fn store_error_boundary_matrix_covers_all_variants() {
         }
         fn write_confined_slot_create_new(
             &self,
-            _rel_path: &str,
+            _rel_key: &liminika_runtime::ValidatedRelKey,
             _bytes: &[u8],
-            _owner_only: bool,
         ) -> Result<(), liminika_runtime::StorageError> {
             Err(liminika_runtime::StorageError::TransientIo(
                 std::io::ErrorKind::Interrupted,
             ))
         }
-        fn quarantine_corrupt(&self, _rel_path: &str) {}
-        fn delete_slot(&self, _rel_path: &str) -> Result<(), liminika_runtime::StorageError> {
+        fn quarantine_corrupt(&self, _rel_key: &liminika_runtime::ValidatedRelKey) {}
+        fn delete_slot(
+            &self,
+            _rel_key: &liminika_runtime::ValidatedRelKey,
+        ) -> Result<(), liminika_runtime::StorageError> {
             Err(liminika_runtime::StorageError::TransientIo(
                 std::io::ErrorKind::Interrupted,
             ))
         }
         fn sweep_orphan_temps(
             &self,
-            _rel_path: &str,
+            _rel_key: &liminika_runtime::ValidatedRelKey,
         ) -> Result<usize, liminika_runtime::StorageError> {
             Err(liminika_runtime::StorageError::TransientIo(
                 std::io::ErrorKind::Interrupted,

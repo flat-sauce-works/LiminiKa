@@ -538,10 +538,11 @@ fn verify_two_level_replay_first_divergence_parent_coord_and_lmsr_isolation() {
         .err(),
         Some(TraceCodecError::MalformedFrame)
     );
-    let raw_lmsr =
-        liminika_runtime::LocalBlobStore::get_blob(&blobs, "replay/session0.lmsr", 1_048_576)
-            .unwrap()
-            .expect("lmsr bytes");
+    let session0_key =
+        liminika_runtime::ValidatedRelKey::parse("replay/session0.lmsr").expect("valid replay key");
+    let raw_lmsr = liminika_runtime::LocalBlobStore::get_blob(&blobs, &session0_key, 1_048_576)
+        .unwrap()
+        .expect("lmsr bytes");
     assert_eq!(
         unseal_slot_bytes(
             &raw_lmsr,

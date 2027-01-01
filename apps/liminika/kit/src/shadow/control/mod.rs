@@ -33,8 +33,7 @@ pub mod llm_lowering;
 pub mod mediation_ir;
 /// WASM-compatible dual-zone `Shadow` folded retained session (`0` LLM dependency).
 pub mod retained_session;
-/// Physical loopback `Shadow` serve runner facade (`feature = "serve"`).
-#[cfg(feature = "serve")]
+/// Pluggable and physical loopback `Shadow` serve runner facades (`0` LLM deps, `0 unsafe`).
 pub mod serve_runner;
 
 pub use self::ablation::*;
@@ -46,5 +45,4 @@ pub use self::llama_bridge::*;
 pub use self::llm_lowering::*;
 pub use self::mediation_ir::*;
 pub use self::retained_session::*;
-#[cfg(feature = "serve")]
 pub use self::serve_runner::*;

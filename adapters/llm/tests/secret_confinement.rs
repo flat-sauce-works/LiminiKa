@@ -1105,7 +1105,9 @@ space hub_with_view {
             .expect("turn 1 secret");
         assert!(t1.trace_deposited);
         assert!(paged.flush_all().expect("flush persistent .lmnkl") >= 1);
-        let loc_rel_a = format!("spaces/space_{}.a.lmnkl", loc_id.0);
+        let loc_rel_a =
+            liminika_runtime::ValidatedRelKey::parse(&format!("spaces/space_{}.a.lmnkl", loc_id.0))
+                .expect("valid slot key");
         assert!(
             state_slots
                 .read_confined_slot(&loc_rel_a, 1024 * 1024)

@@ -14,9 +14,9 @@ use liminika_llm::packer::{BudgetHint, PackCandidate, PublicPackedContext};
 use liminika_llm::stream_arbiter::ArbiterAbortReason;
 use liminika_llm::wire::{ConfinedOutboundBearerToken, PublicCompletionRequest};
 use liminika_llm::wire_error::WireDialect;
-use liminika_platform_net::LoopbackEndpoint;
 use liminika_runtime::{
-    AxisId, EgressPermit, LoopbackCleanupPermit, LoopbackPrimaryPermit, scrub_slot_in_place,
+    AxisId, EgressPermit, LoopbackCleanupPermit, LoopbackEndpoint, LoopbackPrimaryPermit,
+    scrub_slot_in_place,
 };
 
 use crate::error::LlamaClientError;
@@ -141,8 +141,8 @@ pub struct SsePostParams<'a> {
     pub remaining_deadline_ms: Option<u64>,
 }
 
-/// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
-/// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
+/// Abstract stream transport separating pure client logic (`0 std::net`, WASM-compatible) from
+/// physical loopback TCP sockets (`TcpLoopbackTransport`, `feature = "native"`).
 pub trait StreamTransport: Send {
     /// Returns the per-logical-turn wall-clock deadline in milliseconds enforced across retries
     /// and bounded rewinds (`None` for transports that do not impose a shared turn ceiling).

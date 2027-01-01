@@ -555,9 +555,11 @@ pub fn store_level2_replay_blob(
     aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<usize, TraceCodecError> {
+    let rel_key = crate::path_policy::ValidatedRelKey::parse(key)
+        .map_err(crate::ports::StorageError::from)?;
     let sealed = seal_level2_replay_snapshot(payload, kek, aead, nonce_source)?;
     let len = sealed.len();
-    store.put_blob(key, &sealed)?;
+    store.put_blob(&rel_key, &sealed)?;
     Ok(len)
 }
 
@@ -575,7 +577,9 @@ pub fn load_level2_replay_blob(
     kek: &SlotKek,
     aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
-    let Some(raw_bytes) = store.get_blob(key, LMSR_MAX_FRAME_BYTES)? else {
+    let rel_key = crate::path_policy::ValidatedRelKey::parse(key)
+        .map_err(crate::ports::StorageError::from)?;
+    let Some(raw_bytes) = store.get_blob(&rel_key, LMSR_MAX_FRAME_BYTES)? else {
         return Err(TraceCodecError::MissingBlob);
     };
     let raw = ScrubVecGuard::new(raw_bytes);

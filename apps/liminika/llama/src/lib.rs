@@ -26,7 +26,9 @@ pub mod kv_prefix;
 pub mod runtime_telemetry;
 /// Transport contract types and physically separated public/confined session state.
 pub(crate) mod session;
-/// Loopback HTTP/SSE [`StreamTransport`] adapter wired over `liminika-platform-net`.
+/// Loopback HTTP/SSE [`StreamTransport`] adapter wired over `liminika-platform-net`
+/// (`feature = "native"`).
+#[cfg(feature = "native")]
 pub mod transport;
 
 pub use liminika_llm::{http, json_stream, stream_arbiter, wire, wire_error};
@@ -43,6 +45,7 @@ pub use self::runtime_telemetry::{
     latency_sample_to_axis_reading, telemetry_scope_to_pack_scope,
     tighten_budget_with_axis_telemetry,
 };
+#[cfg(feature = "native")]
 pub use self::transport::TcpLoopbackTransport;
 pub use liminika_llm::http::{
     DEFAULT_MAX_RESPONSE_BYTES, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES, StreamCompletionSummary,
@@ -68,9 +71,11 @@ pub use liminika_llm::wire::{
     validate_appended_partial_prefix,
 };
 pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
-pub use liminika_platform_net::{LoopbackEndpoint, LoopbackHost, LoopbackTransportConfig};
+#[cfg(feature = "native")]
+pub use liminika_platform_net::LoopbackTransportConfig;
 pub use liminika_runtime::{
-    EgressPermit, LoopbackCleanupPermit, LoopbackConfinedPermit, LoopbackPrimaryPermit,
+    EgressPermit, LoopbackCleanupPermit, LoopbackConfinedPermit, LoopbackEndpoint, LoopbackHost,
+    LoopbackPrimaryPermit,
 };
 
 /// Safe one-way projection from a validated physical [`LoopbackEndpoint`] to a pure `R1`

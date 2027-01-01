@@ -38,21 +38,19 @@ pub mod error;
 /// Pluggable colorless inbound gateway port, independent security boundary, and pure HTTP/1.1
 /// Keep-Alive/SSE reference engine (WASM-compatible; physical loopback adapter under `serve`).
 pub mod gateway;
-/// Local loopback inference and verified non-shell process launching (`feature = "llama"`).
+/// Local loopback inference facade (`feature = "llama"`).
 #[cfg(feature = "llama")]
 pub mod local_llama;
 /// Three-OS Drop-safe `VerifiedChildGuard` lifecycle facade (`feature = "native"`).
 #[cfg(feature = "native")]
 pub mod process_guard;
-/// Blueprint/package/keygen/hash workflows and persistent runtime bootstrap (`feature = "native"`).
-#[cfg(feature = "native")]
+/// Blueprint/package/keygen/hash workflows (`native`) and generic persistent runtime bootstrap.
 pub mod session;
 /// Three-mode colorless `Shadow` composition (`control`, `telemetry`, `verify`; WASM-compatible).
 pub mod shadow;
-/// Per-File Slot Seal (`LMSL`) physical pipeline operations (`feature = "native"`).
-#[cfg(feature = "native")]
+/// Per-File Slot Seal (`LMSL`) generic and physical (`native`) pipeline facades.
 pub mod slot_seal;
-/// Bounded simulation, Level-1/Level-2 Replay (`native`), and `ddmin --map` renderers.
+/// Bounded simulation, generic and native Level-1/Level-2 Replay, and `ddmin --map` renderers.
 pub mod verify_replay;
 
 pub use self::broadcast::*;
@@ -63,9 +61,7 @@ pub use self::gateway::*;
 pub use self::local_llama::*;
 #[cfg(feature = "native")]
 pub use self::process_guard::*;
-#[cfg(feature = "native")]
 pub use self::session::*;
 pub use self::shadow::*;
-#[cfg(feature = "native")]
 pub use self::slot_seal::*;
 pub use self::verify_replay::*;

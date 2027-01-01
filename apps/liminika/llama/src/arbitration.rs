@@ -686,7 +686,7 @@ struct ArbitratedAttemptState {
 }
 
 struct ArbitratedAttemptRequest<'a> {
-    endpoint: liminika_platform_net::LoopbackEndpoint,
+    endpoint: liminika_runtime::LoopbackEndpoint,
     payload: OutboundPayload<'a>,
     dialect: WireDialect,
     turn_budget_ms: Option<u64>,

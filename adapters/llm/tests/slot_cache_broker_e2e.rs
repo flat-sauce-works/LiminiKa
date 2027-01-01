@@ -226,7 +226,9 @@ fn broker_client_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
         (OffloadTier::Tier1, 1)
     );
 
-    slots.delete_slot("s1.lmnkc").unwrap();
+    slots
+        .delete_slot(&liminika_runtime::ValidatedRelKey::parse("s1.lmnkc").unwrap())
+        .unwrap();
     assert!(!dom.restore_one(axis0));
     assert_eq!(
         (dom.queued_restore_count(), dom.current_tier()),
@@ -427,7 +429,9 @@ fn broker_client_restore_one_rotates_failing_slot_instead_of_livelocking() {
     assert_eq!(dom.reclaim_one(axis0, recency), ReclaimResult::Freed);
     assert_eq!(dom.queued_restore_count(), 2);
 
-    rot_slots.delete_slot("s2.lmnkc").unwrap();
+    rot_slots
+        .delete_slot(&liminika_runtime::ValidatedRelKey::parse("s2.lmnkc").unwrap())
+        .unwrap();
     assert!(!dom.restore_one(axis0));
     assert!(!dom.cache().is_resident(ExecutorSlotId(2)) && dom.queued_restore_count() == 2);
     assert!(dom.restore_one(axis0));
@@ -466,7 +470,10 @@ fn broker_client_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
     );
     for rel in &rels[1..4] {
         q_slots
-            .write_confined_slot_atomic(rel, b"CORRUPTED", true)
+            .write_confined_slot_atomic(
+                &liminika_runtime::ValidatedRelKey::parse(rel).unwrap(),
+                b"CORRUPTED",
+            )
             .unwrap();
     }
 
@@ -557,7 +564,10 @@ fn broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7() {
             && dom.queued_restore_count() == 1
     );
     slots
-        .write_confined_slot_atomic("slots/s0.lmnkc", b"CORRUPTED_LMNKC", true)
+        .write_confined_slot_atomic(
+            &liminika_runtime::ValidatedRelKey::parse("slots/s0.lmnkc").unwrap(),
+            b"CORRUPTED_LMNKC",
+        )
         .unwrap();
 
     let mut broker = ResourceBroker::new(broker_policy(40, 80, 1, 2, 2)).unwrap();

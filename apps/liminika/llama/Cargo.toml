@@ -16,14 +16,34 @@ description = "Official LiminiKa loopback HTTP/1.1 + SSE + Public/Confined strea
 name = "liminika_llama"
 crate-type = ["rlib"]
 
+[features]
+default = ["native"]
+native = ["dep:liminika-platform-net"]
+
 [dependencies]
 liminika-liminal = { version = "0.10.0", path = "../../../substrate/abstraction/liminal" }
 liminika-llm = { version = "0.10.0", path = "../../../adapters/llm", default-features = false }
-liminika-platform-net = { version = "0.10.0", path = "../../../platform/net" }
+liminika-platform-net = { version = "0.10.0", path = "../../../platform/net", optional = true }
 liminika-runtime = { version = "0.10.0", path = "../../../substrate/interpretation/runtime" }
 
 [dev-dependencies]
 liminika-kernel = { version = "0.10.0", path = "../../../substrate/abstraction/kernel" }
+
+[[example]]
+name = "live_smoke"
+required-features = ["native"]
+
+[[test]]
+name = "e2e_adversarial_confinement"
+required-features = ["native"]
+
+[[test]]
+name = "loopback_socket"
+required-features = ["native"]
+
+[[test]]
+name = "permit_egress_e2e"
+required-features = ["native"]
 
 [package.metadata.liminika]
 role = "app_shell"
