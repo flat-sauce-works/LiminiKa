@@ -857,3 +857,349 @@ fn scenario3_custom_stream_transport_without_platform_net_e2e() {
     assert!(!client.is_kv_tainted());
     assert!(sink.0 > 0);
 }
+
+// ============================================================================
+// Scenario 4 (WASM-Compatible): Non-Exposed Envelope DekWrapPort x Custom
+// Storage across slot_seal / session / verify_replay / ConfinedRetainedStore /
+// ShadowRetainedSession + INV-09 2-World 0-Bit NI + Post-Lockout Cold Purge
+// ============================================================================
+
+struct ExternalOpaqueKeyWrapPort {
+    primary: [u8; 32],
+    recovery: [u8; 32],
+    primary_len: usize,
+    recovery_len: usize,
+}
+
+impl ExternalOpaqueKeyWrapPort {
+    fn new(p: u8, r: u8, primary_len: usize, recovery_len: usize) -> Self {
+        Self {
+            primary: [p; 32],
+            recovery: [r; 32],
+            primary_len,
+            recovery_len,
+        }
+    }
+}
+
+impl liminika_runtime::DekWrapPort for ExternalOpaqueKeyWrapPort {
+    fn supports_role(&self, _role: liminika_runtime::WrapKeyRole) -> bool {
+        true
+    }
+
+    fn wrap_dek(
+        &self,
+        dek: &liminika_runtime::SealDek,
+        context: &liminika_runtime::DekWrapContext,
+        aead: &dyn AeadCipherPort,
+        nonce_source: &dyn liminika_runtime::TempNonceSource,
+    ) -> Result<liminika_runtime::WrappedDek, liminika_runtime::DekWrapError> {
+        let (secret, out_len) = match context.role() {
+            liminika_runtime::WrapKeyRole::Primary => (&self.primary, self.primary_len),
+            liminika_runtime::WrapKeyRole::Recovery => (&self.recovery, self.recovery_len),
+        };
+        let nonce = nonce_source.next_nonce_24()?;
+        let mut ct = *dek.as_bytes();
+        let mut tag = [0u8; 16];
+        aead.seal_in_place(
+            liminika_runtime::AeadScheme::XChaCha20Poly1305,
+            secret,
+            &nonce,
+            context.canonical_aad(),
+            &mut ct,
+            &mut tag,
+        )
+        .map_err(|e| liminika_runtime::DekWrapError::Crypto(e.into()))?;
+        let mut buf = vec![0x3Cu8; out_len];
+        buf[0..24].copy_from_slice(&nonce);
+        buf[24..56].copy_from_slice(&ct);
+        buf[56..72].copy_from_slice(&tag);
+        liminika_runtime::WrappedDek::try_new(buf)
+    }
+
+    fn unwrap_dek(
+        &self,
+        wrapped: &liminika_runtime::WrappedDek,
+        context: &liminika_runtime::DekWrapContext,
+        aead: &dyn AeadCipherPort,
+    ) -> Result<liminika_runtime::SealDek, liminika_runtime::DekWrapError> {
+        let secret = match context.role() {
+            liminika_runtime::WrapKeyRole::Primary => &self.primary,
+            liminika_runtime::WrapKeyRole::Recovery => &self.recovery,
+        };
+        let raw = wrapped.as_bytes();
+        if raw.len() < 72 {
+            return Err(liminika_runtime::DekWrapError::InvalidWrappedDek);
+        }
+        let mut pt = [0u8; 32];
+        pt.copy_from_slice(&raw[24..56]);
+        if aead
+            .open_in_place(
+                liminika_runtime::AeadScheme::XChaCha20Poly1305,
+                secret,
+                &raw[0..24],
+                context.canonical_aad(),
+                &mut pt,
+                &raw[56..72],
+            )
+            .is_err()
+        {
+            liminika_runtime::scrub_bytes(&mut pt);
+            return Err(liminika_runtime::DekWrapError::AuthenticationFailed);
+        }
+        liminika_runtime::SealDek::from_bytes_zeroizing(&mut pt)
+            .map_err(|_| liminika_runtime::DekWrapError::AuthenticationFailed)
+    }
+}
+
+#[test]
+fn scenario4_external_non_exposed_key_wrap_port_over_custom_storage_wasm_compatible() {
+    use liminika_kit::{
+        RetainedReleaseDepth, ShadowRetainedSession, open_sealed_pipeline_with_ports,
+        seal_level1_trace_from_runtime_with_port,
+    };
+    use liminika_runtime::{
+        BaseArtifactPolicy, ConfinedRetainedStore, PersistenceMode, PublicRetainedStore,
+        RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig, RootDomain,
+        SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305, compute_space_binding_blake3,
+        derive_physical_slot_paths,
+    };
+
+    let bp = sample_blueprint();
+    let crypto = DeterministicPortCrypto;
+    let nonces = CounterNonceSource::new(0x4400_1000);
+    // Asymmetric non-8B-aligned opaque wrapped DEK lengths (77 B primary, 99 B recovery).
+    let wrap_port = Arc::new(ExternalOpaqueKeyWrapPort::new(0x61, 0x62, 77, 99));
+
+    // 1. slot_seal + persistent runtime session over custom RawSlotStore + non-exposed DekWrapPort.
+    let slot_store = Arc::new(ExternalKvStore::default());
+    let standalone_pipe = open_sealed_pipeline_with_ports(
+        Arc::clone(&slot_store),
+        crypto,
+        CounterNonceSource::new(0x4400_1500),
+        Arc::clone(&wrap_port),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    );
+    assert_eq!(standalone_pipe.mode(), PersistenceMode::Persistent);
+
+    let (mut rt, pipeline) = open_persistent_runtime_session_with_ports(
+        &bp,
+        Arc::clone(&slot_store),
+        crypto,
+        CounterNonceSource::new(0x4400_2000),
+        Arc::clone(&wrap_port),
+        PersistentRuntimeOptions {
+            lru_capacity: 4,
+            default_decay_unit: DecayUnitSec::new(60),
+            start_unix_sec: WallClockSec::new(3_000),
+        },
+    )
+    .expect("open persistent runtime session with external DekWrapPort");
+    let _ = step_space_clean(&mut rt, SpaceId(0), 0b0111, 0b0100, 3_010);
+    let _ = step_space_clean(&mut rt, SpaceId(2), 0b0111, 0b0001, 3_020);
+    assert!(rt.flush_all().expect("flush scheme-2 slots") >= 1);
+
+    // Verify stored `.a.lmnkl` uses variable-length scheme 2.
+    let (slot_a, _) = derive_physical_slot_paths("spaces/confined_leaf.lmnkl").expect("paths");
+    let slot_a_key = ValidatedRelKey::parse(&slot_a).expect("key a");
+    let raw_slot = slot_store
+        .read_confined_slot(&slot_a_key, u64::MAX)
+        .expect("read slot")
+        .expect("slot present");
+    assert_eq!(
+        liminika_runtime::LmslHeader::decode(&raw_slot)
+            .expect("lmsl header")
+            .seal_scheme_id,
+        SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305
+    );
+
+    // 2. Level-1 & Level-2 LMSR replay over custom LocalBlobStore + non-exposed DekWrapPort.
+    let mut replay_board =
+        ShadowCompositeBoard::new(ExpansionPolicy::default(), ShadowAblationStage::Autonomous)
+            .expect("replay board")
+            .with_runtime(rt, SpaceId(1));
+    let step_req = parse_public_step_json(br#"{"commit_runtime":true,"now_unix_sec":3030}"#)
+        .expect("parse public step");
+    let _ = replay_board
+        .step_public(&step_req, &NullContextProvider)
+        .expect("step public");
+    let l1_check = verify_board_level1_replay_with_port(&bp, &replay_board, &crypto).expect("l1");
+    assert!(l1_check.deterministic_match);
+
+    let blob_store = ExternalKvStore::default();
+    let l1_bytes = seal_level1_trace_from_runtime_with_port(
+        replay_board.runtime().expect("attached runtime"),
+        &crypto,
+    )
+    .expect("seal l1");
+    let l2_payload = Level2ReplayPayload {
+        public_base_crc32: l1_check.public_base_crc32,
+        level1_blake3: l1_check.level1_blake3,
+        confined_records: &[],
+        opaque_payload: b"scenario4-confined-replay",
+    };
+    let l2_len = store_level2_snapshot_with_ports(
+        &blob_store,
+        "replay/s4.lmsr",
+        &l2_payload,
+        &*wrap_port,
+        &crypto,
+        &nonces,
+    )
+    .expect("store scheme-2 l2");
+    assert!(l2_len >= 4096);
+    let (l1_rep, l2_snap) = replay_level2_snapshot_with_ports(
+        &bp,
+        &l1_bytes,
+        &blob_store,
+        "replay/s4.lmsr",
+        &*wrap_port,
+        &crypto,
+    )
+    .expect("replay scheme-2 l2");
+    assert_eq!(l1_rep.public_base_crc32, l1_check.public_base_crc32);
+    assert!(l2_snap.verify_level1_blake3(&l1_check.level1_blake3));
+
+    // 3. VA-4 Paired-world 0-bit NI + canary zero-exposure + Depth-3 purge after broadcast lockout.
+    const CANARY: &[u8] = b"CANARY-SCENARIO4-CONFINED-TOKEN-9942";
+    let cfg = RetainedStoreConfig {
+        leaf_record_capacity: 2,
+        max_expand_nodes_per_turn: 4,
+        max_expand_bytes_per_turn: 16_384,
+        max_stored_nodes: 64,
+    };
+    let bind = compute_space_binding_blake3(&crypto, "s4_bp", "secret", RootDomain::State, true);
+
+    let store_world_a = ExternalKvStore::default();
+    let store_world_b = ExternalKvStore::default();
+    let mut sess_a = ShadowRetainedSession::new(
+        ShadowCompositeBoard::new(
+            ExpansionPolicy::default(),
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("board a"),
+        PublicRetainedStore::new(0x0401, 0x1122, "MIT", "s4", cfg).expect("pub a"),
+        None,
+    );
+    let mut sess_b = ShadowRetainedSession::new(
+        ShadowCompositeBoard::new(
+            ExpansionPolicy::default(),
+            ShadowAblationStage::FramePartition,
+        )
+        .expect("board b"),
+        PublicRetainedStore::new(0x0401, 0x1122, "MIT", "s4", cfg).expect("pub b"),
+        Some(ConfinedRetainedStore::new(0x0501, bind, cfg).expect("conf b")),
+    );
+
+    let mut pub_refs_a = Vec::new();
+    let mut pub_refs_b = Vec::new();
+    for i in 0u64..4 {
+        let pub_body = format!("public-fact-{i}");
+        let rec_in = RetainedRecordInput {
+            span_id: i + 1,
+            epoch: i + 1,
+            scope_key: 0,
+            generation: 1,
+            kind: RetainedRecordKind::Fact,
+            payload: pub_body.as_bytes(),
+        };
+        pub_refs_a.extend(
+            sess_a
+                .append_public_retained_record(rec_in, &store_world_a, &crypto, None)
+                .expect("pub a append"),
+        );
+        pub_refs_b.extend(
+            sess_b
+                .append_public_retained_record(rec_in, &store_world_b, &crypto, None)
+                .expect("pub b append"),
+        );
+        sess_b
+            .append_confined_retained_record(
+                RetainedRecordInput {
+                    span_id: 100 + i,
+                    epoch: i + 1,
+                    scope_key: 9,
+                    generation: i + 1,
+                    kind: RetainedRecordKind::Fact,
+                    payload: CANARY,
+                },
+                &store_world_b,
+                &*wrap_port,
+                &crypto,
+                &crypto,
+                &nonces,
+            )
+            .expect("conf b append");
+    }
+    let _ = sess_b
+        .flush_confined_retained_leaf(&store_world_b, &*wrap_port, &crypto, &crypto, &nonces)
+        .expect("flush conf");
+
+    // Public outputs and stats across World A vs World B are 100% bit-identical (INV-09 0-bit NI).
+    assert_eq!(pub_refs_a, pub_refs_b);
+    assert_eq!(
+        sess_a.public_retained_stats(),
+        sess_b.public_retained_stats()
+    );
+
+    // Canary plaintext never appears in any persisted blob in World B.
+    let world_b_blobs = store_world_b.entries.lock().expect("lock blobs");
+    assert!(world_b_blobs.len() >= 4);
+    for raw in world_b_blobs.values() {
+        assert!(
+            !raw.windows(CANARY.len()).any(|w| w == CANARY),
+            "confined canary plaintext must never appear in persisted cold blobs"
+        );
+    }
+    drop(world_b_blobs);
+
+    // Expand scheme-2 confined leaf before lockout, then prove post-lockout Depth-3 purge deletes
+    // all cold LMSN blobs with zero orphans (secondary bug regression).
+    let conf_leaf0 = sess_b
+        .confined_zone()
+        .expect("zone")
+        .leaf_digest_at(0)
+        .expect("leaf 0");
+    let exp_batch = sess_b
+        .expand_confined_retained_nodes(
+            &[conf_leaf0.0],
+            &store_world_b,
+            &*wrap_port,
+            &crypto,
+            &crypto,
+        )
+        .expect("expand scheme-2 confined leaf");
+    assert_eq!(exp_batch.len(), 1);
+    assert_eq!(exp_batch.summary().active_records, 2);
+
+    let _ = sess_b.lock_broadcast_irreversible();
+    assert!(sess_b.is_broadcast_locked());
+    assert!(!sess_b.has_confined_zone());
+    let deleted = sess_b
+        .release_confined_retained(
+            0,
+            0,
+            RetainedReleaseDepth::ColdBlobDeleteAndScrub,
+            Some(&store_world_b),
+        )
+        .expect("post-lockout Depth-3 purge must delete cold LMSN blobs without orphans");
+    assert!(deleted >= 2);
+    // Public retained expansion remains healthy after confined lockout + purge.
+    let pub_leaf = pub_refs_b[0].node_blake3;
+    assert!(
+        sess_b
+            .expand_public_retained_for_ir(
+                &[pub_leaf],
+                false,
+                &store_world_b,
+                &BaseArtifactPolicy::RequireContentHash,
+                &crypto,
+                &crypto,
+            )
+            .is_ok()
+    );
+    pipeline
+        .persistent_release_space("spaces/confined_leaf.lmnkl")
+        .expect("release");
+}

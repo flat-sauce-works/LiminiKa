@@ -20,10 +20,10 @@ use liminika_codec::{
     IngressEventKind, IngressSkeletonEntry, Level1ChainedSegmentBundle, Level1ShadowTraceBundle,
     Level1TraceBundle, LocalBlobStore, MAX_LEVEL1_INGRESS_ENTRIES, PUBLIC_RETAINED_LEAF_MAX_BYTES,
     RejectAllSignatureVerifier, RootDomain, ShadowIngressSkeletonEntry, ShadowTraceRecord,
-    SignatureVerifierPort, SlotKek, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED,
-    TRACE_FLAG_FAULT_ISOLATED, TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE,
-    TRACE_HEADER_FLAG_INGRESS_WRAPPED, TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED, TRACE_NO_SLOT,
-    TraceCodecError, TraceProvenanceStatus, decode_level1_chained_segment_container,
+    SignatureVerifierPort, TRACE_FLAG_CUTOFF, TRACE_FLAG_EGRESS_BLOCKED, TRACE_FLAG_FAULT_ISOLATED,
+    TRACE_FLAG_REQUIRED_PARENT_UNAVAILABLE, TRACE_HEADER_FLAG_INGRESS_WRAPPED,
+    TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED, TRACE_NO_SLOT, TraceCodecError,
+    TraceProvenanceStatus, decode_level1_chained_segment_container,
     decode_level1_shadow_trace_container, decode_public_retained_node_lmnkb,
     load_level2_replay_blob, public_retained_blob_key, root_domain_from_code,
     shadow_status_from_code,
@@ -870,20 +870,20 @@ pub fn replay_level1_segments_with_retained_store(
 }
 
 /// Runs Level-1 skeleton replay and verifies + decrypts the opt-in bound Level-2 `LMSR` AEAD
-/// snapshot stored under `blob_key` in `blob_store` using `kek`.
+/// snapshot stored under `blob_key` in `blob_store` using `keys`.
 ///
 /// Returns both the public [`Level1ReplayReport`] and the `EA-04` move-only drop-scrubbing
 /// [`ConfinedReplaySnapshot`].
 ///
 /// # Errors
-/// Returns [`VerifyError`] on Level-1 failure, missing/corrupt Level-2 blob, wrong `SlotKek`,
-/// cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` binding mismatch.
+/// Returns [`VerifyError`] on Level-1 failure, missing/corrupt Level-2 blob, wrong key-wrap
+/// provider, cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` binding mismatch.
 pub fn replay_level2_sealed_snapshot<C>(
     bp: &GraphBlueprint,
     l1_bytes: &[u8],
     blob_store: &dyn LocalBlobStore,
     blob_key: &str,
-    kek: &SlotKek,
+    keys: &dyn liminika_codec::DekWrapPort,
     crypto: &C,
 ) -> Result<(Level1ReplayReport, ConfinedReplaySnapshot), VerifyError>
 where
@@ -895,7 +895,7 @@ where
         blob_key,
         l1_report.public_base_crc32,
         l1_report.level1_blake3,
-        kek,
+        keys,
         crypto,
     )
     .map_err(|e| match e {

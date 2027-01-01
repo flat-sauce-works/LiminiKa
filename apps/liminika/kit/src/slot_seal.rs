@@ -16,8 +16,8 @@ use liminika_platform_fs::{FsSlotStore, validate_local_output_path};
 #[cfg(all(feature = "native", windows))]
 use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
-    AeadCipherPort, DigestPort, IntegrityPolicy, PersistenceMode, RawSlotStore, SealedSlotPipeline,
-    SignatureVerifierPort, SlotKeyRing, TempNonceSource,
+    AeadCipherPort, DekWrapPort, DigestPort, IntegrityPolicy, PersistenceMode, RawSlotStore,
+    SealedSlotPipeline, SignatureVerifierPort, TempNonceSource,
 };
 
 #[cfg(feature = "native")]
@@ -30,13 +30,13 @@ pub type PhysicalSlotSealPipeline =
     SealedSlotPipeline<FsSlotStore, AuditedCryptoProvider, OsNonceSource>;
 
 /// Opens a port-generic [`SealedSlotPipeline`] over any [`RawSlotStore`], cryptographic port
-/// bundle, and [`TempNonceSource`] (`0` OS I/O, WASM-compatible).
+/// bundle, [`TempNonceSource`], and [`DekWrapPort`] (`0` OS I/O, WASM-compatible).
 #[must_use]
-pub fn open_sealed_pipeline_with_ports<S, C, N>(
+pub fn open_sealed_pipeline_with_ports<S, C, N, K>(
     store: S,
     crypto: C,
     nonce_source: N,
-    key_ring: SlotKeyRing,
+    key_wrap: K,
     mode: PersistenceMode,
     integrity_policy: IntegrityPolicy,
 ) -> SealedSlotPipeline<S, C, N>
@@ -44,12 +44,13 @@ where
     S: RawSlotStore,
     C: DigestPort + AeadCipherPort + SignatureVerifierPort,
     N: TempNonceSource,
+    K: DekWrapPort + 'static,
 {
     SealedSlotPipeline::new(
         store,
         crypto,
         nonce_source,
-        Box::new(key_ring),
+        Box::new(key_wrap),
         mode,
         integrity_policy,
     )
@@ -80,15 +81,15 @@ pub fn open_fs_slot_store(state_root: &Path) -> Result<FsSlotStore, KitError> {
     }
 }
 
-/// Opens a concrete [`PhysicalSlotSealPipeline`] rooted at `state_root` using `key_ring`, `mode`,
-/// and `integrity_policy` (`feature = "native"`).
+/// Opens a concrete [`PhysicalSlotSealPipeline`] rooted at `state_root` using any [`DekWrapPort`],
+/// `mode`, and `integrity_policy` (`feature = "native"`).
 ///
 /// # Errors
 /// Returns [`KitError::PathGuard`] if `state_root` fails path-guard validation.
 #[cfg(feature = "native")]
-pub fn open_sealed_pipeline(
+pub fn open_sealed_pipeline<K: DekWrapPort + 'static>(
     state_root: &Path,
-    key_ring: SlotKeyRing,
+    key_wrap: K,
     mode: PersistenceMode,
     integrity_policy: IntegrityPolicy,
 ) -> Result<PhysicalSlotSealPipeline, KitError> {
@@ -97,7 +98,7 @@ pub fn open_sealed_pipeline(
         store,
         AuditedCryptoProvider,
         OsNonceSource::new(),
-        key_ring,
+        key_wrap,
         mode,
         integrity_policy,
     ))

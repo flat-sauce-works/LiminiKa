@@ -1211,18 +1211,8 @@ impl Drop for SlotKek {
     }
 }
 
-/// Abstract Key Encryption Key (KEK) provider port for Per-File Slot Seal (`KeyWrap[0]` Primary
-/// Device KEK and optional `KeyWrap[1]` Recovery Portable KEK).
-pub trait KeyProvider: Send + Sync {
-    /// Returns the Primary Device KEK (`KeyWrap[0]`), or `None` during Recovery-only boot.
-    fn primary_kek(&self) -> Option<&SlotKek>;
-
-    /// Returns the optional Recovery Portable KEK (`KeyWrap[1]`).
-    fn recovery_kek(&self) -> Option<&SlotKek>;
-}
-
-/// Move-only in-memory [`KeyProvider`] holding a Primary Device KEK and/or Recovery Portable KEK
-/// (`EA-04` verified wrapper).
+/// Move-only in-memory local [`crate::key_wrap::DekWrapPort`] holding a Primary Device KEK and/or
+/// Recovery Portable KEK (`EA-04` verified wrapper; emits scheme `1`).
 pub struct SlotKeyRing {
     primary: Option<SlotKek>,
     recovery: Option<SlotKek>,
@@ -1247,8 +1237,8 @@ impl SlotKeyRing {
         })
     }
 
-    /// Constructs a Recovery-only [`SlotKeyRing`] (`primary_kek() == None`) for read-only recovery
-    /// boots and human-witnessed key rotation.
+    /// Constructs a Recovery-only [`SlotKeyRing`] (`Primary` absent) for read-only recovery boots
+    /// and human-witnessed key rotation.
     #[must_use]
     pub const fn recovery_only(recovery: SlotKek) -> Self {
         Self {
@@ -1256,16 +1246,14 @@ impl SlotKeyRing {
             recovery: Some(recovery),
         }
     }
-}
 
-impl KeyProvider for SlotKeyRing {
     #[inline(always)]
-    fn primary_kek(&self) -> Option<&SlotKek> {
+    pub(crate) fn primary_ref(&self) -> Option<&SlotKek> {
         self.primary.as_ref()
     }
 
     #[inline(always)]
-    fn recovery_kek(&self) -> Option<&SlotKek> {
+    pub(crate) fn recovery_ref(&self) -> Option<&SlotKek> {
         self.recovery.as_ref()
     }
 }
@@ -1483,14 +1471,14 @@ mod tests {
         let pk2 = SlotKek::from_bytes_zeroizing(&mut pk2_raw).expect("pk2");
         let rk2 = SlotKek::from_bytes_zeroizing(&mut rk2_raw).expect("rk2");
         let ring = SlotKeyRing::new(pk2, Some(rk2)).expect("distinct ring");
-        assert!(ring.primary_kek().is_some());
-        assert!(ring.recovery_kek().is_some());
+        assert!(ring.primary_ref().is_some());
+        assert!(ring.recovery_ref().is_some());
         let mut rec_raw = [0x44u8; 32];
         let rec_only =
             SlotKeyRing::recovery_only(SlotKek::from_bytes_zeroizing(&mut rec_raw).expect("rec"));
         assert_eq!(rec_raw, [0u8; 32]);
-        assert!(rec_only.primary_kek().is_none());
-        assert!(rec_only.recovery_kek().is_some());
+        assert!(rec_only.primary_ref().is_none());
+        assert!(rec_only.recovery_ref().is_some());
 
         // MemorySlotStore::write_confined_slot_create_new fails closed on duplicate.
         let mem = MemorySlotStore::new();

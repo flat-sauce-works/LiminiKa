@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use liminika_codec::{
     AeadCipherPort, AeadScheme, BaseArtifactPolicy, ConfinedRetainedStore, CoreCryptoError,
-    CounterNonceSource, DecayUnitSec, DigestPort, DormantSpaceState, EgressPermit, HashScheme,
-    HumanExportWitness, IntegrityPolicy, KeyProvider, LMNKL_SCHEMA_VERSION, LMSN_MAX_SEAL_BYTES,
+    CounterNonceSource, DecayUnitSec, DekWrapPort, DigestPort, DormantSpaceState, EgressPermit,
+    HashScheme, HumanExportWitness, IntegrityPolicy, LMNKL_SCHEMA_VERSION, LMSN_MAX_SEAL_BYTES,
     LocalBlobStore, LoopbackConfinedPermit, NetError, PathCollisionIndex, PersistenceMode,
     ProcessError, PublicRetainedStore, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RawSlotStore,
     RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig, RetainedStoreError, RootDomain,
@@ -502,7 +502,7 @@ fn mk_ring(primary: u8, recovery: Option<u8>) -> SlotKeyRing {
     SlotKeyRing::new(make_kek(primary), recovery.map(make_kek)).expect("keyring")
 }
 
-fn mk_pipe(store: FaultInjectingStore, nonce: u64, keys: Box<dyn KeyProvider>) -> FaultPipe {
+fn mk_pipe(store: FaultInjectingStore, nonce: u64, keys: Box<dyn DekWrapPort>) -> FaultPipe {
     SealedSlotPipeline::new(
         store,
         DeterministicAuthCrypto,
@@ -1196,4 +1196,267 @@ fn capability_negative_space_and_monotonic_attenuation_exhaustive() {
     }
     assert!(clean_leaves >= 1);
     assert!(clean.take_secondary_cleanup_permit().is_none());
+}
+
+struct OpaqueCrashWrapPort {
+    primary_seed: u8,
+    recovery_seed: u8,
+    wrapped_len: usize,
+    unavailable: std::sync::atomic::AtomicBool,
+}
+
+impl OpaqueCrashWrapPort {
+    fn new(primary_seed: u8, recovery_seed: u8, wrapped_len: usize) -> Self {
+        Self {
+            primary_seed,
+            recovery_seed,
+            wrapped_len,
+            unavailable: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn secret(&self, role: liminika_codec::WrapKeyRole) -> [u8; 32] {
+        match role {
+            liminika_codec::WrapKeyRole::Primary => [self.primary_seed; 32],
+            liminika_codec::WrapKeyRole::Recovery => [self.recovery_seed; 32],
+        }
+    }
+}
+
+impl DekWrapPort for OpaqueCrashWrapPort {
+    fn supports_role(&self, _role: liminika_codec::WrapKeyRole) -> bool {
+        true
+    }
+
+    fn wrap_dek(
+        &self,
+        dek: &liminika_codec::SealDek,
+        context: &liminika_codec::DekWrapContext,
+        aead: &dyn AeadCipherPort,
+        nonce_source: &dyn liminika_codec::TempNonceSource,
+    ) -> Result<liminika_codec::WrappedDek, liminika_codec::DekWrapError> {
+        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(liminika_codec::DekWrapError::ProviderUnavailable);
+        }
+        if context.seal_scheme_id() != liminika_codec::SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305 {
+            return Err(liminika_codec::DekWrapError::InvalidWrappedDek);
+        }
+        let secret = self.secret(context.role());
+        let nonce = nonce_source.next_nonce_24()?;
+        let mut ct = *dek.as_bytes();
+        let mut tag = [0u8; 16];
+        aead.seal_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            &secret,
+            &nonce,
+            context.canonical_aad(),
+            &mut ct,
+            &mut tag,
+        )
+        .map_err(|e| liminika_codec::DekWrapError::Crypto(e.into()))?;
+        let mut out = vec![0x5Eu8; self.wrapped_len];
+        out[0..24].copy_from_slice(&nonce);
+        out[24..56].copy_from_slice(&ct);
+        out[56..72].copy_from_slice(&tag);
+        liminika_codec::WrappedDek::try_new(out)
+    }
+
+    fn unwrap_dek(
+        &self,
+        wrapped: &liminika_codec::WrappedDek,
+        context: &liminika_codec::DekWrapContext,
+        aead: &dyn AeadCipherPort,
+    ) -> Result<liminika_codec::SealDek, liminika_codec::DekWrapError> {
+        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(liminika_codec::DekWrapError::ProviderUnavailable);
+        }
+        if context.seal_scheme_id() != liminika_codec::SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305 {
+            return Err(liminika_codec::DekWrapError::AuthenticationFailed);
+        }
+        let secret = self.secret(context.role());
+        let raw = wrapped.as_bytes();
+        if raw.len() < 72 {
+            return Err(liminika_codec::DekWrapError::InvalidWrappedDek);
+        }
+        let mut pt = [0u8; 32];
+        pt.copy_from_slice(&raw[24..56]);
+        if aead
+            .open_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &secret,
+                &raw[0..24],
+                context.canonical_aad(),
+                &mut pt,
+                &raw[56..72],
+            )
+            .is_err()
+        {
+            scrub_bytes(&mut pt);
+            return Err(liminika_codec::DekWrapError::AuthenticationFailed);
+        }
+        liminika_codec::SealDek::from_bytes_zeroizing(&mut pt)
+            .map_err(|_| liminika_codec::DekWrapError::AuthenticationFailed)
+    }
+}
+
+#[test]
+fn va2_scheme2_variable_wrap_crash_at_every_step_rotation_and_lmsn_recovery() {
+    let rel = "spaces/crash_s2.lmnkl";
+    let crc = 0x52A7_C0DE;
+    let bind = compute_space_binding_blake3(
+        &DeterministicAuthCrypto,
+        "crash_s2_bp",
+        "s2",
+        RootDomain::State,
+        true,
+    );
+    let exp = StateLoadExpectation {
+        topology_crc32: crc,
+        space_binding_blake3: bind,
+        is_local_only: true,
+        parent_count: 0,
+    };
+    let st1 = make_state(crc, 1);
+    let st2 = make_state(crc, 2);
+
+    // 1. Crash-at-every-step across save + 2-phase key rotation (scheme 2 -> scheme 2 with
+    //    unaligned 75 B wrapped DEKs) under both TransientSingle and HardPowerCut.
+    for mode in [FaultMode::TransientSingle, FaultMode::HardPowerCut] {
+        for cut_step in 1u64..=8 {
+            let store = FaultInjectingStore::new();
+            let old_k = Arc::new(OpaqueCrashWrapPort::new(0x11, 0x12, 75));
+            let new_k = Arc::new(OpaqueCrashWrapPort::new(0x21, 0x22, 91));
+            let pipe = mk_pipe(
+                store.clone(),
+                0x8800 + cut_step,
+                Box::new(Arc::clone(&old_k)),
+            );
+
+            pipe.save(rel, bind, &st1).expect("seed save 1");
+            pipe.save(rel, bind, &st2).expect("seed save 2");
+
+            store.arm_fault(cut_step as usize, mode, io::ErrorKind::WriteZero);
+            let rot_res = pipe.rotate_kek(rel, exp, &*old_k, &*new_k);
+            store.disarm();
+
+            // Recovery after crash at any rotation step: re-running rotate_kek converges cleanly
+            // with zero data loss and zero corrupt peer residue.
+            if rot_res.is_err() {
+                let recovered_pipe = mk_pipe(
+                    store.clone(),
+                    0x8900 + cut_step,
+                    Box::new(Arc::clone(&old_k)),
+                );
+                let rec = recovered_pipe
+                    .rotate_kek(rel, exp, &*old_k, &*new_k)
+                    .expect("resumable scheme-2 rotation");
+                assert!(rec.save_seq >= 4);
+                recovered_pipe
+                    .replace_keys(Arc::clone(&new_k))
+                    .expect("replace keys");
+                let (loaded, health) = recovered_pipe
+                    .load_with_health(rel, exp)
+                    .expect("load post recovery")
+                    .expect("present");
+                assert_eq!(loaded, st2);
+                assert!(matches!(health, SlotHealth::Healthy { .. }));
+            } else {
+                pipe.replace_keys(Arc::clone(&new_k)).expect("replace keys");
+                let (loaded, _) = pipe
+                    .load_with_health(rel, exp)
+                    .expect("load post rot")
+                    .expect("present");
+                assert_eq!(loaded, st2);
+            }
+        }
+    }
+
+    // 2. ProviderUnavailable during load never quarantines healthy scheme-2 slots.
+    let store = FaultInjectingStore::new();
+    let provider = Arc::new(OpaqueCrashWrapPort::new(0x31, 0x32, 75));
+    let pipe = mk_pipe(store.clone(), 0x9000, Box::new(Arc::clone(&provider)));
+    pipe.save(rel, bind, &st1).expect("save 1");
+    pipe.save(rel, bind, &st2).expect("save 2");
+    provider
+        .unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        pipe.load_with_health(rel, exp).unwrap_err(),
+        SlotSealError::KeyProviderUnavailable
+    );
+    provider
+        .unavailable
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (loaded, _) = pipe
+        .load_with_health(rel, exp)
+        .expect("reload after outage")
+        .expect("present");
+    assert_eq!(loaded, st2);
+
+    // 3. Scheme-2 LMSN ConfinedRetainedStore crash-at-every-step flush atomicity.
+    let cfg = RetainedStoreConfig {
+        leaf_record_capacity: 1,
+        max_expand_nodes_per_turn: 4,
+        max_expand_bytes_per_turn: 16_384,
+        max_stored_nodes: 32,
+    };
+    let mut conf = ConfinedRetainedStore::new(0x0500, bind, cfg).expect("conf");
+    let nonces = CounterNonceSource::new(0x9100);
+    let blob_store = FaultInjectingStore::new();
+    for i in 0u64..4 {
+        let payload = format!("s2-crash-rec-{i}");
+        if i == 3 {
+            blob_store.arm_fault(1, FaultMode::HardPowerCut, io::ErrorKind::WriteZero);
+            let err = conf
+                .append_record(
+                    RetainedRecordInput {
+                        span_id: i + 1,
+                        epoch: i + 1,
+                        scope_key: 0,
+                        generation: 1,
+                        kind: RetainedRecordKind::Fact,
+                        payload: payload.as_bytes(),
+                    },
+                    &blob_store,
+                    &*provider,
+                    &DeterministicAuthCrypto,
+                    &DeterministicAuthCrypto,
+                    &nonces,
+                )
+                .unwrap_err();
+            assert!(matches!(err, RetainedStoreError::StorageIo(_)));
+            blob_store.disarm();
+        }
+        let created = conf
+            .append_record(
+                RetainedRecordInput {
+                    span_id: i + 1,
+                    epoch: i + 1,
+                    scope_key: 0,
+                    generation: 1,
+                    kind: RetainedRecordKind::Fact,
+                    payload: payload.as_bytes(),
+                },
+                &blob_store,
+                &*provider,
+                &DeterministicAuthCrypto,
+                &DeterministicAuthCrypto,
+                &nonces,
+            )
+            .expect("retry append succeeds atomically");
+        if i == 3 {
+            assert_eq!(created, 2);
+        }
+    }
+    let root = conf.frontier_digest_at(1, 0).expect("root");
+    let batch = conf
+        .expand_nodes(
+            &[root.0],
+            &blob_store,
+            &*provider,
+            &DeterministicAuthCrypto,
+            &DeterministicAuthCrypto,
+        )
+        .expect("expand scheme 2");
+    assert_eq!(batch.len(), 4);
 }

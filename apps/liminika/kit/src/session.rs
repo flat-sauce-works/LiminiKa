@@ -24,8 +24,7 @@ use liminika_platform_process::WindowsSystem32AclEnforcer;
 use liminika_runtime::{
     AeadCipherPort, DecayUnitSec, DigestPort, GraphBlueprint, IntegrityPolicy, PersistenceMode,
     PublicSealReport, RawSlotStore, Runtime, SealedSlotPipeline, SignatureVerifierPort,
-    SlotKeyRing, TempNonceSource, WallClockSec, verify_lmnkp_bytes_with_port,
-    verify_lmnkp_public_seal,
+    TempNonceSource, WallClockSec, verify_lmnkp_bytes_with_port, verify_lmnkp_public_seal,
 };
 #[cfg(feature = "native")]
 use liminika_runtime::{
@@ -519,30 +518,31 @@ pub struct PersistentRuntimeOptions {
 pub type PersistentRuntimeSession<S, C, N> = (Runtime, Arc<SealedSlotPipeline<S, C, N>>);
 
 /// Opens a persistent Per-File Slot Seal [`Runtime`] session over any [`RawSlotStore`],
-/// cryptographic port bundle, and [`TempNonceSource`], sharing a single
-/// `Arc<SealedSlotPipeline<S, C, N>>` between the runtime and host key-lifecycle operations
-/// (`0` OS I/O, WASM-compatible).
+/// cryptographic port bundle, [`TempNonceSource`], and [`liminika_runtime::DekWrapPort`],
+/// sharing a single `Arc<SealedSlotPipeline<S, C, N>>` between the runtime and host
+/// key-lifecycle operations (`0` OS I/O, WASM-compatible).
 ///
 /// # Errors
 /// Returns [`KitError`] on runtime construction failure.
-pub fn open_persistent_runtime_session_with_ports<S, C, N>(
+pub fn open_persistent_runtime_session_with_ports<S, C, N, K>(
     blueprint: &GraphBlueprint,
     store: S,
     crypto: C,
     nonce_source: N,
-    key_ring: SlotKeyRing,
+    key_wrap: K,
     options: PersistentRuntimeOptions,
 ) -> Result<PersistentRuntimeSession<S, C, N>, KitError>
 where
     S: RawSlotStore + 'static,
     C: DigestPort + AeadCipherPort + SignatureVerifierPort + 'static,
     N: TempNonceSource + 'static,
+    K: liminika_runtime::DekWrapPort + 'static,
 {
     let pipeline = Arc::new(open_sealed_pipeline_with_ports(
         store,
         crypto,
         nonce_source,
-        key_ring,
+        key_wrap,
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
     ));
@@ -565,10 +565,10 @@ where
 /// # Errors
 /// Returns [`KitError`] on blueprint compilation, path guard, or runtime construction failure.
 #[cfg(feature = "native")]
-pub fn open_persistent_runtime_session(
+pub fn open_persistent_runtime_session<K: liminika_runtime::DekWrapPort + 'static>(
     blueprint_path: &Path,
     state_root: &Path,
-    key_ring: SlotKeyRing,
+    key_wrap: K,
     lru_capacity: usize,
     default_decay_unit: DecayUnitSec,
     start_unix_sec: WallClockSec,
@@ -587,7 +587,7 @@ pub fn open_persistent_runtime_session(
         store,
         AuditedCryptoProvider,
         OsNonceSource::new(),
-        key_ring,
+        key_wrap,
         PersistentRuntimeOptions {
             lru_capacity,
             default_decay_unit,

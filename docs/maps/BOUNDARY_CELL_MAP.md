@@ -41,7 +41,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 | [`CELL-14`](#cell-r1-four-root-domains) | `MC-R1-0` | `2.0.0` | `1. Human <-> Envelope` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-spec` | `root=state, child=inherit, Active -/-> Passive` |
 | [`CELL-15`](#cell-r1-spec-detach-local) | `MC-R1-0` | `2.0.1` | `1. Human <-> Envelope` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-spec` | `detach_local(doc) strips zone = confined, 0 float` |
 | [`CELL-16`](#cell-r1-axiom-crypto-framing-gate-and-v1-frames) | `MC-R1-0` | `2.0.2` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-codec` | `8 B CryptoFrameHeader, header_bytes % 8 == 0, PQ Exterior vs Undefined, key-first` |
-| [`CELL-17`](#cell-r1-r2-port-codecs) | `MC-R1-0` | `2.0.3` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject` |
+| [`CELL-17`](#cell-r1-r2-port-codecs) | `MC-R1-0` | `2.0.3` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-codec` | `64-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject` |
 | [`CELL-18`](#cell-r1-frame-boundary-release) | `MC-R1-1` | `2.1.0.0` | `4. R1 <-> R2` | `GateEnvelope` | `Interpret (R1)` | `State` | `liminika-runtime` | `Src != Dst, A::Undefined == B::Unobserved, HumanWitness` |
 | [`CELL-19`](#cell-r1-public-non-interference) | `MC-R1-1` | `2.1.0.1` | `3. R0 <-> R1` | `LawEnvelope` | `Interpret (R1)` | `Trace` | `liminika-runtime` | `PublicOnly cap Confined == empty (0-bit delta)` |
 | [`CELL-20`](#cell-r1-confinement-biba-broadcast) | `MC-R1-1` | `2.1.0.2` | `3. R0 <-> R1` | `GateEnvelope` | `Interpret (R1)` | `Verify` | `liminika-runtime` | `Biba(RuntimeId, public_base_crc32, public_macro_epoch), BroadcastProfile 0-bit NI, release OFF` |
@@ -199,7 +199,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 ### <a id="cell-r1-r2-port-codecs"></a>`CELL-17` — R1 Per-File Slot Seal (.a/.b.lmnkl) & .lmnkp Codecs Over Copy 0-String Ports
 
 - **Position**: MacroCell `MC-R1-0` (`2.0.3`) | Ring `4. R1 <-> R2` | Branch `GateEnvelope` | Axis `Interpret (R1)` | Domain `State` | Crate `liminika-codec`
-- **RuleMask**: `36-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
+- **RuleMask**: `64-state A/B LMSL Slot Seal, 3-stage .lmnkp ZIP reject`
 - **Boundary Duality**: Admits authenticated A/B sealed slots and portable archives over abstract ports; rejects KEK unwrap rollback, downgrade, smuggling, and surplus entries
 - **Positive Witness**: [`exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense`](../../substrate/interpretation/codec/src/seal/pipeline_tests.rs)
 - **Veto Witness**: [`canonical_store_zip_rejects_surplus_entries_misaligned_resources_and_non_canonical_ts`](../../substrate/interpretation/codec/src/package.rs)

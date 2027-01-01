@@ -20,8 +20,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::framing::{AeadCipherPort, DigestPort};
+use crate::key_wrap::DekWrapPort;
 use crate::path_policy::ValidatedRelKey;
-use crate::ports::{LocalBlobStore, SlotKek, TempNonceSource, ct_eq_32};
+use crate::ports::{LocalBlobStore, TempNonceSource, ct_eq_32};
 use crate::retained_checkpoint::{
     confined_retained_watermark_key, is_blob_absent, merge_watermarks_monotonic,
     scrub_watermark_map, seal_confined_watermark_checkpoint, unseal_confined_watermark_checkpoint,
@@ -42,9 +43,17 @@ use crate::state_store::{
     ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_vec_capacity, scrub_vec_full_capacity,
 };
 
+struct ScrubWatermarkMapGuard(BTreeMap<u64, ScopeWatermark>);
+
+impl Drop for ScrubWatermarkMapGuard {
+    fn drop(&mut self) {
+        scrub_watermark_map(&mut self.0);
+    }
+}
+
 struct ExpandWalkState<'a> {
     store: &'a dyn LocalBlobStore,
-    kek: &'a SlotKek,
+    keys: &'a dyn DekWrapPort,
     aead: &'a dyn AeadCipherPort,
     digest_port: &'a dyn DigestPort,
     epoch_filter: Option<(u64, u64)>,
@@ -263,6 +272,13 @@ impl ConfinedRetainedStore {
         self.total_nodes_stored
     }
 
+    /// Returns the number of tracked cold `LMSN` blob keys currently eligible for Depth-3 purge.
+    #[inline(always)]
+    #[must_use]
+    pub fn persisted_blob_count(&self) -> usize {
+        self.persisted_blob_keys.len()
+    }
+
     /// Returns count of currently buffered confined active-leaf records.
     #[inline(always)]
     #[must_use]
@@ -347,7 +363,7 @@ impl ConfinedRetainedStore {
         &mut self,
         input: RetainedRecordInput<'_>,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
@@ -393,8 +409,14 @@ impl ConfinedRetainedStore {
                 .checked_add(next_frame_bytes)
                 .is_none_or(|sum| sum > max_stream_bytes);
             if overflows_turn_cap || overflows_leaf_cap {
-                created_pre =
-                    self.stage_and_commit_flush(None, store, kek, aead, digest_port, nonce_source)?;
+                created_pre = self.stage_and_commit_flush(
+                    None,
+                    store,
+                    keys,
+                    aead,
+                    digest_port,
+                    nonce_source,
+                )?;
             }
         }
 
@@ -410,7 +432,7 @@ impl ConfinedRetainedStore {
         let created = self.stage_and_commit_flush(
             Some(&next_slot),
             store,
-            kek,
+            keys,
             aead,
             digest_port,
             nonce_source,
@@ -427,7 +449,7 @@ impl ConfinedRetainedStore {
     pub fn flush_active_leaf(
         &mut self,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
@@ -436,14 +458,14 @@ impl ConfinedRetainedStore {
         if self.active_leaf.is_empty() {
             return Ok(0);
         }
-        self.stage_and_commit_flush(None, store, kek, aead, digest_port, nonce_source)
+        self.stage_and_commit_flush(None, store, keys, aead, digest_port, nonce_source)
     }
 
     fn stage_and_commit_flush(
         &mut self,
         extra_slot: Option<&ConfinedRecordSlot>,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
@@ -516,7 +538,7 @@ impl ConfinedRetainedStore {
             &[],
             &borrowed.0,
         );
-        let leaf_sealed = seal_confined_retained_node(&leaf_seal_in, kek, aead, nonce_source)?;
+        let leaf_sealed = seal_confined_retained_node(&leaf_seal_in, keys, aead, nonce_source)?;
         drop(leaf_seal_in);
         let leaf_record_count = borrowed.0.len() as u32;
         drop(borrowed);
@@ -576,7 +598,7 @@ impl ConfinedRetainedStore {
                 &child_digests,
                 &[],
             );
-            let sealed = seal_confined_retained_node(&seal_in, kek, aead, nonce_source)?;
+            let sealed = seal_confined_retained_node(&seal_in, keys, aead, nonce_source)?;
             let node_blake3 = compute_opaque_payload_digest(digest_port, &sealed)?;
             if staging.frontier[depth + 1]
                 .iter()
@@ -608,22 +630,22 @@ impl ConfinedRetainedStore {
                 confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
             if let Some(existing_raw) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? {
                 let raw_guard = ScrubVecGuard::new(existing_raw);
-                let mut existing_wm = unseal_confined_watermark_checkpoint(
+                let existing_wm = ScrubWatermarkMapGuard(unseal_confined_watermark_checkpoint(
                     &raw_guard,
                     LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
                     self.domain_tag,
                     &self.space_binding_blake3,
-                    kek,
+                    keys,
                     aead,
-                )?;
-                merge_watermarks_monotonic(&mut staging.watermarks, &existing_wm);
-                scrub_watermark_map(&mut existing_wm);
+                )?);
+                merge_watermarks_monotonic(&mut staging.watermarks, &existing_wm.0);
+                drop(existing_wm);
             }
             let wm_bytes = seal_confined_watermark_checkpoint(
                 self.domain_tag,
                 &self.space_binding_blake3,
                 &staging.watermarks,
-                kek,
+                keys,
                 aead,
                 nonce_source,
             )?;
@@ -693,7 +715,7 @@ impl ConfinedRetainedStore {
         &self,
         node_digest: &[u8; 32],
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
     ) -> Result<ConfinedRollupInspection, RetainedStoreError> {
@@ -712,7 +734,7 @@ impl ConfinedRetainedStore {
             LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
             self.domain_tag,
             &self.space_binding_blake3,
-            kek,
+            keys,
             aead,
             digest_port,
         )?;
@@ -753,11 +775,11 @@ impl ConfinedRetainedStore {
         &self,
         target_digests: &[[u8; 32]],
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
     ) -> Result<ConfinedExpansionBatch, RetainedStoreError> {
-        self.expand_internal(target_digests, None, store, kek, aead, digest_port)
+        self.expand_internal(target_digests, None, store, keys, aead, digest_port)
     }
 
     /// Atomically drills through arbitrary `depth >= 2` confined `LMSN` rollup roots, pruning
@@ -772,7 +794,7 @@ impl ConfinedRetainedStore {
         root_digests: &[[u8; 32]],
         epoch_range: (u64, u64),
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
     ) -> Result<ConfinedExpansionBatch, RetainedStoreError> {
@@ -783,7 +805,7 @@ impl ConfinedRetainedStore {
             root_digests,
             Some(epoch_range),
             store,
-            kek,
+            keys,
             aead,
             digest_port,
         )
@@ -794,7 +816,7 @@ impl ConfinedRetainedStore {
         target_digests: &[[u8; 32]],
         epoch_filter: Option<(u64, u64)>,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         digest_port: &dyn DigestPort,
     ) -> Result<ConfinedExpansionBatch, RetainedStoreError> {
@@ -806,7 +828,7 @@ impl ConfinedRetainedStore {
 
         let mut state = ExpandWalkState {
             store,
-            kek,
+            keys,
             aead,
             digest_port,
             epoch_filter,
@@ -821,26 +843,26 @@ impl ConfinedRetainedStore {
 
         // Merge in-RAM watermarks, persisted authenticated LMSN watermark checkpoint (if any), and
         // any Constraint/RevocationTombstone decoded from opened cold leaves so restart or
-        // epoch-pruned expansion can never resurrect revoked constraints.
-        let mut merged_watermarks = self.scope_watermarks.clone();
+        // epoch-pruned expansion can never resurrect revoked constraints. RAII guard guarantees
+        // EA-04 scrubbing on any early `?` error path.
+        let mut merged_watermarks = ScrubWatermarkMapGuard(self.scope_watermarks.clone());
         let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
         if let Some(raw_wm) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? {
             let wm_guard = ScrubVecGuard::new(raw_wm);
-            let mut persisted_wm = unseal_confined_watermark_checkpoint(
+            let persisted_wm = ScrubWatermarkMapGuard(unseal_confined_watermark_checkpoint(
                 &wm_guard,
                 LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
                 self.domain_tag,
                 &self.space_binding_blake3,
-                kek,
+                keys,
                 aead,
-            )?;
-            merge_watermarks_monotonic(&mut merged_watermarks, &persisted_wm);
-            scrub_watermark_map(&mut persisted_wm);
+            )?);
+            merge_watermarks_monotonic(&mut merged_watermarks.0, &persisted_wm.0);
         }
         for node in &state.opened_leaves {
             for idx in 0..node.record_count() {
                 if let Some(meta) = node.record_meta_at(idx) {
-                    let _ = update_watermarks_from_meta(&mut merged_watermarks, &meta);
+                    let _ = update_watermarks_from_meta(&mut merged_watermarks.0, &meta);
                 }
             }
         }
@@ -859,6 +881,7 @@ impl ConfinedRetainedStore {
                     RetainedRecordKind::RevocationTombstone => RecordFilterAction::FilteredOut,
                     RetainedRecordKind::Constraint if meta.scope_key != 0 => {
                         let keep = merged_watermarks
+                            .0
                             .get(&meta.scope_key)
                             .is_none_or(|wm| wm.allows_constraint(meta.generation));
                         if keep {
@@ -876,7 +899,7 @@ impl ConfinedRetainedStore {
             filtered_out_count = filtered_out_count.saturating_add(node_filtered);
             surviving_payload_bytes = surviving_payload_bytes.saturating_add(node_bytes);
         }
-        scrub_watermark_map(&mut merged_watermarks);
+        drop(merged_watermarks);
 
         let nodes = core::mem::take(&mut state.opened_leaves);
         let summary = ConfinedExpansionSummary {
@@ -916,7 +939,7 @@ impl ConfinedRetainedStore {
             LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
             self.domain_tag,
             &self.space_binding_blake3,
-            state.kek,
+            state.keys,
             state.aead,
             state.digest_port,
         )?;
@@ -1008,35 +1031,34 @@ impl ConfinedRetainedStore {
     pub fn persist_watermarks_checkpoint(
         &mut self,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<(), RetainedStoreError> {
         self.ensure_operational()?;
         let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
-        let mut merged = self.scope_watermarks.clone();
+        let mut merged = ScrubWatermarkMapGuard(self.scope_watermarks.clone());
         if let Some(existing_raw) = store.get_blob(&wm_key, LMSN_MAX_SEAL_BYTES)? {
             let raw_guard = ScrubVecGuard::new(existing_raw);
-            let mut existing_wm = unseal_confined_watermark_checkpoint(
+            let existing_wm = ScrubWatermarkMapGuard(unseal_confined_watermark_checkpoint(
                 &raw_guard,
                 LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
                 self.domain_tag,
                 &self.space_binding_blake3,
-                kek,
+                keys,
                 aead,
-            )?;
-            merge_watermarks_monotonic(&mut merged, &existing_wm);
-            scrub_watermark_map(&mut existing_wm);
+            )?);
+            merge_watermarks_monotonic(&mut merged.0, &existing_wm.0);
         }
-        if merged.is_empty() {
+        if merged.0.is_empty() {
             self.watermarks_dirty = false;
             return Ok(());
         }
         let mut sealed = seal_confined_watermark_checkpoint(
             self.domain_tag,
             &self.space_binding_blake3,
-            &merged,
-            kek,
+            &merged.0,
+            keys,
             aead,
             nonce_source,
         )?;
@@ -1046,8 +1068,9 @@ impl ConfinedRetainedStore {
         if !self.persisted_blob_keys.iter().any(|k| k == &wm_key) {
             self.persisted_blob_keys.push(wm_key);
         }
+        let committed = core::mem::take(&mut merged.0);
         scrub_watermark_map(&mut self.scope_watermarks);
-        self.scope_watermarks = merged;
+        self.scope_watermarks = committed;
         self.watermarks_dirty = false;
         Ok(())
     }
@@ -1060,7 +1083,7 @@ impl ConfinedRetainedStore {
     pub fn load_watermarks_checkpoint(
         &mut self,
         store: &dyn LocalBlobStore,
-        kek: &SlotKek,
+        keys: &dyn DekWrapPort,
         aead: &dyn AeadCipherPort,
     ) -> Result<usize, RetainedStoreError> {
         self.ensure_operational()?;
@@ -1069,16 +1092,15 @@ impl ConfinedRetainedStore {
             return Ok(0);
         };
         let raw_guard = ScrubVecGuard::new(raw);
-        let mut loaded = unseal_confined_watermark_checkpoint(
+        let loaded = ScrubWatermarkMapGuard(unseal_confined_watermark_checkpoint(
             &raw_guard,
             LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
             self.domain_tag,
             &self.space_binding_blake3,
-            kek,
+            keys,
             aead,
-        )?;
-        merge_watermarks_monotonic(&mut self.scope_watermarks, &loaded);
-        scrub_watermark_map(&mut loaded);
+        )?);
+        merge_watermarks_monotonic(&mut self.scope_watermarks, &loaded.0);
         if !self.persisted_blob_keys.iter().any(|k| k == &wm_key) {
             self.persisted_blob_keys.push(wm_key);
         }
@@ -1199,7 +1221,7 @@ mod tests {
     use super::*;
     use crate::base_artifact::BaseArtifactError;
     use crate::framing::{AeadScheme, CoreCryptoError, HashScheme};
-    use crate::ports::{CounterNonceSource, CryptoError, MemoryBlobStore, StorageError};
+    use crate::ports::{CounterNonceSource, CryptoError, MemoryBlobStore, SlotKek, StorageError};
 
     struct TestConfinedCrypto;
 

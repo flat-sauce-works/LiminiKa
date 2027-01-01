@@ -18,8 +18,7 @@ use liminika_kit::{
     run_integrity_conformance_suite,
 };
 use liminika_runtime::{
-    FramingReject, LMSL_BUCKET_ALIGNMENT, LMSL_HEADER_BYTES, LMSL_MAGIC, LMSL_MAX_BUCKET_BYTES,
-    LMSL_TAG_BYTES, Lacuna, SEAL_SCHEME_XCHACHA20_POLY1305, SealFramePolicy, Unclassified,
+    FramingReject, LMSL_HEADER_BYTES, LMSL_MAGIC, Lacuna, SealFramePolicy, Unclassified,
     classify_seal_frame, find_host_path_fragment,
 };
 use liminika_shadow::{ProbeOpKind, SYNTHETIC_CONFINED_CANARY_ASCII};
@@ -217,17 +216,7 @@ fn wasm_integrity_target_four_pillars_and_custom_selector_fail_closed() {
     pq_64_tag[6..8].copy_from_slice(&4u16.to_le_bytes());
     pq_64_tag[8..10].copy_from_slice(&(LMSL_HEADER_BYTES as u16).to_le_bytes());
     pq_64_tag[12..16].copy_from_slice(&4_096u32.to_le_bytes());
-    let lmsl_policy = SealFramePolicy {
-        magic: LMSL_MAGIC,
-        expected_version: 1,
-        active_scheme: SEAL_SCHEME_XCHACHA20_POLY1305,
-        active_header_bytes: LMSL_HEADER_BYTES,
-        require_zero_flags: false,
-        min_seal_scheme: 1,
-        bucket_alignment: LMSL_BUCKET_ALIGNMENT,
-        max_bucket_bytes: LMSL_MAX_BUCKET_BYTES,
-        tag_bytes: LMSL_TAG_BYTES,
-    };
+    let lmsl_policy = SealFramePolicy::for_lmsl(1);
     assert_eq!(
         classify_seal_frame(Unclassified::new(pq_64_tag.as_slice()), lmsl_policy)
             .err()

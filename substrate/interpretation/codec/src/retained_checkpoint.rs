@@ -11,8 +11,9 @@ use liminika_core::{BLAKE3_DIGEST_BYTES, HashScheme, SectionInput};
 use liminika_liminal::Unclassified;
 
 use crate::aead_seal::{
-    compute_padded_bucket_len, generate_nonzero_nonce_24, open_padded_bucket_xchacha20,
-    seal_prepared_bucket_xchacha20, unwrap_dek_xchacha20, wrap_dek_xchacha20,
+    active_port_seal_scheme, build_variable_payload_aad, compute_padded_bucket_len,
+    encode_single_wrap_header, generate_nonzero_nonce_24, open_padded_bucket_xchacha20,
+    parse_single_wrap_envelope, seal_prepared_bucket_xchacha20, unwrap_single_dek_from_envelope,
 };
 use crate::base_artifact::{
     BaseArtifactError, BaseArtifactPolicy, encode_lmnkb_with_port, verify_lmnkb_with_port,
@@ -21,17 +22,16 @@ use crate::framing::{
     AeadCipherPort, DigestPort, SealFramePolicy, SignatureVerifierPort, classify_seal_frame,
 };
 use crate::integrity_codec::{IntegrityError, SignatureStatus, VerifyingPublicKey};
-use crate::ports::{
-    CryptoError, LocalBlobStore, SigningKeyPort, SlotKek, TempNonceSource, ct_eq_32,
-};
+use crate::key_wrap::{DekWrapContext, DekWrapPort};
+use crate::ports::{CryptoError, LocalBlobStore, SigningKeyPort, TempNonceSource, ct_eq_32};
 use crate::provenance::{ArtifactOriginKind, ArtifactProvenance};
 use crate::retained_seal::{
-    LMSN_BUCKET_ALIGNMENT, LMSN_FORMAT_VERSION_V1, LMSN_HEADER_BYTES, LMSN_INNER_HEADER_BYTES,
-    LMSN_INNER_SCHEMA_V1, LMSN_MAGIC, LMSN_MAX_BUCKET_BYTES, LMSN_MAX_SEAL_BYTES,
-    LMSN_SEAL_SCHEME_XCHACHA20_POLY1305, LMSN_TAG_BYTES, LmsnHeader, MAX_RECORDS_PER_RETAINED_NODE,
+    DOMAIN_RETAINED_LMSN_PAYLOAD_AAD, LMSN_BUCKET_ALIGNMENT, LMSN_FORMAT_VERSION_V1,
+    LMSN_INNER_HEADER_BYTES, LMSN_INNER_SCHEMA_V1, LMSN_MAGIC, LMSN_MAX_BUCKET_BYTES,
+    LMSN_MAX_SEAL_BYTES, LMSN_TAG_BYTES, LmsnHeader, MAX_RECORDS_PER_RETAINED_NODE,
     MAX_RETAINED_STORE_DEPTH, OpaqueRetainedRecord, RetainedRecordMeta, RetainedStoreError,
-    build_lmsn_kw_aad, build_lmsn_payload_aad, decode_opaque_records_stream,
-    encode_opaque_records_stream, map_lmsn_framing_reject, validate_distinct_nonzero_digests,
+    decode_opaque_records_stream, encode_opaque_records_stream, map_lmsn_framing_reject,
+    validate_distinct_nonzero_digests,
 };
 use crate::retained_store::{
     PUBLIC_RETAINED_LEAF_MAX_BYTES, PublicRetainedSigner, RETAINED_NODE_HEADER_BYTES,
@@ -232,7 +232,7 @@ pub fn encode_public_retained_node_lmnkb(
     let rec_bytes = if input.records.is_empty() {
         Vec::new()
     } else {
-        encode_opaque_records_stream(input.records, max_rec_bytes)?
+        encode_opaque_records_stream(input.records, max_rec_bytes)?.into_inner()
     };
     let origin = if input.header.depth == 0 {
         ArtifactOriginKind::Observed
@@ -642,12 +642,13 @@ pub(crate) fn decode_public_watermark_checkpoint_for_merge(
 }
 
 /// Seals a confined `ScopeWatermark` checkpoint inside the existing orthogonal `LMSN` AEAD format
-/// (`inner_kind = 1` inside the encrypted 40 B inner header; zero outer-header metadata leak).
+/// (`inner_kind = 1` inside the encrypted 40 B inner header; zero outer-header metadata leak),
+/// supporting both fixed scheme `1` and variable-length opaque-wrap scheme `2` via `keys`.
 pub(crate) fn seal_confined_watermark_checkpoint(
     domain_tag: u64,
     space_binding_blake3: &[u8; 32],
     watermarks: &BTreeMap<u64, ScopeWatermark>,
-    kek: &SlotKek,
+    keys: &dyn DekWrapPort,
     aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<Vec<u8>, RetainedStoreError> {
@@ -661,32 +662,28 @@ pub(crate) fn seal_confined_watermark_checkpoint(
     let bucket_len =
         compute_padded_bucket_len(inner_len, LMSN_BUCKET_ALIGNMENT, LMSN_MAX_BUCKET_BYTES)?;
 
+    let seal_scheme_id = active_port_seal_scheme(keys)?;
     let dek = crate::aead_seal::SealDek::generate(nonce_source)?;
-    let kw_nonce = generate_nonzero_nonce_24(nonce_source)?;
+    let kw_ctx = DekWrapContext::for_confined_retained(
+        LMSN_FORMAT_VERSION_V1,
+        seal_scheme_id,
+        domain_tag,
+        *space_binding_blake3,
+    )?;
+    let wrapped_dek = keys.wrap_dek(&dek, &kw_ctx, aead, nonce_source)?;
     let payload_nonce = generate_nonzero_nonce_24(nonce_source)?;
 
-    let kw_aad = build_lmsn_kw_aad(
-        LMSN_FORMAT_VERSION_V1,
-        LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
-        domain_tag,
-        space_binding_blake3,
-    );
-    let kw_ct_and_tag = wrap_dek_xchacha20(kek, aead, &kw_nonce, &kw_aad, &dek)?;
+    let mut prefix56 = [0u8; 56];
+    prefix56[0..4].copy_from_slice(&LMSN_MAGIC);
+    prefix56[4..6].copy_from_slice(&LMSN_FORMAT_VERSION_V1.to_le_bytes());
+    prefix56[6..8].copy_from_slice(&seal_scheme_id.to_le_bytes());
+    prefix56[12..16].copy_from_slice(&(bucket_len as u32).to_le_bytes());
+    prefix56[16..24].copy_from_slice(&domain_tag.to_le_bytes());
+    prefix56[24..56].copy_from_slice(space_binding_blake3);
 
-    let header = LmsnHeader {
-        format_version: LMSN_FORMAT_VERSION_V1,
-        seal_scheme_id: LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
-        header_bytes: LMSN_HEADER_BYTES as u16,
-        flags: 0,
-        bucket_len: bucket_len as u32,
-        domain_tag,
-        space_binding_blake3: *space_binding_blake3,
-        kw_nonce,
-        kw_ct_and_tag,
-        payload_nonce,
-    };
-    let header_raw = header.encode();
-    let payload_aad = build_lmsn_payload_aad(&header_raw);
+    let header_raw =
+        encode_single_wrap_header(&prefix56, seal_scheme_id, &payload_nonce, &wrapped_dek)?;
+    let payload_aad = build_variable_payload_aad(DOMAIN_RETAINED_LMSN_PAYLOAD_AAD, &header_raw);
 
     let mut bucket = ScrubVecGuard::zeroed(bucket_len);
     bucket[0..4].copy_from_slice(&(inner_len as u32).to_le_bytes());
@@ -703,7 +700,7 @@ pub(crate) fn seal_confined_watermark_checkpoint(
     let tag =
         seal_prepared_bucket_xchacha20(&dek, aead, &payload_nonce, &payload_aad, &mut bucket)?;
 
-    let mut out = Vec::with_capacity(LMSN_HEADER_BYTES + bucket_len + LMSN_TAG_BYTES);
+    let mut out = Vec::with_capacity(header_raw.len() + bucket_len + LMSN_TAG_BYTES);
     out.extend_from_slice(&header_raw);
     out.extend_from_slice(&bucket);
     out.extend_from_slice(&tag);
@@ -717,7 +714,7 @@ pub(crate) fn unseal_confined_watermark_checkpoint(
     min_seal_scheme: u16,
     expected_domain_tag: u64,
     expected_space_binding: &[u8; 32],
-    kek: &SlotKek,
+    keys: &dyn DekWrapPort,
     aead: &dyn AeadCipherPort,
 ) -> Result<BTreeMap<u64, ScopeWatermark>, RetainedStoreError> {
     if (seal_bytes.len() as u64) > LMSN_MAX_SEAL_BYTES {
@@ -725,21 +722,12 @@ pub(crate) fn unseal_confined_watermark_checkpoint(
     }
     let frame = classify_seal_frame(
         Unclassified::new(seal_bytes),
-        SealFramePolicy {
-            magic: LMSN_MAGIC,
-            expected_version: LMSN_FORMAT_VERSION_V1,
-            active_scheme: LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
-            active_header_bytes: LMSN_HEADER_BYTES,
-            require_zero_flags: true,
-            min_seal_scheme,
-            bucket_alignment: LMSN_BUCKET_ALIGNMENT,
-            max_bucket_bytes: LMSN_MAX_BUCKET_BYTES,
-            tag_bytes: LMSN_TAG_BYTES,
-        },
+        SealFramePolicy::for_lmsn(min_seal_scheme),
     )
     .map_err(map_lmsn_framing_reject)?
     .into_inner();
     let header = LmsnHeader::decode(frame.header)?;
+    let env = parse_single_wrap_envelope(frame)?;
     if header.domain_tag != expected_domain_tag {
         return Err(RetainedStoreError::DomainTagMismatch);
     }
@@ -747,25 +735,22 @@ pub(crate) fn unseal_confined_watermark_checkpoint(
         return Err(RetainedStoreError::SpaceBindingMismatch);
     }
 
-    let kw_aad = build_lmsn_kw_aad(
+    let kw_ctx = DekWrapContext::for_confined_retained(
         header.format_version,
         header.seal_scheme_id,
         expected_domain_tag,
-        expected_space_binding,
-    );
-    let dek = unwrap_dek_xchacha20(kek, aead, &header.kw_nonce, &kw_aad, &header.kw_ct_and_tag)?;
-
-    let mut header_raw = [0u8; LMSN_HEADER_BYTES];
-    header_raw.copy_from_slice(frame.header);
-    let payload_aad = build_lmsn_payload_aad(&header_raw);
+        *expected_space_binding,
+    )?;
+    let dek = unwrap_single_dek_from_envelope(&env, &kw_ctx, keys, aead)?;
+    let payload_aad = env.build_payload_aad(DOMAIN_RETAINED_LMSN_PAYLOAD_AAD);
 
     let (bucket, payload_end) = open_padded_bucket_xchacha20(
         &dek,
         aead,
-        &header.payload_nonce,
+        env.payload_nonce(),
         &payload_aad,
-        frame.bucket,
-        frame.tag,
+        env.bucket,
+        env.tag,
         LMSN_INNER_HEADER_BYTES,
     )?;
 

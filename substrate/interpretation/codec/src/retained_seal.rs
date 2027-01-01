@@ -26,17 +26,21 @@ use liminika_core::{BLAKE3_DIGEST_BYTES, HashScheme};
 use liminika_liminal::{Lacuna, Unclassified};
 
 use crate::aead_seal::{
-    AEAD_TAG_BYTES, SealCryptoReject, SealDek, compute_padded_bucket_len,
-    generate_nonzero_nonce_24, open_padded_bucket_xchacha20, seal_prepared_bucket_xchacha20,
-    unwrap_dek_xchacha20, wrap_dek_xchacha20,
+    AEAD_TAG_BYTES, ParsedWrapEntries, SealCryptoReject, SealDek, active_port_seal_scheme,
+    build_variable_payload_aad, compute_padded_bucket_len, encode_single_wrap_header,
+    generate_nonzero_nonce_24, open_padded_bucket_xchacha20, parse_single_wrap_envelope,
+    parse_single_wrap_tail, seal_prepared_bucket_xchacha20, unwrap_single_dek_from_envelope,
 };
 use crate::base_artifact::BaseArtifactError;
 use crate::framing::{
     AeadCipherPort, DigestPort, FramingReject, MAX_SEAL_HEADER_BYTES, SealFramePolicy,
     classify_seal_frame,
 };
+use crate::key_wrap::{
+    DekWrapContext, DekWrapError, DekWrapPort, SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305,
+};
 use crate::path_policy::PathGuardError;
-use crate::ports::{CryptoError, SlotKek, StorageError, TempNonceSource, ct_eq_32};
+use crate::ports::{CryptoError, StorageError, TempNonceSource, ct_eq_32};
 use crate::state_store::{ScrubVecGuard, scrub_bytes, scrub_slot_in_place, scrub_vec_capacity};
 
 /// Independent 4-byte format tag for confined folded retained nodes (`b"LMSN"`), strictly
@@ -54,9 +58,9 @@ pub const LMSN_TAG_BYTES: usize = AEAD_TAG_BYTES;
 pub const LMSN_BUCKET_ALIGNMENT: usize = 4_096;
 /// Hard ceiling on `LMSN` ciphertext bucket bytes (`4 MiB`).
 pub const LMSN_MAX_BUCKET_BYTES: usize = 4 * 1024 * 1024;
-/// Hard ceiling on total `LMSN` sealed frame bytes.
+/// Hard ceiling on total `LMSN` sealed frame bytes (`8,192 B` max header + `4 MiB` + `16 B`).
 pub const LMSN_MAX_SEAL_BYTES: u64 =
-    (LMSN_HEADER_BYTES + LMSN_MAX_BUCKET_BYTES + LMSN_TAG_BYTES) as u64;
+    (MAX_SEAL_HEADER_BYTES + LMSN_MAX_BUCKET_BYTES + LMSN_TAG_BYTES) as u64;
 /// Active inner retained node payload schema version (`1`).
 pub const LMSN_INNER_SCHEMA_V1: u16 = 1;
 /// Fixed inner header bytes inside an `LMSN` plaintext payload (`40 B`, `align(8)`).
@@ -73,9 +77,6 @@ pub const MAX_RETAINED_STORE_DEPTH: u8 = 8;
 pub const DOMAIN_RETAINED_LMSN_KW_AAD: &[u8] = b"LMNK-V1-RETAINED-KW\0";
 /// Disjoint domain separator for `LMSN` payload AEAD associated data (`25 B`).
 pub const DOMAIN_RETAINED_LMSN_PAYLOAD_AAD: &[u8] = b"LMNK-V1-RETAINED-PAYLOAD\0";
-
-const LMSN_KW_AAD_BYTES: usize = 20 + 2 + 2 + 8 + 32;
-const LMSN_PAYLOAD_AAD_BYTES: usize = 25 + LMSN_HEADER_BYTES;
 
 /// Domain-agnostic structural classification of an opaque retained record.
 #[repr(u8)]
@@ -176,7 +177,9 @@ pub enum RetainedStoreError {
     UnsupportedFormatVersion(u16),
     /// Malformed `LMSN` framing, zero nonce, non-zero reserved bytes, or cross-format tag.
     MalformedFrame,
-    /// `LMSN` DEK unwrap failed under the supplied [`SlotKek`].
+    /// External key-wrap provider was temporarily unavailable (`Lacuna::Unobserved`).
+    KeyProviderUnavailable,
+    /// `LMSN` DEK unwrap failed under the supplied [`DekWrapPort`].
     KeyUnwrapFailed,
     /// `LMSN` payload AEAD authentication or zero-padding check failed.
     AuthenticationFailed,
@@ -212,6 +215,7 @@ impl RetainedStoreError {
     #[must_use]
     pub const fn lacuna(self) -> Lacuna {
         match self {
+            Self::KeyProviderUnavailable => Lacuna::Unobserved,
             Self::StorageIo(_) | Self::MissingNode | Self::UnsupportedSealScheme(_) => {
                 Lacuna::Exterior
             }
@@ -237,6 +241,9 @@ impl fmt::Display for RetainedStoreError {
             ),
             Self::UnsupportedFormatVersion(v) => write!(f, "unsupported LMSN format version {v}"),
             Self::MalformedFrame => f.write_str("malformed LMSN retained node frame"),
+            Self::KeyProviderUnavailable => {
+                f.write_str("LMSN key-wrap provider temporarily unavailable")
+            }
             Self::KeyUnwrapFailed => f.write_str("LMSN DEK unwrap failed"),
             Self::AuthenticationFailed => f.write_str("LMSN payload authentication failed"),
             Self::DomainTagMismatch => {
@@ -293,9 +300,26 @@ impl From<SealCryptoReject> for RetainedStoreError {
     fn from(e: SealCryptoReject) -> Self {
         match e {
             SealCryptoReject::Crypto(c) => Self::Crypto(c),
-            SealCryptoReject::KeyUnwrapFailed => Self::KeyUnwrapFailed,
+            SealCryptoReject::KeyProviderUnavailable => Self::KeyProviderUnavailable,
+            SealCryptoReject::KeyUnwrapFailed | SealCryptoReject::RoleUnavailable(_) => {
+                Self::KeyUnwrapFailed
+            }
             SealCryptoReject::AuthenticationFailed => Self::AuthenticationFailed,
+            SealCryptoReject::MalformedFrame => Self::MalformedFrame,
             SealCryptoReject::LimitExceeded => Self::LimitExceeded,
+        }
+    }
+}
+
+impl From<DekWrapError> for RetainedStoreError {
+    fn from(e: DekWrapError) -> Self {
+        match e {
+            DekWrapError::ProviderUnavailable => Self::KeyProviderUnavailable,
+            DekWrapError::AuthenticationFailed | DekWrapError::RoleUnavailable(_) => {
+                Self::KeyUnwrapFailed
+            }
+            DekWrapError::InvalidWrappedDek => Self::MalformedFrame,
+            DekWrapError::Crypto(c) => Self::Crypto(c),
         }
     }
 }
@@ -344,11 +368,11 @@ pub fn compute_opaque_payload_digest(
 }
 
 /// Serializes a slice of `(RetainedRecordMeta, &[u8])` entries into a deterministic `align(8)`
-/// little-endian byte stream, validating record count and byte ceilings.
+/// little-endian [`ScrubVecGuard`] byte stream, validating record count and byte ceilings.
 pub(crate) fn encode_opaque_records_stream(
     records: &[(RetainedRecordMeta, &[u8])],
     max_total_bytes: usize,
-) -> Result<Vec<u8>, RetainedStoreError> {
+) -> Result<ScrubVecGuard, RetainedStoreError> {
     if records.len() > MAX_RECORDS_PER_RETAINED_NODE {
         return Err(RetainedStoreError::LimitExceeded);
     }
@@ -363,7 +387,7 @@ pub(crate) fn encode_opaque_records_stream(
             return Err(RetainedStoreError::LimitExceeded);
         }
     }
-    let mut out = Vec::with_capacity(total);
+    let mut out = ScrubVecGuard::new(Vec::with_capacity(total));
     for (meta, payload) in records {
         let payload_len =
             u32::try_from(payload.len()).map_err(|_| RetainedStoreError::LimitExceeded)?;
@@ -378,7 +402,8 @@ pub(crate) fn encode_opaque_records_stream(
         out.extend_from_slice(payload);
         let pad =
             align_up_8(payload.len()).ok_or(RetainedStoreError::LimitExceeded)? - payload.len();
-        out.resize(out.len() + pad, 0u8);
+        let next_len = out.len() + pad;
+        out.resize(next_len, 0u8);
     }
     Ok(out)
 }
@@ -561,12 +586,13 @@ impl LmsnHeader {
         out
     }
 
-    /// Parses and structurally validates a self-framed `160 B` `LMSN` header fail-closed.
+    /// Parses and structurally validates a self-framed `LMSN` header (`160 B` for scheme `1`,
+    /// variable aligned `header_bytes <= 8,192 B` for scheme `2`) fail-closed.
     ///
     /// # Errors
     /// Returns [`RetainedStoreError`] on tag mismatch, unsupported version/scheme, invalid
-    /// `header_bytes`/`flags`, misaligned bucket length, all-zero nonces, or non-zero reserved
-    /// tail.
+    /// `header_bytes`/`flags`, misaligned bucket length, all-zero nonces, or non-zero
+    /// reserved/padding tail.
     pub fn decode(raw: &[u8]) -> Result<Self, RetainedStoreError> {
         if raw.len() < 16 || raw[0..4] != LMSN_MAGIC {
             return Err(RetainedStoreError::MalformedFrame);
@@ -591,12 +617,6 @@ impl LmsnHeader {
         if flags != 0 {
             return Err(RetainedStoreError::MalformedFrame);
         }
-        if seal_scheme_id != LMSN_SEAL_SCHEME_XCHACHA20_POLY1305 {
-            return Err(RetainedStoreError::UnsupportedSealScheme(seal_scheme_id));
-        }
-        if header_usize != LMSN_HEADER_BYTES {
-            return Err(RetainedStoreError::MalformedFrame);
-        }
         let bucket_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
         let bucket_usize = bucket_len as usize;
         if bucket_usize < LMSN_BUCKET_ALIGNMENT
@@ -605,23 +625,33 @@ impl LmsnHeader {
         {
             return Err(RetainedStoreError::MalformedFrame);
         }
+        if seal_scheme_id != LMSN_SEAL_SCHEME_XCHACHA20_POLY1305
+            && seal_scheme_id != SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305
+        {
+            return Err(RetainedStoreError::UnsupportedSealScheme(seal_scheme_id));
+        }
+        if header_usize < 56 {
+            return Err(RetainedStoreError::MalformedFrame);
+        }
         let domain_tag = u64::from_le_bytes([
             raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
-        if raw[152..160] != [0u8; 8] {
-            return Err(RetainedStoreError::MalformedFrame);
-        }
         let mut space_binding_blake3 = [0u8; 32];
         space_binding_blake3.copy_from_slice(&raw[24..56]);
-        let mut kw_nonce = [0u8; 24];
-        kw_nonce.copy_from_slice(&raw[56..80]);
-        let mut kw_ct_and_tag = [0u8; 48];
-        kw_ct_and_tag.copy_from_slice(&raw[80..128]);
-        let mut payload_nonce = [0u8; 24];
-        payload_nonce.copy_from_slice(&raw[128..152]);
-        if kw_nonce == [0u8; 24] || payload_nonce == [0u8; 24] {
-            return Err(RetainedStoreError::MalformedFrame);
-        }
+        let wraps = parse_single_wrap_tail(&raw[..header_usize], seal_scheme_id)?;
+        let (kw_nonce, kw_ct_and_tag, payload_nonce) = match wraps {
+            ParsedWrapEntries::SingleLocal {
+                kw_nonce,
+                kw_ct_and_tag,
+                payload_nonce,
+            } => (kw_nonce, kw_ct_and_tag, payload_nonce),
+            ParsedWrapEntries::SingleOpaque { payload_nonce, .. } => {
+                ([0u8; 24], [0u8; 48], payload_nonce)
+            }
+            ParsedWrapEntries::DualLocal { .. } | ParsedWrapEntries::DualOpaque { .. } => {
+                return Err(RetainedStoreError::MalformedFrame);
+            }
+        };
         Ok(Self {
             format_version,
             seal_scheme_id,
@@ -635,30 +665,6 @@ impl LmsnHeader {
             payload_nonce,
         })
     }
-}
-
-pub(crate) fn build_lmsn_kw_aad(
-    format_version: u16,
-    seal_scheme_id: u16,
-    domain_tag: u64,
-    space_binding_blake3: &[u8; 32],
-) -> [u8; LMSN_KW_AAD_BYTES] {
-    let mut aad = [0u8; LMSN_KW_AAD_BYTES];
-    aad[0..20].copy_from_slice(DOMAIN_RETAINED_LMSN_KW_AAD);
-    aad[20..22].copy_from_slice(&format_version.to_le_bytes());
-    aad[22..24].copy_from_slice(&seal_scheme_id.to_le_bytes());
-    aad[24..32].copy_from_slice(&domain_tag.to_le_bytes());
-    aad[32..64].copy_from_slice(space_binding_blake3);
-    aad
-}
-
-pub(crate) fn build_lmsn_payload_aad(
-    header_raw: &[u8; LMSN_HEADER_BYTES],
-) -> [u8; LMSN_PAYLOAD_AAD_BYTES] {
-    let mut aad = [0u8; LMSN_PAYLOAD_AAD_BYTES];
-    aad[0..25].copy_from_slice(DOMAIN_RETAINED_LMSN_PAYLOAD_AAD);
-    aad[25..LMSN_PAYLOAD_AAD_BYTES].copy_from_slice(header_raw);
-    aad
 }
 
 pub(crate) const fn map_lmsn_framing_reject(rej: FramingReject) -> RetainedStoreError {
@@ -880,17 +886,20 @@ impl ConfinedRetainedNode {
     where
         F: FnMut(&RetainedRecordMeta) -> RecordFilterAction,
     {
-        let raw_slots = core::mem::take(&mut self.records);
+        let mut raw_slots = core::mem::take(&mut self.records);
         let mut kept = Vec::with_capacity(raw_slots.len());
         let mut active = 0usize;
         let mut filtered_out = 0usize;
         let mut kept_bytes = 0usize;
-        for mut slot in raw_slots {
+        for slot in &mut raw_slots {
             match decide(&slot.meta) {
                 RecordFilterAction::Keep => {
+                    let meta = slot.meta;
+                    let payload = core::mem::take(&mut slot.payload);
+                    scrub_slot_in_place(&mut slot.meta, RetainedRecordMeta::ZEROED);
                     active = active.saturating_add(1);
-                    kept_bytes = kept_bytes.saturating_add(slot.payload.len());
-                    kept.push(slot);
+                    kept_bytes = kept_bytes.saturating_add(payload.len());
+                    kept.push(ConfinedRecordSlot { meta, payload });
                 }
                 RecordFilterAction::FilteredOut => {
                     filtered_out = filtered_out.saturating_add(1);
@@ -901,6 +910,7 @@ impl ConfinedRetainedNode {
                 }
             }
         }
+        raw_slots.clear();
         self.records = kept;
         (active, filtered_out, kept_bytes)
     }
@@ -937,14 +947,16 @@ impl Drop for ConfinedRetainedNode {
 }
 
 /// Seals a confined folded retained node into an orthogonal `LMSN` two-tier DEK-wrap 4 KiB padded
-/// AEAD frame bound to `(domain_tag, space_binding_blake3)`.
+/// AEAD frame bound to `(domain_tag, space_binding_blake3)` through `keys` (emitting fixed
+/// `160 B` scheme `1` for local [`crate::ports::SlotKek`] / [`crate::ports::SlotKeyRing`] or
+/// variable-length aligned scheme `2` for non-exposed [`DekWrapPort`] providers).
 ///
 /// # Errors
-/// Returns [`RetainedStoreError`] on depth/epoch/child/record/limit validation, RNG failure, or
-/// AEAD failure.
+/// Returns [`RetainedStoreError`] on depth/epoch/child/record/limit validation, key-provider
+/// error, RNG failure, or AEAD failure.
 pub fn seal_confined_retained_node(
     input: &ConfinedRetainedSealInput<'_>,
-    kek: &SlotKek,
+    keys: &dyn DekWrapPort,
     aead: &dyn AeadCipherPort,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<Vec<u8>, RetainedStoreError> {
@@ -968,8 +980,7 @@ pub fn seal_confined_retained_node(
     let child_table_bytes = input.child_digests.len() * BLAKE3_DIGEST_BYTES;
     let max_rec_bytes =
         LMSN_MAX_BUCKET_BYTES.saturating_sub(4 + LMSN_INNER_HEADER_BYTES + child_table_bytes);
-    let rec_stream =
-        ScrubVecGuard::new(encode_opaque_records_stream(input.records, max_rec_bytes)?);
+    let rec_stream = encode_opaque_records_stream(input.records, max_rec_bytes)?;
     let inner_len = LMSN_INNER_HEADER_BYTES
         .checked_add(child_table_bytes)
         .and_then(|v| v.checked_add(rec_stream.len()))
@@ -977,32 +988,29 @@ pub fn seal_confined_retained_node(
     let bucket_len =
         compute_padded_bucket_len(inner_len, LMSN_BUCKET_ALIGNMENT, LMSN_MAX_BUCKET_BYTES)?;
 
+    let seal_scheme_id = active_port_seal_scheme(keys)?;
     let dek = SealDek::generate(nonce_source)?;
-    let kw_nonce = generate_nonzero_nonce_24(nonce_source)?;
+    let kw_ctx = DekWrapContext::for_confined_retained(
+        LMSN_FORMAT_VERSION_V1,
+        seal_scheme_id,
+        input.domain_tag,
+        input.space_binding_blake3,
+    )?;
+    let wrapped_dek = keys.wrap_dek(&dek, &kw_ctx, aead, nonce_source)?;
     let payload_nonce = generate_nonzero_nonce_24(nonce_source)?;
 
-    let kw_aad = build_lmsn_kw_aad(
-        LMSN_FORMAT_VERSION_V1,
-        LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
-        input.domain_tag,
-        &input.space_binding_blake3,
-    );
-    let kw_ct_and_tag = wrap_dek_xchacha20(kek, aead, &kw_nonce, &kw_aad, &dek)?;
+    let mut prefix56 = [0u8; 56];
+    prefix56[0..4].copy_from_slice(&LMSN_MAGIC);
+    prefix56[4..6].copy_from_slice(&LMSN_FORMAT_VERSION_V1.to_le_bytes());
+    prefix56[6..8].copy_from_slice(&seal_scheme_id.to_le_bytes());
+    // @8..10 header_bytes filled by encode_single_wrap_header, @10..12 flags = 0
+    prefix56[12..16].copy_from_slice(&(bucket_len as u32).to_le_bytes());
+    prefix56[16..24].copy_from_slice(&input.domain_tag.to_le_bytes());
+    prefix56[24..56].copy_from_slice(&input.space_binding_blake3);
 
-    let header = LmsnHeader {
-        format_version: LMSN_FORMAT_VERSION_V1,
-        seal_scheme_id: LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
-        header_bytes: LMSN_HEADER_BYTES as u16,
-        flags: 0,
-        bucket_len: bucket_len as u32,
-        domain_tag: input.domain_tag,
-        space_binding_blake3: input.space_binding_blake3,
-        kw_nonce,
-        kw_ct_and_tag,
-        payload_nonce,
-    };
-    let header_raw = header.encode();
-    let payload_aad = build_lmsn_payload_aad(&header_raw);
+    let header_raw =
+        encode_single_wrap_header(&prefix56, seal_scheme_id, &payload_nonce, &wrapped_dek)?;
+    let payload_aad = build_variable_payload_aad(DOMAIN_RETAINED_LMSN_PAYLOAD_AAD, &header_raw);
 
     let mut bucket = ScrubVecGuard::zeroed(bucket_len);
     bucket[0..4].copy_from_slice(&(inner_len as u32).to_le_bytes());
@@ -1026,7 +1034,7 @@ pub fn seal_confined_retained_node(
     let tag =
         seal_prepared_bucket_xchacha20(&dek, aead, &payload_nonce, &payload_aad, &mut bucket)?;
 
-    let mut out = Vec::with_capacity(LMSN_HEADER_BYTES + bucket_len + LMSN_TAG_BYTES);
+    let mut out = Vec::with_capacity(header_raw.len() + bucket_len + LMSN_TAG_BYTES);
     out.extend_from_slice(&header_raw);
     out.extend_from_slice(&bucket);
     out.extend_from_slice(&tag);
@@ -1035,19 +1043,19 @@ pub fn seal_confined_retained_node(
 
 /// Verifies framing (`framing::classify_seal_frame`), scheme floor, dual `(domain_tag,
 /// space_binding_blake3)` binding, AEAD authentication, zero padding, child uniqueness, and record
-/// payload digests of an `LMSN` confined retained node fail-closed, returning an `EA-04`
-/// [`ConfinedRetainedNode`].
+/// payload digests of an `LMSN` confined retained node (scheme `1` or variable-length scheme `2`)
+/// fail-closed, returning an `EA-04` [`ConfinedRetainedNode`].
 ///
 /// # Errors
 /// Returns [`RetainedStoreError`] on framing/PQ `Exterior` scheme, downgrade, cross-format
-/// (`LMSL`/`LMSR`) transplant, cross-domain/cross-space transplant, DEK unwrap failure, AEAD
-/// failure, non-zero padding, or malformed inner payload.
+/// (`LMSL`/`LMSR`) transplant, cross-domain/cross-space transplant, key-provider outage, DEK
+/// unwrap failure, AEAD failure, non-zero padding, or malformed inner payload.
 pub fn unseal_confined_retained_node(
     seal_bytes: &[u8],
     min_seal_scheme: u16,
     expected_domain_tag: u64,
     expected_space_binding: &[u8; 32],
-    kek: &SlotKek,
+    keys: &dyn DekWrapPort,
     aead: &dyn AeadCipherPort,
     digest_port: &dyn DigestPort,
 ) -> Result<ConfinedRetainedNode, RetainedStoreError> {
@@ -1056,21 +1064,12 @@ pub fn unseal_confined_retained_node(
     }
     let frame = classify_seal_frame(
         Unclassified::new(seal_bytes),
-        SealFramePolicy {
-            magic: LMSN_MAGIC,
-            expected_version: LMSN_FORMAT_VERSION_V1,
-            active_scheme: LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
-            active_header_bytes: LMSN_HEADER_BYTES,
-            require_zero_flags: true,
-            min_seal_scheme,
-            bucket_alignment: LMSN_BUCKET_ALIGNMENT,
-            max_bucket_bytes: LMSN_MAX_BUCKET_BYTES,
-            tag_bytes: LMSN_TAG_BYTES,
-        },
+        SealFramePolicy::for_lmsn(min_seal_scheme),
     )
     .map_err(map_lmsn_framing_reject)?
     .into_inner();
     let header = LmsnHeader::decode(frame.header)?;
+    let env = parse_single_wrap_envelope(frame)?;
     if header.domain_tag != expected_domain_tag {
         return Err(RetainedStoreError::DomainTagMismatch);
     }
@@ -1078,25 +1077,22 @@ pub fn unseal_confined_retained_node(
         return Err(RetainedStoreError::SpaceBindingMismatch);
     }
 
-    let kw_aad = build_lmsn_kw_aad(
+    let kw_ctx = DekWrapContext::for_confined_retained(
         header.format_version,
         header.seal_scheme_id,
         expected_domain_tag,
-        expected_space_binding,
-    );
-    let dek = unwrap_dek_xchacha20(kek, aead, &header.kw_nonce, &kw_aad, &header.kw_ct_and_tag)?;
-
-    let mut header_raw = [0u8; LMSN_HEADER_BYTES];
-    header_raw.copy_from_slice(frame.header);
-    let payload_aad = build_lmsn_payload_aad(&header_raw);
+        *expected_space_binding,
+    )?;
+    let dek = unwrap_single_dek_from_envelope(&env, &kw_ctx, keys, aead)?;
+    let payload_aad = env.build_payload_aad(DOMAIN_RETAINED_LMSN_PAYLOAD_AAD);
 
     let (bucket, payload_end) = open_padded_bucket_xchacha20(
         &dek,
         aead,
-        &header.payload_nonce,
+        env.payload_nonce(),
         &payload_aad,
-        frame.bucket,
-        frame.tag,
+        env.bucket,
+        env.tag,
         LMSN_INNER_HEADER_BYTES,
     )?;
 
@@ -1183,7 +1179,7 @@ pub fn unseal_confined_retained_node(
 mod tests {
     use super::*;
     use crate::framing::{AeadScheme, CoreCryptoError};
-    use crate::ports::{CounterNonceSource, SlotKeyRing};
+    use crate::ports::{CounterNonceSource, SlotKek, SlotKeyRing};
     use crate::replay_codec::{
         LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, seal_level2_replay_snapshot,
         unseal_level2_replay_snapshot,
@@ -1564,14 +1560,14 @@ mod tests {
         let mut future_pq = vec![0u8; 2048 + 4096 + 32];
         future_pq[0..4].copy_from_slice(&LMSN_MAGIC);
         future_pq[4..6].copy_from_slice(&1u16.to_le_bytes());
-        future_pq[6..8].copy_from_slice(&2u16.to_le_bytes());
+        future_pq[6..8].copy_from_slice(&3u16.to_le_bytes());
         future_pq[8..10].copy_from_slice(&2048u16.to_le_bytes());
         future_pq[12..16].copy_from_slice(&4096u32.to_le_bytes());
         let pq_err = unseal_confined_retained_node(
             &future_pq, 1, domain_a, &space_a, &kek_m, &cipher, &cipher,
         )
         .unwrap_err();
-        assert_eq!(pq_err, RetainedStoreError::UnsupportedSealScheme(2));
+        assert_eq!(pq_err, RetainedStoreError::UnsupportedSealScheme(3));
         assert_eq!(pq_err.lacuna(), Lacuna::Exterior);
 
         // Unsupported version & payload bit-flip fail closed.
