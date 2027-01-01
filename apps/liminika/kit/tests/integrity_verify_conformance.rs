@@ -82,7 +82,7 @@ fn wasm_integrity_target_four_pillars_and_custom_selector_fail_closed() {
     // positive hit counts across all 5 categories.
     let mut hits = VerifyHitCounts::default();
     let target = IntegrityVerifyTarget::wasm_deterministic();
-    assert_eq!(target.target_kind(), VerifyTargetKind::Custom);
+    assert_eq!(target.target_kind(), VerifyTargetKind::Integrity);
     assert!(
         run_conformance_for_target_with_hits(
             &target,
@@ -103,10 +103,10 @@ fn wasm_integrity_target_four_pillars_and_custom_selector_fail_closed() {
     let rep_b = run_integrity_conformance_suite(cfg);
     assert!(rep_a.passed, "wasm integrity suite failed: {rep_a:?}");
     assert_eq!(rep_a, rep_b);
-    assert_eq!(rep_a.selector, VerifyTargetSelector::Custom);
+    assert_eq!(rep_a.selector, VerifyTargetSelector::Integrity);
     assert_eq!(rep_a.targets_evaluated, 1);
     let summary = format_conformance_suite_text(&rep_a);
-    assert!(summary.starts_with("VERIFY_OK target=custom targets=1 "));
+    assert!(summary.starts_with("VERIFY_OK target=integrity targets=1 "));
 
     // Pillar 1 & 4: Broken-verifier positive controls catch all 3 fault classes with strict
     // 1-minimality and harmless Schema v1 reports (zero host paths, zero raw canaries).
@@ -457,4 +457,302 @@ fn lmnkc_calibration_tamper_evidence_closed_on_both_verified_and_crc_paths() {
         CalibrationProfile::decode(&re_hash, &fp).unwrap_err(),
         CalibrationError::IntegrityVerificationRequired
     );
+}
+
+fn assert_crypto_backend_contract<B: liminika_kit::IntegrityTargetBackend>(backend: &B) {
+    use liminika_runtime::{
+        AeadScheme, BLAKE3_DIGEST_BYTES, CoreCryptoError, HashScheme, MAX_PUBLIC_KEY_BYTES,
+        MAX_SIGNATURE_BYTES, SigScheme, XCHACHA20_KEY_BYTES, XCHACHA20_NONCE_BYTES,
+        XCHACHA20_TAG_BYTES,
+    };
+
+    // 1. DigestPort: short buffer rejection + chunk-boundary invariance.
+    let mut short_out = [0u8; BLAKE3_DIGEST_BYTES - 1];
+    assert_eq!(
+        backend.digest_chunks(HashScheme::Blake3, &[b"abc"], &mut short_out),
+        Err(CoreCryptoError::BufferTooSmall)
+    );
+    let mut d_whole = [0u8; BLAKE3_DIGEST_BYTES];
+    let mut d_split = [0u8; BLAKE3_DIGEST_BYTES];
+    assert_eq!(
+        backend.digest_chunks(HashScheme::Blake3, &[b"hello world"], &mut d_whole),
+        Ok(BLAKE3_DIGEST_BYTES)
+    );
+    assert_eq!(
+        backend.digest_chunks(
+            HashScheme::Blake3,
+            &[b"hello", b" ", b"world"],
+            &mut d_split
+        ),
+        Ok(BLAKE3_DIGEST_BYTES)
+    );
+    assert_eq!(d_whole, d_split);
+
+    // 2. SignatureVerifierPort: all 8 Ed25519 small-order torsion points, wrong lengths, error
+    //    precedence, and valid sign/verify roundtrip.
+    let weak_keys: [[u8; 32]; 8] = [
+        [0u8; 32],
+        [
+            0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0x7a,
+        ],
+        [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x05,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+        [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x85,
+        ],
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0x80,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0xfa,
+        ],
+    ];
+    let dummy_sig = [0x22u8; 64];
+    for (idx, weak) in weak_keys.iter().enumerate() {
+        assert_eq!(
+            backend.validate_public_key(SigScheme::Ed25519, weak),
+            Err(CoreCryptoError::InvalidKey),
+            "weak key index {idx} must be rejected"
+        );
+        assert_eq!(
+            backend.verify_strict(SigScheme::Ed25519, weak, b"msg", &dummy_sig),
+            Err(CoreCryptoError::InvalidKey),
+            "verify_strict must reject weak key index {idx}"
+        );
+    }
+    let oversized_pk = vec![0x11u8; MAX_PUBLIC_KEY_BYTES + 1];
+    let oversized_sig = vec![0x22u8; MAX_SIGNATURE_BYTES + 1];
+    assert_eq!(
+        backend.validate_public_key(SigScheme::Ed25519, &oversized_pk),
+        Err(CoreCryptoError::InvalidKey)
+    );
+    assert_eq!(
+        backend.verify_strict(SigScheme::Ed25519, &oversized_pk, b"msg", &oversized_sig),
+        Err(CoreCryptoError::InvalidKey)
+    );
+    assert_eq!(
+        backend.verify_strict(SigScheme::Ed25519, &[0u8; 32], b"msg", &oversized_sig),
+        Err(CoreCryptoError::InvalidLength)
+    );
+    assert_eq!(
+        backend.verify_strict(SigScheme::Ed25519, &[1u8; 16], b"msg", &[0u8; 32]),
+        Err(CoreCryptoError::InvalidKey)
+    );
+
+    let signer = backend.signing_key_for_seed(0x51A7_1001).expect("signer");
+    let vk = signer.verifying_key_bytes();
+    assert_eq!(backend.validate_public_key(SigScheme::Ed25519, vk), Ok(()));
+    let sig = signer.sign_message(b"parity-msg").expect("sign");
+    assert_eq!(
+        backend.verify_strict(SigScheme::Ed25519, vk, b"parity-msg", &sig),
+        Ok(())
+    );
+    assert_eq!(
+        backend.verify_strict(SigScheme::Ed25519, vk, b"parity-msg", &sig[..32]),
+        Err(CoreCryptoError::InvalidLength)
+    );
+    let mut bad_sig = sig.clone();
+    bad_sig[0] ^= 0x80;
+    assert_eq!(
+        backend.verify_strict(SigScheme::Ed25519, vk, b"parity-msg", &bad_sig),
+        Err(CoreCryptoError::SignatureVerificationFailed)
+    );
+
+    // 3. AeadCipherPort: all-zero key, all-zero 24 B nonce, wrong lengths, short tag, tampered
+    //    tag/AAD/ciphertext, full buffer zero-scrubbing on every error path, and valid roundtrip.
+    let key = [0x42u8; XCHACHA20_KEY_BYTES];
+    let nonce = [0x24u8; XCHACHA20_NONCE_BYTES];
+    let zero_key = [0u8; XCHACHA20_KEY_BYTES];
+    let zero_nonce = [0u8; XCHACHA20_NONCE_BYTES];
+    let aad = b"LMNK-V1-PARITY-AAD";
+    let mut tag = [0u8; XCHACHA20_TAG_BYTES];
+
+    let seal_err_cases: [(&[u8], &[u8], usize, CoreCryptoError); 5] = [
+        (
+            &[0x11u8; 16],
+            &nonce,
+            XCHACHA20_TAG_BYTES,
+            CoreCryptoError::InvalidKey,
+        ),
+        (
+            &zero_key,
+            &nonce,
+            XCHACHA20_TAG_BYTES,
+            CoreCryptoError::InvalidKey,
+        ),
+        (
+            &key,
+            &[0x22u8; 12],
+            XCHACHA20_TAG_BYTES,
+            CoreCryptoError::InvalidNonce,
+        ),
+        (
+            &key,
+            &zero_nonce,
+            XCHACHA20_TAG_BYTES,
+            CoreCryptoError::InvalidNonce,
+        ),
+        (
+            &key,
+            &nonce,
+            XCHACHA20_TAG_BYTES - 1,
+            CoreCryptoError::BufferTooSmall,
+        ),
+    ];
+    for (k, n, tag_len, expected) in seal_err_cases {
+        let mut buf = vec![0xAAu8; 32];
+        let mut t = vec![0u8; tag_len];
+        assert_eq!(
+            backend.seal_in_place(AeadScheme::XChaCha20Poly1305, k, n, aad, &mut buf, &mut t),
+            Err(expected)
+        );
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "seal_in_place must zero-scrub buffer on {expected:?}"
+        );
+    }
+
+    for len in [0usize, 1, 15, 16, 64] {
+        let plain: Vec<u8> = (0..len).map(|i| ((i * 29) ^ 0x5A) as u8).collect();
+        let mut work = plain.clone();
+        assert_eq!(
+            backend.seal_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &key,
+                &nonce,
+                aad,
+                &mut work,
+                &mut tag,
+            ),
+            Ok(XCHACHA20_TAG_BYTES)
+        );
+        let ct = work.clone();
+
+        // open_in_place rejects all-zero key/nonce, wrong lengths, and bad tags AND zero-scrubs.
+        type OpenErrCase<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], CoreCryptoError);
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 0x01;
+        let open_err_cases: [OpenErrCase<'_>; 7] = [
+            (
+                &[0x11u8; 16],
+                &nonce,
+                aad,
+                &tag,
+                CoreCryptoError::InvalidKey,
+            ),
+            (&zero_key, &nonce, aad, &tag, CoreCryptoError::InvalidKey),
+            (
+                &key,
+                &[0x22u8; 12],
+                aad,
+                &tag,
+                CoreCryptoError::InvalidNonce,
+            ),
+            (&key, &zero_nonce, aad, &tag, CoreCryptoError::InvalidNonce),
+            (&key, &nonce, aad, &tag[..8], CoreCryptoError::InvalidLength),
+            (
+                &key,
+                &nonce,
+                aad,
+                &bad_tag,
+                CoreCryptoError::AuthenticationFailed,
+            ),
+            (
+                &key,
+                &nonce,
+                b"WRONG-AAD",
+                &tag,
+                CoreCryptoError::AuthenticationFailed,
+            ),
+        ];
+        for (k, n, a, t, expected) in open_err_cases {
+            let mut attempt = if ct.is_empty() {
+                vec![0xBBu8; 8]
+            } else {
+                ct.clone()
+            };
+            assert_eq!(
+                backend.open_in_place(AeadScheme::XChaCha20Poly1305, k, n, a, &mut attempt, t),
+                Err(expected)
+            );
+            assert!(
+                attempt.iter().all(|&b| b == 0),
+                "open_in_place must zero-scrub buffer on {expected:?}"
+            );
+        }
+
+        // Valid open recovers exact plaintext.
+        assert_eq!(
+            backend.open_in_place(
+                AeadScheme::XChaCha20Poly1305,
+                &key,
+                &nonce,
+                aad,
+                &mut work,
+                &tag,
+            ),
+            Ok(())
+        );
+        assert_eq!(work, plain);
+    }
+
+    // AAD vs ciphertext boundary separation: ("ab", "cd") != ("abc", "d").
+    let mut b1 = b"cd".to_vec();
+    let mut t1 = [0u8; XCHACHA20_TAG_BYTES];
+    assert_eq!(
+        backend.seal_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            &key,
+            &nonce,
+            b"ab",
+            &mut b1,
+            &mut t1,
+        ),
+        Ok(XCHACHA20_TAG_BYTES)
+    );
+    let mut b2 = b"d".to_vec();
+    let mut t2 = [0u8; XCHACHA20_TAG_BYTES];
+    assert_eq!(
+        backend.seal_in_place(
+            AeadScheme::XChaCha20Poly1305,
+            &key,
+            &nonce,
+            b"abc",
+            &mut b2,
+            &mut t2,
+        ),
+        Ok(XCHACHA20_TAG_BYTES)
+    );
+    assert_ne!(t1, t2);
+}
+
+#[test]
+fn wasm_and_native_crypto_backends_share_identical_error_and_scrub_contracts() {
+    let wasm = liminika_kit::WasmDeterministicCryptoBackend::new();
+    assert_crypto_backend_contract(&wasm);
+
+    #[cfg(feature = "native")]
+    {
+        let native = liminika_kit::NativeAuditedCryptoBackend::new();
+        assert_crypto_backend_contract(&native);
+    }
 }

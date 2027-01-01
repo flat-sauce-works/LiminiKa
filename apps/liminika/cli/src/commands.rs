@@ -9,7 +9,7 @@
 //! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3]`
 //!   `[--sign-key <key>] [--asset-root <dir>] [--json]`
 //! - `verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] [--map] [--steps N] [--json]`
-//! - `verify --conformance [--target runtime|shadow|gateway|all] [--seed N] [--seeds N]`
+//! - `verify --conformance [--target runtime|shadow|gateway|integrity|all] [--seed N] [--seeds N]`
 //!   `[--steps N] [--json]`
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local] [--json]`
 //! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
@@ -34,9 +34,9 @@ use liminika_kit::{
 use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, EXT_BLUEPRINT, EXT_PACKAGE, HashScheme, IntegrityError,
     LmnkPackageError, MAX_SIMULATION_STEPS, NetError, PagerError, PathGuardError, ProcessError,
-    RuleTablePartitionSummary, RuntimeError, SlotHookErrorKind, SlotRecoveryAction, SlotSealError,
-    SpecCompileFailure, StateStoreError, StorageError, TelemetryScope,
-    canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
+    RetainedStoreError, RuleTablePartitionSummary, RuntimeError, SlotHookErrorKind,
+    SlotRecoveryAction, SlotSealError, SpecCompileFailure, StateStoreError, StorageError,
+    TelemetryScope, canonical_lossless_rule_table_summary, digest_to_hex, escape_json,
     format_simulation_report_json, format_simulation_report_text,
 };
 
@@ -219,6 +219,7 @@ impl CliError {
             Self::Gateway(
                 GatewayError::Io(_)
                 | GatewayError::TimedOut
+                | GatewayError::WorkerPanicked
                 | GatewayError::Net(
                     NetError::Io(_) | NetError::ConnectFailed(_) | NetError::DeadlineExceeded,
                 ),
@@ -240,6 +241,12 @@ impl CliError {
                 "package_ephemeral_denied"
             }
             Self::Package(LmnkPackageError::Io) => "package_io_error",
+            Self::Package(LmnkPackageError::Compile(SpecCompileFailure::Spec { .. })) => {
+                "spec_parse_error"
+            }
+            Self::Package(LmnkPackageError::Integrity(
+                IntegrityError::Io(_) | IntegrityError::RngFailed,
+            )) => "integrity_io_error",
             Self::Package(_) => "package_verification_failed",
             Self::Integrity(IntegrityError::Io(_) | IntegrityError::RngFailed) => {
                 "integrity_io_error"
@@ -256,8 +263,14 @@ impl CliError {
             Self::Runtime(RuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))) => {
                 "runtime_io_error"
             }
+            Self::Runtime(RuntimeError::Pager(PagerError::SlotHook(h)))
+                if matches!(h.kind, SlotHookErrorKind::Io) =>
+            {
+                "runtime_io_error"
+            }
             Self::Runtime(_) => "runtime_integrity_error",
             Self::Gateway(GatewayError::InvalidConfig) => "gateway_invalid_config",
+            Self::Gateway(GatewayError::WorkerPanicked) => "gateway_worker_panicked",
             Self::Gateway(
                 GatewayError::Io(_)
                 | GatewayError::TimedOut
@@ -355,7 +368,11 @@ impl From<KitError> for CliError {
             KitError::InvalidBlueprintExtension => Self::Usage(format!(
                 "`init` output path must use `.{EXT_BLUEPRINT}` extension"
             )),
-            KitError::Io(kind) => Self::Io(format!("I/O error ({kind:?})")),
+            KitError::Retained(RetainedStoreError::StorageIo(kind)) => {
+                Self::Io(format!("retained storage ({kind:?})"))
+            }
+            KitError::Retained(e) => Self::PolicyRejected(e.to_string()),
+            KitError::Io(kind) => Self::Io(format!("{kind:?}")),
             KitError::InvalidUtf8 => Self::Io(err.to_string()),
             KitError::AlreadyExists => Self::Io(
                 "refusing to overwrite existing target file (pass `--force` to replace)"
@@ -1064,8 +1081,8 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
              [--hash blake3] [--sign-key <key>] [--asset-root <dir>] [--json]\n\
                liminika verify <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> [--pubkey <pub>] \
              [--simulate] [--map] [--steps N] [--json]\n\
-               liminika verify --conformance [--target runtime|shadow|gateway|all] [--seed N] \
-             [--seeds N] [--steps N] [--json]\n\
+               liminika verify --conformance [--target runtime|shadow|gateway|integrity|all] \
+             [--seed N] [--seeds N] [--steps N] [--json]\n\
                liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]\n\
                liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
                liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\

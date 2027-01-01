@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[cfg(feature = "serve")]
 use std::thread;
 #[cfg(feature = "serve")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use liminika_kit::serve_gateway_threaded;
@@ -34,9 +34,11 @@ use liminika_kit::{InboundGatewayPort, LoopbackGatewayPort};
 use liminika_platform_net::{
     LoopbackBindSpec, LoopbackEndpoint, LoopbackHost, LoopbackListenerConfig,
 };
+#[cfg(feature = "serve")]
+use liminika_runtime::NetError;
 use liminika_runtime::{
-    MapFilter, NetError, Runtime, TelemetryScope, compile_spec_to_blueprint,
-    default_runtime_bounds, default_runtime_residual, simulate_lmnk_source_with_graph,
+    MapFilter, Runtime, TelemetryScope, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, simulate_lmnk_source_with_graph,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -238,9 +240,28 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
         GatewayError::TimedOut
     );
 
-    let net_err: GatewayError = NetError::InvalidEndpoint.into();
-    assert_eq!(net_err, GatewayError::Net(NetError::InvalidEndpoint));
-    assert!(!net_err.to_string().is_empty());
+    // Real production path for GatewayError::Net via duplicate loopback bind (AddrInUse).
+    #[cfg(feature = "serve")]
+    {
+        let bind0 =
+            liminika_platform_net::LoopbackBindSpec::parse_numeric_loopback_allow_ephemeral(
+                "127.0.0.1:0",
+            )
+            .expect("ephemeral bind spec");
+        let listener_cfg = liminika_platform_net::LoopbackListenerConfig::conservative();
+        let gw_port_a =
+            liminika_kit::LoopbackGatewayPort::bind(bind0, listener_cfg).expect("bind A");
+        let dup_spec =
+            liminika_platform_net::LoopbackBindSpec::parse_numeric_loopback_allow_ephemeral(
+                &gw_port_a.expected_host().canonical_host_header(),
+            )
+            .expect("dup bind spec");
+        assert!(matches!(
+            liminika_kit::LoopbackGatewayPort::bind(dup_spec, listener_cfg),
+            Err(GatewayError::Net(NetError::Io(_)))
+        ));
+        drop(gw_port_a);
+    }
 
     // Connection lifetime cap on MemoryInboundStream stops Keep-Alive cleanly after 1 turn.
     let (mut life_stream, life_handle) =
@@ -724,55 +745,64 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     let sat_token = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("sat token");
     let sat_policy =
         Arc::new(InboundSecurityPolicy::new(sat_expected, sat_token, 32).expect("sat policy"));
-    let sat_server = thread::spawn(move || {
-        serve_gateway_threaded(
-            &sat_port,
-            sat_policy,
-            Http1Config::conservative(),
-            Arc::new(ContractGatewayHandler),
-        )
-        .expect("saturation server exit")
-    });
+    let sat_stats = thread::scope(|scope| {
+        let sat_server = scope.spawn(|| {
+            serve_gateway_threaded(
+                &sat_port,
+                sat_policy,
+                Http1Config::conservative(),
+                Arc::new(ContractGatewayHandler),
+            )
+            .expect("saturation server exit")
+        });
 
-    let mut holder = TcpStream::connect(&sat_host).expect("connect holder");
-    holder
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("holder timeout");
-    let keepalive_req = format!(
-        "GET /status HTTP/1.1\r\nHost: {sat_host}\r\nAuthorization: Bearer {SHARED_BEARER}\r\n\r\n"
-    );
-    holder
-        .write_all(keepalive_req.as_bytes())
-        .expect("holder write");
-    let mut hold_buf = [0u8; 256];
-    let hn = holder.read(&mut hold_buf).expect("holder read 200");
-    assert!(String::from_utf8_lossy(&hold_buf[..hn]).contains("HTTP/1.1 200 OK"));
+        let mut holder = TcpStream::connect(&sat_host).expect("connect holder");
+        holder
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("holder timeout");
+        let keepalive_req = format!(
+            "GET /status HTTP/1.1\r\nHost: {sat_host}\r\nAuthorization: Bearer {SHARED_BEARER}\r\n\r\n"
+        );
+        holder
+            .write_all(keepalive_req.as_bytes())
+            .expect("holder write");
+        let mut hold_buf = [0u8; 256];
+        let hn = holder.read(&mut hold_buf).expect("holder read 200");
+        assert!(String::from_utf8_lossy(&hold_buf[..hn]).contains("HTTP/1.1 200 OK"));
+        assert_eq!(sat_port.active_connections(), 1);
 
-    // While holder keeps the single slot open, a 2nd connection hits Saturated -> immediate 503
-    // emitted on accept with zero worker thread spawned (read directly without sending unread
-    // bytes into a closing socket so Windows Winsock delivers a clean FIN instead of RST).
-    let mut sat_sock = TcpStream::connect(&sat_host).expect("connect saturated peer");
-    sat_sock
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("sat read timeout");
-    let mut sat_buf = Vec::new();
-    let _ = sat_sock.read_to_end(&mut sat_buf);
-    let sat_resp = String::from_utf8_lossy(&sat_buf).into_owned();
-    assert!(
-        sat_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
-        "expected immediate 503 when saturated, got `{sat_resp:?}`"
-    );
-    assert!(sat_resp.contains("Connection: close\r\n"));
-    assert!(sat_resp.contains("X-Content-Type-Options: nosniff\r\n"));
-    drop(sat_sock);
+        // While holder keeps the single slot open, a 2nd connection hits Saturated -> immediate 503
+        // emitted on accept with zero worker thread spawned (read directly without sending unread
+        // bytes into a closing socket so Windows Winsock delivers a clean FIN instead of RST).
+        let mut sat_sock = TcpStream::connect(&sat_host).expect("connect saturated peer");
+        sat_sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("sat read timeout");
+        let mut sat_buf = Vec::new();
+        let _ = sat_sock.read_to_end(&mut sat_buf);
+        let sat_resp = String::from_utf8_lossy(&sat_buf).into_owned();
+        assert!(
+            sat_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "expected immediate 503 when saturated, got `{sat_resp:?}`"
+        );
+        assert!(sat_resp.contains("Connection: close\r\n"));
+        assert!(sat_resp.contains("X-Content-Type-Options: nosniff\r\n"));
+        drop(sat_sock);
 
-    // Close holder to free the RAII slot and prove immediate recovery.
-    let _ = holder.shutdown(Shutdown::Both);
-    drop(holder);
+        // Close holder and synchronize deterministically on `active_connections() == 0` (zero
+        // fixed `thread::sleep`) before verifying immediate single-shot slot recovery.
+        let _ = holder.shutdown(Shutdown::Both);
+        drop(holder);
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        while sat_port.active_connections() > 0 && Instant::now() < drain_deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            sat_port.active_connections(),
+            0,
+            "holder worker must release RAII concurrency permit cleanly on EOF"
+        );
 
-    // Retry briefly until the holder worker observes EOF and drops its RAII permit.
-    let mut recovered = false;
-    for _ in 0..100 {
         let req_close = format!(
             concat!(
                 "GET /status HTTP/1.1\r\nHost: {h}\r\n",
@@ -782,16 +812,14 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
             t = SHARED_BEARER
         );
         let resp = send_and_read_all(&sat_host, req_close.as_bytes());
-        if resp.starts_with("HTTP/1.1 200 OK\r\n") {
-            recovered = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    assert!(recovered, "gateway must recover cleanly after slot release");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "gateway must recover cleanly on first attempt after slot release, got `{resp:?}`"
+        );
 
-    sat_shutdown.request_shutdown();
-    let sat_stats = sat_server.join().expect("sat server must join cleanly");
+        sat_shutdown.request_shutdown();
+        sat_server.join().expect("sat server must join cleanly")
+    });
     assert_eq!(sat_stats.workers_joined, sat_stats.accepted_connections);
     assert!(sat_stats.saturated_rejections >= 1);
     assert_eq!(sat_stats.requests_handled, 2);

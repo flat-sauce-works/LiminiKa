@@ -594,8 +594,7 @@ mod tests {
     use liminika_liminal::ShadowStatus;
 
     use super::*;
-    use crate::integrity_codec::IntegrityError;
-    use crate::ports::{CounterNonceSource, MemoryBlobStore, SlotKeyRing, StorageError};
+    use crate::ports::{CounterNonceSource, MemoryBlobStore, SlotKeyRing};
     use crate::seal::{SlotId, seal_slot_bytes, unseal_slot_bytes};
     use crate::trace_codec::TraceChannel;
 
@@ -963,27 +962,45 @@ mod tests {
         assert_eq!(loaded.public_base_crc32(), 0);
         assert!(!loaded.verify_level1_blake3(&l1_digest));
 
-        // Fire Display across remaining error variants for 100% coverage.
-        for err in [
-            TraceCodecError::MalformedRecord,
-            TraceCodecError::InvalidContainer,
-            TraceCodecError::Integrity(IntegrityError::ContentHashMismatch),
-            TraceCodecError::Crypto(CryptoError::RngFailed),
-            TraceCodecError::Storage(StorageError::LimitExceeded),
-            TraceCodecError::MalformedFrame,
-            TraceCodecError::UnsupportedFormatVersion(2),
-            TraceCodecError::UnsupportedSealScheme(2),
-            TraceCodecError::SealSchemeDowngrade {
-                min_required: 2,
-                found: 1,
-            },
-            TraceCodecError::KeyUnwrapFailed,
-            TraceCodecError::AuthenticationFailed,
-            TraceCodecError::LimitExceeded,
-            TraceCodecError::MissingBlob,
-            TraceCodecError::BindingMismatch,
-        ] {
-            assert!(!err.to_string().is_empty());
+        // Real production paths for TraceCodecError::{Crypto, Storage, LimitExceeded}.
+        struct FailingNonceSource;
+        impl TempNonceSource for FailingNonceSource {
+            fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
+                Err(CryptoError::RngFailed)
+            }
+            fn next_nonce_24(&self) -> Result<[u8; 24], CryptoError> {
+                Err(CryptoError::RngFailed)
+            }
+            fn next_random_32(&self) -> Result<[u8; 32], CryptoError> {
+                Err(CryptoError::RngFailed)
+            }
         }
+        assert_eq!(
+            seal_level2_replay_snapshot(&l2_payload, &kek, &cipher, &FailingNonceSource)
+                .unwrap_err(),
+            TraceCodecError::Crypto(CryptoError::RngFailed)
+        );
+        assert!(matches!(
+            store_level2_replay_blob(
+                &blobs,
+                "../escape.lmsr",
+                &l2_payload,
+                &kek,
+                &cipher,
+                &nonces,
+            ),
+            Err(TraceCodecError::Storage(_))
+        ));
+        let oversized = vec![0xAAu8; LMSR_MAX_BUCKET_BYTES + 1];
+        let oversized_payload = Level2ReplayPayload {
+            public_base_crc32: 0x0102_0304,
+            level1_blake3: l1_digest,
+            confined_records: &[],
+            opaque_payload: &oversized,
+        };
+        assert_eq!(
+            seal_level2_replay_snapshot(&oversized_payload, &kek, &cipher, &nonces).unwrap_err(),
+            TraceCodecError::LimitExceeded
+        );
     }
 }

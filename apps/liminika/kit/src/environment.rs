@@ -21,7 +21,7 @@ use std::fmt::{self, Write as _};
 #[cfg(feature = "native")]
 use std::path::Path;
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", test))]
 use liminika_runtime::StorageError;
 use liminika_runtime::{PathGuardError, ScrubVecGuard, escape_json, find_host_path_fragment};
 #[cfg(feature = "llama")]
@@ -702,7 +702,7 @@ pub fn resolve_environment_in_memory(
     })
 }
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", test))]
 fn map_probe_error(slot: EnvironmentSlot, err: PathGuardError) -> EnvironmentError {
     match err {
         PathGuardError::SymlinkComponent { .. } => EnvironmentError::SymlinkPolicyViolation(slot),
@@ -740,6 +740,16 @@ fn probe_resolved_entry(
     Ok(())
 }
 
+#[cfg(any(feature = "native", test))]
+fn map_native_config_read_error(err: StorageError) -> EnvironmentError {
+    match err {
+        StorageError::LimitExceeded => EnvironmentError::ConfigLimitExceeded,
+        StorageError::PathGuard(pg) => map_probe_error(EnvironmentSlot::ConfigPath, pg),
+        StorageError::TransientIo(kind) => EnvironmentError::ConfigIo(kind),
+        _ => EnvironmentError::ConfigIo(std::io::ErrorKind::Other),
+    }
+}
+
 #[cfg(feature = "native")]
 fn read_native_config(
     config_path: &str,
@@ -764,12 +774,7 @@ fn read_native_config(
         return Ok((None, Some(false)));
     }
     let bytes = liminika_platform_fs::read_bounded_file(path, MAX_ENVIRONMENT_CONFIG_BYTES as u64)
-        .map_err(|err| match err {
-            StorageError::LimitExceeded => EnvironmentError::ConfigLimitExceeded,
-            StorageError::PathGuard(pg) => map_probe_error(EnvironmentSlot::ConfigPath, pg),
-            StorageError::TransientIo(kind) => EnvironmentError::ConfigIo(kind),
-            _ => EnvironmentError::ConfigIo(std::io::ErrorKind::Other),
-        })?;
+        .map_err(map_native_config_read_error)?;
     Ok((Some(ScrubVecGuard::new(bytes)), Some(true)))
 }
 
@@ -1212,5 +1217,24 @@ mod tests {
                 ..
             })
         ));
+
+        // Real-path EnvironmentError::ConfigIo propagation through resolve_merged_slots + mapper.
+        let mut snap = EnvironmentSnapshot::empty(HostPlatform::Linux);
+        snap.os_home = Some("/home/tester".to_string());
+        let Err(io_err) = resolve_merged_slots(
+            &snap,
+            &EnvironmentCliOverrides::default(),
+            |_path, _origin| {
+                Err(map_native_config_read_error(StorageError::TransientIo(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            },
+        ) else {
+            panic!("transient config read I/O must map to EnvironmentError::ConfigIo");
+        };
+        assert_eq!(
+            io_err,
+            EnvironmentError::ConfigIo(std::io::ErrorKind::PermissionDenied)
+        );
     }
 }

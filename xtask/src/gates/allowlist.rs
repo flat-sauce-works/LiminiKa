@@ -573,8 +573,9 @@ fn extract_markdown_v1_routes(md: &str) -> BTreeSet<String> {
 }
 
 /// Pure FK-JOIN verifier coupling static `INV-NN` obligations with the dynamic conformance engine
-/// (`InvariantCheckKind`), CLI target labels (`runtime`/`shadow`/`gateway`), live `handler.rs`
-/// `/v1/*` routes, and `docs/guides/shadow.md` documentation (scanning `prod_code()` strictly).
+/// (`InvariantCheckKind`), CLI target labels (`runtime`/`shadow`/`gateway`/`integrity`), live
+/// `handler.rs` `/v1/*` routes, and `docs/guides/shadow.md` documentation (scanning `prod_code()`
+/// strictly).
 pub fn audit_dynamic_conformance_fk_join(
     verify_mod: &ParsedRustFile,
     verify_cli_prod: &str,
@@ -617,7 +618,7 @@ pub fn audit_dynamic_conformance_fk_join(
         ));
     }
 
-    for target_label in ["runtime", "shadow", "gateway"] {
+    for target_label in ["runtime", "shadow", "gateway", "integrity"] {
         let quoted = format!("\"{target_label}\"");
         if !verify_prod.contains(&quoted) {
             violations.push(format!(
@@ -1000,17 +1001,18 @@ mod tests {
                 "    match self { Self::A => \"INV-09\", Self::B => \"INV-10\", Self::C => \"INV-08\" }\n",
                 "  }\n",
                 "}\n",
-                "const T: [&str; 3] = [\"runtime\", \"shadow\", \"gateway\"];\n",
+                "const T: [&str; 4] = [\"runtime\", \"shadow\", \"gateway\", \"integrity\"];\n",
             )
             .to_string(),
         );
-        let good_cli = "expected runtime|shadow|gateway|all";
+        let good_cli = "expected runtime|shadow|gateway|integrity|all";
         let handler_routes = extract_shadow_handler_routes(concat!(
             "pub const SHADOW_HEALTH_PATH: &str = \"/v1/health\";\n",
             "pub const SHADOW_TELEMETRY_NDJSON_PATH: &str = \"/v1/telemetry/ndjson\";\n",
         ));
-        let good_doc = "VerifyTargetPort `runtime` `shadow` `gateway` ShadowLlamaBridgeTarget \
-                        verify --conformance `/v1/health` `/v1/telemetry/ndjson`";
+        let good_doc = "VerifyTargetPort `runtime` `shadow` `gateway` `integrity` \
+                        ShadowLlamaBridgeTarget verify --conformance `/v1/health` \
+                        `/v1/telemetry/ndjson`";
         assert!(
             audit_dynamic_conformance_fk_join(
                 &good_mod,

@@ -401,7 +401,7 @@ pub fn cmd_serve<W: Write>(opts: &ServeOptions, out: &mut W) -> Result<(), CliEr
             telemetry_enabled,
             json,
         )
-        .map_err(|_| liminika_kit::KitError::Io(std::io::ErrorKind::BrokenPipe))
+        .map_err(|err| liminika_kit::KitError::Io(err.kind()))
     })?;
 
     write_stopped_line(out, outcome, json)
@@ -414,7 +414,7 @@ fn write_ready_line<W: Write>(
     bearer_source: &str,
     telemetry_enabled: bool,
     json: bool,
-) -> Result<(), CliError> {
+) -> std::io::Result<()> {
     let bind_str = bound.canonical_host_header();
     if json {
         writeln!(
@@ -429,8 +429,7 @@ fn write_ready_line<W: Write>(
             ablation_stage.as_ascii_label(),
             bearer_source,
             telemetry_enabled,
-        )
-        .map_err(|e| CliError::Io(e.to_string()))?;
+        )?;
     } else {
         let log_state = if telemetry_enabled {
             "enabled"
@@ -442,10 +441,9 @@ fn write_ready_line<W: Write>(
             "READY mode=shadow bind={bind_str} ablation_stage={} bearer_source={bearer_source} \
              telemetry_log={log_state}",
             ablation_stage.as_ascii_label(),
-        )
-        .map_err(|e| CliError::Io(e.to_string()))?;
+        )?;
     }
-    out.flush().map_err(|e| CliError::Io(e.to_string()))
+    out.flush()
 }
 
 fn write_stopped_line<W: Write>(
@@ -483,6 +481,20 @@ fn write_stopped_line<W: Write>(
         .map_err(|e| CliError::Io(e.to_string()))?;
     }
     out.flush().map_err(|e| CliError::Io(e.to_string()))
+}
+
+/// Formats a [`CliError`] as a single-line RFC 8259 NDJSON lifecycle error event matching the
+/// `liminika serve --json` stream contract (`0` host paths, `0` secrets, `0` internal newlines).
+#[must_use]
+pub fn format_serve_error_ndjson(err: &CliError) -> String {
+    format!(
+        concat!(
+            "{{\"event\":\"error\",\"ok\":false,\"command\":\"serve\",",
+            "\"error_code\":\"{}\",\"exit_code\":{}}}"
+        ),
+        err.error_code(),
+        err.exit_code(),
+    )
 }
 
 #[cfg(test)]
@@ -650,5 +662,84 @@ mod tests {
         ));
         assert_eq!(gw_err.exit_code(), 3);
         assert_eq!(gw_err.error_code(), "gateway_policy_rejected");
+    }
+
+    #[test]
+    fn on_ready_stdout_io_errors_preserve_exact_error_kind_without_masking_as_broken_pipe() {
+        struct FailingWriter {
+            fail_on_flush: bool,
+            kind: std::io::ErrorKind,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::new(self.kind, "synthetic write failure"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_on_flush {
+                    Err(std::io::Error::new(self.kind, "synthetic flush failure"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let unique = std::process::id();
+        let dir = std::env::temp_dir().join(format!("lmnk_serve_ready_err_{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let bearer_path = dir.join("ready.bearer");
+        let _ = generate_owner_only_bearer_file(&bearer_path, true).expect("generate bearer");
+
+        let opts = ServeOptions {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_source: ServeBearerSource::LoadExisting(bearer_path),
+            ablation_stage: ShadowAblationStage::Autonomous,
+            telemetry_log: None,
+            telemetry_max_bytes: DEFAULT_TELEMETRY_LOG_MAX_BYTES,
+            max_requests: Some(1),
+            max_concurrent_connections: 2,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            explicit_shadow_flag: true,
+            json: true,
+        };
+
+        for (kind, fail_on_flush, expected_label) in [
+            (std::io::ErrorKind::BrokenPipe, false, "BrokenPipe"),
+            (
+                std::io::ErrorKind::PermissionDenied,
+                false,
+                "PermissionDenied",
+            ),
+            (std::io::ErrorKind::WriteZero, true, "WriteZero"),
+            (std::io::ErrorKind::Other, false, "Other"),
+        ] {
+            let mut writer = FailingWriter {
+                fail_on_flush,
+                kind,
+            };
+            let err = cmd_serve(&opts, &mut writer)
+                .expect_err("failing ready stdout writer must fail closed");
+            assert_eq!(err.exit_code(), 1);
+            assert_eq!(err.error_code(), "io_error");
+            let CliError::Io(msg) = &err else {
+                panic!("expected CliError::Io for {kind:?}, got {err:?}");
+            };
+            assert_eq!(msg, expected_label);
+            assert_eq!(err.to_string(), format!("I/O error: {expected_label}"));
+            if kind != std::io::ErrorKind::BrokenPipe {
+                assert!(
+                    !msg.contains("BrokenPipe"),
+                    "non-BrokenPipe error {kind:?} must not be masked as BrokenPipe: {msg}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

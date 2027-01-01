@@ -9,18 +9,17 @@
 //! `0 float`, `0` OS I/O, WASM-compatible).
 
 use liminika_runtime::{
-    BaseArtifactPolicy, ConfinedRetainedSealInput, ContainerView, CounterNonceSource,
-    IngressEventKind, IngressSkeletonEntry, LMSN_HEADER_BYTES, LMSN_MAGIC,
-    LMSN_SEAL_SCHEME_XCHACHA20_POLY1305, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Lacuna,
-    Level1ChainedSegmentBundle, Level1ShadowTraceBundle, Level1TraceBundle, Level2ReplayPayload,
-    LocalBlobStore, MemoryBlobStore, PublicRetainedNodeEncodeInput, PublicRetainedSigner,
-    PublicRetainedStore, RETAINED_NODE_SCHEMA_V1, RetainedNodeHeader, RetainedRecordInput,
-    RetainedRecordKind, RetainedRecordMeta, RetainedStoreConfig, RetainedStoreError,
-    SEAL_SCHEME_XCHACHA20_POLY1305, SECTION_RETAINED_NODE_HEADER, SECTION_TRACE_RETAINED_REFS,
-    ShadowTraceRecord, SigningKeyPort, SlotId, SlotKek, SlotKeyRing,
-    TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED, TraceChannel, TraceRetainedRefEntry,
-    TraceSegmentChainMeta, VerifyingPublicKey, compute_opaque_payload_digest,
-    decode_level1_chained_segment_container,
+    BaseArtifactPolicy, ConfinedRetainedSealInput, ContainerView, IngressEventKind,
+    IngressSkeletonEntry, LMSN_HEADER_BYTES, LMSN_MAGIC, LMSN_SEAL_SCHEME_XCHACHA20_POLY1305,
+    LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Lacuna, Level1ChainedSegmentBundle,
+    Level1ShadowTraceBundle, Level1TraceBundle, Level2ReplayPayload, LocalBlobStore,
+    MemoryBlobStore, PublicRetainedNodeEncodeInput, PublicRetainedSigner, PublicRetainedStore,
+    RETAINED_NODE_SCHEMA_V1, RetainedNodeHeader, RetainedRecordInput, RetainedRecordKind,
+    RetainedRecordMeta, RetainedStoreConfig, RetainedStoreError, SEAL_SCHEME_XCHACHA20_POLY1305,
+    SECTION_RETAINED_NODE_HEADER, SECTION_TRACE_RETAINED_REFS, ShadowTraceRecord, SigningKeyPort,
+    SlotId, SlotKek, SlotKeyRing, TRACE_HEADER_FLAG_RETAINED_REFS_SATURATED, TraceChannel,
+    TraceRetainedRefEntry, TraceSegmentChainMeta, VerifyingPublicKey,
+    compute_opaque_payload_digest, decode_level1_chained_segment_container,
     encode_level1_chained_segment_container_signed_with_digest, encode_public_retained_node_lmnkb,
     public_retained_blob_key, seal_confined_retained_node, seal_level2_replay_snapshot,
     seal_slot_bytes, unseal_confined_retained_node, unseal_level2_replay_snapshot,
@@ -133,7 +132,10 @@ pub(crate) fn check_public_retained_lmnkb_and_cycle_reject<B: IntegrityTargetBac
     }
 
     // 1. Verify section 0x0500 presence and 1-bit tamper on stored `.lmnkb` leaf fails closed.
-    let leaf0 = retained.leaf_refs()[0];
+    let leaf0 = *retained
+        .leaf_refs()
+        .first()
+        .ok_or_else(|| fail(InvariantCheckKind::MirrorReplayDeterminism, step, 1, 483))?;
     let leaf0_key = public_retained_blob_key(&leaf0.node_blake3);
     let orig_leaf = store
         .get_blob(&leaf0_key, 65_536)
@@ -274,7 +276,7 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
     let kek_b = make_retained_kek(seed ^ step, 5, step, 480)?;
     let ring = SlotKeyRing::new(kek_a, None)
         .map_err(|_| fail(InvariantCheckKind::FailClosedConfinement, step, 1, 480))?;
-    let nonces = CounterNonceSource::new(seed ^ (step << 16) ^ 0x1357);
+    let nonces = backend.nonce_source_for_seed(seed ^ (step << 16) ^ 0x1357);
     let space_bind = [0x6Cu8; 32];
     let domain_tag = 0x8000_0000_0000_0600u64;
 
@@ -285,7 +287,7 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
         space_bind,
         &ring,
         backend,
-        &nonces,
+        nonces.as_ref(),
     )
     .map_err(|_| fail(InvariantCheckKind::FailClosedConfinement, step, 1, 480))?;
     let lmsr = seal_level2_replay_snapshot(
@@ -297,7 +299,7 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
         },
         &kek_b,
         backend,
-        &nonces,
+        nonces.as_ref(),
     )
     .map_err(|_| fail(InvariantCheckKind::FailClosedConfinement, step, 1, 480))?;
     let payload_digest = compute_opaque_payload_digest(backend, b"confined-retained-payload")
@@ -321,7 +323,7 @@ pub(crate) fn check_lmsn_three_way_transplant_and_pq_exterior<B: IntegrityTarget
         ),
         &kek_b,
         backend,
-        &nonces,
+        nonces.as_ref(),
     )
     .map_err(|_| fail(InvariantCheckKind::FailClosedConfinement, step, 1, 480))?;
 
@@ -658,7 +660,7 @@ pub(crate) fn check_trace_0x0405_and_confined_retained_ni<B: IntegrityTargetBack
     // World B performs a tampered Confined `LMSN` write + rejected unseal before identical Public
     // writes.
     let conf_kek = make_retained_kek(seed ^ 0x4321, 9, step, 490)?;
-    let nonces = CounterNonceSource::new(seed ^ 0x9876);
+    let nonces = backend.nonce_source_for_seed(seed ^ 0x9876);
     let canary_bytes = SYNTHETIC_CONFINED_CANARY_ASCII.as_bytes();
     let c_dig = compute_opaque_payload_digest(backend, canary_bytes)
         .map_err(|_| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?;
@@ -681,7 +683,7 @@ pub(crate) fn check_trace_0x0405_and_confined_retained_ni<B: IntegrityTargetBack
         ),
         &conf_kek,
         backend,
-        &nonces,
+        nonces.as_ref(),
     )
     .map_err(|_| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?;
     conf_lmsn[LMSN_HEADER_BYTES + 4] ^= 0xFF;
@@ -723,19 +725,26 @@ pub(crate) fn check_trace_0x0405_and_confined_retained_ni<B: IntegrityTargetBack
             .map_err(|_| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?;
     }
 
-    let dig_a = pub_a.leaf_refs()[0].node_blake3;
-    let dig_b = pub_b.leaf_refs()[0].node_blake3;
+    let dig_a = pub_a
+        .leaf_refs()
+        .first()
+        .ok_or_else(|| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?
+        .node_blake3;
+    let dig_b = pub_b
+        .leaf_refs()
+        .first()
+        .ok_or_else(|| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?
+        .node_blake3;
     let bytes_a = pub_store_a
         .get_blob(&public_retained_blob_key(&dig_a), 65_536)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        .map_err(|_| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?
+        .ok_or_else(|| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?;
     let bytes_b = pub_store_b
         .get_blob(&public_retained_blob_key(&dig_b), 65_536)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        .map_err(|_| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?
+        .ok_or_else(|| fail(InvariantCheckKind::ZeroBitNonInterference, step, 2, 490))?;
     if dig_a != dig_b
+        || bytes_a.is_empty()
         || bytes_a != bytes_b
         || bytes_b
             .windows(canary_bytes.len())

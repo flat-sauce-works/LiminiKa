@@ -466,7 +466,7 @@ fn broker_client_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
     );
     for rel in &rels[1..4] {
         q_slots
-            .write_confined_slot_atomic(rel, b"CORRUPTED", false)
+            .write_confined_slot_atomic(rel, b"CORRUPTED", true)
             .unwrap();
     }
 
@@ -557,7 +557,7 @@ fn broker_client_quarantined_suspend_must_not_spurious_wake_after_tick_7() {
             && dom.queued_restore_count() == 1
     );
     slots
-        .write_confined_slot_atomic("slots/s0.lmnkc", b"CORRUPTED_LMNKC", false)
+        .write_confined_slot_atomic("slots/s0.lmnkc", b"CORRUPTED_LMNKC", true)
         .unwrap();
 
     let mut broker = ResourceBroker::new(broker_policy(40, 80, 1, 2, 2)).unwrap();

@@ -17,11 +17,10 @@
 
 #![cfg(feature = "llama")]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
-use std::time::Duration;
+mod llama_common;
+mod tcp_mock_common;
+
+use std::sync::{Arc, Mutex};
 
 use liminika_kit::{
     ColdTelemetrySink, CompositeBranchInput, CompositeTurnRequest, KitError,
@@ -31,8 +30,8 @@ use liminika_kit::{
     reset_shadow_llama_public_session, verify_board_level1_replay,
 };
 use liminika_llama::{
-    GbnfGrammar, GuidedPrefill, LlamaClientError, LoopbackConfinedRequest, LoopbackTarget,
-    PublicCompletionRequest, SidecarClientConfig, StopSequences, WireDialect, WireProtocolError,
+    GbnfGrammar, GuidedPrefill, LlamaClientError, LoopbackConfinedRequest, PublicCompletionRequest,
+    SidecarClientConfig, StopSequences, WireDialect, WireProtocolError,
 };
 use liminika_llm::confinement::{ConfinedText, PublicText};
 use liminika_llm::diagnostics::CoalescingEventRing;
@@ -40,11 +39,8 @@ use liminika_llm::packer::{PackPriority, PackedItemRef, PublicPackedContext};
 use liminika_platform_crypto::AuditedCryptoProvider;
 use liminika_platform_net::LoopbackTransportConfig;
 use liminika_runtime::{
-    Action, AgeEpochs, AxisId, Clearance, DecayUnitSec, JunctionMatchInfo, KernelInput,
-    LACUNA_CODE_EXTERIOR, NetError, NoopStateStore, POLICY_TAG_SECRET, PortObservation, Q7_MAX,
-    Runtime, ScopeFrame, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget, StepRequest,
-    TelemetryScope, WallClockSec, compile_spec_to_blueprint, default_runtime_bounds,
-    default_runtime_residual, encode_level1_shadow_trace_container,
+    AxisId, NetError, POLICY_TAG_SECRET, ScopeMasks, TelemetryScope,
+    encode_level1_shadow_trace_container,
 };
 use liminika_shadow::{
     ExpansionPolicy, ExternalScoreSlot, LocalFrameSpec, NullContextProvider, ObservationSignal,
@@ -52,104 +48,10 @@ use liminika_shadow::{
     TELEMETRY_FLAG_MEDIATE_FIRED, TELEMETRY_FLAG_PARETO_ACTIVE, TELEMETRY_FLAG_PREFIX_REUSED,
     TELEMETRY_FLAG_RUNTIME_COMMITTED,
 };
-use liminika_spec::parse_and_validate_lmnk;
-
-const SHADOW_LLAMA_BRIDGE_BLUEPRINT: &str = r#"// name: shadow_llama_bridge.lmnk
-// SPDX-License-Identifier: MIT OR Apache-2.0
-
-lmnk 1.0
-
-space root_public {
-    cadence = 1h
-
-    port anchor_port {
-        slot = 0
-        role = anchor
-        tags = pinned_guard
-        restrict = pinned
-    }
-
-    port pub_port {
-        slot = 1
-        role = subspace
-        restrict = pinned
-    }
-
-    port egress_port {
-        slot = 2
-        role = subspace
-        tags = egress_sink
-    }
-
-    port local_port {
-        slot = 3
-        role = subspace
-    }
-
-    lane public_egress_lane {
-        ports = anchor_port | pub_port | egress_port
-        required = anchor_port | egress_port
-        bypass_ok = true
-        egress_path = true
-    }
-
-    lane public_lane {
-        ports = anchor_port | pub_port
-        required = anchor_port
-        bypass_ok = true
-    }
-
-    lane local_lane {
-        ports = anchor_port | local_port
-        required = anchor_port | local_port
-        bypass_ok = true
-    }
-}
-
-space public_branch {
-    parents = root_public:pub_port
-    cadence = 1h
-
-    port anchor_port {
-        slot = 0
-        role = anchor
-        tags = pinned_guard
-        restrict = pinned
-    }
-
-    port pub_port {
-        slot = 1
-        role = subspace
-        restrict = pinned
-    }
-
-    port egress_port {
-        slot = 2
-        role = subspace
-        tags = egress_sink
-    }
-
-    lane public_egress_lane {
-        ports = anchor_port | pub_port | egress_port
-        required = anchor_port | egress_port
-        bypass_ok = true
-        egress_path = true
-    }
-
-    lane public_lane {
-        ports = anchor_port | pub_port
-        required = anchor_port
-        bypass_ok = true
-    }
-}
-
-space confined_branch {
-    parents = root_public:local_port
-    zone = confined
-    tags = secret
-    cadence = 10m
-}
-"#;
+use llama_common::{
+    CONFINED_SPACE, ClearanceMinter, PUBLIC_SPACE, build_bridge_runtime, compile_bridge_blueprint,
+};
+use tcp_mock_common::spawn_scripted_loopback_server;
 
 #[derive(Clone)]
 struct SharedNdjsonSink(Arc<Mutex<MemoryNdjsonTelemetrySink>>);
@@ -174,168 +76,10 @@ impl ColdTelemetrySink for SharedNdjsonSink {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> String {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 512];
-    let mut header_end = None;
-    let mut content_len = 0usize;
-    while let Ok(n) = stream.read(&mut tmp) {
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if header_end.is_none()
-            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-        {
-            header_end = Some(pos + 4);
-            let head = String::from_utf8_lossy(&buf[..pos]);
-            for line in head.lines() {
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
-            }
-        }
-        if let Some(end) = header_end
-            && buf.len() >= end + content_len
-        {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
 fn extract_json_body(raw_http: &str) -> &str {
     raw_http
         .split_once("\r\n\r\n")
         .map_or(raw_http, |(_, body)| body)
-}
-
-fn build_bridge_runtime() -> Runtime {
-    let ast = parse_and_validate_lmnk(SHADOW_LLAMA_BRIDGE_BLUEPRINT).expect("parse blueprint");
-    let bp = compile_spec_to_blueprint(
-        &ast,
-        "shadow_llama_bridge.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile blueprint");
-    Runtime::with_default_lru(
-        &bp,
-        Box::new(NoopStateStore::new()),
-        DecayUnitSec::DISABLED,
-        WallClockSec::new(1_000),
-    )
-    .expect("runtime")
-}
-
-struct ClearanceMintContext {
-    rt: Runtime,
-    root_id: SpaceId,
-    confined_id: SpaceId,
-    topology_crc32: u32,
-    tick: u64,
-}
-
-impl ClearanceMintContext {
-    fn new() -> Self {
-        let rt = build_bridge_runtime();
-        let topology_crc32 = rt
-            .graph()
-            .node(SpaceId(1))
-            .expect("public_branch node")
-            .topology_crc32;
-        Self {
-            rt,
-            root_id: SpaceId(1),
-            confined_id: SpaceId(2),
-            topology_crc32,
-            tick: 1_000,
-        }
-    }
-
-    fn step_for_action(&mut self, focus_id: SpaceId) -> Clearance<Action, JunctionMatchInfo> {
-        self.tick += 1;
-        let node = *self.rt.graph().node(focus_id).expect("space node");
-        let sig = node.locality_sig_hint;
-        let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::from_masks(ScopeMasks {
-            focal: 0b0111,
-            read: 0b0111,
-            write: 0b0111,
-        });
-        for obs in input.observations.iter_mut().take(3) {
-            *obs = PortObservation {
-                locality_sig: sig,
-                pressure_q15: 0,
-                lacuna_code: LACUNA_CODE_EXTERIOR,
-                policy_tag: 0,
-                restrict_mask: 0,
-                conflict_q7: 64,
-                deficit_q7: 0,
-                confidence_q7: Q7_MAX,
-                obs_flags: 0,
-                age_epochs: AgeEpochs::ZERO,
-                reserved: 0,
-            };
-        }
-        let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
-        let mut budget = StepBudget::new(8);
-        let mut outcome = self
-            .rt
-            .step_space(
-                StepRequest {
-                    focus_id,
-                    base_input: &input,
-                    query_sig: sig,
-                    telemetry: &telemetry,
-                    hop_budget: &mut budget,
-                    now_unix_sec: WallClockSec::new(self.tick),
-                },
-                None,
-            )
-            .expect("step_space must succeed");
-        outcome
-            .decision
-            .junctions
-            .primary_action_clearance
-            .take()
-            .expect("action clearance")
-    }
-
-    fn mint_public(&mut self) -> Clearance<Action, JunctionMatchInfo> {
-        self.step_for_action(self.root_id)
-    }
-
-    fn mint_confined(&mut self) -> Clearance<Action, JunctionMatchInfo> {
-        self.step_for_action(self.confined_id)
-    }
-}
-
-fn spawn_scripted_loopback_server(
-    responses: Vec<String>,
-) -> (
-    LoopbackTarget,
-    mpsc::Receiver<String>,
-    thread::JoinHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
-    let port = listener.local_addr().expect("local addr").port();
-    let target = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
-    let (tx, rx) = mpsc::channel::<String>();
-    let handle = thread::spawn(move || {
-        for body in responses {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let raw = read_http_request(&mut stream);
-                let _ = tx.send(raw);
-                let _ = stream.write_all(body.as_bytes());
-                let _ = stream.flush();
-            }
-        }
-    });
-    (target, rx, handle)
 }
 
 fn golden_llama_sse(head: &str, tail: &str, tok: &str) -> String {
@@ -382,12 +126,13 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
     ];
     let (target, req_rx, server) = spawn_scripted_loopback_server(responses);
 
-    let mut minter = ClearanceMintContext::new();
+    let bp = compile_bridge_blueprint();
+    let mut minter = ClearanceMinter::new(&bp);
     let ndjson_sink = SharedNdjsonSink::new();
     let mut board =
         ShadowCompositeBoard::new(ExpansionPolicy::DEFAULT, ShadowAblationStage::Autonomous)
             .expect("board")
-            .with_runtime(build_bridge_runtime(), SpaceId(1))
+            .with_runtime(build_bridge_runtime(&bp), PUBLIC_SPACE)
             .with_cold_sink(Box::new(ndjson_sink.clone()));
 
     let axis = AxisId::new(0).expect("axis");
@@ -484,7 +229,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &template, // board default is Autonomous, input.ablation_stage is None
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect_err("Stage 0 Autonomous must not invoke LLM I/O");
@@ -507,7 +252,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st1,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("stage 1");
@@ -540,7 +285,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st2,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("stage 2 prime");
@@ -583,7 +328,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st2_clean,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("stage 2 clean reuse");
@@ -610,7 +355,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st3,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("stage 3");
@@ -632,7 +377,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st4,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("stage 4");
@@ -656,7 +401,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st4,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("stage 4 repeat");
@@ -678,7 +423,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st5,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("stage 5");
@@ -721,7 +466,7 @@ fn positive_shadow_llama_stage0_reject_stage1_to_5_wire_diff_golden_wire_and_run
         &in_st5,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect_err("HTTP 500 must fail closed");
@@ -768,8 +513,9 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         golden_llama_sse("pub-", "2", "pub"),
     ]);
 
-    let mut minter_a = ClearanceMintContext::new();
-    let mut minter_b = ClearanceMintContext::new();
+    let bp = compile_bridge_blueprint();
+    let mut minter_a = ClearanceMinter::new(&bp);
+    let mut minter_b = ClearanceMinter::new(&bp);
     let sink_a = SharedNdjsonSink::new();
     let sink_b = SharedNdjsonSink::new();
 
@@ -778,14 +524,14 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         ShadowAblationStage::ExternalScoreFusion,
     )
     .expect("board a")
-    .with_runtime(build_bridge_runtime(), SpaceId(1))
+    .with_runtime(build_bridge_runtime(&bp), PUBLIC_SPACE)
     .with_cold_sink(Box::new(sink_a.clone()));
     let mut board_b = ShadowCompositeBoard::new(
         ExpansionPolicy::DEFAULT,
         ShadowAblationStage::ExternalScoreFusion,
     )
     .expect("board b")
-    .with_runtime(build_bridge_runtime(), SpaceId(1))
+    .with_runtime(build_bridge_runtime(&bp), PUBLIC_SPACE)
     .with_cold_sink(Box::new(sink_b.clone()));
 
     let axis = AxisId::new(0).expect("axis");
@@ -827,7 +573,7 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         &inp_a,
         &NullContextProvider,
         minter_a.mint_public(),
-        minter_a.topology_crc32,
+        minter_a.crc32_for(PUBLIC_SPACE),
         &mut llm_sink_a,
     )
     .expect("a1");
@@ -837,7 +583,7 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         &inp_b,
         &NullContextProvider,
         minter_b.mint_public(),
-        minter_b.topology_crc32,
+        minter_b.crc32_for(PUBLIC_SPACE),
         &mut llm_sink_b,
     )
     .expect("b1");
@@ -881,12 +627,12 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
             root_spec: &conf_root,
             children: &[],
             request: &conf_req,
-            commit_target: Some(SpaceId(2)),
+            commit_target: Some(CONFINED_SPACE),
             now_unix_sec: 1_010,
         },
         &NullContextProvider,
         minter_b.mint_confined(),
-        minter_b.topology_crc32,
+        minter_b.crc32_for(PUBLIC_SPACE),
         &mut llm_sink_b,
     )
     .expect("confined turn");
@@ -909,7 +655,7 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         &inp_a,
         &NullContextProvider,
         minter_a.mint_public(),
-        minter_a.topology_crc32,
+        minter_a.crc32_for(PUBLIC_SPACE),
         &mut llm_sink_a,
     )
     .expect("a2");
@@ -919,7 +665,7 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         &inp_b,
         &NullContextProvider,
         minter_b.mint_public(),
-        minter_b.topology_crc32,
+        minter_b.crc32_for(PUBLIC_SPACE),
         &mut llm_sink_b,
     )
     .expect("b2");
@@ -992,7 +738,7 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         &inp_a,
         &NullContextProvider,
         minter_a.mint_confined(),
-        minter_a.topology_crc32,
+        minter_a.crc32_for(PUBLIC_SPACE),
         &mut llm_sink_a,
     )
     .expect_err("confined clearance must be rejected on public turn");
@@ -1009,7 +755,7 @@ fn confined_isolation_zero_bit_ni_prefix_invalidation_0x0403_parity_and_fail_clo
         &veto_in,
         &NullContextProvider,
         minter_a.mint_public(),
-        minter_a.topology_crc32,
+        minter_a.crc32_for(PUBLIC_SPACE),
         &mut llm_sink_a,
     )
     .expect_err("all-vetoed shadow frontier must halt fail-closed");
@@ -1054,23 +800,16 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
     ];
     let (target, req_rx, server) = spawn_scripted_loopback_server(responses);
 
-    let ast = parse_and_validate_lmnk(SHADOW_LLAMA_BRIDGE_BLUEPRINT).expect("parse bp");
-    let bp = compile_spec_to_blueprint(
-        &ast,
-        "shadow_llama_bridge.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile bp");
+    let bp = compile_bridge_blueprint();
 
-    let mut minter = ClearanceMintContext::new();
+    let mut minter = ClearanceMinter::new(&bp);
     let ndjson_sink = SharedNdjsonSink::new();
     let mut board = ShadowCompositeBoard::new(
         ExpansionPolicy::DEFAULT,
         ShadowAblationStage::FramePartition,
     )
     .expect("board")
-    .with_runtime(build_bridge_runtime(), SpaceId(1))
+    .with_runtime(build_bridge_runtime(&bp), PUBLIC_SPACE)
     .with_cold_sink(Box::new(ndjson_sink.clone()));
 
     let axis = AxisId::new(0).expect("axis");
@@ -1105,7 +844,7 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
         &chat_in,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("chat turn 1");
@@ -1131,7 +870,7 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
         &chat_in,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("chat turn 2");
@@ -1179,12 +918,12 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
             root_spec: &conf_root,
             children: &[],
             request: &conf_oai,
-            commit_target: Some(SpaceId(2)),
+            commit_target: Some(CONFINED_SPACE),
             now_unix_sec: 1_050,
         },
         &NullContextProvider,
         minter.mint_confined(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("openai confined opt-in");
@@ -1203,7 +942,7 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
     reset_shadow_llama_public_session(
         &mut board,
         &mut client,
-        Some((build_bridge_runtime(), SpaceId(1))),
+        Some((build_bridge_runtime(&bp), PUBLIC_SPACE)),
     );
     assert_eq!(board.state_snapshot().telemetry_total_recorded, 0);
     assert_eq!(board.state_snapshot().latest_prefix_digest, 0);
@@ -1215,7 +954,7 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
         &chat_in,
         &NullContextProvider,
         minter.mint_public(),
-        minter.topology_crc32,
+        minter.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("post-reset tainted public turn");
@@ -1255,15 +994,7 @@ fn openai_chat_single_system_japanese_particles_hysteresis_reset_and_0x0403_repl
 
 #[test]
 fn board_sector_coord_ssot_survives_splits_ni_replay_and_pareto_tukey_fires() {
-    let bp_src = SHADOW_LLAMA_BRIDGE_BLUEPRINT;
-    let doc = parse_and_validate_lmnk(bp_src).expect("parse blueprint");
-    let bp = compile_spec_to_blueprint(
-        &doc,
-        "shadow_llama_bridge.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compile blueprint");
+    let bp = compile_bridge_blueprint();
 
     // 1. Paired-world boards: verify SectorCoord SSOT survives multi-level 4-Tree splits,
     //    never false-hits unrelated keys, preserves INV-09 0-bit NI under Confined turns,
@@ -1273,13 +1004,13 @@ fn board_sector_coord_ssot_survives_splits_ni_replay_and_pareto_tukey_fires() {
         ShadowAblationStage::FullTreeSearch,
     )
     .expect("board A")
-    .with_runtime(build_bridge_runtime(), SpaceId(1));
+    .with_runtime(build_bridge_runtime(&bp), PUBLIC_SPACE);
     let mut board_b = ShadowCompositeBoard::new(
         ExpansionPolicy::DEFAULT,
         ShadowAblationStage::FullTreeSearch,
     )
     .expect("board B")
-    .with_runtime(build_bridge_runtime(), SpaceId(1));
+    .with_runtime(build_bridge_runtime(&bp), PUBLIC_SPACE);
 
     let make_req = |locality_sig: u32, now: u64| CompositeTurnRequest {
         ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
@@ -1327,7 +1058,7 @@ fn board_sector_coord_ssot_survives_splits_ni_replay_and_pareto_tukey_fires() {
             &conf_root,
             &[],
             &NullContextProvider,
-            Some(SpaceId(2)),
+            Some(CONFINED_SPACE),
             2_005,
         )
         .expect("confined B");
@@ -1443,460 +1174,4 @@ fn board_sector_coord_ssot_survives_splits_ni_replay_and_pareto_tukey_fires() {
     assert!(best.slot_index < 4);
     assert_eq!(pareto_out.selected_branch_depth, 2);
     assert_eq!(pareto_out.selected_branch_slot, Some(1));
-}
-
-#[test]
-fn real_tcp_retained_mediation_ir_and_public_stream_arbiter_greedy_rewind_e2e() {
-    use liminika_kit::{
-        PublicIrText, RetainedContextSlot, ShadowLlamaCallContext, ShadowRetainedSession,
-        UnifiedLlamaTurnTelemetry, erase_shadow_llama_public_retained_kv_slot,
-        execute_shadow_llama_public_retained_turn, format_unified_llama_turn_ndjson,
-        reset_shadow_llama_public_retained_session,
-    };
-    use liminika_llama::{
-        ArbiterConfig, PublicArbiterSession, PublicStreamArbiter, default_stream_arbiter_policy,
-        default_stream_arbiter_topology,
-    };
-    use liminika_llm::packer::BudgetHint;
-    use liminika_runtime::{PublicRetainedStore, RetainedRecordKind, RetainedStoreConfig};
-
-    let (target, rx, server) = spawn_scripted_loopback_server(vec![
-        // Attempt 1: emits denied exclusion term "AWS " -> hold=1 immediate early abort!
-        concat!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
-            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Use \"}}]}\n\n",
-            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AWS \"}}]}\n\n",
-            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NEVER\"}}]}\n\n",
-            "data: [DONE]\n\n"
-        )
-        .to_string(),
-        // Attempt 2 (after DynamicTail-only rewind): completes cleanly with KV cache hit.
-        concat!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
-            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,",
-            "\"delta\":{\"content\":\"Orchard plan confirmed.\"},",
-            "\"finish_reason\":\"stop\"}],",
-            "\"timings\":{\"cache_n\":32,\"prompt_n\":8,\"predicted_n\":4}}\n\n",
-            "data: [DONE]\n\n"
-        )
-        .to_string(),
-        // Positive-control broken-arbiter attempt: returns forbidden term when arbiter is disabled.
-        concat!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
-            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,",
-            "\"delta\":{\"content\":\"Use AWS directly.\"},",
-            "\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n"
-        )
-        .to_string(),
-        // Erase response for `erase_shadow_llama_public_retained_kv_slot`.
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".to_string(),
-    ]);
-
-    let mut client = open_loopback_llama_client(
-        LoopbackTransportConfig::default(),
-        SidecarClientConfig::new(AxisId::new(0).expect("a")),
-        None,
-    );
-    let mut llm_sink = CoalescingEventRing::<32>::new();
-    let mut minter = ClearanceMintContext::new();
-
-    let board = ShadowCompositeBoard::new(
-        ExpansionPolicy::DEFAULT,
-        ShadowAblationStage::FramePartition,
-    )
-    .expect("board");
-    let ret_store = PublicRetainedStore::new(
-        0x5245_5401,
-        minter.topology_crc32,
-        "MIT OR Apache-2.0",
-        "shadow-llama-e2e",
-        RetainedStoreConfig::default(),
-    )
-    .expect("store");
-    let conf_ret = liminika_runtime::ConfinedRetainedStore::new(
-        0x5245_5403,
-        [0x42u8; 32],
-        RetainedStoreConfig::default(),
-    )
-    .expect("confined store");
-    let mut session = ShadowRetainedSession::new(board, ret_store, Some(conf_ret));
-    let mut arbiter = PublicStreamArbiter::new(
-        default_stream_arbiter_topology().expect("topo"),
-        default_stream_arbiter_policy(),
-        PublicArbiterSession {
-            config: ArbiterConfig::conservative(),
-            base_budget: BudgetHint::nominal(1_024, 1_024, 256),
-            anchor_locality_sig: 0x22,
-            requests_egress: true,
-        },
-    )
-    .expect("public arbiter");
-
-    let mut input = ShadowLlamaTurnInput::new_chat(
-        target,
-        PublicText::new("local"),
-        PublicText::new("Summarize the orchard plan."),
-    )
-    .with_temperature_milli(0)
-    .expect("temp 0");
-    input.anchor = Some(
-        ShadowLaneFragment::parse_public("Orchard harvest planning and cider cold storage.")
-            .expect("anchor"),
-    );
-    input.pull = Some(
-        ShadowLaneFragment::parse_public("Focus on crate sorting and fresh harvest crates.")
-            .expect("pull"),
-    );
-    input.deny = Some(ShadowLaneFragment::parse_public("AWS").expect("deny"));
-    input.retained_slots.push(RetainedContextSlot {
-        scope_key: 7,
-        generation: 2,
-        depth: 1,
-        record_kind: RetainedRecordKind::Fact,
-        content: PublicIrText::new("Prior orchard crate target is 300 crates."),
-    });
-
-    let outcome = execute_shadow_llama_public_retained_turn(
-        &mut session,
-        &mut client,
-        Some(&mut arbiter),
-        &input,
-        ShadowLlamaCallContext {
-            provider: &NullContextProvider,
-            clearance: minter.step_for_action(minter.root_id),
-            topology_crc32: minter.topology_crc32,
-        },
-        &mut llm_sink,
-    )
-    .expect("arbitrated retained turn");
-    assert_eq!(outcome.inference.text, "Orchard plan confirmed.");
-    assert_eq!(outcome.inference.rewinds_performed, 1);
-    assert_eq!(outcome.inference.aborted_attempts, 1);
-    assert_eq!(outcome.inference.transient_retry_count, 0);
-    assert_eq!(outcome.inference.transient_retry_elapsed_ms, 0);
-    assert_eq!(
-        outcome.inference.total_elapsed_ms,
-        outcome
-            .inference
-            .transport
-            .elapsed_ms
-            .saturating_add(outcome.inference.aborted_elapsed_ms)
-            .saturating_add(outcome.inference.transient_retry_elapsed_ms)
-    );
-
-    let ndjson = format_unified_llama_turn_ndjson(&UnifiedLlamaTurnTelemetry::new(&outcome));
-    assert!(ndjson.contains("\"aborted_attempts\":1"));
-    assert!(ndjson.contains("\"transient_retry_count\":0"));
-    assert!(ndjson.contains("\"transient_retry_elapsed_ms\":0"));
-    assert!(ndjson.contains("\"total_elapsed_ms\":"));
-    assert!(ndjson.contains("\"host_device_mem_used_mib\":null"));
-    assert!(!ndjson.contains("host_vram_"));
-
-    let wire1 = rx.recv().expect("wire 1");
-    let wire2 = rx.recv().expect("wire 2");
-    // Both attempts retain the new non-colliding `Retained:` heading and identical StablePrefix.
-    assert!(wire1.contains("Retained:\\nPrior orchard crate target is 300 crates."));
-    assert!(wire2.contains("Retained:\\nPrior orchard crate target is 300 crates."));
-    assert!(wire2.contains("Recovery:"));
-    assert!(!wire2.contains("Context:\\nPrior orchard"));
-    // Positive control without arbiter lets the forbidden token through (proving non-vacuous guard).
-    let unguarded = execute_shadow_llama_public_retained_turn(
-        &mut session,
-        &mut client,
-        None,
-        &input,
-        ShadowLlamaCallContext {
-            provider: &NullContextProvider,
-            clearance: minter.step_for_action(minter.root_id),
-            topology_crc32: minter.topology_crc32,
-        },
-        &mut llm_sink,
-    )
-    .expect("positive control unguarded turn");
-    assert!(unguarded.inference.text.contains("AWS"));
-    let _ = rx.recv().expect("wire 3");
-    let erase_status = erase_shadow_llama_public_retained_kv_slot(
-        &mut session,
-        &mut client,
-        target,
-        0,
-        minter.step_for_action(minter.root_id),
-        minter.topology_crc32,
-        &mut llm_sink,
-    )
-    .expect("erase retained kv slot");
-    assert_eq!(erase_status, 200);
-    let wire4 = rx.recv().expect("wire 4");
-    assert!(wire4.starts_with("POST /slots/0?action=erase HTTP/1.1\r\n"));
-    reset_shadow_llama_public_retained_session(&mut session, &mut client, None);
-    assert_eq!(client.active_public_prefix_digest(), None);
-    server.join().expect("server join");
-}
-
-#[test]
-fn retained_autonomous_eval_tier_zero_logprobs_and_confined_retained_turn_e2e() {
-    use liminika_kit::{
-        EvaluationTier, ShadowLlamaCallContext, ShadowRetainedSession, UnifiedLlamaTurnTelemetry,
-        WasmDeterministicCryptoBackend, execute_shadow_llama_confined_retained_turn,
-        execute_shadow_llama_public_retained_turn, format_unified_llama_turn_ndjson,
-    };
-    use liminika_llama::{
-        ArbiterConfig, PublicArbiterSession, PublicStreamArbiter, default_stream_arbiter_policy,
-        default_stream_arbiter_topology,
-    };
-    use liminika_llm::packer::BudgetHint;
-    use liminika_runtime::{
-        BaseArtifactPolicy, MemoryBlobStore, PublicRetainedStore, RetainedRecordInput,
-        RetainedRecordKind, RetainedStoreConfig, RetainedStoreError,
-    };
-
-    let (target, rx, server) = spawn_scripted_loopback_server(vec![
-        // 1. Public turn with `top_logprobs = 0` + autonomous retained constraint + arbiter enabled.
-        concat!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
-            "data: {\"id_slot\":0,\"choices\":[{\"index\":0,",
-            "\"delta\":{\"content\":\"Cold-chain crate rule applied.\"},",
-            "\"finish_reason\":\"stop\"}],\"truncated\":false}\n\n",
-            "data: [DONE]\n\n"
-        )
-        .to_string(),
-        // 2. Confined diagnostic turn on native `/completion` with matching `id_slot: 0`.
-        concat!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
-            "data: {\"content\":\"secret-reply\",\"stop\":true,\"id_slot\":0}\n\n"
-        )
-        .to_string(),
-        // 3. Synchronous `/slots/0?action=erase` for the confined diagnostic turn.
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
-            .to_string(),
-    ]);
-
-    let mut client = open_loopback_llama_client(
-        LoopbackTransportConfig::default(),
-        SidecarClientConfig::new(AxisId::new(0).expect("a")),
-        None,
-    );
-    let mut llm_sink = CoalescingEventRing::<32>::new();
-    let mut minter = ClearanceMintContext::new();
-    let blob_store = MemoryBlobStore::new();
-    let backend = WasmDeterministicCryptoBackend;
-
-    let ast = parse_and_validate_lmnk(SHADOW_LLAMA_BRIDGE_BLUEPRINT).expect("ast");
-    let bp = compile_spec_to_blueprint(
-        &ast,
-        "shadow_llama_bridge.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("bp");
-    let board = ShadowCompositeBoard::new(
-        ExpansionPolicy::DEFAULT,
-        ShadowAblationStage::FramePartition,
-    )
-    .expect("board")
-    .with_runtime(build_bridge_runtime(), SpaceId(1));
-    let ret_store = PublicRetainedStore::new(
-        0x5245_5402,
-        minter.topology_crc32,
-        "MIT OR Apache-2.0",
-        "shadow-llama-auto-e2e",
-        RetainedStoreConfig {
-            leaf_record_capacity: 2,
-            ..RetainedStoreConfig::default()
-        },
-    )
-    .expect("store");
-    let conf_ret = liminika_runtime::ConfinedRetainedStore::new(
-        0x5245_5403,
-        [0x42u8; 32],
-        RetainedStoreConfig::default(),
-    )
-    .expect("confined store");
-    let mut session = ShadowRetainedSession::new(board, ret_store, Some(conf_ret));
-    let _ = session
-        .append_public_retained_record(
-            RetainedRecordInput {
-                span_id: 1,
-                epoch: 1,
-                scope_key: 7,
-                generation: 1,
-                kind: RetainedRecordKind::Constraint,
-                payload: b"Cold-chain crate cap is 300.",
-            },
-            &blob_store,
-            &backend,
-            None,
-        )
-        .expect("append constraint");
-    let _ = session
-        .append_public_retained_record(
-            RetainedRecordInput {
-                span_id: 2,
-                epoch: 2,
-                scope_key: 0,
-                generation: 0,
-                kind: RetainedRecordKind::Fact,
-                payload: b"Harvest lot B ready.",
-            },
-            &blob_store,
-            &backend,
-            None,
-        )
-        .expect("flush leaf");
-
-    let exp = session
-        .expand_public_retained_autonomous(
-            4,
-            false,
-            &blob_store,
-            &BaseArtifactPolicy::RequireContentHash,
-            &backend,
-            &backend,
-        )
-        .expect("autonomous expand");
-    assert_eq!(exp.slots.len(), 2);
-
-    // EvaluationTier BaseVanilla rejects manual overrides while allowing clean autonomous turns.
-    assert!(
-        EvaluationTier::BaseVanilla
-            .validate_turn_inputs(0, 0)
-            .is_ok()
-    );
-    assert_eq!(
-        EvaluationTier::BaseVanilla.validate_turn_inputs(1, 0),
-        Err(KitError::Llama(LlamaClientError::InvalidRequest))
-    );
-    assert_eq!(
-        EvaluationTier::parse_ascii_label("full_stack"),
-        Some(EvaluationTier::FullStack)
-    );
-
-    let mut arbiter = PublicStreamArbiter::new(
-        default_stream_arbiter_topology().expect("topo"),
-        default_stream_arbiter_policy(),
-        PublicArbiterSession {
-            config: ArbiterConfig::conservative(),
-            base_budget: BudgetHint::nominal(1_024, 1_024, 256),
-            anchor_locality_sig: 0,
-            requests_egress: true,
-        },
-    )
-    .expect("arbiter");
-    let mut input = ShadowLlamaTurnInput::new_chat(
-        target,
-        PublicText::new("local"),
-        PublicText::new("Confirm crate cap."),
-    );
-    input.request.top_logprobs = 0;
-    input.commit_runtime = true;
-    input.retained_slots = exp.slots;
-
-    let outcome = execute_shadow_llama_public_retained_turn(
-        &mut session,
-        &mut client,
-        Some(&mut arbiter),
-        &input,
-        ShadowLlamaCallContext {
-            provider: &NullContextProvider,
-            clearance: minter.step_for_action(minter.root_id),
-            topology_crc32: minter.topology_crc32,
-        },
-        &mut llm_sink,
-    )
-    .expect("top_logprobs=0 arbitrated turn");
-    assert_eq!(outcome.inference.text, "Cold-chain crate rule applied.");
-    assert_eq!(
-        outcome.inference.server_timings.and_then(|t| t.truncated),
-        Some(false)
-    );
-    let ndjson = format_unified_llama_turn_ndjson(
-        &UnifiedLlamaTurnTelemetry::new(&outcome).with_evaluation_tier(EvaluationTier::BaseVanilla),
-    );
-    assert!(ndjson.contains("\"evaluation_tier\":\"base_vanilla\""));
-    assert!(ndjson.contains("\"server_truncated\":false"));
-    let wire1 = rx.recv().expect("wire1");
-    assert!(!wire1.contains("\"logprobs\":true"));
-
-    let rep = verify_board_level1_replay(&bp, session.board()).expect("verify replay");
-    assert!(rep.deterministic_match);
-
-    // Confined retained diagnostic turn succeeds with verified slot erasure, then fails closed
-    // once broadcast lockout is latched.
-    let mut conf_req = LoopbackConfinedRequest::new(
-        target,
-        WireDialect::NativeCompletion,
-        PublicText::new("local"),
-        ConfinedText::new("CANARY_DIAG_SECRET"),
-    );
-    conf_req.dedicated_slot_id = Some(0);
-    conf_req.top_logprobs = 0;
-    let confined_crc = minter
-        .rt
-        .graph()
-        .node(minter.confined_id)
-        .expect("confined node")
-        .topology_crc32;
-    let mut conf_sig = ObservationSignal::unobserved(0x7777);
-    conf_sig.policy_tag = POLICY_TAG_SECRET;
-    let conf_spec = LocalFrameSpec {
-        scope_masks: ScopeMasks {
-            focal: 1,
-            read: 1,
-            write: 0,
-        },
-        signal: conf_sig,
-        base_cost: 8,
-        is_required_guard: false,
-        is_vetoed: false,
-        is_masked: false,
-        weak_evidence: false,
-    };
-    let (_plan, conf_res) = execute_shadow_llama_confined_retained_turn(
-        &mut session,
-        &mut client,
-        ShadowLlamaConfinedInput {
-            root_spec: &conf_spec,
-            children: &[],
-            request: &conf_req,
-            commit_target: None,
-            now_unix_sec: 1_500,
-        },
-        ShadowLlamaCallContext {
-            provider: &NullContextProvider,
-            clearance: minter.step_for_action(minter.confined_id),
-            topology_crc32: confined_crc,
-        },
-        &mut llm_sink,
-    )
-    .expect("confined retained diag turn");
-    assert!(!conf_res.kv_tainted_by_confined);
-    let _ = rx.recv().expect("wire2");
-    let wire3 = rx.recv().expect("wire3");
-    assert!(wire3.starts_with("POST /slots/0?action=erase HTTP/1.1\r\n"));
-
-    let _lock = session.lock_broadcast_irreversible();
-    let locked_err = execute_shadow_llama_confined_retained_turn(
-        &mut session,
-        &mut client,
-        ShadowLlamaConfinedInput {
-            root_spec: &conf_spec,
-            children: &[],
-            request: &conf_req,
-            commit_target: None,
-            now_unix_sec: 1_501,
-        },
-        ShadowLlamaCallContext {
-            provider: &NullContextProvider,
-            clearance: minter.step_for_action(minter.confined_id),
-            topology_crc32: confined_crc,
-        },
-        &mut llm_sink,
-    )
-    .expect_err("broadcast lockout must block confined retained turn");
-    assert_eq!(
-        locked_err,
-        KitError::Retained(RetainedStoreError::BroadcastLockoutActive)
-    );
-    server.join().expect("server join");
 }

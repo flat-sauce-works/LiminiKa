@@ -478,6 +478,17 @@ mod tests {
                 .unwrap_err(),
             CoreCryptoError::SignatureVerificationFailed
         );
+        assert_eq!(
+            provider
+                .verify_strict(
+                    SigScheme::Ed25519,
+                    wrong_kp.verifying_key().as_slice(),
+                    b"hello-world",
+                    &sig,
+                )
+                .map_err(CryptoError::from),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
         // Truncated/oversized key and signature slices fail closed.
         assert_eq!(
             provider

@@ -115,10 +115,13 @@ impl KitError {
             StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed) => {
                 IntegrityError::RngFailed
             }
+            StorageError::IntegrityUndefined(_) | StorageError::EphemeralPersistDenied => {
+                IntegrityError::MalformedPayload
+            }
             StorageError::AlreadyExists => IntegrityError::Io(std::io::ErrorKind::AlreadyExists),
             StorageError::Acl(e) => IntegrityError::Acl(e),
             StorageError::TransientIo(kind) => IntegrityError::Io(kind),
-            _ => IntegrityError::Io(std::io::ErrorKind::Other),
+            _ => IntegrityError::MalformedPayload,
         }
     }
 }

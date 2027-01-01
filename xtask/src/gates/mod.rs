@@ -14,6 +14,7 @@ mod axioms;
 mod axioms_ea04;
 mod axioms_ea04_scrub;
 mod boundary_coverage;
+mod boundary_test_index;
 mod c_header_parity;
 mod constitution;
 mod dag;

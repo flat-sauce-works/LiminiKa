@@ -1498,5 +1498,26 @@ mod tests {
             zero_cfg.connect_inner_within(ep, None).unwrap_err(),
             NetError::DeadlineExceeded
         );
+
+        // Real production paths for NetError::{Io, ConnectFailed} via loopback socket lifecycle.
+        let bind_spec =
+            LoopbackBindSpec::parse_numeric_loopback_allow_ephemeral("127.0.0.1:0").expect("spec");
+        let cfg = LoopbackListenerConfig::conservative();
+        let listener = TcpLoopbackListener::bind(bind_spec, cfg).expect("bind ephemeral");
+        let bound_ep = listener.local_endpoint();
+        let dup_spec = LoopbackBindSpec::parse_numeric_loopback_allow_ephemeral(&format!(
+            "127.0.0.1:{}",
+            bound_ep.port()
+        ))
+        .expect("dup spec");
+        assert!(matches!(
+            TcpLoopbackListener::bind(dup_spec, cfg),
+            Err(NetError::Io(_))
+        ));
+        drop(listener);
+        assert!(matches!(
+            conn.connect_inner_within(bound_ep, Some(500)),
+            Err(NetError::ConnectFailed(_))
+        ));
     }
 }

@@ -791,4 +791,36 @@ mod tests {
         assert_eq!(sidecar_text_locality_sig(" \n\t "), 0);
         assert_ne!(sidecar_text_locality_sig("x"), 0);
     }
+
+    #[test]
+    fn classify_runtime_error_maps_all_slot_hook_error_kinds_deterministically() {
+        assert_eq!(
+            classify_runtime_error(&LlmRuntimeError::UnregisteredSlot {
+                space: Some(SpaceId(0)),
+                slot: None,
+            }),
+            SlotHookErrorKind::Unavailable
+        );
+        assert_eq!(
+            classify_runtime_error(&LlmRuntimeError::InvalidCacheExtension),
+            SlotHookErrorKind::Incompatible
+        );
+        assert_eq!(
+            classify_runtime_error(&LlmRuntimeError::SlotConstructionFailed(ExecutorSlotId(0))),
+            SlotHookErrorKind::Corrupted
+        );
+        assert_eq!(
+            classify_runtime_error(&LlmRuntimeError::Io {
+                kind: std::io::ErrorKind::BrokenPipe,
+                slot: None,
+            }),
+            SlotHookErrorKind::Io
+        );
+        assert_eq!(
+            classify_runtime_error(&LlmRuntimeError::Runtime(
+                liminika_runtime::RuntimeError::CasPreconditionFailed
+            )),
+            SlotHookErrorKind::Other
+        );
+    }
 }

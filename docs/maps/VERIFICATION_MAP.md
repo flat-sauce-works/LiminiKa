@@ -12,7 +12,7 @@ Human["Human Maintainer<br/>(Amendment Sovereignty)"]
 subgraph StaticEnvelope["Static Verification Envelope (xtask/src/envelope/)"]
 EnvData["envelope/{allowlist,axioms,boundary_cells,excisions,invariants,policy,wire,workspace}.rs<br/>(23 invariants, 168 typed anchors)"]
 Scanner["scanner/{c_header,const_extract,crypto,json,manifest,polyglot,repo_tree,rust_ir}.rs<br/>scanner/{rust_lex,text_match,workflow_yaml}.rs<br/>(Generic Zero-Dep Conformance Primitives)"]
-Gates["gates/{allowlist,axioms,axioms_ea04,axioms_ea04_scrub,boundary_coverage,c_header_parity}.rs<br/>gates/{constitution,dag,dead_audit,excisions,integrity_audit,passport}.rs<br/>gates/{polyglot_terminal,purity,purity_metadata,tree_audit,verification,wire_audit}.rs<br/>gates/{workflow_audit,workflow_ci_parity}.rs<br/>(Read-Only Checks + Positive Controls)"]
+Gates["gates/{allowlist,axioms,axioms_ea04,axioms_ea04_scrub,boundary_coverage,boundary_test_index}.rs<br/>gates/{c_header_parity,constitution,dag,dead_audit,excisions,integrity_audit}.rs<br/>gates/{passport,polyglot_terminal,purity,purity_metadata,tree_audit,verification}.rs<br/>gates/{wire_audit,workflow_audit,workflow_ci_parity}.rs<br/>(Read-Only Checks + Positive Controls)"]
 Render["render/{abi_manifest,allowlist_map,architecture_map,benchmarks,boundary_cell_map,excision_map,verification_map}.rs<br/>(Write-Only Sinks)"]
 end
 subgraph DynamicEnvelope["Dynamic Verification Envelope (whole_view_dst + diff + fault injection)"]

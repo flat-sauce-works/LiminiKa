@@ -12,8 +12,8 @@ use liminika_runtime::{
     ArtifactOriginKind, ArtifactProvenance, BaseArtifactError, BaseArtifactPolicy,
     CONTAINER_DOMAIN_TAG_CORE, CONTAINER_DOMAIN_TAG_FORK_MIN, CONTAINER_FLAG_LOCAL,
     CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_PROFILE_BASE, CallerDecidedPolicy, ContainerView,
-    HashScheme, IntegrityPolicy, IntegrityState, KeyTrust, LMNKP_ENTRY_BASE, LMNKP_ENTRY_SOURCE,
-    Lacuna, LmnkPackageBuilder, LmnkPackageError, OfficialPermissivePolicy, ParentChainState,
+    HashScheme, IntegrityPolicy, IntegrityState, KeyTrust, LMNKP_ENTRY_BASE, Lacuna,
+    LmnkPackageBuilder, LmnkPackageError, OfficialPermissivePolicy, ParentChainState,
     SECTION_KIND_CONTENT_HASH, SECTION_KIND_PROVENANCE, SECTION_KIND_SIGNATURE, SectionInput,
     SigScheme, SigningKeyPort, Unclassified, VerifyingPublicKey, encode_container,
     encode_lmnkb_unsigned, encode_lmnkb_with_port, pack_lmnk_bytes_with_base_to_lmnkp_with_port,
@@ -625,34 +625,45 @@ pub(crate) fn check_package_four_element_and_cache_reject<B: IntegrityTargetBack
 
     // 4. 1-bit tamper inside embedded base.lmnkb payload inside .lmnkp fails closed.
     let mut tampered_pkg = pkg4;
-    if let Some(base_entry) = verified
+    let Some(base_entry) = verified
         .archive
         .entries()
         .iter()
         .find(|e| e.name == LMNKP_ENTRY_BASE)
+    else {
+        return Err(fail(
+            InvariantCheckKind::FailClosedConfinement,
+            step,
+            1,
+            475,
+        ));
+    };
+    let flip_at = base_entry.data_offset + base_entry.data_len.saturating_sub(1);
+    if flip_at >= tampered_pkg.len() {
+        return Err(fail(
+            InvariantCheckKind::FailClosedConfinement,
+            step,
+            1,
+            475,
+        ));
+    }
+    tampered_pkg[flip_at] ^= 0x01;
+    if verify_lmnkp_with_port(
+        tampered_pkg,
+        &IntegrityPolicy::RequireSignature(vk.clone()),
+        backend,
+        backend,
+    )
+    .is_ok()
     {
-        let flip_at = base_entry.data_offset + base_entry.data_len.saturating_sub(1);
-        if flip_at < tampered_pkg.len() {
-            tampered_pkg[flip_at] ^= 0x01;
-        }
-        if verify_lmnkp_with_port(
-            tampered_pkg,
-            &IntegrityPolicy::RequireSignature(vk.clone()),
-            backend,
-            backend,
-        )
-        .is_ok()
-        {
-            return Err(fail(
-                InvariantCheckKind::FailClosedConfinement,
-                step,
-                1,
-                475,
-            ));
-        }
+        return Err(fail(
+            InvariantCheckKind::FailClosedConfinement,
+            step,
+            1,
+            475,
+        ));
     }
 
-    let _ = LMNKP_ENTRY_SOURCE;
     hits.pre_body_zero_byte_rejects = hits.pre_body_zero_byte_rejects.saturating_add(1);
     Ok(())
 }

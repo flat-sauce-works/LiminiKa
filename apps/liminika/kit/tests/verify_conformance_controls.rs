@@ -350,6 +350,10 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
         VerifyTargetKind::from_ascii_label("gateway"),
         Some(VerifyTargetKind::Gateway)
     );
+    assert_eq!(
+        VerifyTargetKind::from_ascii_label("integrity"),
+        Some(VerifyTargetKind::Integrity)
+    );
     assert_eq!(VerifyTargetKind::from_ascii_label("unknown"), None);
 
     // Target 1: RuntimeMirrorTarget must hit shared confined commits, 0x0403 replays, Lv.0 checks,
@@ -405,6 +409,29 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
     assert!(gw_hits.pre_body_zero_byte_rejects >= 6);
     assert!(gw_hits.fail_closed_veto_checks > 0);
 
+    // Target 4: IntegrityVerifyTarget must hit real cryptographic tamper checks, 0x0405/0x0403
+    // replays, PQ Exterior Lv.0 checks, and paired-world Confined tamper NI.
+    let int_report = run_builtin_conformance_suite(
+        VerifyTargetSelector::Integrity,
+        VerifySuiteConfig {
+            start_seed: 0,
+            seed_count: 1,
+            steps_per_seed: 24,
+            ddmin_max_evals: DEFAULT_CONFORMANCE_DDMIN_EVALS,
+        },
+    );
+    assert!(
+        int_report.passed,
+        "built-in integrity target failed: {int_report:?}"
+    );
+    assert_eq!(int_report.targets_evaluated, 1);
+    let int_hits = int_report.hit_counts;
+    assert!(int_hits.shared_confined_interventions > 0);
+    assert!(int_hits.non_empty_level1_replays > 0);
+    assert!(int_hits.pre_body_zero_byte_rejects > 0);
+    assert!(int_hits.lv0_reference_checks > 0);
+    assert!(int_hits.fail_closed_veto_checks > 0);
+
     let cfg = VerifySuiteConfig {
         start_seed: 10,
         seed_count: 4,
@@ -413,14 +440,14 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
     };
     let report = run_builtin_conformance_suite(VerifyTargetSelector::All, cfg);
     assert!(report.passed, "built-in targets failed: {report:?}");
-    assert_eq!(report.targets_evaluated, 3);
+    assert_eq!(report.targets_evaluated, 4);
     assert_eq!(report.seeds_evaluated, 4);
-    assert_eq!(report.total_ops_executed, 3 * 4 * 20);
-    assert!(report.hit_counts.shared_confined_interventions >= 12);
-    assert!(report.hit_counts.non_empty_level1_replays >= 12);
-    assert!(report.hit_counts.pre_body_zero_byte_rejects >= 24);
-    assert!(report.hit_counts.lv0_reference_checks >= 4);
-    assert!(report.hit_counts.fail_closed_veto_checks >= 12);
+    assert_eq!(report.total_ops_executed, 4 * 4 * 20);
+    assert!(report.hit_counts.shared_confined_interventions >= 16);
+    assert!(report.hit_counts.non_empty_level1_replays >= 16);
+    assert!(report.hit_counts.pre_body_zero_byte_rejects >= 28);
+    assert!(report.hit_counts.lv0_reference_checks >= 8);
+    assert!(report.hit_counts.fail_closed_veto_checks >= 16);
 
     let json = format_conformance_suite_json(&report);
     assert!(json.contains("\"ok\": true"));
@@ -431,9 +458,17 @@ fn pillar2_builtin_targets_hit_count_guard_proves_non_vacuous_execution() {
     assert_eq!(find_host_path_fragment(&json), None);
 
     let text = format_conformance_suite_text(&report);
-    assert!(text.starts_with("VERIFY_OK target=all targets=3 "));
+    assert!(text.starts_with("VERIFY_OK target=all targets=4 "));
     assert!(text.contains("hits(confined="));
     assert_eq!(find_host_path_fragment(&text), None);
+
+    // Defensive formatting check: `passed: false` without `failure_report` must not emit `ok: true`.
+    let mut failed_no_detail = report.clone();
+    failed_no_detail.passed = false;
+    assert!(format_conformance_suite_json(&failed_no_detail).contains("\"ok\": false"));
+    assert!(
+        format_conformance_suite_text(&failed_no_detail).starts_with("VERIFY_FAIL target=all ")
+    );
 }
 
 #[test]

@@ -19,6 +19,9 @@
 
 #![cfg(feature = "llama")]
 
+mod fs_common;
+mod llama_common;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -26,8 +29,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use fs_common::TempDirGuard;
 use liminika_kit::{
     AppSandboxTarget, CompositeBranchInput, FsNdjsonTelemetrySink, KitError,
     MemoryNdjsonTelemetrySink, PublicHostAxisSnapshot, SandboxContractConfig, SandboxPhaseSnapshot,
@@ -46,108 +50,11 @@ use liminika_llama::{
 use liminika_llm::confinement::{ConfinedText, PublicText};
 use liminika_llm::diagnostics::{CoalescingEventRing, LatencyPressureConfig};
 use liminika_platform_net::LoopbackTransportConfig;
-use liminika_runtime::{
-    Action, AgeEpochs, AxisId, Clearance, DecayUnitSec, GraphBlueprint, JunctionMatchInfo,
-    KernelInput, LACUNA_CODE_EXTERIOR, NoopStateStore, POLICY_TAG_SECRET, PortObservation, Q7_MAX,
-    Runtime, ScopeFrame, ScopeMasks, SpaceId, StaticTelemetrySource, StepBudget, StepRequest,
-    WallClockSec, compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual,
-};
+use liminika_runtime::{AxisId, GraphBlueprint, POLICY_TAG_SECRET, ScopeMasks};
 use liminika_shadow::{ExpansionPolicy, LocalFrameSpec, NullContextProvider, ObservationSignal};
-use liminika_spec::parse_and_validate_lmnk;
-
-const SANDBOX_BLUEPRINT: &str = r#"// name: app_sandbox.lmnk
-// SPDX-License-Identifier: MIT OR Apache-2.0
-
-lmnk 1.0
-
-space root_public {
-    cadence = 1h
-
-    port anchor_port {
-        slot = 0
-        role = anchor
-        tags = pinned_guard
-        restrict = pinned
-    }
-
-    port pub_port {
-        slot = 1
-        role = subspace
-        restrict = pinned
-    }
-
-    port egress_port {
-        slot = 2
-        role = subspace
-        tags = egress_sink
-    }
-
-    port local_port {
-        slot = 3
-        role = subspace
-    }
-
-    lane public_egress_lane {
-        ports = anchor_port | pub_port | egress_port
-        required = anchor_port | egress_port
-        bypass_ok = true
-        egress_path = true
-    }
-
-    lane local_lane {
-        ports = anchor_port | local_port
-        required = anchor_port | local_port
-        bypass_ok = true
-    }
-}
-
-space public_branch {
-    parents = root_public:pub_port
-    cadence = 1h
-
-    port anchor_port {
-        slot = 0
-        role = anchor
-        tags = pinned_guard
-        restrict = pinned
-    }
-
-    port pub_port {
-        slot = 1
-        role = subspace
-        restrict = pinned
-    }
-
-    port egress_port {
-        slot = 2
-        role = subspace
-        tags = egress_sink
-    }
-
-    lane public_egress_lane {
-        ports = anchor_port | pub_port | egress_port
-        required = anchor_port | egress_port
-        bypass_ok = true
-        egress_path = true
-    }
-
-    lane public_lane {
-        ports = anchor_port | pub_port
-        required = anchor_port
-        bypass_ok = true
-    }
-}
-
-space confined_branch {
-    parents = root_public:local_port
-    zone = confined
-    tags = secret
-    cadence = 10m
-}
-"#;
-
-const PUBLIC_SPACE: SpaceId = SpaceId(1);
-const CONFINED_SPACE: SpaceId = SpaceId(2);
+use llama_common::{
+    CONFINED_SPACE, ClearanceMinter, PUBLIC_SPACE, build_bridge_runtime, compile_bridge_blueprint,
+};
 
 struct ScriptedTcpReply {
     pre_first_chunk_delay_ms: u64,
@@ -311,126 +218,6 @@ fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     CapturedHttpRequest { request_line, body }
 }
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "lmnk_app_sandbox_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-struct ClearanceMint {
-    rt: Runtime,
-    topology_crc32: u32,
-    tick: u64,
-}
-
-impl ClearanceMint {
-    fn new(bp: &GraphBlueprint) -> Self {
-        let rt = new_runtime(bp);
-        let topology_crc32 = rt.graph().node(PUBLIC_SPACE).expect("pub").topology_crc32;
-        Self {
-            rt,
-            topology_crc32,
-            tick: 2_000,
-        }
-    }
-
-    fn step_for_action(&mut self, focus_id: SpaceId) -> Clearance<Action, JunctionMatchInfo> {
-        self.tick += 1;
-        let node = *self.rt.graph().node(focus_id).expect("space node");
-        let sig = node.locality_sig_hint;
-        let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::from_masks(ScopeMasks {
-            focal: 0b0111,
-            read: 0b0111,
-            write: 0b0111,
-        });
-        for obs in input.observations.iter_mut().take(3) {
-            *obs = PortObservation {
-                locality_sig: sig,
-                pressure_q15: 0,
-                lacuna_code: LACUNA_CODE_EXTERIOR,
-                policy_tag: 0,
-                restrict_mask: 0,
-                conflict_q7: 64,
-                deficit_q7: 0,
-                confidence_q7: Q7_MAX,
-                obs_flags: 0,
-                age_epochs: AgeEpochs::ZERO,
-                reserved: 0,
-            };
-        }
-        let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
-        let mut budget = StepBudget::new(8);
-        let mut outcome = self
-            .rt
-            .step_space(
-                StepRequest {
-                    focus_id,
-                    base_input: &input,
-                    query_sig: sig,
-                    telemetry: &telemetry,
-                    hop_budget: &mut budget,
-                    now_unix_sec: WallClockSec::new(self.tick),
-                },
-                None,
-            )
-            .expect("step_space");
-        outcome
-            .decision
-            .junctions
-            .primary_action_clearance
-            .take()
-            .expect("action clearance")
-    }
-
-    fn mint_public(&mut self) -> Clearance<Action, JunctionMatchInfo> {
-        self.step_for_action(PUBLIC_SPACE)
-    }
-
-    fn mint_confined(&mut self) -> Clearance<Action, JunctionMatchInfo> {
-        self.step_for_action(CONFINED_SPACE)
-    }
-}
-
-fn compile_blueprint() -> GraphBlueprint {
-    let spec = parse_and_validate_lmnk(SANDBOX_BLUEPRINT).expect("valid blueprint");
-    compile_spec_to_blueprint(
-        &spec,
-        "app_sandbox.lmnk",
-        default_runtime_bounds(),
-        default_runtime_residual(),
-    )
-    .expect("compiled blueprint")
-}
-
-fn new_runtime(bp: &GraphBlueprint) -> Runtime {
-    Runtime::with_default_lru(
-        bp,
-        Box::new(NoopStateStore::new()),
-        DecayUnitSec::DISABLED,
-        WallClockSec::new(1_000),
-    )
-    .expect("runtime")
-}
-
 fn openai_sse_body(
     id_slot: Option<i64>,
     tokens: &[&str],
@@ -526,7 +313,7 @@ fn ci_resilient_client_config() -> SidecarClientConfig {
 
 struct LiveLlamaAppSandboxTarget {
     blueprint: GraphBlueprint,
-    mint: ClearanceMint,
+    mint: ClearanceMinter,
     server: Option<ScriptedLoopbackServer>,
     target: LoopbackTarget,
     board: ShadowCompositeBoard,
@@ -541,10 +328,10 @@ struct LiveLlamaAppSandboxTarget {
 
 impl LiveLlamaAppSandboxTarget {
     fn new() -> Self {
-        let blueprint = compile_blueprint();
-        let mint = ClearanceMint::new(&blueprint);
+        let blueprint = compile_bridge_blueprint();
+        let mint = ClearanceMinter::new(&blueprint);
         let temp_dir = TempDirGuard::new("live_contract");
-        let log_path = temp_dir.path.join("unified_telemetry.ndjson");
+        let log_path = temp_dir.path().join("unified_telemetry.ndjson");
         let fs_sink = FsNdjsonTelemetrySink::open(&log_path, 65_536).expect("open fs sink");
 
         // Scripted responses for the 4 lifecycle phases:
@@ -604,7 +391,7 @@ impl LiveLlamaAppSandboxTarget {
 
         let server = ScriptedLoopbackServer::spawn(replies);
         let target = LoopbackTarget::ipv4_loopback(server.port).expect("loopback target");
-        let rt = new_runtime(&blueprint);
+        let rt = build_bridge_runtime(&blueprint);
         let board = ShadowCompositeBoard::new(
             ExpansionPolicy::DEFAULT,
             ShadowAblationStage::FullTreeSearch,
@@ -714,7 +501,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             &input,
             &NullContextProvider,
             clearance,
-            self.mint.topology_crc32,
+            self.mint.crc32_for(PUBLIC_SPACE),
             &mut self.llm_sink,
         )?;
 
@@ -781,7 +568,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             &pub_in,
             &NullContextProvider,
             c1,
-            self.mint.topology_crc32,
+            self.mint.crc32_for(PUBLIC_SPACE),
             &mut sink,
         )?;
         if !client.latest_latency_sample().ceiling_or_fault
@@ -836,7 +623,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             },
             &NullContextProvider,
             c_conf,
-            self.mint.topology_crc32,
+            self.mint.crc32_for(PUBLIC_SPACE),
             &mut sink,
         )?;
 
@@ -858,7 +645,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             tgt,
             0,
             c_erase,
-            self.mint.topology_crc32,
+            self.mint.crc32_for(PUBLIC_SPACE),
             &mut sink,
         )?;
         let _ = srv.finish();
@@ -881,12 +668,12 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             ExpansionPolicy::DEFAULT,
             ShadowAblationStage::FullTreeSearch,
         )?
-        .with_runtime(new_runtime(&self.blueprint), PUBLIC_SPACE);
+        .with_runtime(build_bridge_runtime(&self.blueprint), PUBLIC_SPACE);
         let mut board_b = ShadowCompositeBoard::new(
             ExpansionPolicy::DEFAULT,
             ShadowAblationStage::FullTreeSearch,
         )?
-        .with_runtime(new_runtime(&self.blueprint), PUBLIC_SPACE);
+        .with_runtime(build_bridge_runtime(&self.blueprint), PUBLIC_SPACE);
         let mut client_a = open_loopback_llama_client(
             LoopbackTransportConfig::conservative(),
             ci_resilient_client_config(),
@@ -915,7 +702,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             &pub_in,
             &NullContextProvider,
             ca,
-            self.mint.topology_crc32,
+            self.mint.crc32_for(PUBLIC_SPACE),
             &mut sink_a,
         )?;
 
@@ -964,7 +751,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             },
             &NullContextProvider,
             c_conf,
-            self.mint.topology_crc32,
+            self.mint.crc32_for(PUBLIC_SPACE),
             &mut sink_b,
         )?;
 
@@ -975,7 +762,7 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
             &pub_in,
             &NullContextProvider,
             cb,
-            self.mint.topology_crc32,
+            self.mint.crc32_for(PUBLIC_SPACE),
             &mut sink_b,
         )?;
         let _ = srv.finish();
@@ -990,13 +777,13 @@ impl AppSandboxTarget for LiveLlamaAppSandboxTarget {
     fn verify_sink_atomicity(&mut self) -> Result<bool, KitError> {
         // Real OS file-backed `FsNdjsonTelemetrySink` with tiny 16-byte ceiling MUST reject before
         // committing Runtime state (`INV-11`).
-        let tiny_path = self._temp_dir.path.join("tiny_ceiling.ndjson");
+        let tiny_path = self._temp_dir.path().join("tiny_ceiling.ndjson");
         let tiny_sink = FsNdjsonTelemetrySink::open(&tiny_path, 16)?;
         let mut board = ShadowCompositeBoard::new(
             ExpansionPolicy::DEFAULT,
             ShadowAblationStage::FullTreeSearch,
         )?
-        .with_runtime(new_runtime(&self.blueprint), PUBLIC_SPACE)
+        .with_runtime(build_bridge_runtime(&self.blueprint), PUBLIC_SPACE)
         .with_cold_sink(Box::new(tiny_sink));
 
         let snap_before = board.state_snapshot();
@@ -1092,8 +879,8 @@ fn live_tcp_and_fs_app_sandbox_contract_passes_full_lifecycle_without_depth_cras
 
 #[test]
 fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8() {
-    let blueprint = compile_blueprint();
-    let mut mint = ClearanceMint::new(&blueprint);
+    let blueprint = compile_bridge_blueprint();
+    let mut mint = ClearanceMinter::new(&blueprint);
 
     // Multi-byte Japanese UTF-8 split mid-codepoint across two TCP chunks (`\u{6771}\u{4EAC}`).
     let jp_sse = concat!(
@@ -1179,7 +966,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         ShadowAblationStage::FramePartition,
     )
     .expect("board")
-    .with_runtime(new_runtime(&blueprint), PUBLIC_SPACE);
+    .with_runtime(build_bridge_runtime(&blueprint), PUBLIC_SPACE);
     let mut client = open_loopback_llama_client(
         LoopbackTransportConfig::conservative(),
         ci_resilient_client_config(),
@@ -1202,7 +989,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in1,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("turn 1");
@@ -1231,7 +1018,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in1,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("turn 2");
@@ -1252,7 +1039,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in1,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("turn 3");
@@ -1268,7 +1055,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in_b,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("turn 3b prefix switch");
@@ -1284,7 +1071,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in1,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("turn 3c unresolved slot");
@@ -1299,7 +1086,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in1,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("turn 4 retry");
@@ -1314,7 +1101,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in1,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect_err("mid-stream EOF must fail closed");
@@ -1354,7 +1141,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in6,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("native turn 6");
@@ -1380,7 +1167,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         target,
         0,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect_err("404 erase must fail closed");
@@ -1398,7 +1185,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         target,
         0,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("200 erase must succeed");
@@ -1413,7 +1200,7 @@ fn live_tcp_llm_edge_matrix_covers_openai_native_cjk_erase_retry_and_split_utf8(
         &in6,
         &NullContextProvider,
         mint.mint_public(),
-        mint.topology_crc32,
+        mint.crc32_for(PUBLIC_SPACE),
         &mut llm_sink,
     )
     .expect("native turn 9 after erase");
@@ -1509,15 +1296,15 @@ fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recove
         }
     }
 
-    let blueprint = compile_blueprint();
-    let mut mint = ClearanceMint::new(&blueprint);
+    let blueprint = compile_bridge_blueprint();
+    let mut mint = ClearanceMinter::new(&blueprint);
     let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
     let mut board = ShadowCompositeBoard::new(
         ExpansionPolicy::DEFAULT,
         ShadowAblationStage::FullTreeSearch,
     )
     .expect("board")
-    .with_runtime(new_runtime(&blueprint), PUBLIC_SPACE);
+    .with_runtime(build_bridge_runtime(&blueprint), PUBLIC_SPACE);
 
     // Consumer-floor EMA (`alpha=1/2`, `hold_ticks=2`): 3 sustained ceiling spikes confirm
     // `pressured=true`, followed by 3 clean turns to clear `pressured` and 1 final turn to
@@ -1564,7 +1351,7 @@ fn deterministic_simulated_clock_verifies_one_turn_lag_and_consumer_floor_recove
             &inp,
             &NullContextProvider,
             mint.mint_public(),
-            mint.topology_crc32,
+            mint.crc32_for(PUBLIC_SPACE),
             &mut llm_sink,
         )
         .expect("simulated turn")

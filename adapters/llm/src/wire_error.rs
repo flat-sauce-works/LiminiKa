@@ -549,20 +549,33 @@ mod tests {
             Err(WireProtocolError::InvalidTarget)
         );
 
-        let all_wire_variants = [
-            WireProtocolError::InvalidTarget,
-            WireProtocolError::InvalidRequest,
-            WireProtocolError::ConfinedDialectUnsupported,
-            WireProtocolError::Http(HttpError::HeaderInjection),
-            WireProtocolError::Http(HttpError::ContextOverflow { status: 400 }),
-            WireProtocolError::Json(JsonError::NonFiniteFloat),
-            WireProtocolError::Io {
-                kind: std::io::ErrorKind::BrokenPipe,
-            },
-            WireProtocolError::InvalidTopology,
-        ];
-        for err in all_wire_variants {
-            assert!(!format!("{err}").is_empty());
+        // Real production WireProtocolError::Io path through HTTP request serialization.
+        struct BrokenPipeWriter;
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
+        let mut writer = BrokenPipeWriter;
+        assert_eq!(
+            crate::http::write_http_post_request_with_auth(
+                &mut writer,
+                v4,
+                "/completion",
+                "application/json",
+                None,
+                b"{}",
+            ),
+            Err(WireProtocolError::Io {
+                kind: std::io::ErrorKind::BrokenPipe,
+            })
+        );
     }
 }

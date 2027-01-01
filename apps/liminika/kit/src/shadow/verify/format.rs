@@ -132,7 +132,7 @@ pub fn format_conformance_suite_json(report: &VerifySuiteReport) -> String {
         concat!(
             "{{\n",
             "  \"schema_version\": {},\n",
-            "  \"ok\": true,\n",
+            "  \"ok\": {},\n",
             "  \"command\": \"verify_conformance\",\n",
             "  \"target\": \"{}\",\n",
             "  \"targets_evaluated\": {},\n",
@@ -150,6 +150,7 @@ pub fn format_conformance_suite_json(report: &VerifySuiteReport) -> String {
             "}}"
         ),
         VERIFY_REPORT_SCHEMA_VERSION,
+        report.passed,
         report.selector.as_ascii_label(),
         report.targets_evaluated,
         report.start_seed,
@@ -190,11 +191,17 @@ pub fn format_conformance_suite_text(report: &VerifySuiteReport) -> String {
         );
     }
     let hits = report.hit_counts;
+    let status = if report.passed {
+        "VERIFY_OK"
+    } else {
+        "VERIFY_FAIL"
+    };
     format!(
         concat!(
-            "VERIFY_OK target={} targets={} start_seed={} seeds={} steps_per_seed={} ",
+            "{} target={} targets={} start_seed={} seeds={} steps_per_seed={} ",
             "total_ops={} hits(confined={},replays={},prebody={},lv0={},veto={})"
         ),
+        status,
         report.selector.as_ascii_label(),
         report.targets_evaluated,
         report.start_seed,

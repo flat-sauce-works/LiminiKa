@@ -494,7 +494,27 @@ fn serve_http1_connection_inner<S: InboundStream, H: GatewayHandler>(
                 summary.rejections_emitted += 1;
                 break;
             }
-            Err(_) => break,
+            Err(err) => {
+                // On idle Keep-Alive turns (turn_idx > 0 with 0 header bytes received), Windows
+                // Winsock may report `ConnectionReset` / `ConnectionAborted` / `BrokenPipe` when
+                // the peer drops the idle socket abruptly after reading the previous response.
+                if turn_idx > 0
+                    && header_buf.is_empty()
+                    && matches!(
+                        err,
+                        GatewayError::Io(
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::BrokenPipe
+                        )
+                    )
+                {
+                    break;
+                }
+                header_buf.scrub_and_reset();
+                body_buf.scrub_and_reset();
+                return Err(err);
+            }
         }
 
         let turn_outcome = header_buf.with_bytes(|raw_headers| {
@@ -531,12 +551,17 @@ fn serve_http1_connection_inner<S: InboundStream, H: GatewayHandler>(
             if parsed.content_length > 0
                 && let Err(err) = body_buf.read_exact_from(stream, parsed.content_length)
             {
-                let (code, reason) = match err {
-                    GatewayError::TimedOut => (408, "Request Timeout"),
-                    _ => (400, "Bad Request"),
-                };
-                let _ = write_error_and_close(stream, code, reason);
-                return Ok(TurnStep::Rejected);
+                match err {
+                    GatewayError::TimedOut => {
+                        let _ = write_error_and_close(stream, 408, "Request Timeout");
+                        return Ok(TurnStep::Rejected);
+                    }
+                    GatewayError::MalformedRequest => {
+                        let _ = write_error_and_close(stream, 400, "Bad Request");
+                        return Ok(TurnStep::Rejected);
+                    }
+                    other => return Err(other),
+                }
             }
 
             let is_last_allowed_turn = turn_idx + 1 >= keepalive_cap;
@@ -940,6 +965,168 @@ mod tests {
         assert_eq!(
             parse_http1_headers(b"GET //bad HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", cfg).err(),
             Some(GatewayError::MalformedRequest)
+        );
+    }
+
+    #[test]
+    fn http1_propagates_header_and_body_io_errors_without_false_400_while_allowing_idle_rst() {
+        use std::io::Read;
+
+        use crate::gateway::security::{ConfinedInboundBearerToken, ExpectedLoopbackHost};
+
+        struct ScriptedIoStream {
+            input: Vec<u8>,
+            pos: usize,
+            fail_at: Option<(usize, io::ErrorKind)>,
+            output: Vec<u8>,
+        }
+
+        impl ScriptedIoStream {
+            fn new(input: Vec<u8>, fail_at: Option<(usize, io::ErrorKind)>) -> Self {
+                Self {
+                    input,
+                    pos: 0,
+                    fail_at,
+                    output: Vec::new(),
+                }
+            }
+
+            fn output_text(&self) -> String {
+                String::from_utf8_lossy(&self.output).into_owned()
+            }
+        }
+
+        impl Read for ScriptedIoStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some((at, kind)) = self.fail_at
+                    && self.pos >= at
+                {
+                    return Err(io::Error::new(kind, "synthetic stream I/O error"));
+                }
+                if self.pos >= self.input.len() {
+                    return Ok(0);
+                }
+                let avail = (self.input.len() - self.pos).min(buf.len());
+                let cap = if let Some((at, _)) = self.fail_at
+                    && at > self.pos
+                {
+                    avail.min(at - self.pos)
+                } else {
+                    avail
+                };
+                buf[..cap].copy_from_slice(&self.input[self.pos..self.pos + cap]);
+                self.pos += cap;
+                Ok(cap)
+            }
+        }
+
+        impl Write for ScriptedIoStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.output.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl InboundStream for ScriptedIoStream {
+            fn begin_next_request(&mut self) -> Result<bool, GatewayError> {
+                Ok(true)
+            }
+            fn enter_streaming_mode(&mut self) {}
+        }
+
+        struct OkEchoHandler;
+        impl GatewayHandler for OkEchoHandler {
+            fn handle<S: InboundStream>(
+                &self,
+                req: &GatewayRequest<'_>,
+                responder: &mut GatewayResponder<'_, S>,
+            ) -> Result<(), GatewayError> {
+                let _g = req.auth_guard();
+                responder.send_response(200, "OK", "text/plain", &[], req.body())
+            }
+        }
+
+        let host = ExpectedLoopbackHost::ipv4_loopback(8080).expect("host");
+        let tok = ConfinedInboundBearerToken::from_str_checked("tok-io-check").expect("tok");
+        let policy = InboundSecurityPolicy::new(host, tok, 128).expect("policy");
+        let cfg = Http1Config::conservative();
+
+        // 1. Header-read transport I/O error on turn 0 MUST propagate (never swallowed as Ok).
+        let mut h0 = ScriptedIoStream::new(
+            b"GET /ping HTTP/1.1\r\n".to_vec(),
+            Some((6, io::ErrorKind::ConnectionReset)),
+        );
+        assert_eq!(
+            serve_http1_connection(&mut h0, &policy, cfg, &OkEchoHandler),
+            Err(GatewayError::Io(io::ErrorKind::ConnectionReset))
+        );
+        assert!(h0.output.is_empty());
+
+        // 2. Body-read transport I/O error MUST propagate GatewayError::Io without emitting HTTP 400.
+        let post_hdr = concat!(
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n",
+            "Authorization: Bearer tok-io-check\r\nContent-Length: 10\r\n\r\nhello"
+        );
+        let mut b_io = ScriptedIoStream::new(
+            post_hdr.as_bytes().to_vec(),
+            Some((post_hdr.len(), io::ErrorKind::ConnectionReset)),
+        );
+        assert_eq!(
+            serve_http1_connection(&mut b_io, &policy, cfg, &OkEchoHandler),
+            Err(GatewayError::Io(io::ErrorKind::ConnectionReset))
+        );
+        assert!(
+            b_io.output.is_empty(),
+            "body transport I/O failure must not emit HTTP 400, got: {:?}",
+            b_io.output_text()
+        );
+
+        // 3. Premature body EOF (client protocol truncation) still emits HTTP 400 Bad Request.
+        let mut b_eof = ScriptedIoStream::new(post_hdr.as_bytes().to_vec(), None);
+        let eof_sum =
+            serve_http1_connection(&mut b_eof, &policy, cfg, &OkEchoHandler).expect("eof 400");
+        assert_eq!(eof_sum.rejections_emitted, 1);
+        assert!(b_eof.output_text().starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 4. Body read timeout still emits HTTP 408 Request Timeout.
+        let mut b_to = ScriptedIoStream::new(
+            post_hdr.as_bytes().to_vec(),
+            Some((post_hdr.len(), io::ErrorKind::TimedOut)),
+        );
+        let to_sum =
+            serve_http1_connection(&mut b_to, &policy, cfg, &OkEchoHandler).expect("timeout 408");
+        assert_eq!(to_sum.rejections_emitted, 1);
+        assert!(
+            b_to.output_text()
+                .starts_with("HTTP/1.1 408 Request Timeout")
+        );
+
+        // 5. Idle Keep-Alive turn-1 Winsock ConnectionReset (0 bytes read) closes cleanly,
+        //    whereas a mid-header ConnectionReset after partial bytes propagates GatewayError::Io.
+        let ok_get = concat!(
+            "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n",
+            "Authorization: Bearer tok-io-check\r\n\r\n"
+        );
+        let mut idle_rst = ScriptedIoStream::new(
+            ok_get.as_bytes().to_vec(),
+            Some((ok_get.len(), io::ErrorKind::ConnectionReset)),
+        );
+        let idle_sum =
+            serve_http1_connection(&mut idle_rst, &policy, cfg, &OkEchoHandler).expect("idle rst");
+        assert_eq!(idle_sum.requests_handled, 1);
+        assert_eq!(idle_sum.rejections_emitted, 0);
+
+        let partial_t2 = format!("{ok_get}GET /par");
+        let mut mid_hdr_rst = ScriptedIoStream::new(
+            partial_t2.as_bytes().to_vec(),
+            Some((partial_t2.len(), io::ErrorKind::ConnectionReset)),
+        );
+        assert_eq!(
+            serve_http1_connection(&mut mid_hdr_rst, &policy, cfg, &OkEchoHandler),
+            Err(GatewayError::Io(io::ErrorKind::ConnectionReset))
         );
     }
 }

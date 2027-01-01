@@ -11,8 +11,6 @@
 
 use std::sync::{Arc, Mutex};
 
-#[cfg(not(feature = "native"))]
-use liminika_runtime::{CoreCryptoError, HashScheme};
 use liminika_runtime::{
     DecayUnitSec, DigestPort, GraphBlueprint, MapFilter, NoopStateStore, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_SECRET, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, Runtime, ScopeMasks, SpaceId,
@@ -151,37 +149,6 @@ impl ColdTelemetrySink for SharedMemorySink {
     }
 }
 
-#[cfg(not(feature = "native"))]
-struct WasmInMemoryDigestCipher;
-
-#[cfg(not(feature = "native"))]
-impl DigestPort for WasmInMemoryDigestCipher {
-    fn digest_chunks(
-        &self,
-        scheme: HashScheme,
-        chunks: &[&[u8]],
-        out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let need = scheme.digest_len();
-        if out.len() < need {
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        // Pure streaming byte-fold over the concatenated chunk stream so `digest_chunks(&[a, b])`
-        // matches `digest_chunks(&[&[a, b].concat()])` identically to BLAKE3.
-        for (lane, dst) in out[..32].as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let mut h = 0x517C_C1B7_2722_0A95u64.wrapping_add((lane as u64).wrapping_mul(0x9E37));
-            for c in chunks {
-                for &b in *c {
-                    h ^= u64::from(b);
-                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
-                }
-            }
-            dst.copy_from_slice(&h.to_le_bytes());
-        }
-        Ok(need)
-    }
-}
-
 pub(super) fn level1_cipher() -> &'static dyn DigestPort {
     #[cfg(feature = "native")]
     {
@@ -189,7 +156,7 @@ pub(super) fn level1_cipher() -> &'static dyn DigestPort {
     }
     #[cfg(not(feature = "native"))]
     {
-        &WasmInMemoryDigestCipher
+        &crate::shadow::verify::WasmDeterministicCryptoBackend
     }
 }
 
@@ -770,19 +737,19 @@ mod tests {
     #[cfg(not(feature = "native"))]
     #[test]
     fn wasm_digest_cipher_is_chunk_boundary_invariant() {
-        let cipher = WasmInMemoryDigestCipher;
+        let cipher = crate::shadow::verify::WasmDeterministicCryptoBackend::new();
         let full = b"abcdef0123456789";
         let mut d_one = [0u8; 32];
         let mut d_split = [0u8; 32];
         assert_eq!(
-            cipher.digest_chunks(HashScheme::Blake3, &[full], &mut d_one),
+            cipher.digest_chunks(liminika_runtime::HashScheme::Blake3, &[full], &mut d_one),
             Ok(32)
         );
         assert_eq!(
             cipher.digest_chunks(
-                HashScheme::Blake3,
+                liminika_runtime::HashScheme::Blake3,
                 &[b"abc", b"def0123", b"456789"],
-                &mut d_split
+                &mut d_split,
             ),
             Ok(32)
         );

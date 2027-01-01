@@ -8,8 +8,8 @@
 use liminika_runtime::{
     AeadCipherPort, AeadScheme, BLAKE3_DIGEST_BYTES, CoreCryptoError, CounterNonceSource,
     CryptoError, DigestPort, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, HashScheme,
-    SigScheme, SignatureVerifierPort, SigningKeyPort, TempNonceSource, XCHACHA20_KEY_BYTES,
-    XCHACHA20_NONCE_BYTES, XCHACHA20_TAG_BYTES,
+    MAX_PUBLIC_KEY_BYTES, MAX_SIGNATURE_BYTES, SigScheme, SignatureVerifierPort, SigningKeyPort,
+    TempNonceSource, XCHACHA20_KEY_BYTES, XCHACHA20_NONCE_BYTES, XCHACHA20_TAG_BYTES, scrub_bytes,
 };
 use liminika_shadow::SplitMix64;
 
@@ -29,8 +29,59 @@ pub trait IntegrityTargetBackend:
 }
 
 /// Pure WASM-compatible deterministic cryptographic port backend (`0` external deps, `0` float).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WasmDeterministicCryptoBackend;
+
+impl WasmDeterministicCryptoBackend {
+    /// Constructs a [`WasmDeterministicCryptoBackend`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// The 8 canonical Ed25519 small-order torsion point encodings rejected by `VerifyingKey::is_weak`
+/// (plus the `[0x01, 0..0, 0x80]` / `[0xec, 0xff..0xff]` sign-bit variants of order-1/order-2).
+const ED25519_SMALL_ORDER_POINTS: [[u8; ED25519_PUBLIC_KEY_BYTES]; 8] = [
+    [
+        0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0,
+    ],
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ],
+    [0; ED25519_PUBLIC_KEY_BYTES],
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x05,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x85,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0x80,
+    ],
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0xfa,
+    ],
+];
+
+fn is_weak_ed25519_pk(pk: &[u8; ED25519_PUBLIC_KEY_BYTES]) -> bool {
+    ED25519_SMALL_ORDER_POINTS.iter().any(|weak| weak == pk)
+}
 
 struct WasmDeterministicSigner {
     pub_key: [u8; ED25519_PUBLIC_KEY_BYTES],
@@ -44,6 +95,9 @@ impl WasmDeterministicSigner {
             *chunk = rng.next_u64().to_le_bytes();
         }
         pub_key[0] |= 0x01;
+        if is_weak_ed25519_pk(&pub_key) {
+            pub_key[1] ^= 0x5A;
+        }
         Self { pub_key }
     }
 }
@@ -118,7 +172,7 @@ fn check_aead_kn(scheme: AeadScheme, key: &[u8], nonce: &[u8]) -> Result<(), Cor
     if key.len() != XCHACHA20_KEY_BYTES || key.iter().all(|&b| b == 0) {
         return Err(CoreCryptoError::InvalidKey);
     }
-    if nonce.len() != XCHACHA20_NONCE_BYTES {
+    if nonce.len() != XCHACHA20_NONCE_BYTES || nonce.iter().all(|&b| b == 0) {
         return Err(CoreCryptoError::InvalidNonce);
     }
     Ok(())
@@ -131,26 +185,37 @@ impl DigestPort for WasmDeterministicCryptoBackend {
         chunks: &[&[u8]],
         out: &mut [u8],
     ) -> Result<usize, CoreCryptoError> {
-        if scheme != HashScheme::Blake3 {
-            return Err(CoreCryptoError::UnsupportedScheme);
-        }
-        if out.len() < BLAKE3_DIGEST_BYTES {
+        let need = scheme.digest_len();
+        if out.len() < need {
             return Err(CoreCryptoError::BufferTooSmall);
         }
-        out[..BLAKE3_DIGEST_BYTES].copy_from_slice(&wasm_keyed_hash32(b"WASM-BLAKE3", chunks));
-        Ok(BLAKE3_DIGEST_BYTES)
+        match scheme {
+            HashScheme::Blake3 => {
+                out[..BLAKE3_DIGEST_BYTES]
+                    .copy_from_slice(&wasm_keyed_hash32(b"WASM-BLAKE3", chunks));
+                Ok(BLAKE3_DIGEST_BYTES)
+            }
+            _ => Err(CoreCryptoError::UnsupportedScheme),
+        }
     }
 }
 
 impl SignatureVerifierPort for WasmDeterministicCryptoBackend {
     fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
-        if scheme != SigScheme::Ed25519 {
-            return Err(CoreCryptoError::UnsupportedScheme);
-        }
-        if pk.len() != ED25519_PUBLIC_KEY_BYTES || pk.iter().all(|&b| b == 0) {
+        if pk.len() > MAX_PUBLIC_KEY_BYTES {
             return Err(CoreCryptoError::InvalidKey);
         }
-        Ok(())
+        match scheme {
+            SigScheme::Ed25519 => {
+                let key_arr: &[u8; ED25519_PUBLIC_KEY_BYTES] =
+                    pk.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
+                if is_weak_ed25519_pk(key_arr) {
+                    return Err(CoreCryptoError::InvalidKey);
+                }
+                Ok(())
+            }
+            _ => Err(CoreCryptoError::UnsupportedScheme),
+        }
     }
 
     fn verify_strict(
@@ -160,6 +225,12 @@ impl SignatureVerifierPort for WasmDeterministicCryptoBackend {
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), CoreCryptoError> {
+        if public_key.len() > MAX_PUBLIC_KEY_BYTES {
+            return Err(CoreCryptoError::InvalidKey);
+        }
+        if signature.len() > MAX_SIGNATURE_BYTES {
+            return Err(CoreCryptoError::InvalidLength);
+        }
         self.validate_public_key(scheme, public_key)?;
         if signature.len() != ED25519_SIGNATURE_BYTES {
             return Err(CoreCryptoError::InvalidLength);
@@ -187,12 +258,18 @@ impl AeadCipherPort for WasmDeterministicCryptoBackend {
         buffer: &mut [u8],
         tag_out: &mut [u8],
     ) -> Result<usize, CoreCryptoError> {
-        check_aead_kn(scheme, key, nonce)?;
+        if let Err(err) = check_aead_kn(scheme, key, nonce) {
+            scrub_bytes(buffer);
+            return Err(err);
+        }
         if tag_out.len() < XCHACHA20_TAG_BYTES {
+            scrub_bytes(buffer);
             return Err(CoreCryptoError::BufferTooSmall);
         }
         xor_keystream(key, nonce, buffer);
-        let mac = wasm_keyed_hash32(b"WASM-TAG", &[key, nonce, aad, buffer]);
+        let aad_len = (aad.len() as u64).to_le_bytes();
+        let buf_len = (buffer.len() as u64).to_le_bytes();
+        let mac = wasm_keyed_hash32(b"WASM-TAG", &[key, nonce, &aad_len, aad, &buf_len, buffer]);
         tag_out[..XCHACHA20_TAG_BYTES].copy_from_slice(&mac[..XCHACHA20_TAG_BYTES]);
         Ok(XCHACHA20_TAG_BYTES)
     }
@@ -206,17 +283,23 @@ impl AeadCipherPort for WasmDeterministicCryptoBackend {
         buffer: &mut [u8],
         tag: &[u8],
     ) -> Result<(), CoreCryptoError> {
-        check_aead_kn(scheme, key, nonce)?;
+        if let Err(err) = check_aead_kn(scheme, key, nonce) {
+            scrub_bytes(buffer);
+            return Err(err);
+        }
         if tag.len() != XCHACHA20_TAG_BYTES {
+            scrub_bytes(buffer);
             return Err(CoreCryptoError::InvalidLength);
         }
-        let mac = wasm_keyed_hash32(b"WASM-TAG", &[key, nonce, aad, buffer]);
+        let aad_len = (aad.len() as u64).to_le_bytes();
+        let buf_len = (buffer.len() as u64).to_le_bytes();
+        let mac = wasm_keyed_hash32(b"WASM-TAG", &[key, nonce, &aad_len, aad, &buf_len, buffer]);
         let diff = mac[..XCHACHA20_TAG_BYTES]
             .iter()
             .zip(tag.iter())
             .fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
         if diff != 0 {
-            buffer.fill(0);
+            scrub_bytes(buffer);
             return Err(CoreCryptoError::AuthenticationFailed);
         }
         xor_keystream(key, nonce, buffer);
@@ -251,8 +334,17 @@ impl IntegrityTargetBackend for WasmDeterministicCryptoBackend {
 /// Real `platform/crypto` (`AuditedCryptoProvider`) backend using genuine BLAKE3, Ed25519
 /// `verify_strict`, and XChaCha20-Poly1305 (`feature = "native"`).
 #[cfg(feature = "native")]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NativeAuditedCryptoBackend;
+
+#[cfg(feature = "native")]
+impl NativeAuditedCryptoBackend {
+    /// Constructs a [`NativeAuditedCryptoBackend`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 #[cfg(feature = "native")]
 impl DigestPort for NativeAuditedCryptoBackend {

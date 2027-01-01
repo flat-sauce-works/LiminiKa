@@ -808,4 +808,20 @@ fn full_stack_paired_run_secret_leak_stress_zero_bit_non_interference() {
     assert!(json_error_hits > 0);
     assert!(kv_taint_latch_hits > 0);
     assert!(openai_confined_reject_hits > 0);
+
+    // 5. Real production paths for LlamaClientError::{DisallowedEndpoint, InvalidTopology}
+    //    via the re-exported numeric-loopback target parser and stream-arbiter constructor.
+    assert_eq!(
+        LoopbackTarget::parse_numeric_loopback("http://example.com:8080")
+            .map_err(LlamaClientError::from),
+        Err(LlamaClientError::DisallowedEndpoint)
+    );
+    let invalid_arb_cfg = ArbiterConfig {
+        max_rewinds: 99,
+        ..ArbiterConfig::default()
+    };
+    assert_eq!(
+        invalid_arb_cfg.validate().map_err(LlamaClientError::from),
+        Err(LlamaClientError::InvalidTopology)
+    );
 }

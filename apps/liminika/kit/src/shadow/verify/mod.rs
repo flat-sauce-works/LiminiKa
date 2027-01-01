@@ -4,7 +4,8 @@
 //! WASM-compatible (`--no-default-features`) seeded conformance verification engine (`0` external
 //! deps, `0` OS I/O, `0` LLM, `0 unsafe`, `0 float`):
 //! - Pluggable [`VerifyTargetPort`] trait covering built-in `Runtime`, `ShadowCompositeBoard`,
-//!   and `InboundGatewayPort` (`MemoryGatewayPort`) targets plus external user-defined targets.
+//!   `InboundGatewayPort` (`MemoryGatewayPort`), and `IntegrityVerifyTarget` targets plus
+//!   external user-defined targets.
 //! - Three automated [`InvariantCheckKind`] classes (`ZeroBitNonInterference`,
 //!   `MirrorReplayDeterminism`, `FailClosedConfinement`).
 //! - Automatic bounded `ddmin` shrinking via `liminika_runtime::ddmin_minimize_bounded`.
@@ -75,11 +76,18 @@ pub enum VerifyTargetKind {
     Gateway = 2,
     /// External caller-supplied [`VerifyTargetPort`] implementation.
     Custom = 3,
+    /// Port-injected cryptographic tamper-evidence conformance target (`IntegrityVerifyTarget`).
+    Integrity = 4,
 }
 
 impl VerifyTargetKind {
-    /// All three built-in targets evaluated by `--target all`.
-    pub const BUILTIN_ALL: [Self; 3] = [Self::Runtime, Self::ShadowBoard, Self::Gateway];
+    /// All four built-in targets evaluated by `--target all`.
+    pub const BUILTIN_ALL: [Self; 4] = [
+        Self::Runtime,
+        Self::ShadowBoard,
+        Self::Gateway,
+        Self::Integrity,
+    ];
 
     /// Static lowercase ASCII identifier emitted in failure reports and reproduction commands.
     #[inline(always)]
@@ -90,6 +98,7 @@ impl VerifyTargetKind {
             Self::ShadowBoard => "shadow",
             Self::Gateway => "gateway",
             Self::Custom => "custom",
+            Self::Integrity => "integrity",
         }
     }
 
@@ -100,12 +109,13 @@ impl VerifyTargetKind {
             "runtime" => Some(Self::Runtime),
             "shadow" => Some(Self::ShadowBoard),
             "gateway" => Some(Self::Gateway),
+            "integrity" => Some(Self::Integrity),
             _ => None,
         }
     }
 }
 
-/// CLI/API target selector admitting one built-in target, all three built-in targets, or an
+/// CLI/API target selector admitting one built-in target, all four built-in targets, or an
 /// external / upward custom target suite.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -116,21 +126,24 @@ pub enum VerifyTargetSelector {
     ShadowBoard = 1,
     /// Run `InboundGatewayPort` (`MemoryGatewayPort`) conformance only.
     Gateway = 2,
-    /// Run all three built-in targets sequentially.
+    /// Run all four built-in targets sequentially.
     #[default]
     All = 3,
     /// Run a single non-built-in or upward custom target suite (e.g., `ShadowLlamaBridgeTarget`).
     Custom = 4,
+    /// Run `IntegrityVerifyTarget` cryptographic tamper-evidence conformance only.
+    Integrity = 5,
 }
 
 impl VerifyTargetSelector {
-    /// Parses `runtime | shadow | gateway | all` fail-closed.
+    /// Parses `runtime | shadow | gateway | integrity | all` fail-closed.
     #[must_use]
     pub fn from_ascii_label(raw: &str) -> Option<Self> {
         match raw {
             "runtime" => Some(Self::Runtime),
             "shadow" => Some(Self::ShadowBoard),
             "gateway" => Some(Self::Gateway),
+            "integrity" => Some(Self::Integrity),
             "all" => Some(Self::All),
             _ => None,
         }
@@ -144,6 +157,7 @@ impl VerifyTargetSelector {
             Self::Runtime => "runtime",
             Self::ShadowBoard => "shadow",
             Self::Gateway => "gateway",
+            Self::Integrity => "integrity",
             Self::All => "all",
             Self::Custom => "custom",
         }
@@ -157,6 +171,7 @@ impl VerifyTargetSelector {
             Self::Runtime => &[VerifyTargetKind::Runtime],
             Self::ShadowBoard => &[VerifyTargetKind::ShadowBoard],
             Self::Gateway => &[VerifyTargetKind::Gateway],
+            Self::Integrity => &[VerifyTargetKind::Integrity],
             Self::All => &VerifyTargetKind::BUILTIN_ALL,
             Self::Custom => &[],
         }
@@ -579,6 +594,10 @@ pub fn run_builtin_conformance_suite(
     let runtime_target = RuntimeMirrorTarget::new();
     let shadow_target = ShadowBoardTarget::new();
     let gateway_target = GatewayMemoryTarget::new();
+    #[cfg(feature = "native")]
+    let integrity_target = IntegrityVerifyTarget::native();
+    #[cfg(not(feature = "native"))]
+    let integrity_target = IntegrityVerifyTarget::wasm_deterministic();
 
     let mut seeds_done = 0u64;
     let mut total_ops = 0u64;
@@ -606,6 +625,13 @@ pub fn run_builtin_conformance_suite(
                 ),
                 VerifyTargetKind::Gateway => run_conformance_for_target_with_hits(
                     &gateway_target,
+                    seed,
+                    steps,
+                    cfg.ddmin_max_evals,
+                    &mut hit_counts,
+                ),
+                VerifyTargetKind::Integrity => run_conformance_for_target_with_hits(
+                    &integrity_target,
                     seed,
                     steps,
                     cfg.ddmin_max_evals,
