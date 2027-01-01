@@ -19,11 +19,11 @@ use crate::envelope::{
     MONITORED_C_ERR_EXCLUSIONS, MONITORED_ERROR_ENUMS, MONITORED_ERROR_EXCLUSIONS,
     MonitoredCErrExclusion, MonitoredErrorEnum, MonitoredErrorExclusion, WORKSPACE_CRATES,
 };
+use crate::gates::boundary_test_index::TestCoverageIndex;
 use crate::gates::verification::verify_rust_test_anchor_in_parsed;
 use crate::scanner::{
-    ParsedRustFile, RepoTree, contains_exact_ident, extract_rust_enum_variants, is_ident_cont,
-    parse_c_header_defines, read_ident, skip_ws, strip_comments_preserve_lines,
-    strip_literals_preserve_lines,
+    ParsedRustFile, RepoTree, extract_rust_enum_variants, is_ident_cont, parse_c_header_defines,
+    read_ident, skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 fn has_call_site(code: &str, fn_name: &str) -> bool {
@@ -84,117 +84,29 @@ fn has_test_or_main_entry(code: &str) -> bool {
         || compact.contains("fnmain<")
 }
 
-/// Extracts a bound local variable name when `stmt_prefix` (trimmed text from the last `;`/`{`/`}`
-/// up to `Enum::Variant`) is a bare manual construction `let [mut] <var> =`.
-fn manual_let_binding_var(stmt_prefix: &str) -> Option<&str> {
-    let trimmed = stmt_prefix.trim();
-    let after_let = trimmed.strip_prefix("let")?.trim_start();
-    let after_mut = after_let.strip_prefix("mut").map_or(after_let, |rest| {
-        if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
-            rest.trim_start()
-        } else {
-            after_let
-        }
-    });
-    let (lhs, rhs) = after_mut.split_once('=')?;
-    if !rhs.trim().is_empty() {
-        return None;
-    }
-    let var = lhs.trim();
-    if var == "_"
-        || (!var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    {
-        Some(var)
-    } else {
-        None
-    }
-}
-
 /// Checks whether a test-only Rust code corpus genuinely asserts or pattern-matches
-/// `enum_name::variant_name` (rejecting vacuous manual self-constructions such as
-/// `let e = Enum::Variant(...); assert!(matches!(e, Enum::Variant(_)))` or `let _ = Enum::Variant`).
+/// `enum_name::variant_name` in a positive assertion/pattern context (rejecting bare error arrays
+/// looped for `Display`/`Debug`, manual self-constructions, `From`/`into` of manual errors,
+/// or-patterns `A | B`, negated assertions, panicking match arms, `use` imports, and mock returns).
+#[cfg(test)]
 pub fn has_qualified_variant_in_test_code(
     test_code: &str,
     enum_name: &str,
     variant_name: &str,
 ) -> bool {
-    let bytes = test_code.as_bytes();
-    let n = bytes.len();
-    let mut manual_vars: BTreeSet<&str> = BTreeSet::new();
-    let mut occurrences: Vec<usize> = Vec::new();
-
-    let mut start = 0usize;
-    while let Some(rel) = test_code[start..].find(enum_name) {
-        let idx = start + rel;
-        let prev_ok = idx == 0 || !is_ident_cont(bytes[idx - 1]);
-        let after_enum = idx + enum_name.len();
-        let next_ok = after_enum == n || !is_ident_cont(bytes[after_enum]);
-        if prev_ok && next_ok {
-            let p = skip_ws(bytes, after_enum);
-            if p + 1 < n && bytes[p] == b':' && bytes[p + 1] == b':' {
-                let v_pos = skip_ws(bytes, p + 2);
-                if let Some((found, _)) = read_ident(test_code, v_pos)
-                    && found == variant_name
-                {
-                    let stmt_start = test_code[..idx].rfind([';', '{', '}']).map_or(0, |k| k + 1);
-                    let prefix = &test_code[stmt_start..idx];
-                    if let Some(var) = manual_let_binding_var(prefix) {
-                        if var != "_" {
-                            manual_vars.insert(var);
-                        }
-                    } else {
-                        occurrences.push(idx);
-                    }
-                }
-            }
-        }
-        start = after_enum;
-    }
-
-    for idx in occurrences {
-        let stmt_start = test_code[..idx].rfind([';', '{', '}']).map_or(0, |k| k + 1);
-        let prefix = &test_code[stmt_start..idx];
-        // Reject `matches!(manual_var, Enum::Variant...)` where `manual_var` was manually built.
-        if let Some(mpos) = prefix.rfind("matches!(") {
-            let arg_text = prefix[mpos + "matches!(".len()..].trim_start();
-            let first_arg = arg_text
-                .split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches('&');
-            if manual_vars.contains(first_arg) {
-                continue;
-            }
-        }
-        return true;
-    }
-    false
+    let mut index = TestCoverageIndex::new();
+    index.index_source(test_code);
+    index.has_variant(enum_name, variant_name)
 }
 
-/// Returns `true` when `macro_name` appears in `ffi_test_code` outside `lmnk_status_to_string`
-/// calls and status-string lookup tables (`(LMNK_ERR_..., )`).
+/// Returns `true` when `macro_name` (`LMNK_ERR_*`) is genuinely asserted as a return value in
+/// `ffi_test_code` (excluding `lmnk_status_to_string` lookups, status-string tables, unused
+/// `const` bindings, `use` imports, negated assertions, and constant-only checks).
+#[cfg(test)]
 pub fn has_c_err_assertion_in_test_code(ffi_test_code: &str, macro_name: &str) -> bool {
-    for raw_line in ffi_test_code.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.contains("lmnk_status_to_string") {
-            continue;
-        }
-        // Skip string-table entries such as `(LMNK_ERR_NOT_FOUND,  ),` (literal stripped).
-        if trimmed.starts_with('(')
-            && trimmed.ends_with("),")
-            && let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix("),"))
-            && let Some((lhs, rhs)) = inner.split_once(',')
-            && lhs.trim() == macro_name
-            && rhs.trim().is_empty()
-        {
-            continue;
-        }
-        if contains_exact_ident(raw_line, macro_name) {
-            return true;
-        }
-    }
-    false
+    let mut index = TestCoverageIndex::new();
+    index.index_source(ffi_test_code);
+    index.has_c_err(macro_name)
 }
 
 /// Pure checker verifying that no integration test `.rs` file under `<crate>/tests/` is orphaned.
@@ -383,23 +295,27 @@ pub fn audit_error_and_c_err_coverage_sources(
         .collect();
     let parsed_refs: Vec<(&MonitoredErrorEnum, &ParsedRustFile)> =
         parsed_owned.iter().map(|(spec, p)| (*spec, p)).collect();
-    audit_error_and_c_err_coverage_parsed(
+    let mut all_index = TestCoverageIndex::new();
+    all_index.index_source(test_only_code);
+    let mut ffi_index = TestCoverageIndex::new();
+    ffi_index.index_source(ffi_test_only_code);
+    audit_error_and_c_err_coverage_indexed(
         &parsed_refs,
         exclusions,
-        test_only_code,
+        &all_index,
         c_header_text,
         c_err_exclusions,
-        ffi_test_only_code,
+        &ffi_index,
     )
 }
 
-fn audit_error_and_c_err_coverage_parsed(
+fn audit_error_and_c_err_coverage_indexed(
     enum_parsed: &[(&MonitoredErrorEnum, &ParsedRustFile)],
     exclusions: &[MonitoredErrorExclusion],
-    test_only_code: &str,
+    all_index: &TestCoverageIndex,
     c_header_text: &str,
     c_err_exclusions: &[MonitoredCErrExclusion],
-    ffi_test_only_code: &str,
+    ffi_index: &TestCoverageIndex,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     let mut live_enum_variants: BTreeSet<(String, String)> = BTreeSet::new();
@@ -424,7 +340,7 @@ fn audit_error_and_c_err_coverage_parsed(
             if is_excluded {
                 continue;
             }
-            if !has_qualified_variant_in_test_code(test_only_code, spec.enum_name, &variant) {
+            if !all_index.has_variant(spec.enum_name, &variant) {
                 violations.push(format!(
                     "Boundary coverage (error variant): `{}::{variant}` (from `{}`) is never \
                      asserted in test-only code",
@@ -464,7 +380,7 @@ fn audit_error_and_c_err_coverage_parsed(
                 {
                     continue;
                 }
-                if !has_c_err_assertion_in_test_code(ffi_test_only_code, macro_name) {
+                if !ffi_index.has_c_err(macro_name) {
                     violations.push(format!(
                         "Boundary coverage (C error macro): `{macro_name}` is never asserted as \
                          an error return in `substrate/interpretation/ffi` test code"
@@ -575,18 +491,18 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
     let mut ffi_exports = BTreeSet::new();
     let mut rust_ffi_test_code = String::new();
     let mut cpp_ffi_test_code = String::new();
-    let mut all_test_only_code = String::new();
-    let mut ffi_test_only_code = String::new();
+    let mut all_test_index = TestCoverageIndex::new();
+    let mut ffi_test_index = TestCoverageIndex::new();
 
     for file in &tree.files {
         let rel = file.rel.as_str();
         if rel.starts_with("substrate/interpretation/ffi/src/") && rel.ends_with(".rs") {
             if let Ok(parsed) = tree.parsed_rust(repo_root, rel) {
                 let unit_tests = parsed.test_only_code();
-                ffi_test_only_code.push_str(unit_tests);
-                ffi_test_only_code.push('\n');
-                all_test_only_code.push_str(unit_tests);
-                all_test_only_code.push('\n');
+                if !unit_tests.is_empty() {
+                    ffi_test_index.index_source(unit_tests);
+                    all_test_index.index_source(unit_tests);
+                }
                 for f in parsed.extern_c_fns() {
                     ffi_exports.insert(f.name.clone());
                 }
@@ -596,10 +512,8 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
                 let code = parsed.full_code();
                 rust_ffi_test_code.push_str(code);
                 rust_ffi_test_code.push('\n');
-                ffi_test_only_code.push_str(code);
-                ffi_test_only_code.push('\n');
-                all_test_only_code.push_str(code);
-                all_test_only_code.push('\n');
+                ffi_test_index.index_source(code);
+                all_test_index.index_source(code);
             }
         } else if rel.starts_with("ffi/tests/")
             && (rel.ends_with(".c")
@@ -620,13 +534,11 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
             && let Ok(parsed) = tree.parsed_rust(repo_root, rel)
         {
             if rel.contains("/tests/") {
-                all_test_only_code.push_str(parsed.full_code());
-                all_test_only_code.push('\n');
+                all_test_index.index_source(parsed.full_code());
             } else {
                 let unit_tests = parsed.test_only_code();
                 if !unit_tests.is_empty() {
-                    all_test_only_code.push_str(unit_tests);
-                    all_test_only_code.push('\n');
+                    all_test_index.index_source(unit_tests);
                 }
             }
         }
@@ -662,13 +574,13 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
         .collect();
     match fs::read_to_string(repo_root.join(C_TYPES_HEADER_REL_PATH)) {
         Ok(header_text) => {
-            violations.extend(audit_error_and_c_err_coverage_parsed(
+            violations.extend(audit_error_and_c_err_coverage_indexed(
                 &enum_refs,
                 MONITORED_ERROR_EXCLUSIONS,
-                &all_test_only_code,
+                &all_test_index,
                 &header_text,
                 MONITORED_C_ERR_EXCLUSIONS,
-                &ffi_test_only_code,
+                &ffi_test_index,
             ));
         }
         Err(e) => violations.push(format!(
@@ -862,6 +774,93 @@ mod tests {
         assert!(
             clean_hits.is_empty(),
             "expected clean pass, got: {clean_hits:?}"
+        );
+    }
+
+    #[test]
+    fn boundary_test_index_rejects_dummy_array_display_loops_and_allows_real_tables() {
+        // Negative controls: dummy array/slice Display loops, manual From/into, or-patterns,
+        // negated matches, panicking match arms, multi-line status-string calls, and unused consts.
+        let fake_array_display = r#"
+#[test]
+fn dummy_display() {
+    let all = [
+        SampleError::Alpha,
+        SampleError::Beta { detail: String::new() },
+    ];
+    for err in all {
+        assert!(!err.to_string().is_empty());
+        assert!(!format!("{err:?}").is_empty());
+    }
+    for e in [SampleError::Gamma(1)] {
+        assert!(!format!("{e}").is_empty());
+    }
+    let b: SampleError = SampleError::Beta { detail: String::new() };
+    assert_eq!(b.clone(), SampleError::Beta { detail: String::new() });
+    assert!(matches!(run_real(), Err(SampleError::Alpha | SampleError::Gamma(_))));
+    assert!(!matches!(run_real(), Err(SampleError::Beta { .. })));
+    match run_real() {
+        Err(SampleError::Alpha) => panic!("unexpected"),
+        _ => {}
+    }
+}
+"#;
+        for variant in ["Alpha", "Beta", "Gamma"] {
+            assert!(
+                !has_qualified_variant_in_test_code(fake_array_display, "SampleError", variant),
+                "vacuous dummy pattern must NOT credit SampleError::{variant}"
+            );
+        }
+
+        let fake_c_err = r#"
+const UNUSED_ALIAS: i32 = LMNK_ERR_UNHIT;
+#[test]
+fn dummy_c_err() {
+    let _ = lmnk_status_to_string(
+        LMNK_ERR_UNHIT,
+    );
+    let tbl = [(LMNK_ERR_UNHIT, "unhit")];
+    for (c, s) in tbl {
+        assert_eq!(lmnk_status_to_string(c), s);
+    }
+    assert_ne!(call_ffi(), LMNK_ERR_UNHIT);
+    assert_eq!(LMNK_ERR_UNHIT, -2);
+}
+"#;
+        assert!(
+            !has_c_err_assertion_in_test_code(fake_c_err, "LMNK_ERR_UNHIT"),
+            "vacuous C error patterns must NOT credit LMNK_ERR_UNHIT"
+        );
+
+        // Positive controls: real table-driven tests, matches! guards, turbofish calls, and
+        // const-aliased C-ABI assertions must pass with zero false positives.
+        let real_table_and_guards = r#"
+const E_REAL: i32 = LMNK_ERR_REAL;
+#[test]
+fn genuine_tests() {
+    for (inp, expected) in [
+        ("bad1", SampleError::Alpha),
+        ("bad2", SampleError::Beta { detail: String::new() }),
+    ] {
+        assert_eq!(parse_real(inp), Err(expected));
+    }
+    assert!(matches!(
+        run_real(),
+        Err(e) if e == SampleError::Gamma(7)
+    ));
+    assert_eq!(stream_fn::<_, SampleError, _>(), Err(SampleError::Alpha));
+    assert_eq!(call_ffi(), E_REAL);
+}
+"#;
+        for variant in ["Alpha", "Beta", "Gamma"] {
+            assert!(
+                has_qualified_variant_in_test_code(real_table_and_guards, "SampleError", variant),
+                "legitimate table/guard/turbofish test must credit SampleError::{variant}"
+            );
+        }
+        assert!(
+            has_c_err_assertion_in_test_code(real_table_and_guards, "LMNK_ERR_REAL"),
+            "const-aliased real FFI assertion must credit LMNK_ERR_REAL"
         );
     }
 

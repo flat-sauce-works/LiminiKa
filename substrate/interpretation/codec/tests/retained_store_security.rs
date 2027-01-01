@@ -591,3 +591,47 @@ fn confined_depth3_purge_erases_binding_and_blocks_zero_binding_sealing_and_reus
         RetainedStoreError::SpaceBindingMismatch
     );
 }
+
+#[test]
+fn confined_retained_store_rejects_tampered_blob_digest_with_digest_mismatch() {
+    let store = MemoryBlobStore::new();
+    let crypto = StubCrypto;
+    let nonces = CounterNonceSource::new(0xD16E_5700);
+    let mut raw_kek = [0xD1u8; 32];
+    let kek = SlotKek::from_bytes_zeroizing(&mut raw_kek).expect("kek");
+    let mut conf = ConfinedRetainedStore::new(0x8000_0000_0000_D16E, [0xD1u8; 32], test_cfg(1))
+        .expect("confined store");
+    let _ = conf
+        .append_record(
+            RetainedRecordInput {
+                span_id: 1,
+                epoch: 1,
+                scope_key: 0,
+                generation: 1,
+                kind: RetainedRecordKind::Fact,
+                payload: b"digest-mismatch-probe",
+            },
+            &store,
+            &kek,
+            &crypto,
+            &crypto,
+            &nonces,
+        )
+        .expect("append");
+    let leaf_digest = conf.leaf_digest_at(0).expect("flushed leaf").0;
+
+    let key = liminika_codec::confined_retained_blob_key(&leaf_digest);
+    let mut tampered = store
+        .get_blob(&key, 1_048_576)
+        .expect("read blob")
+        .expect("blob present");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    store.put_blob(&key, &tampered).expect("tamper");
+
+    assert_eq!(
+        conf.expand_nodes(&[leaf_digest], &store, &kek, &crypto, &crypto)
+            .unwrap_err(),
+        RetainedStoreError::DigestMismatch
+    );
+}

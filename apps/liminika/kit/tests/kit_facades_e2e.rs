@@ -1270,18 +1270,87 @@ fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
         Err(KitError::Integrity(_))
     ));
 
-    // Verify remaining sanitized variants display cleanly without raw strings or host paths.
-    let extra_variants = [
-        KitError::FileLimitExceeded,
-        KitError::Storage(liminika_runtime::StorageError::LimitExceeded),
-        KitError::Runtime(liminika_runtime::RuntimeError::CasPreconditionFailed),
-        KitError::TraceCodec(liminika_runtime::TraceCodecError::MissingBlob),
-        #[cfg(feature = "llama")]
-        KitError::Llama(liminika_llama::LlamaClientError::DisallowedEndpoint),
-    ];
-    for err in extra_variants {
-        assert!(!err.to_string().is_empty());
+    // Real-path KitError::{Storage, Runtime, TraceCodec} and map_storage_for_key fail-closed check.
+    let acl_bearer = dir.join("permissive.bearer");
+    let _ = generate_owner_only_bearer_file(&acl_bearer, true).expect("gen bearer");
+    #[cfg(windows)]
+    {
+        let icacls =
+            liminika_platform_process::resolve_system32_tool("icacls.exe").expect("resolve icacls");
+        let st = std::process::Command::new(&icacls)
+            .arg(&acl_bearer)
+            .args(["/grant", "*S-1-5-32-544:(R)", "/L", "/Q"])
+            .output()
+            .expect("grant non-owner ACE")
+            .status;
+        assert!(st.success());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&acl_bearer, fs::Permissions::from_mode(0o644)).expect("chmod 0o644");
+    }
+    assert!(matches!(
+        load_owner_only_bearer_file(&acl_bearer),
+        Err(KitError::Storage(liminika_runtime::StorageError::Acl(_)))
+    ));
+
+    let bp_ok = dir.join("ok_rt.lmnk");
+    fs::write(&bp_ok, KIT_TEST_BLUEPRINT).expect("write ok bp");
+    let mut rt_kek_raw = [0x44u8; 32];
+    let rt_ring = SlotKeyRing::new(
+        SlotKek::from_bytes_zeroizing(&mut rt_kek_raw).expect("rt kek"),
+        None,
+    )
+    .expect("rt ring");
+    let (_checked, mut rt_sess, _pipe) = liminika_kit::open_persistent_runtime_session(
+        &bp_ok,
+        &dir.join("rt_sess"),
+        rt_ring,
+        4,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_770_000_000),
+    )
+    .expect("open persistent runtime session");
+    assert_eq!(
+        rt_sess
+            .release_residency(SpaceId(999))
+            .map_err(KitError::from),
+        Err(KitError::Runtime(liminika_runtime::RuntimeError::Pager(
+            liminika_runtime::PagerError::UnknownSpace(SpaceId(999))
+        )))
+    );
+
+    let replay_store = open_fs_slot_store(&dir.join("replay_store")).expect("open replay store");
+    let mut replay_kek_raw = [0x55u8; 32];
+    let replay_kek = SlotKek::from_bytes_zeroizing(&mut replay_kek_raw).expect("replay kek");
+    let replay_payload = liminika_runtime::Level2ReplayPayload {
+        public_base_crc32: 1,
+        level1_blake3: [0x11u8; 32],
+        confined_records: &[],
+        opaque_payload: b"replay",
+    };
+    assert!(matches!(
+        liminika_kit::store_level2_snapshot(
+            &replay_store,
+            "../escape.lmsr",
+            &replay_payload,
+            &replay_kek,
+        ),
+        Err(KitError::TraceCodec(_))
+    ));
+
+    // map_storage_for_key must not downgrade integrity/policy errors to Io (exit 1).
+    assert_eq!(
+        KitError::map_storage_for_key(liminika_runtime::StorageError::EphemeralPersistDenied),
+        liminika_runtime::IntegrityError::MalformedPayload
+    );
+    assert_eq!(
+        KitError::map_storage_for_key(liminika_runtime::StorageError::IntegrityUndefined(
+            liminika_runtime::IntegrityFailureKind::ContentHashMismatch
+        )),
+        liminika_runtime::IntegrityError::MalformedPayload
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1384,9 +1453,16 @@ fn native_telemetry_sink_token_file_and_verified_child_guard_e2e() {
     assert!(guard1.id().is_some());
     let _ = guard1.try_wait_code().expect("try_wait_code");
     let _ = guard1.wait_code();
-    // Idempotent terminate_and_wait after reap succeeds cleanly.
+    // Idempotent terminate_and_wait after reap succeeds cleanly, and subsequent wait_code fails
+    // closed with ProcessError::SpawnFailed.
     guard1.terminate_and_wait().expect("idempotent terminate");
     assert_eq!(guard1.id(), None);
+    assert!(matches!(
+        guard1.wait_code(),
+        Err(KitError::Process(
+            liminika_runtime::ProcessError::SpawnFailed(_)
+        ))
+    ));
 
     // Explicit terminate_and_wait + Drop guard on second child.
     let step2 = step_runtime_for_clearances(&mut rt, SpaceId(0), 0b0100, 1_770_000_502);

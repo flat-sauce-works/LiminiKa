@@ -19,7 +19,7 @@ use crate::commands::{CliCommand, CliError};
 /// Parsed options for `liminika verify --conformance`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifyConformanceOptions {
-    /// Selected built-in conformance target (`runtime | shadow | gateway | all`).
+    /// Selected built-in conformance target (`runtime | shadow | gateway | integrity | all`).
     pub target: VerifyTargetSelector,
     /// Initial deterministic `u64` seed (default `0`).
     pub seed: u64,
@@ -67,14 +67,15 @@ pub fn parse_verify_conformance_args(raw_args: &[String]) -> Result<CliCommand, 
                 }
                 let val = raw_args.get(idx).ok_or_else(|| {
                     CliError::Usage(
-                        "missing value for `--target runtime|shadow|gateway|all`".to_string(),
+                        "missing value for `--target runtime|shadow|gateway|integrity|all`"
+                            .to_string(),
                     )
                 })?;
                 idx += 1;
                 let parsed = VerifyTargetSelector::from_ascii_label(val).ok_or_else(|| {
                     CliError::Usage(format!(
                         "invalid `--target` value '{val}' \
-                         (expected runtime|shadow|gateway|all)"
+                         (expected runtime|shadow|gateway|integrity|all)"
                     ))
                 })?;
                 target = Some(parsed);
@@ -266,6 +267,35 @@ mod tests {
                 json: false,
             })
         );
+
+        let integrity_parsed = parse_cli_args([
+            "verify",
+            "--conformance",
+            "--target",
+            "integrity",
+            "--seed",
+            "3",
+            "--steps",
+            "8",
+            "--json",
+        ])
+        .expect("integrity target args");
+        assert_eq!(
+            integrity_parsed,
+            CliCommand::VerifyConformance(VerifyConformanceOptions {
+                target: VerifyTargetSelector::Integrity,
+                seed: 3,
+                seeds: 1,
+                steps: 8,
+                json: true,
+            })
+        );
+        let mut int_out = Vec::new();
+        execute_command(&integrity_parsed, &mut int_out).expect("integrity target run");
+        let int_json = String::from_utf8(int_out).expect("utf8 integrity json");
+        assert!(int_json.contains("\"ok\": true"));
+        assert!(int_json.contains("\"target\": \"integrity\""));
+        assert!(int_json.contains("\"targets_evaluated\": 1"));
 
         for bad in [
             &["verify", "--conformance", "file.lmnkp"][..],

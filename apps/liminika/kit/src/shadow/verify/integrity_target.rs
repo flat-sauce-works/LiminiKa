@@ -94,7 +94,7 @@ const fn fail(inv: InvariantCheckKind, step: u64, space: u32, code: u16) -> Veri
 }
 
 /// Port-injected cryptographic integrity and tamper-evidence conformance target implementing
-/// [`VerifyTargetPort`] (`VerifyTargetKind::Custom`).
+/// [`VerifyTargetPort`] (`VerifyTargetKind::Integrity`).
 pub struct IntegrityVerifyTarget<B: IntegrityTargetBackend = WasmDeterministicCryptoBackend> {
     backend: B,
     mock_fault: IntegrityMockFault,
@@ -555,8 +555,12 @@ impl<B: IntegrityTargetBackend> IntegrityVerifyTarget<B> {
             ));
         }
 
+        let mut identity_pt = [0u8; 32];
+        identity_pt[0] = 1;
         if VerifyingPublicKey::from_slice_with_port(&[0u8; 32], &self.backend)
             != Err(IntegrityError::InvalidKey)
+            || VerifyingPublicKey::from_slice_with_port(&identity_pt, &self.backend)
+                != Err(IntegrityError::InvalidKey)
             || VerifyingPublicKey::from_slice_with_port(&[0x11u8; 16], &self.backend)
                 != Err(IntegrityError::InvalidKey)
         {
@@ -851,7 +855,7 @@ impl<B: IntegrityTargetBackend> IntegrityVerifyTarget<B> {
 
 impl<B: IntegrityTargetBackend> VerifyTargetPort for IntegrityVerifyTarget<B> {
     fn target_kind(&self) -> VerifyTargetKind {
-        VerifyTargetKind::Custom
+        VerifyTargetKind::Integrity
     }
 
     fn evaluate_schedule(&self, seed: u64, ops: &[ProbeOp]) -> Result<(), VerifyViolation> {
@@ -965,7 +969,7 @@ fn run_integrity_suite_with_target<B: IntegrityTargetBackend>(
         ) {
             return VerifySuiteReport {
                 passed: false,
-                selector: VerifyTargetSelector::Custom,
+                selector: VerifyTargetSelector::Integrity,
                 targets_evaluated: 1,
                 start_seed: cfg.start_seed,
                 seeds_evaluated: seeds_done,
@@ -979,7 +983,7 @@ fn run_integrity_suite_with_target<B: IntegrityTargetBackend>(
 
     VerifySuiteReport {
         passed: true,
-        selector: VerifyTargetSelector::Custom,
+        selector: VerifyTargetSelector::Integrity,
         targets_evaluated: 1,
         start_seed: cfg.start_seed,
         seeds_evaluated: seeds_done,

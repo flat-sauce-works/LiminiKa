@@ -839,3 +839,336 @@ fn persistent_release_fails_closed_on_transient_io_without_deleting_newer_slot()
         .store(false, Ordering::SeqCst);
     assert_eq!(ld(&pipe, rel, exp).1, hl(S::SlotB, 2));
 }
+
+#[test]
+fn real_path_state_verification_failures_crypto_errors_and_rng_failed() {
+    use crate::aead_seal::{SealCryptoReject, SealDek, wrap_dek_xchacha20};
+    use crate::integrity_codec::{IntegrityError, seal_container_sections_with_port};
+    use crate::ports::SigningKeyPort;
+    use crate::state_store::{SpaceStateStore, StateStoreError, StateVerificationFailure};
+    use liminika_core::{
+        CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, CONTAINER_PROFILE_STATE,
+        SECTION_KIND_KERNEL_STATE, SectionInput, encode_container, required_container_len,
+    };
+
+    let bind = mk_bind("bp_svf", "s0");
+    let exp = mk_exp(0x5151, bind);
+    let rel = "spaces/svf.lmnkl";
+    let slot_a = "spaces/svf.a.lmnkl";
+    let slot_b = "spaces/svf.b.lmnkl";
+    let ring = make_ring(0x51, None);
+    let pipe = mk_pipe(FaultStore::default(), 0x5100, ring);
+    let nonces = CounterNonceSource::new(0x51AA);
+    let seal_raw = |inner: &[u8], slot: SlotId, seq: u64, b: [u8; 32], r: &dyn KeyProvider| {
+        seal_slot_bytes(inner, slot, seq, b, r, &TestAuthCipher, &nonces).expect("seal")
+    };
+
+    // 1. StateStoreError::PathGuard via real SealedSlotPipeline::load_state.
+    assert!(matches!(
+        pipe.load_state("../escape.lmnkl", exp),
+        Err(StateStoreError::PathGuard(_))
+    ));
+
+    // 2. SlotSealError::IntegrityUndefined + StateVerificationFailure::SlotIntegrityUndefined
+    //    via equal save_seq collision across Slot A and Slot B.
+    let valid_inner = encode_lmnkl_with_port(&make_state(0x5151, 1, true), &TestAuthCipher, None)
+        .expect("encode valid inner");
+    let dup_ring = make_ring(0x51, None);
+    let eq_a = seal_raw(&valid_inner, SlotId::SlotA, 5, bind, dup_ring.as_ref());
+    let eq_b = seal_raw(&valid_inner, SlotId::SlotB, 5, bind, dup_ring.as_ref());
+    pipe.raw_store()
+        .write_confined_slot_atomic(slot_a, &eq_a, true)
+        .unwrap();
+    pipe.raw_store()
+        .write_confined_slot_atomic(slot_b, &eq_b, true)
+        .unwrap();
+    assert_eq!(
+        pipe.load_with_health(rel, exp).unwrap_err(),
+        SlotSealError::IntegrityUndefined
+    );
+    assert_eq!(
+        pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::SlotIntegrityUndefined)
+    );
+    pipe.raw_store().delete_slot(slot_b).unwrap();
+
+    // 3. ContainerCorrupted: a structurally valid inner container with a non-zero outer
+    //    `domain_tag` passes integrity under AllowUnsigned but is rejected by the state decoder.
+    //    (Non-LMNK garbage is reported as IntegrityFailed because integrity parsing runs first.)
+    let unsigned_pipe = SealedSlotPipeline::new(
+        FaultStore::default(),
+        TestAuthCipher,
+        CounterNonceSource::new(0x5300),
+        make_ring(0x51, None),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::AllowUnsigned,
+    );
+    let dom_secs = [SectionInput {
+        kind: SECTION_KIND_KERNEL_STATE,
+        flags: 0,
+        payload: &[0u8; 8],
+    }];
+    let mut bad_domain = vec![0u8; required_container_len(&dom_secs).unwrap()];
+    let nd = encode_container(
+        CONTAINER_PROFILE_STATE,
+        CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+        0x5151,
+        1,
+        &dom_secs,
+        &mut bad_domain,
+    )
+    .unwrap();
+    bad_domain.truncate(nd);
+    let corrupt_a = seal_raw(&bad_domain, SlotId::SlotA, 1, bind, dup_ring.as_ref());
+    unsigned_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &corrupt_a, true)
+        .unwrap();
+    assert_eq!(
+        unsigned_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::ContainerCorrupted)
+    );
+
+    // 4. IntegrityFailed: require content hash on an unsigned/corrupted-hash inner container.
+    let strict_pipe = SealedSlotPipeline::new(
+        FaultStore::default(),
+        TestAuthCipher,
+        CounterNonceSource::new(0x5200),
+        make_ring(0x51, None),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    );
+    let raw_secs = [SectionInput {
+        kind: SECTION_KIND_KERNEL_STATE,
+        flags: 0,
+        payload: &[0u8; 8],
+    }];
+    let mut no_hash = vec![0u8; required_container_len(&raw_secs).unwrap()];
+    let n = encode_container(
+        CONTAINER_PROFILE_STATE,
+        CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+        0x5151,
+        0,
+        &raw_secs,
+        &mut no_hash,
+    )
+    .unwrap();
+    no_hash.truncate(n);
+    let no_hash_a = seal_raw(&no_hash, SlotId::SlotA, 1, bind, dup_ring.as_ref());
+    strict_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &no_hash_a, true)
+        .unwrap();
+    assert_eq!(
+        strict_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::IntegrityFailed)
+    );
+
+    // 5. MissingLocalSnapshotFlags: inner container lacks CONTAINER_FLAG_LOCAL.
+    let mut missing_flag = vec![0u8; required_container_len(&raw_secs).unwrap()];
+    let n2 = encode_container(
+        CONTAINER_PROFILE_STATE,
+        CONTAINER_FLAG_SNAPSHOT,
+        0x5151,
+        0,
+        &raw_secs,
+        &mut missing_flag,
+    )
+    .unwrap();
+    missing_flag.truncate(n2);
+    let mf_a = seal_raw(&missing_flag, SlotId::SlotA, 1, bind, dup_ring.as_ref());
+    unsigned_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &mf_a, true)
+        .unwrap();
+    assert_eq!(
+        unsigned_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::MissingLocalSnapshotFlags)
+    );
+
+    // 6. InvalidSectionPayload: truncated 0x0100 section inside inner container.
+    let bad_sec_a = seal_raw(&no_hash, SlotId::SlotA, 1, bind, dup_ring.as_ref());
+    unsigned_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &bad_sec_a, true)
+        .unwrap();
+    assert_eq!(
+        unsigned_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::InvalidSectionPayload)
+    );
+
+    // 7. UnsupportedSchema & ReservedBitsNonZero via valid inner container with mutated meta.
+    let mut bad_schema = make_state(0x5151, 1, true);
+    bad_schema.meta.schema_version = LMNKL_SCHEMA_VERSION + 7;
+    let bad_schema_inner =
+        encode_lmnkl_with_port(&bad_schema, &TestAuthCipher, None).expect("encode bad schema");
+    let bs_a = seal_raw(&bad_schema_inner, SlotId::SlotA, 1, bind, dup_ring.as_ref());
+    unsigned_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &bs_a, true)
+        .unwrap();
+    assert_eq!(
+        unsigned_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::UnsupportedSchema)
+    );
+
+    // Non-zero unused parent-epoch slot (expect.parent_count == 0) fails closed; the encoder
+    // itself rejects reserved origin_flags, so exercise the load-side check.
+    let mut bad_res = make_state(0x5151, 1, true);
+    bad_res.meta.last_seen_parent_epochs[3] = LogicalEpoch::new(9);
+    let bad_res_inner =
+        encode_lmnkl_with_port(&bad_res, &TestAuthCipher, None).expect("encode bad reserved");
+    let br_a = seal_raw(&bad_res_inner, SlotId::SlotA, 1, bind, dup_ring.as_ref());
+    unsigned_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &br_a, true)
+        .unwrap();
+    assert_eq!(
+        unsigned_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::ReservedBitsNonZero)
+    );
+
+    // 8. TopologyCrcMismatch, SpaceBindingMismatch, ConfidentialDowngradeDenied, KeyUnwrapFailed.
+    let good_a = seal_raw(&valid_inner, SlotId::SlotA, 1, bind, dup_ring.as_ref());
+    pipe.raw_store()
+        .write_confined_slot_atomic(slot_a, &good_a, true)
+        .unwrap();
+    assert_eq!(
+        pipe.load_state(rel, mk_exp(0x9999, bind)).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::TopologyCrcMismatch)
+    );
+    assert_eq!(
+        pipe.load_state(rel, mk_exp(0x5151, [0xCCu8; 32]))
+            .unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::SpaceBindingMismatch)
+    );
+    let mut non_local_exp = exp;
+    non_local_exp.is_local_only = false;
+    assert_eq!(
+        pipe.load_state(rel, non_local_exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::ConfidentialDowngradeDenied)
+    );
+
+    let wrong_kek_pipe = mk_pipe(FaultStore::default(), 0x5300, make_ring(0x77, None));
+    wrong_kek_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &good_a, true)
+        .unwrap();
+    assert_eq!(
+        wrong_kek_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::KeyUnwrapFailed)
+    );
+
+    // 9. RollbackDetected: save seq 1 & 2, then replace active slot with stale seq 1 bytes.
+    let rb_pipe = mk_pipe(FaultStore::default(), 0x5400, make_ring(0x54, None));
+    sv(&rb_pipe, rel, bind, &make_state(0x5151, 1, true));
+    let stale_a = rb_pipe
+        .raw_store()
+        .read_confined_slot(slot_a, 1_048_576)
+        .unwrap()
+        .unwrap();
+    sv(&rb_pipe, rel, bind, &make_state(0x5151, 2, true));
+    let _ = rb_pipe.load_state(rel, exp).expect("prime watermark=2");
+    rb_pipe.raw_store().delete_slot(slot_b).unwrap();
+    rb_pipe
+        .raw_store()
+        .write_confined_slot_atomic(slot_a, &stale_a, true)
+        .unwrap();
+    assert_eq!(
+        rb_pipe.load_state(rel, exp).unwrap_err(),
+        StateStoreError::VerificationFailed(StateVerificationFailure::RollbackDetected)
+    );
+
+    // 10. IntegrityError::RngFailed via SigningKeyPort returning CryptoError::RngFailed.
+    struct RngFailSigner;
+    impl SigningKeyPort for RngFailSigner {
+        fn scheme(&self) -> SigScheme {
+            SigScheme::Ed25519
+        }
+        fn verifying_key_bytes(&self) -> &[u8] {
+            &[0x33u8; 32]
+        }
+        fn sign_message(&self, _msg: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            Err(CryptoError::RngFailed)
+        }
+    }
+    assert_eq!(
+        seal_container_sections_with_port(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+            0x5151,
+            0,
+            &raw_secs,
+            &TestAuthCipher,
+            Some(&RngFailSigner),
+        )
+        .unwrap_err(),
+        IntegrityError::RngFailed
+    );
+
+    // 11. CryptoError::{InvalidNonce, AeadAuthFailed, MalformedPayload} via real wrap_dek_xchacha20.
+    let kek = make_kek(0x61);
+    let dek = SealDek::generate(&nonces).expect("dek");
+    assert_eq!(
+        wrap_dek_xchacha20(&kek, &TestAuthCipher, &[0u8; 24], b"aad", &dek).unwrap_err(),
+        SealCryptoReject::Crypto(CryptoError::InvalidNonce)
+    );
+    struct AuthFailAead;
+    impl AeadCipherPort for AuthFailAead {
+        fn seal_in_place(
+            &self,
+            _: AeadScheme,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+            _: &mut [u8],
+            _: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            Err(CoreCryptoError::AuthenticationFailed)
+        }
+        fn open_in_place(
+            &self,
+            _: AeadScheme,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+            _: &mut [u8],
+            _: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            Err(CoreCryptoError::AuthenticationFailed)
+        }
+    }
+    assert_eq!(
+        wrap_dek_xchacha20(&kek, &AuthFailAead, &[0x11u8; 24], b"aad", &dek).unwrap_err(),
+        SealCryptoReject::Crypto(CryptoError::AeadAuthFailed)
+    );
+    struct ShortTagAead;
+    impl AeadCipherPort for ShortTagAead {
+        fn seal_in_place(
+            &self,
+            _: AeadScheme,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+            _: &mut [u8],
+            _: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            Ok(8)
+        }
+        fn open_in_place(
+            &self,
+            _: AeadScheme,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+            _: &mut [u8],
+            _: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            Ok(())
+        }
+    }
+    assert_eq!(
+        wrap_dek_xchacha20(&kek, &ShortTagAead, &[0x11u8; 24], b"aad", &dek).unwrap_err(),
+        SealCryptoReject::Crypto(CryptoError::MalformedPayload)
+    );
+}

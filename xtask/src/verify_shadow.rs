@@ -75,9 +75,9 @@ pub fn verify_conformance_json_output(
     }
 
     let targets = req_u64(&root, "targets_evaluated")?;
-    if targets != 3 {
+    if targets != 4 {
         return Err(format!(
-            "conformance JSON unexpected `targets_evaluated`: {targets} (expected 3)"
+            "conformance JSON unexpected `targets_evaluated`: {targets} (expected 4)"
         ));
     }
     let seeds = req_u64(&root, "seeds_evaluated")?;
@@ -288,11 +288,11 @@ mod tests {
             "  \"ok\": true,\n",
             "  \"command\": \"verify_conformance\",\n",
             "  \"target\": \"all\",\n",
-            "  \"targets_evaluated\": 3,\n",
+            "  \"targets_evaluated\": 4,\n",
             "  \"start_seed\": 0,\n",
             "  \"seeds_evaluated\": 32,\n",
             "  \"steps_per_seed\": 16,\n",
-            "  \"total_ops_executed\": 1536,\n",
+            "  \"total_ops_executed\": 2048,\n",
             "  \"hit_counts\": {\n",
             "    \"shared_confined_interventions\": 96,\n",
             "    \"non_empty_level1_replays\": 96,\n",
@@ -333,7 +333,7 @@ mod tests {
         assert!(verify_conformance_json_output(&wrong_schema, 32, 16).is_err());
 
         let wrong_ops = sample_valid_json()
-            .replace("\"total_ops_executed\": 1536", "\"total_ops_executed\": 0");
+            .replace("\"total_ops_executed\": 2048", "\"total_ops_executed\": 0");
         assert!(verify_conformance_json_output(&wrong_ops, 32, 16).is_err());
 
         let zero_lv0 = sample_valid_json().replace(

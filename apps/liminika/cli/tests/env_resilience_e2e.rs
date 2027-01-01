@@ -567,7 +567,7 @@ fn unix_umask_0000_isolated_subprocess_still_enforces_strict_0600_files() {
 
 #[test]
 fn verify_conformance_cli_real_process_covers_all_targets_text_json_and_usage_errors() {
-    for target in ["runtime", "shadow", "gateway", "all"] {
+    for target in ["runtime", "shadow", "gateway", "integrity", "all"] {
         let out = run_bin_with_env(
             &[
                 "verify",

@@ -1588,7 +1588,10 @@ mod tests {
             3_000,
             (&mut scratch_sectors, &mut scratch_folds),
         );
-        assert!(commit_err.is_err(), "unknown SpaceId(999) must fail closed");
+        assert!(
+            matches!(commit_err, Err(KitError::ShadowBridge(_))),
+            "unknown SpaceId(999) must fail closed with KitError::ShadowBridge"
+        );
         assert_eq!(scratch_folds.len(), 0);
         assert_eq!(
             scratch_sectors.in_execution_view().active_leaves(),

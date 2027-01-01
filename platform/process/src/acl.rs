@@ -394,6 +394,36 @@ impl Drop for SddlTempDirGuard {
     }
 }
 
+/// Validates a candidate Windows `%SystemRoot%` string fail-closed (cross-OS pure helper
+/// shared by `resolve_system32_tool` and portable unit tests).
+///
+/// # Errors
+/// Returns [`AclEnforceError::InvalidSystemRoot`] when missing, empty, UNC/verbatim, relative, or
+/// containing traversal segments.
+#[cfg(any(windows, test))]
+pub(crate) fn validate_windows_system_root_str(
+    sys_root: Option<&str>,
+) -> Result<&str, AclEnforceError> {
+    let raw = sys_root.ok_or(AclEnforceError::InvalidSystemRoot)?;
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return Err(AclEnforceError::InvalidSystemRoot);
+    }
+    if bytes.iter().any(|&b| b == 0 || b < 0x20 || b == 0x7F) {
+        return Err(AclEnforceError::InvalidSystemRoot);
+    }
+    for seg in raw[3..].split(['\\', '/']) {
+        if seg == "." || seg == ".." {
+            return Err(AclEnforceError::InvalidSystemRoot);
+        }
+    }
+    Ok(raw)
+}
+
 /// Resolves a trusted executable inside `%SystemRoot%\System32`, rejecting relative/UNC
 /// `SystemRoot` values and any symlink/reparse component along the path.
 ///
@@ -406,9 +436,7 @@ pub fn resolve_system32_tool(tool_name: &str) -> Result<PathBuf, AclEnforceError
     if !is_valid_windows_bootstrap_dir(&sys_root) {
         return Err(AclEnforceError::InvalidSystemRoot);
     }
-    let sys_root_str = sys_root
-        .to_str()
-        .ok_or(AclEnforceError::InvalidSystemRoot)?;
+    let sys_root_str = validate_windows_system_root_str(sys_root.to_str())?;
     let root_path = Path::new(sys_root_str);
     let mut cur = PathBuf::new();
     let mut depth = 0usize;
@@ -1508,6 +1536,36 @@ mod tests {
             assert_eq!(
                 stub.verify_owner_only(Path::new("/tmp/dummy")),
                 Err(AclEnforceError::ToolMissing)
+            );
+        }
+
+        // Cross-OS real-path coverage for AclEnforceError::{InvalidSystemRoot, Io}.
+        for bad_root in [
+            None,
+            Some(""),
+            Some("Windows"),
+            Some(r"\\server\share\Windows"),
+            Some(r"C:\Windows\..\Evil"),
+        ] {
+            assert_eq!(
+                validate_windows_system_root_str(bad_root),
+                Err(AclEnforceError::InvalidSystemRoot)
+            );
+        }
+        assert_eq!(
+            validate_windows_system_root_str(Some(r"C:\Windows")),
+            Ok(r"C:\Windows")
+        );
+        #[cfg(windows)]
+        {
+            let missing = std::env::temp_dir().join(format!(
+                "lmnk_acl_missing_target_{}.bin",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&missing);
+            assert_eq!(
+                WindowsSystem32AclEnforcer::new().verify_owner_only(&missing),
+                Err(AclEnforceError::Io(std::io::ErrorKind::NotFound))
             );
         }
     }

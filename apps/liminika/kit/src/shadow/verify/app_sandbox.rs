@@ -23,7 +23,7 @@ use core::fmt::Write as _;
 
 use liminika_runtime::{
     POLICY_TAG_SECRET, ScopeMasks, SpaceId, encode_level1_shadow_trace_container,
-    replay_level1_skeleton,
+    find_host_path_fragment, replay_level1_skeleton,
 };
 use liminika_shadow::{
     ExpansionPolicy, ExternalScoreSlot, LocalFrameSpec, NullContextProvider, ObservationSignal,
@@ -364,7 +364,7 @@ pub fn run_app_sandbox_contract<T: AppSandboxTarget + ?Sized>(
     if report
         .ndjson_lines
         .iter()
-        .any(|line| contains_synthetic_canary(line))
+        .any(|line| contains_synthetic_canary(line) || find_host_path_fragment(line).is_some())
     {
         report.failure_code = Some(700);
         return report;

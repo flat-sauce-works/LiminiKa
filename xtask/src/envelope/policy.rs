@@ -838,6 +838,30 @@ pub const MONITORED_ERROR_EXCLUSIONS: &[MonitoredErrorExclusion] = &[
         variant_name: "InvalidBoundSpec",
         reason: "Defensive post-graph guard unreachable once GraphError::InvalidPolicy passes.",
     },
+    MonitoredErrorExclusion {
+        enum_name: "CoreCryptoError",
+        variant_name: "UnsupportedScheme",
+        reason: "PQ forward-compatibility guard unreachable while HashScheme, SigScheme, and \
+                 AeadScheme are single-variant non_exhaustive enums.",
+    },
+    MonitoredErrorExclusion {
+        enum_name: "StorageError",
+        variant_name: "EphemeralPersistDenied",
+        reason: "Reserved for external RawSlotStore implementations; built-in FsSlotStore has no \
+                 ephemeral mode (enforced at SlotSealError/StateStoreError).",
+    },
+    MonitoredErrorExclusion {
+        enum_name: "ProcessError",
+        variant_name: "ExitFailed",
+        reason: "Reserved for external ProcessLauncherPort implementations; built-in \
+                 VerifiedChild::wait_code returns Ok(code) for non-zero exits.",
+    },
+    MonitoredErrorExclusion {
+        enum_name: "ProcessError",
+        variant_name: "Acl",
+        reason: "Reserved From<AclEnforceError> port conversion; built-in platform/process \
+                 surfaces ACL errors directly via AclEnforceError.",
+    },
 ];
 
 /// Documented exclusion for an intentionally reserved `LMNK_ERR_*` C-ABI status macro.

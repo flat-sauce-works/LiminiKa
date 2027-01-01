@@ -34,9 +34,11 @@ use liminika_kit::{InboundGatewayPort, LoopbackGatewayPort};
 use liminika_platform_net::{
     LoopbackBindSpec, LoopbackEndpoint, LoopbackHost, LoopbackListenerConfig,
 };
+#[cfg(feature = "serve")]
+use liminika_runtime::NetError;
 use liminika_runtime::{
-    MapFilter, NetError, Runtime, TelemetryScope, compile_spec_to_blueprint,
-    default_runtime_bounds, default_runtime_residual, simulate_lmnk_source_with_graph,
+    MapFilter, Runtime, TelemetryScope, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, simulate_lmnk_source_with_graph,
 };
 use liminika_spec::parse_and_validate_lmnk;
 
@@ -238,9 +240,28 @@ fn gateway_wasm_minimal_shared_contract_security_boundary_and_pure_facades() {
         GatewayError::TimedOut
     );
 
-    let net_err: GatewayError = NetError::InvalidEndpoint.into();
-    assert_eq!(net_err, GatewayError::Net(NetError::InvalidEndpoint));
-    assert!(!net_err.to_string().is_empty());
+    // Real production path for GatewayError::Net via duplicate loopback bind (AddrInUse).
+    #[cfg(feature = "serve")]
+    {
+        let bind0 =
+            liminika_platform_net::LoopbackBindSpec::parse_numeric_loopback_allow_ephemeral(
+                "127.0.0.1:0",
+            )
+            .expect("ephemeral bind spec");
+        let listener_cfg = liminika_platform_net::LoopbackListenerConfig::conservative();
+        let gw_port_a =
+            liminika_kit::LoopbackGatewayPort::bind(bind0, listener_cfg).expect("bind A");
+        let dup_spec =
+            liminika_platform_net::LoopbackBindSpec::parse_numeric_loopback_allow_ephemeral(
+                &gw_port_a.expected_host().canonical_host_header(),
+            )
+            .expect("dup bind spec");
+        assert!(matches!(
+            liminika_kit::LoopbackGatewayPort::bind(dup_spec, listener_cfg),
+            Err(GatewayError::Net(NetError::Io(_)))
+        ));
+        drop(gw_port_a);
+    }
 
     // Connection lifetime cap on MemoryInboundStream stops Keep-Alive cleanly after 1 turn.
     let (mut life_stream, life_handle) =

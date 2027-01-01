@@ -746,10 +746,10 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let cd_pos = good_zip.windows(4).position(|w| w == cd_sig).expect("cd");
     let mut bad_span = good_zip;
     bad_span[cd_pos + 42..cd_pos + 46].copy_from_slice(&4u32.to_le_bytes());
-    assert!(matches!(
-        LmnkPackageOwned::from_bytes(bad_span),
-        Err(LmnkPackageError::SpanViolation | LmnkPackageError::MalformedArchive)
-    ));
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(bad_span).unwrap_err(),
+        LmnkPackageError::SpanViolation
+    );
     let mut b2 = LmnkPackageBuilder::new();
     b2.add_entry("a.bin", vec![1u8; 8], false).unwrap();
     b2.add_entry("b.bin", vec![2u8; 8], false).unwrap();
@@ -759,10 +759,100 @@ fn store_error_boundary_matrix_covers_all_variants() {
     let second_cd = first_cd + 46 + "a.bin".len();
     assert_eq!(&two_zip[second_cd..second_cd + 4], &cd_sig);
     two_zip[second_cd + 42..second_cd + 46].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        LmnkPackageOwned::from_bytes(two_zip).unwrap_err(),
+        LmnkPackageError::SpanViolation
+    );
+
+    // 6. IntegrityError::PathGuard via real verifying-key loader on empty host path.
     assert!(matches!(
-        LmnkPackageOwned::from_bytes(two_zip),
-        Err(LmnkPackageError::SpanViolation | LmnkPackageError::HeaderMismatch)
+        load_verifying_key_raw_file(Path::new("")),
+        Err(IntegrityError::PathGuard(_))
     ));
+
+    // 7. CliError::{Storage, PolicyRejected, Runtime} + error_code/exit_code alignment.
+    let huge_bearer = dir.join("oversized.bearer");
+    fs::write(
+        &huge_bearer,
+        vec![b'a'; (liminika_kit::MAX_BEARER_FILE_BYTES as usize) + 1],
+    )
+    .expect("write oversized bearer");
+    let mut cli_out = Vec::new();
+    let serve_cmd = liminika_cli::parse_cli_args([
+        "serve",
+        "--bind",
+        "127.0.0.1:0",
+        "--bearer-file",
+        huge_bearer.to_str().expect("utf8"),
+    ])
+    .expect("parse serve");
+    let storage_err = liminika_cli::execute_command(&serve_cmd, &mut cli_out)
+        .expect_err("oversized bearer file must fail with CliError::Storage");
+    assert!(matches!(storage_err, liminika_cli::CliError::Storage(_)));
+    assert_eq!(storage_err.exit_code(), 3);
+
+    let mut bad_env =
+        liminika_kit::EnvironmentSnapshot::empty(liminika_kit::HostPlatform::current());
+    bad_env
+        .lmnk_vars
+        .push(("LMNK_BEARER_TOKEN".to_string(), "forbidden".to_string()));
+    let policy_err = liminika_cli::run_cli_args_with_env(["env"], &bad_env, None, &mut cli_out)
+        .expect_err("forbidden secret env var must fail with CliError::PolicyRejected");
+    assert!(matches!(
+        policy_err,
+        liminika_cli::CliError::PolicyRejected(_)
+    ));
+    assert_eq!(policy_err.exit_code(), 3);
+    assert_eq!(policy_err.error_code(), "policy_rejected");
+
+    let bp_file = dir.join("rt_err.lmnk");
+    fs::write(&bp_file, "lmnk 1.0\nspace root { role = anchor }\n").expect("write bp");
+    let mut rt_kek_raw = [0x66u8; 32];
+    let rt_ring = SlotKeyRing::new(
+        SlotKek::from_bytes_zeroizing(&mut rt_kek_raw).expect("rt kek"),
+        None,
+    )
+    .expect("rt ring");
+    let (_checked, mut rt_sess, _pipe) = liminika_kit::open_persistent_runtime_session(
+        &bp_file,
+        &dir.join("slots"),
+        rt_ring,
+        4,
+        liminika_runtime::DecayUnitSec::DISABLED,
+        liminika_runtime::WallClockSec::new(100),
+    )
+    .expect("open persistent runtime session");
+    let rt_err = rt_sess
+        .release_residency(liminika_runtime::SpaceId(999))
+        .map_err(liminika_kit::KitError::from)
+        .map_err(liminika_cli::CliError::from)
+        .expect_err("unknown space release_residency must fail with CliError::Runtime");
+    assert!(matches!(
+        rt_err,
+        liminika_cli::CliError::Runtime(liminika_runtime::RuntimeError::Pager(
+            liminika_runtime::PagerError::UnknownSpace(_)
+        ))
+    ));
+    assert_eq!(rt_err.exit_code(), 3);
+    assert_eq!(rt_err.error_code(), "runtime_integrity_error");
+
+    // Verify aligned error_code/exit_code for transient I/O sub-variants.
+    let hook_io_err = liminika_cli::CliError::Runtime(liminika_runtime::RuntimeError::Pager(
+        liminika_runtime::PagerError::SlotHook(liminika_runtime::SlotHookError::new(
+            liminika_runtime::SlotHookErrorKind::Io,
+            liminika_runtime::SpaceId(0),
+            liminika_runtime::ExecutorSlotId(0),
+            Some(std::io::ErrorKind::BrokenPipe),
+        )),
+    ));
+    assert_eq!(hook_io_err.exit_code(), 1);
+    assert_eq!(hook_io_err.error_code(), "runtime_io_error");
+
+    let retained_io = liminika_cli::CliError::from(liminika_kit::KitError::Retained(
+        liminika_runtime::RetainedStoreError::StorageIo(std::io::ErrorKind::BrokenPipe),
+    ));
+    assert_eq!(retained_io.exit_code(), 1);
+    assert_eq!(retained_io.error_code(), "io_error");
 
     // Compile: invalid `.lmnk 1.0` passed to `pack_lmnk_to_lmnkp`.
     assert!(matches!(

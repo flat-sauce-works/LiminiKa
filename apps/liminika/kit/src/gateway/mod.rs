@@ -210,7 +210,6 @@ where
         reap_finished(&mut workers, &mut stats);
         match port.accept_next() {
             Ok(InboundAccept::Connection(mut stream)) => {
-                stats.accepted_connections += 1;
                 let pol = Arc::clone(&policy);
                 let h = Arc::clone(&handler);
                 match thread::Builder::new()
@@ -223,7 +222,10 @@ where
                             h.as_ref(),
                         )
                     }) {
-                    Ok(handle) => workers.push(handle),
+                    Ok(handle) => {
+                        stats.accepted_connections += 1;
+                        workers.push(handle);
+                    }
                     Err(_) => {
                         // Fail-closed: `spawn` drops the closure (releasing stream & RAII permit).
                         stats.saturated_rejections += 1;

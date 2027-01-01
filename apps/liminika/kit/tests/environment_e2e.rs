@@ -772,6 +772,21 @@ fn all_environment_error_variants_format_without_host_paths_and_wrap_into_kit_er
         ),
         Ok(r"D:\workspace\conf\lmnk.conf".to_string())
     );
+
+    // Real production path for KitError::Environment via resolve_base_environment_in_memory.
+    let mut bad_snap = EnvironmentSnapshot::empty(HostPlatform::current());
+    bad_snap
+        .lmnk_vars
+        .push(("LMNK_BEARER_TOKEN".to_string(), "forbidden".to_string()));
+    assert_eq!(
+        liminika_kit::resolve_base_environment_in_memory(
+            &bad_snap,
+            &EnvironmentCliOverrides::default(),
+            None,
+        )
+        .map_err(KitError::from),
+        Err(KitError::Environment(EnvironmentError::ForbiddenSecretKey))
+    );
 }
 
 #[cfg(feature = "llama")]
