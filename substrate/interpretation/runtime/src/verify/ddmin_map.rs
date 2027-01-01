@@ -151,6 +151,7 @@ where
     while current.len() >= 2 && evals < max_evals {
         let len = current.len();
         let chunk_size = len.div_ceil(n);
+        let chunk_count = len.div_ceil(chunk_size);
         let mut reduced = false;
 
         // Pass 1: try each individual chunk.
@@ -176,29 +177,34 @@ where
             break;
         }
 
-        // Pass 2: try each complement (removing one chunk).
-        start = 0;
-        while start < len && evals < max_evals {
-            let end = (start + chunk_size).min(len);
-            let mut complement = Vec::with_capacity(len.saturating_sub(end - start));
-            complement.extend_from_slice(&current[..start]);
-            complement.extend_from_slice(&current[end..]);
-            if !complement.is_empty() && complement.len() < len {
-                evals += 1;
-                if fails(&complement) {
-                    current = complement;
-                    n = n.saturating_sub(1).max(2);
-                    reduced = true;
-                    break;
+        // Pass 2: try each complement (removing one chunk). When `chunk_count <= 2` (including
+        // `n == 2` and ceiling-rounded 2-chunk splits like `len == 4, n == 3`), the complements
+        // are identical to Pass 1's individual chunks in reverse order, so skip to avoid
+        // redundant duplicate probes while preserving 1-minimality.
+        if chunk_count > 2 {
+            start = 0;
+            while start < len && evals < max_evals {
+                let end = (start + chunk_size).min(len);
+                let mut complement = Vec::with_capacity(len.saturating_sub(end - start));
+                complement.extend_from_slice(&current[..start]);
+                complement.extend_from_slice(&current[end..]);
+                if !complement.is_empty() && complement.len() < len {
+                    evals += 1;
+                    if fails(&complement) {
+                        current = complement;
+                        n = n.saturating_sub(1).max(2);
+                        reduced = true;
+                        break;
+                    }
                 }
+                start = end;
             }
-            start = end;
-        }
-        if reduced {
-            continue;
-        }
-        if start < len {
-            break;
+            if reduced {
+                continue;
+            }
+            if start < len {
+                break;
+            }
         }
 
         if n >= len {
@@ -796,21 +802,87 @@ mod tests {
         assert_eq!(rep1.probes_executed, 1);
         assert!(rep1.truncated);
 
-        // Exhausting max_evals mid-Pass 2 while n == len must report truncated = true.
-        let rep2 = ddmin_minimize_bounded(&[1u32, 2], 16, 3, |sub| sub.len() == 2);
-        assert_eq!(rep2.minimal_events, vec![1, 2]);
-        assert_eq!(rep2.probes_executed, 3);
+        // Exhausting max_evals mid-Pass 2 while n == len on a 3-element slice (n=2 uses 2 Pass-1
+        // probes; n=3 uses 3 Pass-1 probes + 1 Pass-2 probe before hitting max_evals=6) must
+        // report truncated = true.
+        let rep2 = ddmin_minimize_bounded(&[1u32, 2, 3], 16, 6, |sub| sub.len() == 3);
+        assert_eq!(rep2.minimal_events, vec![1, 2, 3]);
+        assert_eq!(rep2.probes_executed, 6);
         assert!(rep2.truncated);
 
-        // Completing both Pass 1 and Pass 2 at exact budget boundary genuinely converges.
-        let rep3 = ddmin_minimize_bounded(&[1u32, 2], 16, 4, |sub| sub.len() == 2);
+        // On a 2-element slice, n == 2 skips duplicate Pass-2 complements and converges in 2 probes.
+        let rep3 = ddmin_minimize_bounded(&[1u32, 2], 16, 2, |sub| sub.len() == 2);
         assert_eq!(rep3.minimal_events, vec![1, 2]);
-        assert_eq!(rep3.probes_executed, 4);
+        assert_eq!(rep3.probes_executed, 2);
         assert!(!rep3.truncated);
+
+        // Completing both Pass 1 and Pass 2 at exact budget boundary on 3 elements (2 + 3 + 3 = 8)
+        // genuinely converges.
+        let rep3_full = ddmin_minimize_bounded(&[1u32, 2, 3], 16, 8, |sub| sub.len() == 3);
+        assert_eq!(rep3_full.minimal_events, vec![1, 2, 3]);
+        assert_eq!(rep3_full.probes_executed, 8);
+        assert!(!rep3_full.truncated);
 
         // Exhausting max_evals on a 4-element slice before reaching n == len reports truncated.
         let rep4 = ddmin_minimize_bounded(&[1u32, 2, 3, 4], 16, 2, |sub| sub.contains(&4));
         assert!(rep4.truncated);
         assert_eq!(rep4.probes_executed, 2);
+    }
+
+    #[test]
+    fn ddmin_minimize_bounded_skips_duplicate_two_chunk_complements_and_preserves_1_minimality() {
+        // 1. Exact n == 2 probe sequence on len == 2: strictly [[1], [2]], zero duplicates.
+        let mut seen_two: Vec<Vec<u32>> = Vec::new();
+        let rep_two = ddmin_minimize_bounded(&[1u32, 2], 16, 64, |sub| {
+            seen_two.push(sub.to_vec());
+            sub.contains(&1) && sub.contains(&2)
+        });
+        assert_eq!(rep_two.minimal_events, vec![1, 2]);
+        assert_eq!(rep_two.probes_executed, 2);
+        assert!(!rep_two.truncated);
+        assert_eq!(seen_two, vec![vec![1], vec![2]]);
+
+        // 2. Exact n == 2 + n == 4 probe sequence on len == 4 when all 4 elements are required:
+        //    zero duplicate probes anywhere in the run.
+        let mut seen_four: Vec<Vec<u32>> = Vec::new();
+        let rep_four = ddmin_minimize_bounded(&[1u32, 2, 3, 4], 16, 64, |sub| {
+            seen_four.push(sub.to_vec());
+            sub.len() == 4
+        });
+        assert_eq!(rep_four.minimal_events, vec![1, 2, 3, 4]);
+        assert!(!rep_four.truncated);
+        for (i, probe) in seen_four.iter().enumerate() {
+            assert!(
+                !seen_four[..i].contains(probe),
+                "duplicate probe {probe:?} found in trace {seen_four:?}"
+            );
+        }
+
+        // 3. Exhaustive 1-minimality across lengths 2..=12 for every pair and triple witness.
+        for len in 2usize..=12 {
+            let input: Vec<u32> = (0..len as u32).collect();
+            for a in 0..len as u32 {
+                for b in (a + 1)..len as u32 {
+                    let rep = ddmin_minimize_bounded(&input, 64, 256, |sub| {
+                        sub.contains(&a) && sub.contains(&b)
+                    });
+                    assert!(!rep.truncated);
+                    assert_eq!(rep.minimal_events, vec![a, b]);
+                }
+            }
+        }
+        // Verify 3-element interaction requiring Pass 2 complement reductions (len = 9).
+        let input9: Vec<u32> = (0..9).collect();
+        let rep3 = ddmin_minimize_bounded(&input9, 64, 256, |sub| {
+            sub.contains(&1) && sub.contains(&4) && sub.contains(&8)
+        });
+        assert!(!rep3.truncated);
+        assert_eq!(rep3.minimal_events, vec![1, 4, 8]);
+        // Confirm strict 1-minimality: removing any single element clears the failure.
+        for idx in 0..rep3.minimal_events.len() {
+            let mut reduced = rep3.minimal_events.clone();
+            reduced.remove(idx);
+            assert!(!(reduced.contains(&1) && reduced.contains(&4) && reduced.contains(&8)));
+        }
     }
 }

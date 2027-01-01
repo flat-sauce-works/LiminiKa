@@ -9,6 +9,9 @@
 //! non-collision, `unknown_env_keys`, two-tier symlink policy, exhaustive `EnvironmentError`
 //! variant firing, and PII-zero `RedactedEnvironmentView` serialization.
 
+#[cfg(feature = "native")]
+mod fs_common;
+
 use liminika_kit::{
     ENVIRONMENT_CONFIG_FILENAME, ENVIRONMENT_CONFIG_FORMAT_VERSION, EnvironmentCliOverrides,
     EnvironmentError, EnvironmentSlot, EnvironmentSnapshot, HostPlatform, KitError,
@@ -555,14 +558,9 @@ fn layer2_inference_resolution_artifact_helper_and_redaction_are_pii_free() {
 #[test]
 fn native_fs_probing_enforces_explicit_existence_kind_and_two_tier_symlinks() {
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("liminika_env_e2e_{}_{nanos}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let base_guard = fs_common::TempDirGuard::new("env_e2e");
+    let base = base_guard.path();
     let home = base.join("home_box");
     let real_data = base.join("real_data");
     let real_state = base.join("real_state");
@@ -727,8 +725,6 @@ fn native_fs_probing_enforces_explicit_existence_kind_and_two_tier_symlinks() {
             Some(true)
         );
     }
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

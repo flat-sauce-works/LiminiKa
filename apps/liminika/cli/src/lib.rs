@@ -38,7 +38,7 @@ pub use self::commands::{
     parse_cli_args, run_cli_args, run_cli_args_with_env,
 };
 pub use self::env_cmd::EnvCommandOptions;
-pub use self::serve::{ServeBearerSource, ServeOptions};
+pub use self::serve::{ServeBearerSource, ServeOptions, format_serve_error_ndjson};
 pub use self::verify_conformance::VerifyConformanceOptions;
 pub use liminika_runtime::{
     DEFAULT_SIMULATION_STEPS, MAX_DDMIN_EVALUATIONS, MAX_DDMIN_STEPS, MAX_SIMULATION_SPACES,

@@ -259,7 +259,7 @@ fn reject_reparse_at(path: &Path, depth: usize) -> Result<(), AclEnforceError> {
 }
 
 #[cfg(windows)]
-fn reject_ancestor_and_leaf_reparse(path: &Path) -> Result<(), AclEnforceError> {
+fn reject_ancestor_and_leaf_reparse(path: &Path) -> Result<PathBuf, AclEnforceError> {
     let mut cur = PathBuf::new();
     let mut depth = 0usize;
     let mut saw_disk_prefix = false;
@@ -311,7 +311,7 @@ fn reject_ancestor_and_leaf_reparse(path: &Path) -> Result<(), AclEnforceError> 
             PathGuardError::DisallowedPathSyntax(PathSyntaxReason::DriveRelativePath),
         ));
     }
-    Ok(())
+    Ok(cur)
 }
 
 #[cfg(windows)]
@@ -909,8 +909,9 @@ fn absolutize_and_check_reparse(path: &Path) -> Result<PathBuf, AclEnforceError>
             .map_err(|e| AclEnforceError::Io(e.kind()))?
             .join(path)
     };
-    reject_ancestor_and_leaf_reparse(&abs_path)?;
-    Ok(abs_path)
+    // Return the component-normalized `PathBuf` so forward slashes (`/`) from cross-OS joins
+    // become native Windows backslashes before invoking `icacls.exe`, which treats `/` as a flag.
+    reject_ancestor_and_leaf_reparse(&abs_path)
 }
 
 #[cfg(windows)]
@@ -1567,6 +1568,25 @@ mod tests {
                 WindowsSystem32AclEnforcer::new().verify_owner_only(&missing),
                 Err(AclEnforceError::Io(std::io::ErrorKind::NotFound))
             );
+
+            // Forward-slash Windows paths (`C:/.../sub/file.key`) must normalize cleanly before
+            // invoking `icacls.exe`, which otherwise treats `/` as a CLI switch.
+            let dir =
+                std::env::temp_dir().join(format!("lmnk_acl_slash_norm_{}", std::process::id()));
+            let sub = dir.join("sub dir");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&sub).expect("create slash test dir");
+            let file_path = sub.join("secret.key");
+            std::fs::write(&file_path, b"payload").expect("write slash test file");
+            let forward_slash = PathBuf::from(file_path.to_string_lossy().replace('\\', "/"));
+            let enforcer = WindowsSystem32AclEnforcer::new();
+            enforcer
+                .enforce_owner_only(&forward_slash)
+                .expect("enforce_owner_only must accept forward-slash Windows paths");
+            enforcer
+                .verify_owner_only(&forward_slash)
+                .expect("verify_owner_only must accept forward-slash Windows paths");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

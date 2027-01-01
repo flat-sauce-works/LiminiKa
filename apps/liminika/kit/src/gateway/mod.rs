@@ -77,6 +77,8 @@ pub enum GatewayError {
     Io(std::io::ErrorKind),
     /// Underlying physical loopback transport error.
     Net(NetError),
+    /// A spawned gateway worker thread panicked while serving a connection.
+    WorkerPanicked,
 }
 
 impl fmt::Display for GatewayError {
@@ -103,6 +105,7 @@ impl fmt::Display for GatewayError {
             Self::TimedOut => f.write_str("gateway request or transport deadline exceeded"),
             Self::Io(kind) => write!(f, "gateway I/O error ({kind:?})"),
             Self::Net(e) => write!(f, "{e}"),
+            Self::WorkerPanicked => f.write_str("gateway worker thread panicked"),
         }
     }
 }
@@ -134,6 +137,8 @@ pub struct GatewayServerStats {
     pub rejections_emitted: usize,
     /// Total worker threads joined before exit (`0` for sequential serving).
     pub workers_joined: usize,
+    /// Total worker threads that exited via panic (always `0` on `Ok` exit).
+    pub worker_panics: usize,
 }
 
 /// Runs a deterministic, single-threaded gateway accept loop over any [`InboundGatewayPort`]
@@ -194,9 +199,14 @@ where
         while idx < workers.len() {
             if workers[idx].is_finished() {
                 let handle = workers.swap_remove(idx);
-                if let Ok(conn) = handle.join() {
-                    stats.requests_handled += conn.requests_handled;
-                    stats.rejections_emitted += conn.rejections_emitted;
+                match handle.join() {
+                    Ok(conn) => {
+                        stats.requests_handled += conn.requests_handled;
+                        stats.rejections_emitted += conn.rejections_emitted;
+                    }
+                    Err(_) => {
+                        stats.worker_panics += 1;
+                    }
                 }
                 stats.workers_joined += 1;
             } else {
@@ -208,6 +218,10 @@ where
     let mut accept_err: Option<GatewayError> = None;
     loop {
         reap_finished(&mut workers, &mut stats);
+        if stats.worker_panics > 0 {
+            port.request_shutdown();
+            break;
+        }
         match port.accept_next() {
             Ok(InboundAccept::Connection(mut stream)) => {
                 let pol = Arc::clone(&policy);
@@ -247,15 +261,23 @@ where
     }
 
     for handle in workers {
-        if let Ok(conn) = handle.join() {
-            stats.requests_handled += conn.requests_handled;
-            stats.rejections_emitted += conn.rejections_emitted;
+        match handle.join() {
+            Ok(conn) => {
+                stats.requests_handled += conn.requests_handled;
+                stats.rejections_emitted += conn.rejections_emitted;
+            }
+            Err(_) => {
+                stats.worker_panics += 1;
+            }
         }
         stats.workers_joined += 1;
     }
 
     if let Some(err) = accept_err {
         return Err(err);
+    }
+    if stats.worker_panics > 0 {
+        return Err(GatewayError::WorkerPanicked);
     }
     Ok(stats)
 }
@@ -681,5 +703,59 @@ mod tests {
         assert_eq!(format!("{cbuf:?}"), "ConfinedByteBuffer([REDACTED])");
         cbuf.scrub_and_reset();
         assert!(cbuf.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn serve_gateway_threaded_fails_closed_on_worker_panic_and_joins_all_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PanicOnTriggerHandler {
+            completed_normal: AtomicUsize,
+        }
+
+        impl GatewayHandler for PanicOnTriggerHandler {
+            fn handle<S: InboundStream>(
+                &self,
+                req: &GatewayRequest<'_>,
+                responder: &mut GatewayResponder<'_, S>,
+            ) -> Result<(), GatewayError> {
+                let _guard = req.auth_guard();
+                if req.target() == "/panic" {
+                    panic!("synthetic worker panic for fail-closed regression");
+                }
+                self.completed_normal.fetch_add(1, Ordering::SeqCst);
+                responder.send_response(200, "OK", "text/plain", &[], b"ok")
+            }
+        }
+
+        let host = ExpectedLoopbackHost::ipv4_loopback(18_081).expect("host");
+        let tok = ConfinedInboundBearerToken::from_str_checked("tok-panic-99").expect("tok");
+        let policy = Arc::new(InboundSecurityPolicy::new(host, tok, 256).expect("policy"));
+        let port = MemoryGatewayPort::new(host);
+
+        let panic_req = concat!(
+            "GET /panic HTTP/1.1\r\nHost: 127.0.0.1:18081\r\n",
+            "Authorization: Bearer tok-panic-99\r\nConnection: close\r\n\r\n",
+        );
+        let ok_req = concat!(
+            "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:18081\r\n",
+            "Authorization: Bearer tok-panic-99\r\nConnection: close\r\n\r\n",
+        );
+        let _h1 = port.push_raw_connection(panic_req.as_bytes().to_vec());
+        let _h2 = port.push_raw_connection(ok_req.as_bytes().to_vec());
+
+        let handler = Arc::new(PanicOnTriggerHandler {
+            completed_normal: AtomicUsize::new(0),
+        });
+        let err = serve_gateway_threaded(
+            &port,
+            policy,
+            Http1Config::conservative(),
+            Arc::clone(&handler),
+        )
+        .expect_err("worker thread panic must fail closed with WorkerPanicked");
+        assert_eq!(err, GatewayError::WorkerPanicked);
+        assert_eq!(err.to_string(), "gateway worker thread panicked");
     }
 }

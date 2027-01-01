@@ -960,6 +960,7 @@ impl RawSlotStore for MemorySlotStore {
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
         guard.slot_index.check_allows_upsert(rel_path)?;
+        guard.quarantined_index.check_allows_upsert(rel_path)?;
         let Some(buf) = guard.slots.get(rel_path) else {
             return Ok(None);
         };
@@ -973,13 +974,18 @@ impl RawSlotStore for MemorySlotStore {
         &self,
         rel_path: &str,
         bytes: &[u8],
-        _owner_only: bool,
+        owner_only: bool,
     ) -> Result<(), StorageError> {
         validate_archive_relative_path(rel_path)?;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
+        guard.slot_index.check_allows_upsert(rel_path)?;
+        guard.quarantined_index.check_allows_upsert(rel_path)?;
+        if !owner_only {
+            return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
+        }
         guard.slot_index.upsert(rel_path)?;
         if let Some(mut prev) = guard.slots.insert(rel_path.to_string(), bytes.to_vec()) {
             scrub_vec_capacity(&mut prev);
@@ -991,7 +997,7 @@ impl RawSlotStore for MemorySlotStore {
         &self,
         rel_path: &str,
         bytes: &[u8],
-        _owner_only: bool,
+        owner_only: bool,
     ) -> Result<(), StorageError> {
         validate_archive_relative_path(rel_path)?;
         let mut guard = self
@@ -999,6 +1005,10 @@ impl RawSlotStore for MemorySlotStore {
             .lock()
             .map_err(|_| StorageError::TransientIo(std::io::ErrorKind::Other))?;
         guard.slot_index.check_allows_upsert(rel_path)?;
+        guard.quarantined_index.check_allows_upsert(rel_path)?;
+        if !owner_only {
+            return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
+        }
         if guard.slots.contains_key(rel_path) {
             return Err(StorageError::AlreadyExists);
         }
@@ -1045,6 +1055,12 @@ impl RawSlotStore for MemorySlotStore {
         if let Some(mut old_q) = guard.quarantined.remove(rel_path) {
             scrub_vec_capacity(&mut old_q);
             let _ = guard.quarantined_index.remove(rel_path);
+        }
+        if let Some(base) = rel_path.strip_suffix(".corrupt")
+            && let Some(mut old_q) = guard.quarantined.remove(base)
+        {
+            scrub_vec_capacity(&mut old_q);
+            let _ = guard.quarantined_index.remove(base);
         }
         Ok(())
     }

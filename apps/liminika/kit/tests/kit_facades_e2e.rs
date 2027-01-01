@@ -7,6 +7,8 @@
 
 #![cfg(feature = "native")]
 
+mod fs_common;
+
 use std::fs;
 #[cfg(feature = "llama")]
 use std::io::{Read, Write};
@@ -15,6 +17,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "llama")]
 use std::thread;
+
+use fs_common::TempDirGuard;
 
 use liminika_kit::{
     ColdTelemetrySink, DEFAULT_TELEMETRY_LOG_MAX_BYTES, FsNdjsonTelemetrySink,
@@ -152,13 +156,6 @@ impl EventSink for TestEventSink {
     }
 }
 
-fn unique_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("liminika_kit_{tag}_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
-}
-
 struct SteppedClearances {
     #[cfg(feature = "llama")]
     action: Option<Clearance<Action, JunctionMatchInfo>>,
@@ -258,7 +255,8 @@ fn resolve_verified_os_binary() -> (PathBuf, &'static [&'static str]) {
 
 #[test]
 fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
-    let dir = unique_test_dir("facades_1_3_4");
+    let dir_guard = TempDirGuard::new("facades_1_3_4");
+    let dir = dir_guard.path().to_path_buf();
     let lmnk_path = dir.join("kit_e2e.lmnk");
     let init_summary = write_starter_blueprint_file(&lmnk_path, KIT_TEST_BLUEPRINT, false)
         .expect("write starter blueprint");
@@ -588,13 +586,12 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         !frame.mermaid_map.contains("confined_space"),
         "broadcast Mermaid frame must exclude confined_space"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn full_key_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2e() {
-    let dir = unique_test_dir("full_key_recovery");
+    let dir_guard = TempDirGuard::new("full_key_recovery");
+    let dir = dir_guard.path().to_path_buf();
     let lmnk_path = dir.join("kit_e2e.lmnk");
     fs::write(&lmnk_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
     let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
@@ -897,13 +894,13 @@ fn full_key_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2
             .expect("post-release inspect")
             .is_none()
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "llama")]
 #[test]
 fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e() {
-    let dir = unique_test_dir("facade_5_llama");
+    let dir_guard = TempDirGuard::new("facade_5_llama");
+    let dir = dir_guard.path().to_path_buf();
     let lmnk_path = dir.join("kit_e2e.lmnk");
     fs::write(&lmnk_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
     let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
@@ -1081,15 +1078,14 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
         mint_verified_launch_permit(zero_step.commit.expect("commit"), 0, zero_step.epoch),
         Err(KitError::Process(_))
     ));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn shared_arc_pipeline_real_fs_concurrent_runtime_step_rotate_and_replace_keys() {
     use std::sync::{Arc, Barrier};
 
-    let dir = unique_test_dir("shared_arc_pipeline");
+    let dir_guard = TempDirGuard::new("shared_arc_pipeline");
+    let dir = dir_guard.path().to_path_buf();
     let bp_path = dir.join("kit_e2e.lmnk");
     fs::write(&bp_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
     let slots_root = dir.join("slots");
@@ -1221,8 +1217,6 @@ fn shared_arc_pipeline_real_fs_concurrent_runtime_step_rotate_and_replace_keys()
             ..
         } if save_seq == rot.save_seq + 1
     ));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1230,7 +1224,8 @@ fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
     fn assert_copy<T: Copy + std::error::Error>() {}
     assert_copy::<KitError>();
 
-    let dir = unique_test_dir("error_coverage");
+    let dir_guard = TempDirGuard::new("error_coverage");
+    let dir = dir_guard.path().to_path_buf();
     // PathGuard
     assert!(matches!(
         check_blueprint_file(Path::new(""), false),
@@ -1351,13 +1346,12 @@ fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
         )),
         liminika_runtime::IntegrityError::MalformedPayload
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn native_telemetry_sink_token_file_and_verified_child_guard_e2e() {
-    let dir = unique_test_dir("native_step4b");
+    let dir_guard = TempDirGuard::new("native_step4b");
+    let dir = dir_guard.path().to_path_buf();
     let log_path = dir.join("telemetry.ndjson");
     let tok_path = dir.join("gateway.token");
 
@@ -1476,6 +1470,4 @@ fn native_telemetry_sink_token_file_and_verified_child_guard_e2e() {
     .expect("spawn guarded child 2");
     guard2.terminate_and_wait().expect("terminate child 2");
     drop(guard2);
-
-    let _ = fs::remove_dir_all(&dir);
 }

@@ -483,6 +483,20 @@ fn write_stopped_line<W: Write>(
     out.flush().map_err(|e| CliError::Io(e.to_string()))
 }
 
+/// Formats a [`CliError`] as a single-line RFC 8259 NDJSON lifecycle error event matching the
+/// `liminika serve --json` stream contract (`0` host paths, `0` secrets, `0` internal newlines).
+#[must_use]
+pub fn format_serve_error_ndjson(err: &CliError) -> String {
+    format!(
+        concat!(
+            "{{\"event\":\"error\",\"ok\":false,\"command\":\"serve\",",
+            "\"error_code\":\"{}\",\"exit_code\":{}}}"
+        ),
+        err.error_code(),
+        err.exit_code(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

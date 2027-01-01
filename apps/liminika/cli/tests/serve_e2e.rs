@@ -385,6 +385,21 @@ fn serve_shadow_real_process_veto_matrix_enforces_fail_closed_exit_codes() {
             "--json",
         ]);
         assert_exit_code(&format!("non-loopback bind {bad_bind}"), &out, 3);
+        let out_json = String::from_utf8(out.stdout.clone()).expect("utf8 stdout");
+        let out_lines: Vec<&str> = out_json.lines().collect();
+        assert_eq!(
+            out_lines.len(),
+            1,
+            "serve --json failure must emit single-line NDJSON, got: {out_json:?}"
+        );
+        assert!(
+            out_lines[0].contains("\"event\":\"error\"")
+                && out_lines[0].contains("\"ok\":false")
+                && out_lines[0].contains("\"command\":\"serve\"")
+                && out_lines[0].contains("\"exit_code\":3"),
+            "unexpected serve --json NDJSON error line: {}",
+            out_lines[0]
+        );
         assert!(
             !fresh_tok.exists(),
             "token file must not be created when --bind {bad_bind} is rejected"

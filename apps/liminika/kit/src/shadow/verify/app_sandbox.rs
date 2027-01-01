@@ -369,6 +369,16 @@ pub fn run_app_sandbox_contract<T: AppSandboxTarget + ?Sized>(
         report.failure_code = Some(700);
         return report;
     }
+    let mut ndjson_verifier = MemoryNdjsonTelemetrySink::new(report.ndjson_lines.len().max(1));
+    for line in &report.ndjson_lines {
+        if !line.starts_with('{')
+            || !line.ends_with('}')
+            || ndjson_verifier.emit_ndjson_line(line).is_err()
+        {
+            report.failure_code = Some(701);
+            return report;
+        }
+    }
 
     report.passed = true;
     report
@@ -662,24 +672,32 @@ impl AppSandboxTarget for ShadowBoardSandboxTarget {
             return Ok(false);
         };
         let bundle = rt.to_level1_shadow_trace_bundle();
-        if bundle.shadow_ingress.is_empty() {
+        let replay_bundle = if bundle.shadow_ingress.is_empty() {
+            // Remain self-contained when invoked standalone without prior `run_pressure_phase`.
+            let Some(fresh_rt) = new_conformance_runtime(&self.blueprint) else {
+                return Ok(false);
+            };
+            let mut isolated = ShadowCompositeBoard::new(self.policy, self.stage)?
+                .with_runtime(fresh_rt, SpaceId(1));
+            let req = self.build_phase_request(SandboxPressurePhase::Nominal);
+            let _ = isolated.step_public(&req, &NullContextProvider)?;
+            let Some(iso_rt) = isolated.runtime() else {
+                return Ok(false);
+            };
+            iso_rt.to_level1_shadow_trace_bundle()
+        } else {
+            bundle
+        };
+        if replay_bundle.shadow_ingress.is_empty() {
             return Ok(false);
         }
-        let bytes = encode_level1_shadow_trace_container(&bundle, level1_cipher())?;
+        let bytes = encode_level1_shadow_trace_container(&replay_bundle, level1_cipher())?;
         let rep = replay_level1_skeleton(&self.blueprint, &bytes, level1_cipher())?;
         Ok(rep.deterministic_match && rep.steps_replayed > 0 && rep.first_divergence.is_none())
     }
 
     fn drain_demo_ndjson(&mut self) -> Vec<String> {
-        let lines = self.sink.snapshot_lines();
-        // Verify standalone memory sink compatibility without mutating active board history.
-        let mut verifier = MemoryNdjsonTelemetrySink::new(lines.len().max(1));
-        for line in &lines {
-            if verifier.emit_ndjson_line(line).is_err() {
-                return Vec::new();
-            }
-        }
-        lines
+        self.sink.snapshot_lines()
     }
 }
 
@@ -846,5 +864,80 @@ mod tests {
         let rec_snap = report.phase_snapshots[3].expect("recovered snapshot preserved on failure");
         assert!(rec_snap.pressure_contracted);
         assert!(rec_snap.budget_contracted);
+    }
+
+    #[test]
+    fn sandbox_contract_fails_closed_on_malformed_ndjson_and_supports_standalone_replay() {
+        struct BadNdjsonTarget {
+            inner: ShadowBoardSandboxTarget,
+            injected_line: String,
+        }
+
+        impl AppSandboxTarget for BadNdjsonTarget {
+            fn run_pressure_phase(
+                &mut self,
+                phase: SandboxPressurePhase,
+            ) -> Result<SandboxPhaseSnapshot, KitError> {
+                self.inner.run_pressure_phase(phase)
+            }
+            fn verify_session_reset(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_session_reset()
+            }
+            fn verify_paired_world_ni(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_paired_world_ni()
+            }
+            fn verify_sink_atomicity(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_sink_atomicity()
+            }
+            fn verify_level1_replay(&mut self) -> Result<bool, KitError> {
+                self.inner.verify_level1_replay()
+            }
+            fn drain_demo_ndjson(&mut self) -> Vec<String> {
+                vec![self.injected_line.clone()]
+            }
+        }
+
+        for malformed in [
+            "{\"ok\":true}\n{\"injected\":1}",
+            "",
+            "not-a-json-object",
+            "{\"ctrl\":\"\x07\"}",
+        ] {
+            let mut bad = BadNdjsonTarget {
+                inner: ShadowBoardSandboxTarget::new(ShadowAblationStage::FullTreeSearch)
+                    .expect("sandbox"),
+                injected_line: malformed.to_string(),
+            };
+            let rep = run_app_sandbox_contract(&mut bad, SandboxContractConfig::default());
+            assert!(
+                !rep.passed && rep.failure_code == Some(701),
+                "malformed NDJSON {malformed:?} must fail closed with 701, got {rep:?}"
+            );
+        }
+
+        let mut leak = BadNdjsonTarget {
+            inner: ShadowBoardSandboxTarget::new(ShadowAblationStage::FullTreeSearch)
+                .expect("sandbox"),
+            injected_line: "{\"path\":\"C:\\\\Users\\\\demo\"}".to_string(),
+        };
+        let leak_rep = run_app_sandbox_contract(&mut leak, SandboxContractConfig::default());
+        assert!(!leak_rep.passed && leak_rep.failure_code == Some(700));
+
+        // Standalone `verify_level1_replay` must pass even when `check_pressure_lifecycle == false`.
+        let mut standalone =
+            ShadowBoardSandboxTarget::new(ShadowAblationStage::FullTreeSearch).expect("sandbox");
+        let rep = run_app_sandbox_contract(
+            &mut standalone,
+            SandboxContractConfig {
+                check_pressure_lifecycle: false,
+                check_session_reset_isolation: false,
+                check_paired_world_ni: false,
+                check_sink_capacity_atomicity: false,
+                check_level1_replay: true,
+                ..SandboxContractConfig::default()
+            },
+        );
+        assert!(rep.passed, "standalone replay must pass: {rep:?}");
+        assert!(rep.level1_replay_verified);
     }
 }

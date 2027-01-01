@@ -219,6 +219,7 @@ impl CliError {
             Self::Gateway(
                 GatewayError::Io(_)
                 | GatewayError::TimedOut
+                | GatewayError::WorkerPanicked
                 | GatewayError::Net(
                     NetError::Io(_) | NetError::ConnectFailed(_) | NetError::DeadlineExceeded,
                 ),
@@ -269,6 +270,7 @@ impl CliError {
             }
             Self::Runtime(_) => "runtime_integrity_error",
             Self::Gateway(GatewayError::InvalidConfig) => "gateway_invalid_config",
+            Self::Gateway(GatewayError::WorkerPanicked) => "gateway_worker_panicked",
             Self::Gateway(
                 GatewayError::Io(_)
                 | GatewayError::TimedOut
