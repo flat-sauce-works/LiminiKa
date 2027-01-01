@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thin domain-agnostic CLI dispatcher (`liminika-cli`, `#![forbid(unsafe_code)]`,
-//! `0` direct external dependencies, `0 std::fs` / `0 std::env` in `commands.rs`, `serve.rs`,
-//! and `verify_conformance.rs`).
+//! `0` direct external dependencies, `0 std::fs` / `0 std::env` in `commands.rs`, `parse.rs`,
+//! `serve.rs`, and `verify_conformance.rs`).
 //!
 //! Dispatches `R2` workflows strictly through [`liminika_kit`] over [`liminika_runtime`]:
 //! - [`blueprint`]: Pure in-memory starter `.lmnk` blueprint generator (`init`).
@@ -27,6 +27,7 @@ pub mod blueprint;
 pub mod commands;
 /// Domain-agnostic redacted environment diagnostics CLI subcommand (`env`).
 pub mod env_cmd;
+mod parse;
 /// Domain-agnostic `Shadow` local loopback gateway CLI subcommand (`serve`).
 pub mod serve;
 /// Seeded adversarial conformance verification CLI subcommand (`verify --conformance`).

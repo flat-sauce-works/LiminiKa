@@ -578,7 +578,7 @@ fn pillar3_metamorphic_crlf_over_64_mount_commutativity_and_same_seed_determinis
     assert_eq!(bad_converted.provenance_label(), "protected_violation");
 }
 
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 mod upward_llama_bridge_conformance {
     use super::*;
     use liminika_kit::{

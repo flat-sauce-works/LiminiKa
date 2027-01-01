@@ -5,7 +5,7 @@
 //! `--no-default-features`, `0` direct OS I/O in `src/`, `0` external deps, `0 unsafe`):
 //! - [`control`]: Six-stage ablation profile, [`ShadowCompositeBoard`], non-LLM
 //!   [`ShadowGatewayHandler`], physical loopback runner (`feature = "serve"`), and thin
-//!   `Shadow` x `Llama` composition bridge (`feature = "llama"`).
+//!   `Shadow` x `Llama` composition bridge (`feature = "llm"`, WASM-compatible).
 //! - [`telemetry`]: Cold-path pure RFC 8259 NDJSON / summary formatters, pluggable
 //!   [`ColdTelemetrySink`] port, [`MemoryNdjsonTelemetrySink`], and owner-only file-backed
 //!   `FsNdjsonTelemetrySink` (`feature = "native"`).
@@ -19,15 +19,15 @@ pub mod telemetry;
 /// Verify-mode seeded conformance engine, built-in targets, and Schema v1 report formatters.
 pub mod verify;
 
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::control::llama_bridge::*;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::control::llm_lowering::*;
 pub use self::control::serve_runner::*;
 pub use self::control::{ablation::*, board::*, handler::*, mediation_ir::*, retained_session::*};
 pub use self::telemetry::format::*;
 pub use self::telemetry::host::*;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::telemetry::llama_ndjson::*;
 #[cfg(feature = "native")]
 pub use self::telemetry::native::*;
@@ -35,7 +35,7 @@ pub use self::verify::app_sandbox::*;
 pub use self::verify::format::*;
 pub use self::verify::gateway_target::*;
 pub use self::verify::integrity_target::*;
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 pub use self::verify::llama_target::*;
 pub use self::verify::runtime_target::*;
 pub use self::verify::shadow_target::*;

@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 use liminika_llama::LlamaClientError;
 use liminika_runtime::{
     BroadcastError, IntegrityError, IntegrityFailureKind, LmnkPackageError, NetError,
@@ -22,7 +22,7 @@ use crate::gateway::GatewayError;
 /// Sanitized, strictly `Copy`, zero-`String` error returned across all `liminika-kit`
 /// workflow facades (`EA-04` monitored; zero host paths, secrets, or raw text payloads).
 ///
-/// Marked `#[non_exhaustive]` so optional feature-gated variants such as `#[cfg(feature = "llama")]`
+/// Marked `#[non_exhaustive]` so optional feature-gated variants such as `#[cfg(feature = "llm")]`
 /// `KitError::Llama` remain strictly SemVer-additive for external callers.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +73,8 @@ pub enum KitError {
     ShadowBridge(ShadowBridgeError),
     /// Portable environment or `lmnk.conf` resolution error.
     Environment(EnvironmentError),
-    /// Local loopback inference client operation failed (`feature = "llama"`).
-    #[cfg(feature = "llama")]
+    /// Local loopback inference client operation failed (`feature = "llm"`).
+    #[cfg(feature = "llm")]
     Llama(LlamaClientError),
 }
 
@@ -162,7 +162,7 @@ impl fmt::Display for KitError {
             Self::Shadow(e) => write!(f, "{e}"),
             Self::ShadowBridge(e) => write!(f, "{e}"),
             Self::Environment(e) => write!(f, "{e}"),
-            #[cfg(feature = "llama")]
+            #[cfg(feature = "llm")]
             Self::Llama(e) => write!(f, "{e}"),
         }
     }
@@ -278,7 +278,7 @@ impl From<EnvironmentError> for KitError {
     }
 }
 
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 impl From<LlamaClientError> for KitError {
     fn from(e: LlamaClientError) -> Self {
         Self::Llama(e)

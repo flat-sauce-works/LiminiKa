@@ -8,24 +8,24 @@
 //! `LMNK_*` environment variables, `lmnk.conf` (`format_version = 1`), and resolved structs:
 //! - Layer 1 ([`BaseEnvironment`], domain-neutral, always available): `config_path`, `home_dir`,
 //!   `data_dir`, `state_dir`.
-//! - Layer 2 (`InferenceEnvironment`, `#[cfg(feature = "llama")]`): `models_dir`, `model_path`,
-//!   `inference_bin`. The `lmnk.conf` parser and `LMNK_*` classifier recognize all three Layer 2
-//!   keys in every feature profile so a single `lmnk.conf` works identically across `liminika env`
-//!   and inference-enabled tools without silently dropping typos.
+//! - Layer 2 ([`InferenceEnvironment`], pure in-memory, always available): `models_dir`,
+//!   `model_path`, `inference_bin`. The `lmnk.conf` parser, `LMNK_*` classifier, and in-memory
+//!   resolver recognize all seven slots in every feature profile (`0` LLM deps, `0` OS I/O).
 //!
 //! All `std::env` snapshot collection stays strictly at thin binary entrypoints (`cli/src/main.rs`
 //! and `tools/bench/`), while local filesystem reads and two-tier symlink probes delegate to
-//! `liminika-platform-fs` under `#[cfg(feature = "native")]`.
+//! `liminika-platform-fs` under `#[cfg(feature = "fs")]`.
 
 use std::fmt::{self, Write as _};
-#[cfg(feature = "native")]
+#[cfg(feature = "fs")]
 use std::path::Path;
 
-#[cfg(any(feature = "native", test))]
+#[cfg(any(feature = "fs", test))]
 use liminika_runtime::StorageError;
-use liminika_runtime::{PathGuardError, ScrubVecGuard, escape_json, find_host_path_fragment};
-#[cfg(feature = "llama")]
-use liminika_runtime::{PathSyntaxReason, validate_path_segment};
+use liminika_runtime::{
+    PathGuardError, PathSyntaxReason, ScrubVecGuard, escape_json, find_host_path_fragment,
+    validate_path_segment,
+};
 
 use crate::environment_parse::{
     ParsedConfigFile, join_platform_subpath, os_default_path, parse_config_bytes,
@@ -175,7 +175,7 @@ impl EnvironmentSlot {
         )
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(feature = "fs")]
     const fn is_strict_no_symlink(self) -> bool {
         matches!(
             self,
@@ -351,14 +351,11 @@ pub struct EnvironmentCliOverrides {
     pub data_dir: Option<String>,
     /// Explicit `--state-dir <path>` override (already absolutized at binary entrypoint).
     pub state_dir: Option<String>,
-    /// Explicit `--models-dir <path>` override (`feature = "llama"`).
-    #[cfg(feature = "llama")]
+    /// Explicit `--models-dir <path>` override (already absolutized at binary entrypoint).
     pub models_dir: Option<String>,
-    /// Explicit `--model-path <path>` override (`feature = "llama"`).
-    #[cfg(feature = "llama")]
+    /// Explicit `--model-path <path>` override (already absolutized at binary entrypoint).
     pub model_path: Option<String>,
-    /// Explicit `--inference-bin <path>` override (`feature = "llama"`).
-    #[cfg(feature = "llama")]
+    /// Explicit `--inference-bin <path>` override (already absolutized at binary entrypoint).
     pub inference_bin: Option<String>,
 }
 
@@ -392,8 +389,7 @@ pub struct BaseEnvironment {
     pub unknown_env_keys: Vec<String>,
 }
 
-/// Resolved Layer 2 inference environment paths (`feature = "llama"`).
-#[cfg(feature = "llama")]
+/// Resolved Layer 2 inference environment paths (pure in-memory, WASM-compatible).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferenceEnvironment {
     /// Resolved models directory (independent of `model_path`; never used as silent fallback).
@@ -404,8 +400,7 @@ pub struct InferenceEnvironment {
     pub inference_bin: Option<ResolvedPathEntry>,
 }
 
-/// Composite Layer 1 + Layer 2 resolved environment (`feature = "llama"`).
-#[cfg(feature = "llama")]
+/// Composite Layer 1 + Layer 2 resolved environment (pure in-memory, WASM-compatible).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedEnvironment {
     /// Layer 1 domain-neutral paths.
@@ -430,8 +425,7 @@ pub struct RedactedPathEntry {
     pub logical_label: String,
 }
 
-/// Privacy-safe redacted summary for Layer 2 inference slots (`feature = "llama"`).
-#[cfg(feature = "llama")]
+/// Privacy-safe redacted summary for Layer 2 inference slots (WASM-compatible).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedactedInferenceView {
     /// Redacted `models_dir` entry (`logical_label = "<dir>"`).
@@ -456,8 +450,7 @@ pub struct RedactedEnvironmentView {
     pub data_dir: RedactedPathEntry,
     /// Redacted `state_dir` (`logical_label = "<dir>"`).
     pub state_dir: RedactedPathEntry,
-    /// Optional Layer 2 redacted inference view (`feature = "llama"`).
-    #[cfg(feature = "llama")]
+    /// Optional Layer 2 redacted inference view (`None` for Layer 1-only [`BaseEnvironment`]).
     pub inference: Option<RedactedInferenceView>,
     /// Sorted list of unrecognized non-secret `LMNK_*` environment variable names (keys only).
     pub unknown_env_keys: Vec<String>,
@@ -469,11 +462,8 @@ struct MergedSlots {
     home_dir: Option<ResolvedPathEntry>,
     data_dir: ResolvedPathEntry,
     state_dir: ResolvedPathEntry,
-    #[cfg(feature = "llama")]
     models_dir: ResolvedPathEntry,
-    #[cfg(feature = "llama")]
     model_path: Option<ResolvedPathEntry>,
-    #[cfg(feature = "llama")]
     inference_bin: Option<ResolvedPathEntry>,
     unknown_env_keys: Vec<String>,
 }
@@ -521,7 +511,6 @@ where
             validate_host_path(p, platform, slot)?;
         }
     }
-    #[cfg(feature = "llama")]
     for (slot, val) in [
         (EnvironmentSlot::ModelsDir, &cli.models_dir),
         (EnvironmentSlot::ModelPath, &cli.model_path),
@@ -604,7 +593,6 @@ where
         env_vars.state_dir.as_ref(),
         cfg.state_dir.as_ref(),
     )?;
-    #[cfg(feature = "llama")]
     let models_dir = resolve_dir(
         EnvironmentSlot::ModelsDir,
         "models",
@@ -619,15 +607,12 @@ where
         home_dir,
         data_dir,
         state_dir,
-        #[cfg(feature = "llama")]
         models_dir,
-        #[cfg(feature = "llama")]
         model_path: pick_explicit(
             cli.model_path.as_ref(),
             env_vars.model_path.as_ref(),
             cfg.model_path.as_ref(),
         ),
-        #[cfg(feature = "llama")]
         inference_bin: pick_explicit(
             cli.inference_bin.as_ref(),
             env_vars.inference_bin.as_ref(),
@@ -672,11 +657,10 @@ pub fn resolve_base_environment_in_memory(
     })
 }
 
-/// Pure WASM-compatible Layer 1 + Layer 2 environment resolution (`feature = "llama"`).
+/// Pure WASM-compatible Layer 1 + Layer 2 environment resolution (`0 std::env`, `0 std::fs`).
 ///
 /// # Errors
 /// Returns [`EnvironmentError`] on any syntax, secret-key, duplicate, format, or missing base error.
-#[cfg(feature = "llama")]
 pub fn resolve_environment_in_memory(
     snapshot: &EnvironmentSnapshot,
     cli: &EnvironmentCliOverrides,
@@ -702,7 +686,7 @@ pub fn resolve_environment_in_memory(
     })
 }
 
-#[cfg(any(feature = "native", test))]
+#[cfg(any(feature = "fs", test))]
 fn map_probe_error(slot: EnvironmentSlot, err: PathGuardError) -> EnvironmentError {
     match err {
         PathGuardError::SymlinkComponent { .. } => EnvironmentError::SymlinkPolicyViolation(slot),
@@ -713,7 +697,7 @@ fn map_probe_error(slot: EnvironmentSlot, err: PathGuardError) -> EnvironmentErr
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "fs")]
 fn probe_resolved_entry(
     resolved: &mut ResolvedPathEntry,
     slot: EnvironmentSlot,
@@ -740,7 +724,7 @@ fn probe_resolved_entry(
     Ok(())
 }
 
-#[cfg(any(feature = "native", test))]
+#[cfg(any(feature = "fs", test))]
 fn map_native_config_read_error(err: StorageError) -> EnvironmentError {
     match err {
         StorageError::LimitExceeded => EnvironmentError::ConfigLimitExceeded,
@@ -750,7 +734,7 @@ fn map_native_config_read_error(err: StorageError) -> EnvironmentError {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "fs")]
 fn read_native_config(
     config_path: &str,
     origin: ValueOrigin,
@@ -779,11 +763,11 @@ fn read_native_config(
 }
 
 /// Resolves Layer 1 ([`BaseEnvironment`]) with read-only local filesystem probing via
-/// `liminika-platform-fs` (`feature = "native"`, `0` automatic directory creation).
+/// `liminika-platform-fs` (`feature = "fs"`, `0` automatic directory creation).
 ///
 /// # Errors
 /// Returns [`EnvironmentError`] on syntax, `lmnk.conf`, existence, kind, or symlink failures.
-#[cfg(feature = "native")]
+#[cfg(feature = "fs")]
 pub fn resolve_base_environment(
     snapshot: &EnvironmentSnapshot,
     cli: &EnvironmentCliOverrides,
@@ -805,11 +789,11 @@ pub fn resolve_base_environment(
 }
 
 /// Resolves Layer 1 + Layer 2 ([`ResolvedEnvironment`]) with read-only local filesystem probing
-/// via `liminika-platform-fs` (`feature = "llama"`, `0` automatic directory creation).
+/// via `liminika-platform-fs` (`feature = "fs"`, `0` automatic directory creation).
 ///
 /// # Errors
 /// Returns [`EnvironmentError`] on syntax, `lmnk.conf`, existence, kind, or symlink failures.
-#[cfg(feature = "llama")]
+#[cfg(feature = "fs")]
 pub fn resolve_environment(
     snapshot: &EnvironmentSnapshot,
     cli: &EnvironmentCliOverrides,
@@ -845,12 +829,11 @@ pub fn resolve_environment(
 }
 
 /// Safely joins a relative artifact filename beneath `models_dir`, rejecting traversal (`..`),
-/// absolute paths, backslashes, and unsafe segments (`feature = "llama"`, `0 std::fs`).
+/// absolute paths, backslashes, and unsafe segments (`0 std::fs`, WASM-compatible).
 ///
 /// # Errors
 /// Returns [`EnvironmentError::InvalidPath`] if `models_dir` is invalid or
 /// [`EnvironmentError::InvalidRelativeArtifact`] if `relative_artifact` is unsafe.
-#[cfg(feature = "llama")]
 pub fn resolve_model_artifact_under_dir(
     models_dir: &str,
     relative_artifact: &str,
@@ -897,7 +880,6 @@ fn is_disallowed_redacted_char(ch: char) -> bool {
         )
 }
 
-#[cfg(feature = "llama")]
 fn extract_unc_leaf(rest: &str) -> Option<&str> {
     if rest.is_empty() || rest.starts_with(['\\', '/']) {
         return None;
@@ -909,7 +891,6 @@ fn extract_unc_leaf(rest: &str) -> Option<&str> {
     raw[2..].iter().rev().copied().find(|s| !s.is_empty())
 }
 
-#[cfg(feature = "llama")]
 fn sanitized_file_basename(path: &str) -> String {
     let has_uri = path.split_once("://").is_some_and(|(s, _)| {
         let mut b = s.bytes();
@@ -1012,7 +993,6 @@ impl BaseEnvironment {
             home_dir: redacted_dir_entry(self.home_dir.as_ref()),
             data_dir: redacted_dir_entry(Some(&self.data_dir)),
             state_dir: redacted_dir_entry(Some(&self.state_dir)),
-            #[cfg(feature = "llama")]
             inference: None,
             unknown_env_keys: self
                 .unknown_env_keys
@@ -1037,7 +1017,6 @@ impl BaseEnvironment {
     }
 }
 
-#[cfg(feature = "llama")]
 impl ResolvedEnvironment {
     /// Projects this Layer 1 + Layer 2 environment into a privacy-safe [`RedactedEnvironmentView`]
     /// containing strictly zero host path strings and zero unkeyed path hashes.
@@ -1092,7 +1071,6 @@ pub fn format_redacted_environment_json(view: &RedactedEnvironmentView) -> Strin
         format_redacted_entry_json(&view.data_dir),
         format_redacted_entry_json(&view.state_dir),
     );
-    #[cfg(feature = "llama")]
     if let Some(inf) = &view.inference {
         let _ = write!(
             out,
@@ -1136,7 +1114,6 @@ pub fn format_redacted_environment_text(view: &RedactedEnvironmentView) -> Strin
         fmt_line("data_dir", &view.data_dir),
         fmt_line("state_dir", &view.state_dir),
     ];
-    #[cfg(feature = "llama")]
     if let Some(inf) = &view.inference {
         lines.push(fmt_line("models_dir", &inf.models_dir));
         lines.push(fmt_line("model_path", &inf.model_path));

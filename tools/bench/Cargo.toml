@@ -28,7 +28,7 @@ liminika-shadow = { version = "0.10.0", path = "../../adapters/shadow" }
 liminika-llm = { version = "0.10.0", path = "../../adapters/llm" }
 liminika-platform-net = { version = "0.10.0", path = "../../platform/net" }
 liminika-llama = { version = "0.10.0", path = "../../apps/liminika/llama" }
-liminika-kit = { version = "0.10.0", path = "../../apps/liminika/kit" }
+liminika-kit = { version = "0.10.0", path = "../../apps/liminika/kit", default-features = false, features = ["llama"] }
 
 [package.metadata.liminika]
 role = "envelope_tool"

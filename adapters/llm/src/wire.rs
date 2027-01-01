@@ -147,12 +147,28 @@ impl PublicCompletionRequest {
         if self.max_tokens == 0 {
             return Err(WireProtocolError::InvalidRequest);
         }
-        // Reject native-only controls on OpenAI dialect strictly BEFORE `force_disable_cache`
-        // masks `n_keep`.
-        if self.dialect == WireDialect::OpenAiChatCompletions
-            && (self.n_keep.is_some() || self.guided_prefill.is_some())
-        {
-            return Err(WireProtocolError::InvalidRequest);
+        // Reject unsupported extension controls strictly BEFORE `force_disable_cache` masks
+        // `n_keep`, and fail closed when cache suppression is required on a dialect whose
+        // `cache_suppression` capability is `Lacuna::Unobserved`.
+        match self.dialect {
+            WireDialect::NativeCompletion => {}
+            WireDialect::OpenAiChatCompletions => {
+                if self.n_keep.is_some() || self.guided_prefill.is_some() {
+                    return Err(WireProtocolError::InvalidRequest);
+                }
+            }
+            WireDialect::OpenAiChatCompletionsStandard => {
+                if self.n_keep.is_some()
+                    || self.guided_prefill.is_some()
+                    || self.grammar.is_some()
+                    || self.slot_id.is_some()
+                {
+                    return Err(WireProtocolError::InvalidRequest);
+                }
+                if force_disable_cache {
+                    return Err(WireProtocolError::ConfinedDialectUnsupported);
+                }
+            }
         }
         let cache_prompt = self.cache_prompt && !force_disable_cache;
         let n_keep = if force_disable_cache {
@@ -552,8 +568,9 @@ impl LoopbackConfinedRequest {
         if self.max_tokens == 0 {
             return Err(WireProtocolError::InvalidRequest);
         }
-        if self.dialect == WireDialect::OpenAiChatCompletions
-            && !self.allow_unverified_openai_dialect
+        if !self
+            .dialect
+            .allows_confined_turn(self.allow_unverified_openai_dialect)
         {
             return Err(WireProtocolError::ConfinedDialectUnsupported);
         }
@@ -646,15 +663,29 @@ fn encode_request_json_exact(
     if !p.temperature.is_finite() || p.temperature < 0.0 {
         return Err(WireProtocolError::Json(JsonError::NonFiniteFloat));
     }
-    if p.dialect == WireDialect::OpenAiChatCompletions
-        && (p.n_keep.is_some() || p.guided_prefill.is_some())
-    {
+    if p.top_logprobs > 20 {
         return Err(WireProtocolError::InvalidRequest);
     }
-    if p.dialect == WireDialect::NativeCompletion
-        && let Some(prefill) = p.guided_prefill
-    {
-        validate_user_prefill_stitching(p.user_text, prefill)?;
+    match p.dialect {
+        WireDialect::NativeCompletion => {
+            if let Some(prefill) = p.guided_prefill {
+                validate_user_prefill_stitching(p.user_text, prefill)?;
+            }
+        }
+        WireDialect::OpenAiChatCompletions => {
+            if p.n_keep.is_some() || p.guided_prefill.is_some() {
+                return Err(WireProtocolError::InvalidRequest);
+            }
+        }
+        WireDialect::OpenAiChatCompletionsStandard => {
+            if p.n_keep.is_some()
+                || p.guided_prefill.is_some()
+                || p.grammar.is_some()
+                || p.slot_id.is_some()
+            {
+                return Err(WireProtocolError::InvalidRequest);
+            }
+        }
     }
     let normalized_temp = if p.temperature == 0.0 {
         0.0
@@ -664,7 +695,7 @@ fn encode_request_json_exact(
     let scalars = EncodedScalars {
         temp: format!("{normalized_temp}"),
         max_tok: p.max_tokens.to_string(),
-        top_lp: p.top_logprobs.min(20).to_string(),
+        top_lp: p.top_logprobs.to_string(),
         slot: p.slot_id.map(|s| s.to_string()),
         n_keep: p.n_keep.map(|n| n.to_string()),
         seed: p.seed.map(|s| s.to_string()),
@@ -722,7 +753,8 @@ fn encode_request_json_exact(
                 push_json_escaped_str(out, grammar);
             }
         }
-        WireDialect::OpenAiChatCompletions => {
+        WireDialect::OpenAiChatCompletions | WireDialect::OpenAiChatCompletionsStandard => {
+            let emit_extensions = p.dialect == WireDialect::OpenAiChatCompletions;
             let effective_ctx = p.context_text.filter(|ctx| !ctx.trim().is_empty());
             out.push_str("\"model\":");
             push_json_escaped_str(out, p.model);
@@ -750,14 +782,16 @@ fn encode_request_json_exact(
                 out.push_str(",\"logprobs\":true,\"top_logprobs\":");
                 out.push_str(&scalars.top_lp);
             }
-            out.push_str(",\"cache_prompt\":");
-            out.push_str(scalars.cache);
-            if let Some(ref slot) = scalars.slot {
-                out.push_str(",\"id_slot\":");
-                out.push_str(slot);
+            if emit_extensions {
+                out.push_str(",\"cache_prompt\":");
+                out.push_str(scalars.cache);
+                if let Some(ref slot) = scalars.slot {
+                    out.push_str(",\"id_slot\":");
+                    out.push_str(slot);
+                }
             }
             push_optional_stop_and_seed(out, p.stop, scalars.seed.as_deref());
-            if let Some(grammar) = p.grammar {
+            if emit_extensions && let Some(grammar) = p.grammar {
                 out.push_str(",\"grammar\":");
                 push_json_escaped_str(out, grammar);
             }
@@ -852,7 +886,8 @@ fn compute_exact_json_len(p: &EncodeRequestParams<'_>, s: &EncodedScalars) -> us
                 len += ",\"grammar\":".len() + 2 + json_escaped_inner_len(grammar);
             }
         }
-        WireDialect::OpenAiChatCompletions => {
+        WireDialect::OpenAiChatCompletions | WireDialect::OpenAiChatCompletionsStandard => {
+            let emit_extensions = p.dialect == WireDialect::OpenAiChatCompletions;
             let effective_ctx = p.context_text.filter(|ctx| !ctx.trim().is_empty());
             len += "\"model\":".len() + 2 + json_escaped_inner_len(p.model);
             len += ",\"messages\":[".len();
@@ -876,12 +911,14 @@ fn compute_exact_json_len(p: &EncodeRequestParams<'_>, s: &EncodedScalars) -> us
             if p.top_logprobs > 0 {
                 len += ",\"logprobs\":true,\"top_logprobs\":".len() + s.top_lp.len();
             }
-            len += ",\"cache_prompt\":".len() + s.cache.len();
-            if let Some(ref slot) = s.slot {
-                len += ",\"id_slot\":".len() + slot.len();
+            if emit_extensions {
+                len += ",\"cache_prompt\":".len() + s.cache.len();
+                if let Some(ref slot) = s.slot {
+                    len += ",\"id_slot\":".len() + slot.len();
+                }
             }
             len += stop_and_seed_json_len(p.stop, s.seed.as_deref());
-            if let Some(grammar) = p.grammar {
+            if emit_extensions && let Some(grammar) = p.grammar {
                 len += ",\"grammar\":".len() + 2 + json_escaped_inner_len(grammar);
             }
         }
@@ -1418,6 +1455,7 @@ mod tests {
         // 1. Default PublicCompletionRequest (OpenAI & Native) omits logprobs/n_probs.
         for dialect in [
             WireDialect::OpenAiChatCompletions,
+            WireDialect::OpenAiChatCompletionsStandard,
             WireDialect::NativeCompletion,
         ] {
             let mut req = PublicCompletionRequest::new(
@@ -1439,13 +1477,18 @@ mod tests {
             assert!(wire5.zero_realloc_verified());
             let json5 = std::str::from_utf8(wire5.as_wire_bytes()).expect("utf8");
             match dialect {
-                WireDialect::OpenAiChatCompletions => {
+                WireDialect::OpenAiChatCompletions | WireDialect::OpenAiChatCompletionsStandard => {
                     assert!(json5.contains("\"logprobs\":true,\"top_logprobs\":5"));
                 }
                 WireDialect::NativeCompletion => {
                     assert!(json5.contains("\"n_probs\":5"));
                 }
             }
+            req.top_logprobs = 21;
+            assert_eq!(
+                req.encode_json_body(false),
+                Err(WireProtocolError::InvalidRequest)
+            );
         }
 
         // 2. Default LoopbackConfinedRequest (Native & opt-in OpenAI) also defaults to 0.
@@ -1479,5 +1522,104 @@ mod tests {
         let oai_json0 = std::str::from_utf8(oai_wire0.as_wire_bytes()).expect("utf8");
         assert!(!oai_json0.contains("\"logprobs\""));
         assert!(!oai_json0.contains("\"top_logprobs\""));
+    }
+
+    #[test]
+    fn standard_openai_dialect_emits_zero_server_extensions_and_rejects_confined_turns() {
+        let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+        let caps = WireDialect::OpenAiChatCompletionsStandard.capabilities();
+        assert_eq!(caps.cache_suppression, liminika_liminal::Lacuna::Unobserved);
+        assert_eq!(caps.slot_control, liminika_liminal::Lacuna::Unobserved);
+        assert!(!caps.grammar_extension);
+        assert_eq!(
+            WireDialect::OpenAiChatCompletionsStandard.endpoint_path(),
+            "/v1/chat/completions"
+        );
+        assert!(!WireDialect::OpenAiChatCompletionsStandard.allows_confined_turn(false));
+        assert!(!WireDialect::OpenAiChatCompletionsStandard.allows_confined_turn(true));
+
+        let mut pub_req = PublicCompletionRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletionsStandard,
+            PublicText::new("standard-model"),
+            PublicText::new("hello standard"),
+        );
+        pub_req.system_prompt = Some(PublicText::new("sys"));
+        pub_req.seed = Some(7);
+        pub_req.stop = StopSequences::try_new(["END"]).expect("stop");
+        pub_req.top_logprobs = 2;
+
+        let wire = pub_req.encode_confined_wire_body(false).expect("standard");
+        assert!(wire.zero_realloc_verified());
+        let json = std::str::from_utf8(wire.as_wire_bytes()).expect("utf8");
+        for forbidden in [
+            "\"cache_prompt\"",
+            "\"id_slot\"",
+            "\"grammar\"",
+            "\"n_keep\"",
+            "\"n_probs\"",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "unexpected extension key {forbidden} in {json}"
+            );
+        }
+        assert!(json.contains("\"model\":\"standard-model\""));
+        assert!(json.contains("\"messages\":["));
+        assert!(json.contains("\"max_tokens\":256"));
+        assert!(json.contains("\"stream\":true"));
+        assert!(json.contains("\"logprobs\":true,\"top_logprobs\":2"));
+        assert!(json.contains("\"stop\":[\"END\"]"));
+        assert!(json.contains("\"seed\":7"));
+
+        // Forced cache suppression cannot be encoded in standard OpenAI mode -> fail closed.
+        assert_eq!(
+            pub_req.encode_json_body(true),
+            Err(WireProtocolError::ConfinedDialectUnsupported)
+        );
+
+        // Server-specific extensions fail closed on standard OpenAI mode.
+        let mut with_slot = pub_req.clone();
+        with_slot.slot_id = Some(0);
+        assert_eq!(
+            with_slot.encode_json_body(false),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        let mut with_grammar = pub_req.clone();
+        with_grammar.grammar = Some(GbnfGrammar::try_new("root ::= \"ok\"").expect("grammar"));
+        assert_eq!(
+            with_grammar.encode_json_body(false),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        let mut with_n_keep = pub_req.clone();
+        with_n_keep.n_keep = Some(4);
+        assert_eq!(
+            with_n_keep.encode_json_body(false),
+            Err(WireProtocolError::InvalidRequest)
+        );
+        let mut with_prefill = pub_req;
+        with_prefill.guided_prefill = Some(GuidedPrefill::from_static("A:").expect("prefill"));
+        assert_eq!(
+            with_prefill.encode_json_body(false),
+            Err(WireProtocolError::InvalidRequest)
+        );
+
+        // Confined requests on standard OpenAI fail closed EVEN if `allow_unverified_openai_dialect`
+        // is forced `true`.
+        let mut conf_req = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletionsStandard,
+            PublicText::new("standard-model"),
+            ConfinedText::new("CONFIDENTIAL-SECRET"),
+        );
+        assert_eq!(
+            conf_req.encode_confined_body().unwrap_err(),
+            WireProtocolError::ConfinedDialectUnsupported
+        );
+        conf_req.allow_unverified_openai_dialect = true;
+        assert_eq!(
+            conf_req.encode_confined_body().unwrap_err(),
+            WireProtocolError::ConfinedDialectUnsupported
+        );
     }
 }

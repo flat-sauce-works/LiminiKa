@@ -335,7 +335,7 @@ fn native_host_telemetry_probe_is_panic_free_and_composable_with_override() {
     }
 }
 
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 #[test]
 fn unified_llama_turn_telemetry_emits_4d_retained_stats_and_null_when_unobserved() {
     use std::collections::VecDeque;
@@ -352,11 +352,10 @@ fn unified_llama_turn_telemetry_emits_4d_retained_stats_and_null_when_unobserved
     use liminika_llm::diagnostics::CoalescingEventRing;
     use liminika_llm::http::{StreamCompletionSummary, StreamControl};
     use liminika_llm::json_stream::TokenEvent;
-    use liminika_platform_net::LoopbackEndpoint;
     use liminika_runtime::{
         AgeEpochs, AxisId, EgressPermit, KernelInput, LACUNA_CODE_EXTERIOR, LoopbackCleanupPermit,
-        PortObservation, Q7_MAX, ScopeFrame, ScopeMasks, StaticTelemetrySource, StepBudget,
-        StepRequest,
+        LoopbackEndpoint, PortObservation, Q7_MAX, ScopeFrame, ScopeMasks, StaticTelemetrySource,
+        StepBudget, StepRequest,
     };
 
     struct OneShotMockTransport {

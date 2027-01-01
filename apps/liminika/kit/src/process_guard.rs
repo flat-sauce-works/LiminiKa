@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Three-OS Drop-safe [`VerifiedChildGuard`] lifecycle facade over `liminika-platform-process`
-//! (`feature = "native"`, `0 std::process` in `liminika-kit`, `0` LLM dependencies, `0 unsafe`).
+//! (`feature = "process"`, `0 std::process` in `liminika-kit`, `0` LLM dependencies, `0 unsafe`).
 
 use std::path::Path;
 

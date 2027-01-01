@@ -10,6 +10,8 @@
 
 use core::fmt;
 
+use liminika_liminal::Lacuna;
+
 /// Sanitized RFC 8259 streaming JSON parser and encoder errors (zero payload fragments).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,13 +228,35 @@ impl fmt::Display for WireProtocolError {
 
 impl std::error::Error for WireProtocolError {}
 
+/// Observed wire-level capabilities of a [`WireDialect`] mapped onto [`Lacuna`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireDialectCapabilities {
+    /// Physical KV cache suppression capability (`cache_prompt: false` on wire):
+    /// - [`Lacuna::Interior`]: native `/completion` wire control with `id_slot` binding.
+    /// - [`Lacuna::Exterior`]: extended `/v1/chat/completions` wire hint (requires explicit
+    ///   permanent-taint opt-in for confined turns).
+    /// - [`Lacuna::Unobserved`]: standard OpenAI `/v1/chat/completions` carries zero cache-control
+    ///   wire keys; confined turns fail closed before transport I/O.
+    pub cache_suppression: Lacuna,
+    /// Physical KV slot pinning (`id_slot`) and erasure (`/slots/{id}?action=erase`) capability.
+    pub slot_control: Lacuna,
+    /// Whether the dialect emits `grammar` constrained-decoding extensions on requests.
+    pub grammar_extension: bool,
+}
+
 /// Target streaming HTTP inference dialect supported by the pure `R1` wire codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WireDialect {
     /// Native `/completion` streaming endpoint supporting `cache_prompt` and `id_slot`.
     NativeCompletion,
-    /// OpenAI-compatible `/v1/chat/completions` streaming endpoint.
+    /// Extended `/v1/chat/completions` streaming endpoint emitting `cache_prompt`, `id_slot`, and
+    /// `grammar` server extensions alongside standard OpenAI Chat Completions keys.
     OpenAiChatCompletions,
+    /// Strictly standard OpenAI `/v1/chat/completions` streaming endpoint emitting zero
+    /// server-specific cache/slot/grammar extensions (`cache_suppression` and `slot_control` are
+    /// [`Lacuna::Unobserved`]; confined turns and physical slot erasures are rejected fail-closed
+    /// prior to transport I/O).
+    OpenAiChatCompletionsStandard,
 }
 
 impl WireDialect {
@@ -242,7 +266,49 @@ impl WireDialect {
     pub const fn endpoint_path(self) -> &'static str {
         match self {
             Self::NativeCompletion => "/completion",
-            Self::OpenAiChatCompletions => "/v1/chat/completions",
+            Self::OpenAiChatCompletions | Self::OpenAiChatCompletionsStandard => {
+                "/v1/chat/completions"
+            }
+        }
+    }
+
+    /// Returns the wire-level [`WireDialectCapabilities`] mapped onto [`Lacuna`].
+    #[inline]
+    #[must_use]
+    pub const fn capabilities(self) -> WireDialectCapabilities {
+        match self {
+            Self::NativeCompletion => WireDialectCapabilities {
+                cache_suppression: Lacuna::Interior,
+                slot_control: Lacuna::Interior,
+                grammar_extension: true,
+            },
+            Self::OpenAiChatCompletions => WireDialectCapabilities {
+                cache_suppression: Lacuna::Exterior,
+                slot_control: Lacuna::Exterior,
+                grammar_extension: true,
+            },
+            Self::OpenAiChatCompletionsStandard => WireDialectCapabilities {
+                cache_suppression: Lacuna::Unobserved,
+                slot_control: Lacuna::Unobserved,
+                grammar_extension: false,
+            },
+        }
+    }
+
+    /// Single SSOT gate deciding whether a confined turn may be encoded and transmitted under this
+    /// dialect (`INV-09` fail-closed):
+    /// - [`Self::NativeCompletion`] (`Lacuna::Interior`): permitted.
+    /// - [`Self::OpenAiChatCompletions`] (`Lacuna::Exterior`): permitted only with explicit
+    ///   `allow_unverified_openai_dialect == true` (latching permanent KV taint).
+    /// - [`Self::OpenAiChatCompletionsStandard`] (`Lacuna::Unobserved`): unconditionally rejected
+    ///   even when `allow_unverified_openai_dialect == true`.
+    #[inline]
+    #[must_use]
+    pub const fn allows_confined_turn(self, allow_unverified_openai_dialect: bool) -> bool {
+        match self.capabilities().cache_suppression {
+            Lacuna::Interior => true,
+            Lacuna::Exterior => allow_unverified_openai_dialect,
+            Lacuna::Unobserved | Lacuna::Undefined => false,
         }
     }
 }

@@ -221,18 +221,45 @@ impl PublicKvPrefixState {
         hint: Option<PublicStablePrefixHint>,
         kv_tainted: bool,
     ) -> Result<PreparedPublicPrefixRequest, LlamaClientError> {
-        if base.dialect == WireDialect::OpenAiChatCompletions
-            && (base.n_keep.is_some() || base.guided_prefill.is_some())
-        {
-            return Err(LlamaClientError::InvalidRequest);
+        match base.dialect {
+            WireDialect::NativeCompletion => {}
+            WireDialect::OpenAiChatCompletions => {
+                if base.n_keep.is_some() || base.guided_prefill.is_some() {
+                    return Err(LlamaClientError::InvalidRequest);
+                }
+            }
+            WireDialect::OpenAiChatCompletionsStandard => {
+                if base.n_keep.is_some()
+                    || base.guided_prefill.is_some()
+                    || base.grammar.is_some()
+                    || base.slot_id.is_some()
+                    || hint.is_some()
+                {
+                    return Err(LlamaClientError::InvalidRequest);
+                }
+                if kv_tainted {
+                    return Err(LlamaClientError::ConfinedDialectUnsupported);
+                }
+                self.invalidate();
+                return Ok(PreparedPublicPrefixRequest {
+                    request: base.clone(),
+                    force_no_cache: false,
+                    commit_plan: PublicPrefixCommitPlan {
+                        hint: None,
+                        planned_reuse: false,
+                    },
+                });
+            }
         }
         let Some(h) = hint else {
             // Unhinted public turns (e.g. Stage 1 Passthrough or raw turns) may overwrite server
-            // KV cache outside prefix tracking; invalidate fail-closed.
+            // KV cache outside prefix tracking; force `cache_prompt: false` if an explicitly
+            // pinned `slot_id` is currently latched dirty, then invalidate fail-closed.
+            let pinned_slot_dirty = base.slot_id.is_some_and(|s| self.dirty.is_slot_dirty(s));
             self.invalidate();
             return Ok(PreparedPublicPrefixRequest {
                 request: base.clone(),
-                force_no_cache: kv_tainted,
+                force_no_cache: kv_tainted || pinned_slot_dirty,
                 commit_plan: PublicPrefixCommitPlan {
                     hint: None,
                     planned_reuse: false,
@@ -378,6 +405,10 @@ impl PublicKvPrefixState {
                 }
                 None => false,
             },
+            WireDialect::OpenAiChatCompletionsStandard => {
+                self.invalidate();
+                return false;
+            }
         };
         self.active_dialect = Some(dialect);
         self.active_slot_id = Some(h.shared_slot_id);

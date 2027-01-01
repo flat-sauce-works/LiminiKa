@@ -641,9 +641,11 @@ jobs:
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llama --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kit --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kit --no-default-features --features llm --lib --crate-type rlib -- -D warnings
 
-      - name: Run cargo check/clippy (no_std, minimal shadow/llm/kit, default, and all-features) (Linux)
+      - name: Run cargo check/clippy (no_std, minimal shadow/llm/llama/kit, default, and all-features) (Linux)
         if: runner.os == 'Linux'
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
@@ -652,13 +654,18 @@ jobs:
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-llama --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features crypto --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features fs --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features process --all-targets -- -D warnings
           cargo clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings
           cargo clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features llm --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run cargo check/clippy (no_std, minimal shadow/llm/kit, default, and all-features) (Windows)
+      - name: Run cargo check/clippy (no_std, minimal shadow/llm/llama/kit, default, and all-features) (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -676,11 +683,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p liminika-llama --no-default-features --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p liminika-kit --no-default-features --features crypto --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p liminika-kit --no-default-features --features fs --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p liminika-kit --no-default-features --features process --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked -p liminika-kit --no-default-features --features llm --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -710,9 +727,11 @@ jobs:
           cargo doc --locked --workspace --no-deps --all-features
           cargo doc --locked -p liminika-shadow --no-default-features --no-deps
           cargo doc --locked -p liminika-llm --no-default-features --no-deps
+          cargo doc --locked -p liminika-llama --no-default-features --no-deps
           cargo doc --locked -p liminika-kit --no-default-features --no-deps
           cargo doc --locked -p liminika-kit --no-default-features --features serve --no-deps
           cargo doc --locked -p liminika-kit --no-default-features --features native --no-deps
+          cargo doc --locked -p liminika-kit --no-default-features --features llm --no-deps
 
       - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Linux)
         if: runner.os == 'Linux'
@@ -721,9 +740,14 @@ jobs:
           cargo test --locked --workspace --doc --all-features
           cargo test --locked -p liminika-shadow --no-default-features
           cargo test --locked -p liminika-llm --no-default-features
+          cargo test --locked -p liminika-llama --no-default-features
           cargo test --locked -p liminika-kit --no-default-features
+          cargo test --locked -p liminika-kit --no-default-features --features crypto
+          cargo test --locked -p liminika-kit --no-default-features --features fs
+          cargo test --locked -p liminika-kit --no-default-features --features process
           cargo test --locked -p liminika-kit --no-default-features --features serve
           cargo test --locked -p liminika-kit --no-default-features --features native
+          cargo test --locked -p liminika-kit --no-default-features --features llm
           cargo nextest run --locked --workspace --all-targets --all-features
 
       - name: Run focused --release soak, env-resilience & verify --conformance checks (Linux)
@@ -735,7 +759,7 @@ jobs:
           cargo test --locked --release -p liminika-platform-net --lib
           cargo test --locked --release -p liminika-llm --lib json_event
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay --test stream_arbiter_stress
-          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
+          cargo test --locked --release -p liminika-kit --all-features --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e
           cargo test --locked --release -p liminika-bench
           cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
@@ -752,11 +776,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p liminika-llm --no-default-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p liminika-llama --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p liminika-kit --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p liminika-kit --no-default-features --features crypto
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p liminika-kit --no-default-features --features fs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p liminika-kit --no-default-features --features process
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p liminika-kit --no-default-features --features serve
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p liminika-kit --no-default-features --features native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p liminika-kit --no-default-features --features llm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --locked --workspace --all-targets --all-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -777,7 +811,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay --test stream_arbiter_stress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
+          cargo test --locked --release -p liminika-kit --all-features --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -841,7 +875,7 @@ jobs:
           cargo test --locked --release -p liminika-platform-net --lib
           cargo test --locked --release -p liminika-llm --lib json_event
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay --test stream_arbiter_stress
-          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
+          cargo test --locked --release -p liminika-kit --all-features --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e
           cargo test --locked --release -p liminika-bench
           cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
@@ -949,9 +983,14 @@ jobs:
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo check --locked -p liminika-shadow --no-default-features --all-targets
           cargo check --locked -p liminika-llm --no-default-features --all-targets
+          cargo check --locked -p liminika-llama --no-default-features --all-targets
           cargo check --locked -p liminika-kit --no-default-features --all-targets
+          cargo check --locked -p liminika-kit --no-default-features --features crypto --all-targets
+          cargo check --locked -p liminika-kit --no-default-features --features fs --all-targets
+          cargo check --locked -p liminika-kit --no-default-features --features process --all-targets
           cargo check --locked -p liminika-kit --no-default-features --features serve --all-targets
           cargo check --locked -p liminika-kit --no-default-features --features native --all-targets
+          cargo check --locked -p liminika-kit --no-default-features --features llm --all-targets
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features
 
@@ -989,7 +1028,7 @@ jobs:
           workspaces: . -> target
           key: weekly-stable-linux
 
-      - name: Verify formatting, wasm32 (10), clippy, rustdoc, and nextest on latest stable
+      - name: Verify formatting, wasm32 (11), clippy, rustdoc, and nextest on latest stable
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: |
@@ -1008,26 +1047,40 @@ jobs:
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llm --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-shadow --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-llama --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kit --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kit --no-default-features --features llm --lib --crate-type rlib -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           cargo clippy --locked -p liminika-shadow --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-llama --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p liminika-kit --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features crypto --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features fs --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features process --all-targets -- -D warnings
           cargo clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings
           cargo clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings
+          cargo clippy --locked -p liminika-kit --no-default-features --features llm --all-targets -- -D warnings
           cargo doc --locked --workspace --no-deps --all-features
           cargo doc --locked -p liminika-shadow --no-default-features --no-deps
           cargo doc --locked -p liminika-llm --no-default-features --no-deps
+          cargo doc --locked -p liminika-llama --no-default-features --no-deps
           cargo doc --locked -p liminika-kit --no-default-features --no-deps
           cargo doc --locked -p liminika-kit --no-default-features --features serve --no-deps
           cargo doc --locked -p liminika-kit --no-default-features --features native --no-deps
+          cargo doc --locked -p liminika-kit --no-default-features --features llm --no-deps
           ulimit -s 16384 || true
           cargo test --locked --workspace --doc --all-features
           cargo test --locked -p liminika-shadow --no-default-features
           cargo test --locked -p liminika-llm --no-default-features
+          cargo test --locked -p liminika-llama --no-default-features
           cargo test --locked -p liminika-kit --no-default-features
+          cargo test --locked -p liminika-kit --no-default-features --features crypto
+          cargo test --locked -p liminika-kit --no-default-features --features fs
+          cargo test --locked -p liminika-kit --no-default-features --features process
           cargo test --locked -p liminika-kit --no-default-features --features serve
           cargo test --locked -p liminika-kit --no-default-features --features native
+          cargo test --locked -p liminika-kit --no-default-features --features llm
           cargo nextest run --locked --workspace --all-targets --all-features
 
       - name: Run focused --release soak, env-resilience & verify --conformance checks (weekly stable)
@@ -1038,7 +1091,7 @@ jobs:
           cargo test --locked --release -p liminika-platform-net --lib
           cargo test --locked --release -p liminika-llm --lib json_event
           cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay --test stream_arbiter_stress
-          cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
+          cargo test --locked --release -p liminika-kit --all-features --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
           cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e
           cargo test --locked --release -p liminika-bench
           cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json

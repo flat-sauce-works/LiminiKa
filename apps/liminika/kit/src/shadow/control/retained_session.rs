@@ -22,15 +22,15 @@
 //! }
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use liminika_runtime::{
     AeadCipherPort, BaseArtifactPolicy, BroadcastProfile, ConfinedExpansionBatch,
-    ConfinedRetainedStore, DigestPort, LocalBlobStore, OpaqueRetainedRecord,
-    PublicRetainedExpansion, PublicRetainedSigner, PublicRetainedStore, RETAINED_STORE_WIDTH,
-    RetainedNodeDigest, RetainedNodeRef, RetainedRecordInput, RetainedRecordKind,
-    RetainedStoreError, SignatureVerifierPort, SpaceId, TempNonceSource,
+    ConfinedRetainedStore, DigestPort, LocalBlobStore, MAX_RETAINED_STORE_DEPTH,
+    OpaqueRetainedRecord, PublicRetainedExpansion, PublicRetainedSigner, PublicRetainedStore,
+    RETAINED_STORE_WIDTH, RetainedNodeDigest, RetainedNodeRef, RetainedRecordInput,
+    RetainedRecordKind, RetainedStoreError, SignatureVerifierPort, SpaceId, TempNonceSource,
 };
 use liminika_shadow::{
     ConfinedContinuationPlan, ConfinedFoldLog, ConfinedSectorTree, ContextProvider, LocalFrameSpec,
@@ -255,6 +255,7 @@ pub struct ShadowRetainedSession {
     public_retained: PublicRetainedStore,
     active_scope_constraints: BTreeMap<u64, ActiveScopeConstraint>,
     reopened_cold_leaves: Vec<RetainedNodeRef>,
+    reopened_frontier_roots: Vec<[u8; 32]>,
     reopened_stats: ReopenedPublicStats,
     confined_zone: Option<ConfinedRetainedZone>,
     broadcast_locked: bool,
@@ -288,6 +289,7 @@ impl ShadowRetainedSession {
             public_retained,
             active_scope_constraints: BTreeMap::new(),
             reopened_cold_leaves: Vec::new(),
+            reopened_frontier_roots: Vec::new(),
             reopened_stats: ReopenedPublicStats::default(),
             confined_zone,
             broadcast_locked: already_locked,
@@ -338,7 +340,7 @@ impl ShadowRetainedSession {
 
     /// Crate-internal mutable access strictly for `llama_bridge` public-zone execution helpers
     /// (never exposed publicly so external callers cannot bypass `ShadowRetainedSession` lockout).
-    #[cfg(feature = "llama")]
+    #[cfg(feature = "llm")]
     #[inline]
     pub(crate) fn board_mut_for_public_bridge(&mut self) -> &mut ShadowCompositeBoard {
         &mut self.board
@@ -368,7 +370,7 @@ impl ShadowRetainedSession {
             .persist_watermarks_checkpoint(store, digest_port, signer)?)
     }
 
-    #[cfg(feature = "llama")]
+    #[cfg(feature = "llm")]
     pub(crate) fn enforce_not_broadcast_locked(&mut self) -> Result<(), KitError> {
         let _ = self.enforce_confined_mutable()?;
         Ok(())
@@ -550,12 +552,14 @@ impl ShadowRetainedSession {
         self.public_retained = fresh;
         self.active_scope_constraints.clear();
         self.reopened_cold_leaves.clear();
+        self.reopened_frontier_roots.clear();
         self.reopened_stats = ReopenedPublicStats::default();
     }
 
     /// Rebuilds the deterministic active-constraint leaf index from the currently attached
-    /// [`PublicRetainedStore`]'s cold leaves, active leaf, and any persisted `0x0502` watermark
-    /// checkpoint in `store` without mutating `0x0405` trace state.
+    /// [`PublicRetainedStore`]'s active frontier, any previously reopened cold roots, active
+    /// leaf, and any persisted `0x0502` watermark checkpoint in `store` without mutating `0x0405`
+    /// trace state.
     ///
     /// Returns the number of active non-revoked constraint scopes indexed.
     ///
@@ -568,14 +572,15 @@ impl ShadowRetainedSession {
         digest_port: &dyn DigestPort,
         sig_port: &dyn SignatureVerifierPort,
     ) -> Result<usize, KitError> {
-        let leaf_digests: Vec<[u8; 32]> = self
-            .public_retained
-            .leaf_refs()
-            .iter()
-            .map(|r| r.node_blake3)
-            .collect();
+        let mut root_digests: Vec<[u8; 32]> = Vec::new();
+        for depth in 0..=MAX_RETAINED_STORE_DEPTH {
+            for node in self.public_retained.frontier_at_depth(depth) {
+                root_digests.push(node.node_blake3);
+            }
+        }
+        root_digests.extend_from_slice(&self.reopened_frontier_roots);
         self.reopen_public_retained_from_digests(
-            &leaf_digests,
+            &root_digests,
             store,
             policy,
             digest_port,
@@ -586,6 +591,10 @@ impl ShadowRetainedSession {
     /// Reopens and rebuilds the deterministic active-constraint and cold-leaf indexes from
     /// persisted public `.lmnkb` root or leaf digests (plus any `0x0502` watermark checkpoint and
     /// buffered active leaf) without mutating `0x0405` trace state.
+    ///
+    /// Uses exact digest set differences (never scalar cardinality subtraction) so reopened
+    /// frontier, rollup, leaf, and record statistics remain 1:1 equivalent to live session
+    /// statistics across rollups, duplicate/overlapping root inputs, and mixed live+cold trees.
     ///
     /// Returns the number of active non-revoked constraint scopes indexed.
     ///
@@ -607,20 +616,57 @@ impl ShadowRetainedSession {
         )?;
 
         let mut discovered_leaves: BTreeMap<[u8; 32], RetainedNodeRef> = BTreeMap::new();
-        let mut live_leaf_digests: BTreeMap<[u8; 32], ()> = BTreeMap::new();
+        let mut live_leaf_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
         for leaf in self.public_retained.leaf_refs() {
             discovered_leaves.insert(leaf.node_blake3, *leaf);
-            live_leaf_digests.insert(leaf.node_blake3, ());
+            live_leaf_digests.insert(leaf.node_blake3);
         }
-        let mut unique_roots: BTreeMap<[u8; 32], ()> = BTreeMap::new();
+
+        let mut live_frontier_roots: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut live_rollup_stack: Vec<[u8; 32]> = Vec::new();
+        for depth in 0..=MAX_RETAINED_STORE_DEPTH {
+            for node in self.public_retained.frontier_at_depth(depth) {
+                live_frontier_roots.insert(node.node_blake3);
+                if depth > 0 {
+                    live_rollup_stack.push(node.node_blake3);
+                }
+            }
+        }
+        let mut live_rollup_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut child_digests_seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+        while let Some(digest) = live_rollup_stack.pop() {
+            if !live_rollup_digests.insert(digest) {
+                continue;
+            }
+            let insp = self.public_retained.inspect_node_children(
+                &digest,
+                store,
+                policy,
+                digest_port,
+                sig_port,
+            )?;
+            for child in insp.child_digests {
+                child_digests_seen.insert(child);
+                if insp.node_ref.depth > 1 {
+                    live_rollup_stack.push(child);
+                }
+            }
+        }
+
+        let mut unique_roots: BTreeSet<[u8; 32]> = BTreeSet::new();
         for digest in root_or_leaf_digests {
-            unique_roots.insert(*digest, ());
+            unique_roots.insert(*digest);
         }
 
         let mut visited_rollups: BTreeMap<[u8; 32], u8> = BTreeMap::new();
-        let mut stack: Vec<[u8; 32]> = root_or_leaf_digests.to_vec();
+        let mut cached_leaf_expansions: BTreeMap<[u8; 32], PublicRetainedExpansion> =
+            BTreeMap::new();
+        let mut stack: Vec<[u8; 32]> = unique_roots.iter().copied().collect();
         while let Some(digest) = stack.pop() {
-            if discovered_leaves.contains_key(&digest) || visited_rollups.contains_key(&digest) {
+            if discovered_leaves.contains_key(&digest)
+                || visited_rollups.contains_key(&digest)
+                || live_rollup_digests.contains(&digest)
+            {
                 continue;
             }
             match self.public_retained.inspect_node_children(
@@ -633,12 +679,13 @@ impl ShadowRetainedSession {
                 Ok(insp) => {
                     visited_rollups.insert(digest, insp.node_ref.depth);
                     for child in insp.child_digests {
+                        child_digests_seen.insert(child);
                         stack.push(child);
                     }
                 }
                 Err(RetainedStoreError::MalformedPayload) => {
                     // `inspect_node_children` returns `MalformedPayload` when `depth == 0` (leaf);
-                    // verify and index the leaf via `expand_nodes`.
+                    // verify, index, and cache the expansion once to avoid double decoding.
                     let exp = self.public_retained.expand_nodes(
                         &[digest],
                         false,
@@ -654,6 +701,7 @@ impl ShadowRetainedSession {
                         .find(|r| r.depth == 0 && r.node_blake3 == digest)
                     {
                         discovered_leaves.insert(digest, leaf_ref);
+                        cached_leaf_expansions.insert(digest, exp);
                     } else {
                         return Err(KitError::Retained(RetainedStoreError::MalformedPayload));
                     }
@@ -669,15 +717,18 @@ impl ShadowRetainedSession {
         let mut reopened_records: u64 = 0;
         let mut reopened_only_leaves: u64 = 0;
         for leaf in &ordered_leaves {
-            let exp = self.public_retained.expand_nodes(
-                &[leaf.node_blake3],
-                false,
-                store,
-                policy,
-                digest_port,
-                sig_port,
-            )?;
-            if !live_leaf_digests.contains_key(&leaf.node_blake3) {
+            let exp = match cached_leaf_expansions.remove(&leaf.node_blake3) {
+                Some(cached) => cached,
+                None => self.public_retained.expand_nodes(
+                    &[leaf.node_blake3],
+                    false,
+                    store,
+                    policy,
+                    digest_port,
+                    sig_port,
+                )?,
+            };
+            if !live_leaf_digests.contains(&leaf.node_blake3) {
                 reopened_only_leaves = reopened_only_leaves.saturating_add(1);
                 let leaf_total = exp.records.len().saturating_add(exp.filtered_out_count) as u64;
                 reopened_records = reopened_records.saturating_add(leaf_total);
@@ -717,17 +768,30 @@ impl ShadowRetainedSession {
             }
         }
 
-        let live_rollups = self
-            .public_retained
-            .total_nodes_stored()
-            .saturating_sub(live_leaf_digests.len());
-        let reopened_rollups = visited_rollups.len().saturating_sub(live_rollups) as u64;
-        let reopened_max_depth = visited_rollups.values().copied().max().unwrap_or(0);
-        let live_frontier = self.public_retained.frontier_ref_count();
-        let reopened_frontier =
-            u16::try_from(unique_roots.len().saturating_sub(live_frontier)).unwrap_or(u16::MAX);
+        let reopened_rollups = visited_rollups
+            .keys()
+            .filter(|d| !live_rollup_digests.contains(*d))
+            .count() as u64;
+        let reopened_max_depth = visited_rollups
+            .iter()
+            .filter(|(d, _)| !live_rollup_digests.contains(*d))
+            .map(|(_, &depth)| depth)
+            .max()
+            .unwrap_or(0);
+        let minimal_reopened_roots: Vec<[u8; 32]> = unique_roots
+            .iter()
+            .copied()
+            .filter(|d| {
+                !child_digests_seen.contains(d)
+                    && !live_frontier_roots.contains(d)
+                    && !live_leaf_digests.contains(d)
+                    && !live_rollup_digests.contains(d)
+            })
+            .collect();
+        let reopened_frontier = u16::try_from(minimal_reopened_roots.len()).unwrap_or(u16::MAX);
         self.active_scope_constraints = rebuilt_constraints;
         self.reopened_cold_leaves = ordered_leaves;
+        self.reopened_frontier_roots = minimal_reopened_roots;
         self.reopened_stats = ReopenedPublicStats {
             cold_leaves: reopened_only_leaves,
             rollup_nodes: reopened_rollups,
@@ -1770,7 +1834,7 @@ mod tests {
                 &NullContextProvider,
             )
             .expect("commit step");
-        #[cfg(feature = "native")]
+        #[cfg(feature = "crypto")]
         {
             let rep = crate::verify_board_level1_replay(&bp, session.board()).expect("replay");
             assert!(rep.deterministic_match);
@@ -1779,6 +1843,10 @@ mod tests {
         // Mask scope 10 via Depth-1 mask and verify autonomous index drops it immediately.
         session.mask_public_retained_scope(10, 2);
         assert_eq!(session.active_constraint_scope_count(), 2);
+
+        // Capture live statistics BEFORE sync/reopen (active leaf has 1 buffered record).
+        let live_stats_before_sync = session.public_retained_stats();
+        assert!(live_stats_before_sync.folded_rollup_nodes >= 1);
 
         // Reopen from cold persisted rollup/leaf digests on a brand-new session & verify index.
         session
@@ -1791,6 +1859,13 @@ mod tests {
             .chain(session.public_retained().frontier_at_depth(0).iter())
             .map(|r| r.node_blake3)
             .collect();
+        // Also test duplicate + ancestor/descendant overlap (passing both rollup and child leaf).
+        let mut overlapping_roots = persisted_roots.clone();
+        overlapping_roots.extend_from_slice(&persisted_roots);
+        if let Some(first_leaf) = session.public_retained().leaf_refs().first() {
+            overlapping_roots.push(first_leaf.node_blake3);
+        }
+
         let fresh_board = ShadowCompositeBoard::new(
             ExpansionPolicy::DEFAULT,
             ShadowAblationStage::FramePartition,
@@ -1807,7 +1882,7 @@ mod tests {
         let mut reopened = ShadowRetainedSession::new(fresh_board, fresh_store, None);
         let indexed = reopened
             .reopen_public_retained_from_digests(
-                &persisted_roots,
+                &overlapping_roots,
                 &store,
                 &BaseArtifactPolicy::RequireContentHash,
                 &backend,
@@ -1816,6 +1891,45 @@ mod tests {
             .expect("reopen from persisted rollup + leaf digests");
         // Scope 10 & 20 were revoked; only cold scope 30 survives in cold storage.
         assert_eq!(indexed, 1);
+        let reopened_stats = reopened.public_retained_stats();
+        assert_eq!(
+            reopened_stats.cold_leaf_count,
+            live_stats_before_sync.cold_leaf_count
+        );
+        assert_eq!(
+            reopened_stats.folded_rollup_nodes,
+            live_stats_before_sync.folded_rollup_nodes
+        );
+        assert_eq!(
+            reopened_stats.total_nodes_stored,
+            live_stats_before_sync.total_nodes_stored
+        );
+        assert_eq!(
+            reopened_stats.frontier_ref_count,
+            live_stats_before_sync.frontier_ref_count
+        );
+        assert_eq!(
+            reopened_stats.max_active_depth,
+            live_stats_before_sync.max_active_depth
+        );
+        assert_eq!(
+            reopened_stats.total_records_appended,
+            live_stats_before_sync
+                .total_records_appended
+                .saturating_sub(u64::from(live_stats_before_sync.active_leaf_records))
+        );
+        // Subsequent sync_public_retained_index on the reopened session preserves cold roots & stats.
+        let reopened_synced = reopened
+            .sync_public_retained_index(
+                &store,
+                &BaseArtifactPolicy::RequireContentHash,
+                &backend,
+                &backend,
+            )
+            .expect("reopened sync index");
+        assert_eq!(reopened_synced, 1);
+        assert_eq!(reopened.public_retained_stats(), reopened_stats);
+
         let reopened_exp = reopened
             .expand_public_retained_autonomous(
                 4,
@@ -1835,7 +1949,7 @@ mod tests {
         assert!(!reopened_texts.contains(&"constraint_s10_keep"));
         assert!(!reopened_texts.contains(&"constraint_s20_old"));
 
-        // sync_public_retained_index & reset_public_retained work cleanly.
+        // sync_public_retained_index on live rolled-up session must preserve exact 1:1 stats.
         let synced = session
             .sync_public_retained_index(
                 &store,
@@ -1845,6 +1959,7 @@ mod tests {
             )
             .expect("sync index");
         assert_eq!(synced, 2); // cold scope 30 + active scope 40
+        assert_eq!(session.public_retained_stats(), live_stats_before_sync);
         let empty_store =
             PublicRetainedStore::new(0x0303, 0x1234_5678, "MIT OR Apache-2.0", "kit-reset", cfg)
                 .expect("empty store");

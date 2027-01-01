@@ -502,3 +502,178 @@ fn loopback_endpoint_and_target_have_zero_differential_interpretation() {
         );
     }
 }
+
+#[test]
+fn standard_openai_mode_blocks_confined_and_slot_erase_before_transport_io() {
+    let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+    let mut transport = ReplayTransport::new();
+    transport.sse_responses.push_back(
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"std-ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let mut client = LlamaSidecarClient::new(
+        transport,
+        SidecarClientConfig::for_standard_openai(AxisId::new(0).unwrap()),
+    );
+    let mut sink = CoalescingEventRing::<16>::new();
+
+    // 1. Confined turn on standard OpenAI dialect (and even NativeCompletion on a standard OpenAI
+    //    server config) must fail closed BEFORE any transport I/O or KV taint mutation.
+    let mut conf_std = LoopbackConfinedRequest::new(
+        target,
+        WireDialect::OpenAiChatCompletionsStandard,
+        PublicText::new("std-model"),
+        ConfinedText::new("TOP-SECRET-CANARY"),
+    );
+    assert_eq!(
+        client
+            .run_confined_turn(&conf_std, mint_test_confined_permit(), &mut sink)
+            .unwrap_err(),
+        LlamaClientError::ConfinedDialectUnsupported
+    );
+    conf_std.allow_unverified_openai_dialect = true;
+    assert_eq!(
+        client
+            .run_confined_turn(&conf_std, mint_test_confined_permit(), &mut sink)
+            .unwrap_err(),
+        LlamaClientError::ConfinedDialectUnsupported
+    );
+    let conf_nat = LoopbackConfinedRequest::new(
+        target,
+        WireDialect::NativeCompletion,
+        PublicText::new("std-model"),
+        ConfinedText::new("TOP-SECRET-CANARY"),
+    );
+    assert_eq!(
+        client
+            .run_confined_turn(&conf_nat, mint_test_confined_permit(), &mut sink)
+            .unwrap_err(),
+        LlamaClientError::ConfinedDialectUnsupported
+    );
+    assert_eq!(
+        client
+            .erase_public_kv_slot(target, 0, mint_test_public_permit(), &mut sink)
+            .unwrap_err(),
+        LlamaClientError::ConfinedDialectUnsupported
+    );
+    assert!(
+        client.transport().captured_raw_frames.is_empty(),
+        "pre-I/O fail-closed guards must send 0 bytes"
+    );
+    assert!(!client.is_kv_tainted());
+    assert!(sink.local_events().is_empty());
+
+    // 2. Public turn in standard OpenAI mode emits strictly standard OpenAI keys (0 extensions).
+    let pub_req = PublicCompletionRequest::new(
+        target,
+        WireDialect::OpenAiChatCompletionsStandard,
+        PublicText::new("std-model"),
+        PublicText::new("hello standard"),
+    );
+    let pub_res = client
+        .run_public_turn(&pub_req, mint_test_public_permit(), &mut sink)
+        .expect("standard public turn");
+    assert_eq!(pub_res.text, "std-ok");
+    assert!(!pub_res.kv_prefix_reused);
+    assert_eq!(client.transport().captured_raw_frames.len(), 1);
+    let frame = std::str::from_utf8(&client.transport().captured_raw_frames[0]).expect("utf8");
+    assert!(frame.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+    for forbidden in [
+        "\"cache_prompt\"",
+        "\"id_slot\"",
+        "\"grammar\"",
+        "\"n_keep\"",
+        "\"n_probs\"",
+    ] {
+        assert!(
+            !frame.contains(forbidden),
+            "unexpected {forbidden} in {frame}"
+        );
+    }
+}
+
+#[test]
+fn cross_slot_confined_erase_cannot_clear_prior_unerased_slot_taint_and_blocks_standard_public() {
+    let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+    let mut transport = ReplayTransport::new();
+    // Turn 1: dedicated slot 3 succeeds, but erase returns 404 -> slot 3 remains tainted.
+    transport.sse_responses.push_back(
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"content\":\"c1\",\"stop\":true,\"id_slot\":3}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    transport
+        .erase_responses
+        .push_back(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec());
+    // Turn 2: dedicated slot 4 succeeds and erases slot 4 with 200 -> slot 3 was NEVER erased!
+    transport.sse_responses.push_back(
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"content\":\"c2\",\"stop\":true,\"id_slot\":4}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    transport
+        .erase_responses
+        .push_back(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec());
+
+    let mut client =
+        LlamaSidecarClient::new(transport, SidecarClientConfig::new(AxisId::new(0).unwrap()));
+    let mut sink = CoalescingEventRing::<16>::new();
+
+    let mut req_s3 = LoopbackConfinedRequest::new(
+        target,
+        WireDialect::NativeCompletion,
+        PublicText::new("local"),
+        ConfinedText::new("secret-slot-3"),
+    );
+    req_s3.dedicated_slot_id = Some(3);
+    let r1 = client
+        .run_confined_turn(&req_s3, mint_test_confined_permit(), &mut sink)
+        .expect("slot 3 turn");
+    assert!(r1.kv_tainted_by_confined);
+    assert!(client.is_kv_tainted());
+    assert!(!client.is_kv_taint_permanent());
+
+    let mut req_s4 = LoopbackConfinedRequest::new(
+        target,
+        WireDialect::NativeCompletion,
+        PublicText::new("local"),
+        ConfinedText::new("secret-slot-4"),
+    );
+    req_s4.dedicated_slot_id = Some(4);
+    let r2 = client
+        .run_confined_turn(&req_s4, mint_test_confined_permit(), &mut sink)
+        .expect("slot 4 turn");
+    assert!(
+        r2.kv_tainted_by_confined && client.is_kv_tainted() && client.is_kv_taint_permanent(),
+        "erasing slot 4 must never clear unerased taint on slot 3"
+    );
+
+    // While tainted, standard OpenAI public turns fail closed pre-I/O because cache_prompt:false
+    // cannot be transmitted on the wire.
+    let frames_before = client.transport().captured_raw_frames.len();
+    let pub_std = PublicCompletionRequest::new(
+        target,
+        WireDialect::OpenAiChatCompletionsStandard,
+        PublicText::new("local"),
+        PublicText::new("public after taint"),
+    );
+    assert_eq!(
+        client
+            .run_public_turn(&pub_std, mint_test_public_permit(), &mut sink)
+            .unwrap_err(),
+        LlamaClientError::ConfinedDialectUnsupported
+    );
+    assert_eq!(client.transport().captured_raw_frames.len(), frames_before);
+}

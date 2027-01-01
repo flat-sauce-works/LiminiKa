@@ -10,7 +10,7 @@ use std::path::Path;
 #[cfg(feature = "native")]
 use std::sync::Arc;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 use liminika_runtime::{
     AeadCipherPort, ConfinedReplaySnapshot, DigestPort, GraphBlueprint, Level1ReplayReport,
@@ -123,11 +123,11 @@ pub fn seal_level1_trace_from_runtime_with_port(
 }
 
 /// Captures the public-zone trace store and automatically recorded public ingress skeleton ring
-/// from `runtime` and encodes a BLAKE3-sealed Level-1 `LMNK` container (`feature = "native"`).
+/// from `runtime` and encodes a BLAKE3-sealed Level-1 `LMNK` container (`feature = "crypto"`).
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] if record ceilings or wire validation fail.
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 pub fn seal_level1_trace_from_runtime(runtime: &Runtime) -> Result<Vec<u8>, KitError> {
     seal_level1_trace_from_runtime_with_port(runtime, &AuditedCryptoProvider)
 }
@@ -147,12 +147,12 @@ pub fn replay_level1_container_with_port(
 }
 
 /// Decodes a BLAKE3-sealed Level-1 `LMNK` (`profile = 3`) container and runs deterministic
-/// offline skeleton Replay against `blueprint` (`feature = "native"`).
+/// offline skeleton Replay against `blueprint` (`feature = "crypto"`).
 ///
 /// # Errors
 /// Returns [`KitError::Verify`] on container corruption, `public_base_crc32` mismatch, or replay
 /// failure.
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 pub fn replay_level1_container(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],
@@ -175,11 +175,11 @@ pub fn verify_runtime_level1_replay_with_port(
 }
 
 /// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
-/// verification directly over `runtime` against `blueprint` (`feature = "native"`).
+/// verification directly over `runtime` against `blueprint` (`feature = "crypto"`).
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] or [`KitError::Verify`] if sealing or replay fails.
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 pub fn verify_runtime_level1_replay(
     blueprint: &GraphBlueprint,
     runtime: &Runtime,
@@ -205,12 +205,13 @@ pub fn verify_board_level1_replay_with_port(
 }
 
 /// Runs an `OutOfExecution` Level-1 `0x0403` trace seal and deterministic skeleton replay
-/// verification over the [`Runtime`] attached to `board` against `blueprint` (`feature = "native"`).
+/// verification over the [`Runtime`] attached to `board` against `blueprint`
+/// (`feature = "crypto"`).
 ///
 /// # Errors
 /// Returns [`KitError::Verify`] (`EmptyIngress`) if no [`Runtime`] is attached to `board` or if
 /// replay fails, or [`KitError::TraceCodec`] if sealing fails.
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 pub fn verify_board_level1_replay(
     blueprint: &GraphBlueprint,
     board: &crate::shadow::ShadowCompositeBoard,
@@ -243,11 +244,11 @@ pub fn store_level2_snapshot_with_ports(
 
 /// Seals and persists an opt-in Level-2 `LMSR` two-tier DEK-wrap AEAD replay snapshot into any
 /// [`LocalBlobStore`] (such as `FsSlotStore` or an external KV store) via `AuditedCryptoProvider`
-/// and `OsNonceSource` (`feature = "native"`).
+/// and `OsNonceSource` (`feature = "crypto"`).
 ///
 /// # Errors
 /// Returns [`KitError::TraceCodec`] on sealing, `PathGuard`, ACL, or storage failure.
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 pub fn store_level2_snapshot(
     store: &dyn LocalBlobStore,
     blob_key: &str,
@@ -289,12 +290,12 @@ where
 
 /// Runs Level-1 skeleton Replay and verifies + decrypts the bound opt-in Level-2 `LMSR` AEAD
 /// snapshot stored in any [`LocalBlobStore`] under `blob_key` via `AuditedCryptoProvider`
-/// (`feature = "native"`).
+/// (`feature = "crypto"`).
 ///
 /// # Errors
 /// Returns [`KitError::Verify`] on Level-1 failure, missing/corrupt Level-2 blob, wrong key-wrap
 /// provider, cross-format `LMSL` input, or `(public_base_crc32, level1_blake3)` mismatch.
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 pub fn replay_level2_snapshot(
     blueprint: &GraphBlueprint,
     l1_bytes: &[u8],

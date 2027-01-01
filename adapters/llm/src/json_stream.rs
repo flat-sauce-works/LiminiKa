@@ -83,7 +83,9 @@ pub fn parse_sse_json_event(dialect: WireDialect, payload: &[u8]) -> Result<Toke
     let mut ev = TokenEvent::default();
     cursor.skip_ws();
     match dialect {
-        WireDialect::OpenAiChatCompletions => cursor.parse_openai_root(0, &mut ev)?,
+        WireDialect::OpenAiChatCompletions | WireDialect::OpenAiChatCompletionsStandard => {
+            cursor.parse_openai_root(0, &mut ev)?
+        }
         WireDialect::NativeCompletion => cursor.parse_native_completion_root(0, &mut ev)?,
     }
     cursor.skip_ws();

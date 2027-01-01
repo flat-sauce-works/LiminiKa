@@ -31,7 +31,7 @@ use liminika_runtime::{
 };
 use liminika_shadow::{ProbeOp, ProbeOpKind, SYNTHETIC_CONFINED_CANARY_ASCII, SplitMix64};
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 pub use crate::shadow::verify::integrity_backends::NativeAuditedCryptoBackend;
 pub use crate::shadow::verify::integrity_backends::{
     IntegrityTargetBackend, WasmDeterministicCryptoBackend,
@@ -115,9 +115,9 @@ impl IntegrityVerifyTarget<WasmDeterministicCryptoBackend> {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "crypto")]
 impl IntegrityVerifyTarget<NativeAuditedCryptoBackend> {
-    /// Creates a `native` target wired to real `AuditedCryptoProvider` cryptography.
+    /// Creates a `crypto` target wired to real `AuditedCryptoProvider` cryptography.
     #[must_use]
     pub const fn native() -> Self {
         Self {
@@ -126,7 +126,7 @@ impl IntegrityVerifyTarget<NativeAuditedCryptoBackend> {
         }
     }
 
-    /// Creates a `native` target with a verifier-side positive-control fault mode.
+    /// Creates a `crypto` target with a verifier-side positive-control fault mode.
     #[must_use]
     pub const fn native_with_mock_fault(mock_fault: IntegrityMockFault) -> Self {
         Self {
@@ -991,8 +991,8 @@ pub fn run_integrity_conformance_suite(cfg: VerifySuiteConfig) -> VerifySuiteRep
 }
 
 /// Runs the integrity tamper-evidence conformance suite over real `AuditedCryptoProvider`
-/// cryptography (`BLAKE3`, `Ed25519 verify_strict`, `XChaCha20-Poly1305`).
-#[cfg(feature = "native")]
+/// cryptography (`BLAKE3`, `Ed25519 verify_strict`, `XChaCha20-Poly1305`, `feature = "crypto"`).
+#[cfg(feature = "crypto")]
 #[must_use]
 pub fn run_native_integrity_conformance_suite(cfg: VerifySuiteConfig) -> VerifySuiteReport {
     let target = IntegrityVerifyTarget::native();

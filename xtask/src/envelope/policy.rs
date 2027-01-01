@@ -424,7 +424,7 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         name: "Rustdoc + WASM + Fuzz compile",
         ci_job: "rust-check-matrix",
         required_tokens: &["wasm32-unknown-unknown", "cargo doc --locked", "fuzz"],
-        role: "WASM portability across 10 crates, clean rustdoc, and fuzz compilation.",
+        role: "WASM portability across 11 crates, clean rustdoc, and fuzz compilation.",
     },
     ExternalToolContract {
         name: "lychee offline link check",

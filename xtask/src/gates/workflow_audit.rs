@@ -590,7 +590,7 @@ const STANDING_SHADOW_RELEASE_TOKENS: &[&str] = &[
         "--test wire_replay --test stream_arbiter_stress"
     ),
     concat!(
-        "cargo test --locked --release -p liminika-kit ",
+        "cargo test --locked --release -p liminika-kit --all-features ",
         "--test verify_conformance_controls --test gateway_contract_and_tcp_e2e ",
         "--test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e ",
         "--test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e ",
@@ -689,6 +689,20 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
             "CI parity gate: `weekly-stable-rust-check` missing `wasm32` check for ",
             "",
         );
+        for spec in WORKSPACE_CRATES
+            .iter()
+            .filter(|c| c.wasm_compatible && c.wasm_no_default_features)
+        {
+            let needle = format!(
+                "--target wasm32-unknown-unknown -p {} --no-default-features",
+                spec.pkg_name
+            );
+            if !active.contains(&needle) {
+                violations.push(format!(
+                    "CI parity gate: `weekly-stable-rust-check` missing minimal `wasm32` check `{needle}`"
+                ));
+            }
+        }
     }
 
     if let Some(msrv_block) = jobs.get("msrv-check") {

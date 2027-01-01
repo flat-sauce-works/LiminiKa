@@ -70,7 +70,9 @@ pub use liminika_llm::wire::{
     MAX_STOP_SEQUENCES, MAX_TEMPERATURE_MILLI, PublicCompletionRequest, StopSequences,
     validate_appended_partial_prefix,
 };
-pub use liminika_llm::wire_error::{LoopbackHostAddr, LoopbackTarget, WireDialect};
+pub use liminika_llm::wire_error::{
+    LoopbackHostAddr, LoopbackTarget, WireDialect, WireDialectCapabilities,
+};
 #[cfg(feature = "native")]
 pub use liminika_platform_net::LoopbackTransportConfig;
 pub use liminika_runtime::{

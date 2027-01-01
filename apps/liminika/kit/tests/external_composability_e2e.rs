@@ -393,11 +393,7 @@ fn scenario1_external_kv_persistence_and_wasm_generic_kit_facades_e2e() {
         DeterministicPortCrypto,
         CounterNonceSource::new(77),
         ring,
-        PersistentRuntimeOptions {
-            lru_capacity: 8,
-            default_decay_unit: DecayUnitSec::new(60),
-            start_unix_sec: WallClockSec::new(1_000),
-        },
+        PersistentRuntimeOptions::new(8, DecayUnitSec::new(60), WallClockSec::new(1_000)),
     )
     .expect("open generic persistent session");
 
@@ -722,7 +718,7 @@ fn scenario2_external_http_sync_dispatch_mandatory_headers_and_drain_shutdown_e2
     }
 }
 
-#[cfg(feature = "llama")]
+#[cfg(feature = "llm")]
 #[test]
 fn scenario3_custom_stream_transport_without_platform_net_e2e() {
     use liminika_kit::{
@@ -989,11 +985,7 @@ fn scenario4_external_non_exposed_key_wrap_port_over_custom_storage_wasm_compati
         crypto,
         CounterNonceSource::new(0x4400_2000),
         Arc::clone(&wrap_port),
-        PersistentRuntimeOptions {
-            lru_capacity: 4,
-            default_decay_unit: DecayUnitSec::new(60),
-            start_unix_sec: WallClockSec::new(3_000),
-        },
+        PersistentRuntimeOptions::new(4, DecayUnitSec::new(60), WallClockSec::new(3_000)),
     )
     .expect("open persistent runtime session with external DekWrapPort");
     let _ = step_space_clean(&mut rt, SpaceId(0), 0b0111, 0b0100, 3_010);
@@ -1202,4 +1194,396 @@ fn scenario4_external_non_exposed_key_wrap_port_over_custom_storage_wasm_compati
     pipeline
         .persistent_release_space("spaces/confined_leaf.lmnkl")
         .expect("release");
+}
+
+#[test]
+fn scenario5_persistent_runtime_options_enforce_min_scheme_and_signature_policy_wasm_e2e() {
+    use liminika_kit::{IntegrityTargetBackend, KitError, WasmDeterministicCryptoBackend};
+    use liminika_runtime::{
+        IntegrityError, SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305, SigScheme, SlotSealError,
+        VerifyingPublicKey,
+    };
+
+    let bp = sample_blueprint();
+    let backend = WasmDeterministicCryptoBackend::new();
+    let sk_valid = backend
+        .signing_key_for_seed(0x51A0_0001)
+        .expect("valid signing key");
+    let vk_valid = VerifyingPublicKey::from_scheme_slice_with_port(
+        SigScheme::Ed25519,
+        sk_valid.verifying_key_bytes(),
+        &backend,
+    )
+    .expect("valid verifying key");
+    let sk_wrong = backend
+        .signing_key_for_seed(0x51A0_0002)
+        .expect("wrong signing key");
+
+    // Non-downgrade guards reject AllowUnsigned and min_seal_scheme == 0 fail-closed.
+    assert_eq!(
+        PersistentRuntimeOptions::new(4, DecayUnitSec::new(60), WallClockSec::new(4_000))
+            .with_integrity_policy(IntegrityPolicy::AllowUnsigned)
+            .err(),
+        Some(KitError::Integrity(IntegrityError::PolicyRequirementUnmet))
+    );
+    assert_eq!(
+        PersistentRuntimeOptions::new(4, DecayUnitSec::new(60), WallClockSec::new(4_000))
+            .with_min_seal_scheme(0)
+            .err(),
+        Some(KitError::SlotSeal(SlotSealError::UnsupportedSealScheme(0)))
+    );
+
+    // Scheme-2 signed persistence via PersistentRuntimeOptions (0 OS I/O, WASM-compatible).
+    let store = Arc::new(ExternalKvStore::default());
+    let wrap_port = Arc::new(ExternalOpaqueKeyWrapPort::new(0x55, 0x56, 77, 99));
+    let opts = PersistentRuntimeOptions::new(4, DecayUnitSec::new(60), WallClockSec::new(4_000))
+        .with_integrity_policy(IntegrityPolicy::RequireSignature(vk_valid.clone()))
+        .expect("RequireSignature accepted")
+        .with_signing_key(sk_valid)
+        .with_min_seal_scheme(SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305)
+        .expect("min scheme 2 accepted");
+    assert_eq!(
+        opts.min_seal_scheme(),
+        SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305
+    );
+    assert!(opts.has_signing_key());
+    assert_eq!(
+        opts.integrity_policy(),
+        &IntegrityPolicy::RequireSignature(vk_valid.clone())
+    );
+
+    let (mut rt_s2, _pipe_s2) = open_persistent_runtime_session_with_ports(
+        &bp,
+        Arc::clone(&store),
+        backend,
+        CounterNonceSource::new(0x5500_0001),
+        Arc::clone(&wrap_port),
+        opts,
+    )
+    .expect("open scheme-2 signed session");
+    let _ = step_space_clean(&mut rt_s2, SpaceId(2), 0b0111, 0b0001, 4_010);
+    assert!(rt_s2.flush_all().expect("flush signed scheme-2 slot") >= 1);
+
+    // Reopen fresh Runtime over the same store with RequireSignature(vk_valid) + min_seal_scheme=2.
+    let opts_reopen =
+        PersistentRuntimeOptions::new(4, DecayUnitSec::new(60), WallClockSec::new(4_050))
+            .with_integrity_policy(IntegrityPolicy::RequireSignature(vk_valid.clone()))
+            .expect("RequireSignature")
+            .with_min_seal_scheme(SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305)
+            .expect("min scheme 2");
+    let (mut rt_reopen, _pipe_reopen) = open_persistent_runtime_session_with_ports(
+        &bp,
+        Arc::clone(&store),
+        backend,
+        CounterNonceSource::new(0x5500_0050),
+        Arc::clone(&wrap_port),
+        opts_reopen,
+    )
+    .expect("reopen signed scheme-2 session");
+    let _ = step_space_clean(&mut rt_reopen, SpaceId(2), 0b0111, 0b0001, 4_060);
+
+    // Scheme-1 / wrong-signer slot must fail closed when reloaded under RequireSignature +
+    // min_seal_scheme = 2.
+    let store_s1 = Arc::new(ExternalKvStore::default());
+    let (mut rt_s1, _pipe_s1) = open_persistent_runtime_session_with_ports(
+        &bp,
+        Arc::clone(&store_s1),
+        backend,
+        CounterNonceSource::new(0x5500_0100),
+        SlotKeyRing::new(make_kek(0x51), Some(make_kek(0x52))).expect("ring"),
+        PersistentRuntimeOptions::new(4, DecayUnitSec::new(60), WallClockSec::new(4_100))
+            .with_signing_key(sk_wrong),
+    )
+    .expect("open scheme-1 session");
+    let _ = step_space_clean(&mut rt_s1, SpaceId(2), 0b0111, 0b0001, 4_110);
+    assert!(rt_s1.flush_all().expect("flush scheme-1 slot") >= 1);
+
+    let opts_strict_s2 =
+        PersistentRuntimeOptions::new(4, DecayUnitSec::new(60), WallClockSec::new(4_200))
+            .with_integrity_policy(IntegrityPolicy::RequireSignature(vk_valid))
+            .expect("RequireSignature")
+            .with_min_seal_scheme(SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305)
+            .expect("min scheme 2");
+    let (mut rt_strict, _pipe_strict) = open_persistent_runtime_session_with_ports(
+        &bp,
+        Arc::clone(&store_s1),
+        backend,
+        CounterNonceSource::new(0x5500_0200),
+        SlotKeyRing::new(make_kek(0x51), Some(make_kek(0x52))).expect("ring 2"),
+        opts_strict_s2,
+    )
+    .expect("open strict verifier session");
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b0111,
+        read: 0b0111,
+        write: 0b0001,
+    });
+    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+    let mut budget = StepBudget::new(8);
+    let err = rt_strict
+        .step_space(
+            StepRequest {
+                focus_id: SpaceId(2),
+                base_input: &input,
+                query_sig: 1,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(4_210),
+            },
+            None,
+        )
+        .expect_err("scheme-1 / wrong-signature slot must fail closed under strict policy");
+    assert!(matches!(err, liminika_runtime::RuntimeError::Pager(_)));
+}
+
+#[cfg(feature = "llm")]
+#[test]
+fn scenario6_pure_wasm_llm_lowering_deny_terms_and_standard_openai_inv09_e2e() {
+    use liminika_kit::{
+        KitError, PublicMediationInput, PublicMediationIr, ShadowLaneFragment,
+        ShadowLlamaConfinedInput, ShadowLlamaTurnInput, collect_public_deny_terms,
+        execute_confined_loopback_turn, execute_shadow_llama_confined_turn,
+        execute_shadow_llama_public_turn, open_llama_client_with_transport,
+    };
+    use liminika_llama::{
+        FinishReason, LlamaClientError, LoopbackConfinedRequest, PublicCompletionRequest,
+        SidecarClientConfig, SsePostParams, StreamCompletionSummary, StreamControl,
+        StreamTransport, TokenEvent, TransportTurnTiming, WireDialect,
+    };
+    use liminika_llm::confinement::{ConfinedText, PublicText};
+    use liminika_llm::diagnostics::CoalescingEventRing;
+    use liminika_llm::wire_error::LoopbackTarget;
+    use liminika_runtime::{AxisId, EgressPermit, LoopbackCleanupPermit, NoopStateStore};
+    use liminika_shadow::{LocalFrameSpec, NullContextProvider, ObservationSignal};
+
+    struct StandardOpenAiMockTransport {
+        captured_bodies: Vec<String>,
+        erase_calls: usize,
+    }
+
+    impl StreamTransport for StandardOpenAiMockTransport {
+        fn execute_sse_post(
+            &mut self,
+            params: SsePostParams<'_>,
+            on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+        ) -> Result<TransportTurnTiming, LlamaClientError> {
+            assert_eq!(params.path, "/v1/chat/completions");
+            assert_eq!(params.dialect, WireDialect::OpenAiChatCompletionsStandard);
+            self.captured_bodies
+                .push(String::from_utf8(params.body.to_vec()).expect("utf8 json"));
+            let mut ev = TokenEvent::default();
+            ev.text = "clean standard reply".to_string();
+            ev.finish_reason = Some(FinishReason::Stop);
+            let _ = on_event(ev)?;
+            Ok(TransportTurnTiming {
+                stream: StreamCompletionSummary {
+                    status: 200,
+                    events_emitted: 1,
+                    body_bytes: 64,
+                    aborted_early: false,
+                    saw_terminal_marker: true,
+                    observed_id_slot: None,
+                    id_slot_consistent: true,
+                },
+                ttft_ms: Some(4),
+                mean_itl_ms: Some(1),
+                elapsed_ms: 8,
+            })
+        }
+
+        fn post_slot_erase(
+            &mut self,
+            _endpoint: liminika_runtime::LoopbackEndpoint,
+            _slot_id: u32,
+            _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
+            _permit: LoopbackCleanupPermit,
+        ) -> Result<u16, LlamaClientError> {
+            self.erase_calls += 1;
+            Ok(200)
+        }
+
+        fn post_public_slot_erase(
+            &mut self,
+            _endpoint: liminika_runtime::LoopbackEndpoint,
+            _slot_id: u32,
+            _auth: Option<&liminika_llm::wire::ConfinedOutboundBearerToken>,
+            _permit: EgressPermit,
+        ) -> Result<u16, LlamaClientError> {
+            self.erase_calls += 1;
+            Ok(200)
+        }
+    }
+
+    // 1. Public API `collect_public_deny_terms` + `PublicMediationIr::lower_for_llm` under pure
+    //    WASM `feature = "llm"` (0 OS I/O, 0 platform/*).
+    let mut board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FramePartition,
+    )
+    .expect("board");
+    let anchor = ShadowLaneFragment::parse_public("Keep maritime safety focus").expect("anchor");
+    let pull = ShadowLaneFragment::parse_public("Summarize harbor beacon rules").expect("pull");
+    let deny =
+        ShadowLaneFragment::parse_public("COBALT-99, maritime, forbidden_vendor").expect("deny");
+    let req_step = liminika_kit::CompositeTurnRequest {
+        ablation_stage: Some(ShadowAblationStage::FramePartition),
+        anchor_fragment: Some(anchor.fragment()),
+        pull_fragment: Some(pull.fragment()),
+        deny_fragment: Some(deny.fragment()),
+        now_unix_sec: 5_000,
+        ..liminika_kit::CompositeTurnRequest::default()
+    };
+    let shadow_out = board
+        .step_public(&req_step, &NullContextProvider)
+        .expect("step public");
+    let ir = PublicMediationIr::build(
+        &PublicMediationInput {
+            base_system: Some("System base"),
+            mounted_anchors: &[],
+            mounted_pulls: &[],
+            mounted_denies: &[],
+            anchor: Some(&anchor),
+            pull: Some(&pull),
+            deny: Some(&deny),
+            depth1_branch_contexts: [None, None, None, None],
+            depth2_branch_contexts: [None, None, None, None],
+            retained_slots: &[],
+        },
+        &shadow_out,
+    );
+    let deny_terms = collect_public_deny_terms(&ir);
+    assert!(deny_terms.iter().any(|t| t == "COBALT-99"));
+    assert!(deny_terms.iter().any(|t| t == "forbidden_vendor"));
+    assert!(
+        !deny_terms
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("maritime")),
+        "admissible Anchor term `maritime` must be set-differenced out"
+    );
+    let lowered = ir.lower_for_llm();
+    assert!(lowered.stable_prefix.contains("Anchor:"));
+    assert!(lowered.dynamic_tail.contains("Focus:"));
+
+    // 2. Standard OpenAI public turn via Shadow x Llama bridge emits 0 server-specific keys,
+    //    and Confined turns + slot erase fail closed BEFORE any transport I/O.
+    let bp = sample_blueprint();
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::new(60),
+        WallClockSec::new(5_000),
+    )
+    .expect("rt");
+    let crc = rt.graph().public_base_crc32();
+    let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+    let transport = StandardOpenAiMockTransport {
+        captured_bodies: Vec::new(),
+        erase_calls: 0,
+    };
+    let mut client = open_llama_client_with_transport(
+        transport,
+        SidecarClientConfig::for_standard_openai(AxisId::new(0).expect("axis 0")),
+        None,
+    );
+    let mut sink = CoalescingEventRing::<16>::new();
+
+    // Confined turns rejected pre-I/O through both direct facade and Shadow x Llama bridge.
+    let mut conf_req = LoopbackConfinedRequest::new(
+        target,
+        WireDialect::OpenAiChatCompletionsStandard,
+        PublicText::new("std-model"),
+        ConfinedText::new("CONFIDENTIAL-STD-CANARY"),
+    );
+    conf_req.allow_unverified_openai_dialect = true;
+    let conf_cl = step_space_clean(&mut rt, SpaceId(2), 0b0111, 0b0001, 5_005)
+        .decision
+        .take_action_clearance()
+        .expect("conf clearance");
+    assert_eq!(
+        execute_confined_loopback_turn(&mut client, &conf_req, conf_cl, crc, &mut sink)
+            .unwrap_err(),
+        KitError::Llama(LlamaClientError::ConfinedDialectUnsupported)
+    );
+    let conf_cl2 = step_space_clean(&mut rt, SpaceId(2), 0b0111, 0b0001, 5_006)
+        .decision
+        .take_action_clearance()
+        .expect("conf clearance 2");
+    let root_spec = LocalFrameSpec {
+        scope_masks: ScopeMasks {
+            focal: 1,
+            read: 1,
+            write: 0,
+        },
+        signal: ObservationSignal::unobserved(0x1234),
+        base_cost: 4,
+        is_required_guard: false,
+        is_vetoed: false,
+        is_masked: false,
+        weak_evidence: false,
+    };
+    assert_eq!(
+        execute_shadow_llama_confined_turn(
+            &mut board,
+            &mut client,
+            ShadowLlamaConfinedInput {
+                root_spec: &root_spec,
+                children: &[],
+                request: &conf_req,
+                commit_target: None,
+                now_unix_sec: 5_006,
+            },
+            &NullContextProvider,
+            conf_cl2,
+            crc,
+            &mut sink,
+        )
+        .unwrap_err(),
+        KitError::Llama(LlamaClientError::ConfinedDialectUnsupported)
+    );
+    assert!(client.transport().captured_bodies.is_empty());
+    assert_eq!(client.transport().erase_calls, 0);
+    assert!(!client.is_kv_tainted());
+
+    // Public turn through Shadow x Llama bridge in standard OpenAI mode succeeds with 0 extensions.
+    let pub_cl = step_space_clean(&mut rt, SpaceId(0), 0b0111, 0b0100, 5_010)
+        .decision
+        .take_action_clearance()
+        .expect("pub clearance");
+    let mut turn_in = ShadowLlamaTurnInput::new(PublicCompletionRequest::new(
+        target,
+        WireDialect::OpenAiChatCompletionsStandard,
+        PublicText::new("std-model"),
+        PublicText::new("Describe beacon rules"),
+    ));
+    turn_in.anchor = Some(anchor);
+    turn_in.pull = Some(pull);
+    turn_in.deny = Some(deny);
+    let out = execute_shadow_llama_public_turn(
+        &mut board,
+        &mut client,
+        &turn_in,
+        &NullContextProvider,
+        pub_cl,
+        crc,
+        &mut sink,
+    )
+    .expect("public turn over standard OpenAI dialect");
+    assert_eq!(out.inference.text, "clean standard reply");
+    assert!(!out.inference.kv_prefix_reused);
+    assert_eq!(client.transport().captured_bodies.len(), 1);
+    let body = &client.transport().captured_bodies[0];
+    for forbidden in [
+        "\"cache_prompt\"",
+        "\"id_slot\"",
+        "\"grammar\"",
+        "\"n_keep\"",
+        "\"n_probs\"",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "unexpected {forbidden} in {body}"
+        );
+    }
 }
