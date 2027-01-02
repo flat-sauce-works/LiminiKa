@@ -96,7 +96,6 @@ cargo clippy --locked -p liminika-kit --no-default-features --features process -
 cargo clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings
 cargo clippy --locked -p liminika-kit --no-default-features --features native --all-targets -- -D warnings
 cargo clippy --locked -p liminika-kit --no-default-features --features llm --all-targets -- -D warnings
-cargo clippy --locked -p liminika-kit --no-default-features --features serve --all-targets -- -D warnings
 cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path archive/eval/candle_eval/Cargo.toml --all-targets --features cuda -- -D warnings
 cargo xtask --check-unix  # Linux x86_64-unknown-linux-gnu cross-target Clippy + rustdoc -D warnings
@@ -109,6 +108,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-llm --no-def
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features -j 1
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features --features serve -j 1
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features --features native -j 1
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-kit --no-default-features --features llm -j 1
 ```
 
 ---
@@ -152,7 +152,7 @@ cargo test --locked --release -p liminika-platform-fs --lib
 cargo test --locked --release -p liminika-platform-net --lib
 cargo test --locked --release -p liminika-llm --lib json_event
 cargo test --locked --release -p liminika-llama --test fault_injection_and_confinement --test loopback_socket --test wire_replay --test stream_arbiter_stress
-cargo test --locked --release -p liminika-kit --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
+cargo test --locked --release -p liminika-kit --all-features --test verify_conformance_controls --test gateway_contract_and_tcp_e2e --test shadow_composite_gateway_e2e --test shadow_llama_composite_e2e --test shadow_llama_retained_e2e --test app_sandbox_runtime_e2e --test retained_long_horizon_stress --test integrity_verify_conformance --test environment_e2e
 cargo test --locked --release -p liminika-cli --test serve_e2e --test env_resilience_e2e --test env_cmd_e2e
 cargo run --locked --release -p liminika-cli -- verify --conformance --target all --seeds 32 --steps 16 --json
 

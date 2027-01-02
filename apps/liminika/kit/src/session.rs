@@ -31,10 +31,10 @@ use liminika_runtime::{
 #[cfg(feature = "native")]
 use liminika_runtime::{
     EXT_BLUEPRINT, HashScheme, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError, MAX_PUBLIC_KEY_BYTES,
-    SpaceId, SpecCompileError, StorageError, TopologyGraph, VerifiedPackage, VerifyingPublicKey,
-    compile_spec_to_blueprint, default_runtime_bounds, default_runtime_residual, digest_to_hex,
-    find_host_path_fragment, pack_lmnk_with_loader_and_port, scrub_vec_capacity,
-    verify_lmnkp_with_port,
+    ScrubVecGuard, SpaceId, SpecCompileError, StorageError, TopologyGraph, VerifiedPackage,
+    VerifyingPublicKey, compile_spec_to_blueprint, default_runtime_bounds,
+    default_runtime_residual, digest_to_hex, find_host_path_fragment,
+    pack_lmnk_with_loader_and_port, verify_lmnkp_with_port,
 };
 #[cfg(feature = "native")]
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
@@ -214,7 +214,7 @@ pub fn read_lmnkp_file(path: &Path) -> Result<Vec<u8>, KitError> {
 /// Returns [`KitError::Integrity`] on path guard, ACL, key-length, or weak-seed failure.
 #[cfg(feature = "native")]
 pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, KitError> {
-    let mut raw = Vec::new();
+    let mut raw = ScrubVecGuard::new(Vec::new());
     #[cfg(windows)]
     let res = {
         let acl_enforcer = WindowsSystem32AclEnforcer::new();
@@ -226,7 +226,7 @@ pub fn load_signing_key_file(path: &Path) -> Result<SigningKeyPair, KitError> {
         Ok(()) => SigningKeyPair::from_seed_slice(&raw),
         Err(err) => Err(KitError::map_storage_for_key(err)),
     };
-    scrub_vec_capacity(&mut raw);
+    drop(raw);
     key.map_err(KitError::Integrity)
 }
 

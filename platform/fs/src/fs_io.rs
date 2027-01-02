@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use liminika_codec::FileAclEnforcer;
 use liminika_codec::{
     IntegrityFailureKind, PathGuardError, StorageError, TempNonceSource, ValidatedRelKey,
-    is_orphan_temp_for_target, scrub_vec_capacity, slot_temp_file_prefix,
+    is_orphan_temp_for_target, scrub_bytes, scrub_vec_capacity, slot_temp_file_prefix,
 };
 
 use crate::path_guard::{
@@ -397,7 +397,7 @@ fn verify_regular_fd_meta(
 fn open_regular_file_nofollow(
     path: &Path,
     require_owner_only_unix: bool,
-) -> Result<File, StorageError> {
+) -> Result<(File, u64), StorageError> {
     let pre_meta = fs::symlink_metadata(path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     if is_symlink_or_reparse_point(&pre_meta) {
         return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
@@ -436,29 +436,124 @@ fn open_regular_file_nofollow(
     let file = open_res.map_err(map_unix_open_err)?;
     #[cfg(not(unix))]
     let file = open_res.map_err(|e| StorageError::TransientIo(e.kind()))?;
-    let _ = verify_regular_fd_meta(&file, require_owner_only_unix)?;
-    Ok(file)
+    let fd_meta = verify_regular_fd_meta(&file, require_owner_only_unix)?;
+    Ok((file, fd_meta.len()))
+}
+
+/// Replaces `buf` with a zero-initialized `Vec<u8>` of length `next_len`, copies existing bytes,
+/// and scrubs the full allocated capacity of the replaced buffer before returning it so no raw
+/// secret heap allocation is ever freed unscrubbed (`EA-04`, `0 unsafe`).
+pub(crate) fn grow_scrubbing_zeroed(buf: &mut Vec<u8>, next_len: usize) -> Vec<u8> {
+    let mut grown = vec![0u8; next_len];
+    grown[..buf.len()].copy_from_slice(buf);
+    let mut old = core::mem::replace(buf, grown);
+    scrub_vec_capacity(&mut old);
+    old
+}
+
+/// Reads at most `max_bytes` from `reader` into `out` using `hinted_len` to pre-allocate tightly
+/// (`hinted_len + 1` capped at `max_bytes + 1`) so steady-state reads perform zero heap
+/// reallocations. When `scrub == true`, any concurrent growth uses [`grow_scrubbing_zeroed`],
+/// unused tail capacity is scrubbed before truncation, and every error path scrubs `out` across
+/// its full allocated capacity.
+pub(crate) fn read_bounded_from_reader<R: Read>(
+    reader: &mut R,
+    hinted_len: u64,
+    max_bytes: u64,
+    out: &mut Vec<u8>,
+    scrub: bool,
+) -> Result<(), StorageError> {
+    if scrub {
+        scrub_vec_capacity(out);
+    } else {
+        out.clear();
+    }
+    if hinted_len > max_bytes {
+        return Err(StorageError::LimitExceeded);
+    }
+    let max_cap = usize::try_from(max_bytes.saturating_add(1)).unwrap_or(usize::MAX);
+    let hint_cap = usize::try_from(hinted_len.saturating_add(1))
+        .unwrap_or(usize::MAX)
+        .min(max_cap);
+    if out.capacity() < hint_cap {
+        let mut old = core::mem::replace(out, Vec::with_capacity(hint_cap));
+        if scrub {
+            scrub_vec_capacity(&mut old);
+        }
+    }
+    let initial_len = out.capacity().min(max_cap);
+    out.resize(initial_len, 0);
+
+    let mut total = 0usize;
+    loop {
+        if total == out.len() {
+            if (total as u64) > max_bytes || total >= max_cap {
+                if scrub {
+                    scrub_vec_capacity(out);
+                } else {
+                    out.clear();
+                }
+                return Err(StorageError::LimitExceeded);
+            }
+            let next_len = out
+                .len()
+                .saturating_mul(2)
+                .max(64)
+                .max(total.saturating_add(1))
+                .min(max_cap);
+            if scrub {
+                let _scrubbed_old = grow_scrubbing_zeroed(out, next_len);
+            } else {
+                out.resize(next_len, 0);
+            }
+        }
+        match reader.read(&mut out[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n > out.len() - total {
+                    if scrub {
+                        scrub_vec_capacity(out);
+                    } else {
+                        out.clear();
+                    }
+                    return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidData));
+                }
+                total += n;
+                if (total as u64) > max_bytes {
+                    if scrub {
+                        scrub_vec_capacity(out);
+                    } else {
+                        out.clear();
+                    }
+                    return Err(StorageError::LimitExceeded);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if scrub {
+                    scrub_vec_capacity(out);
+                } else {
+                    out.clear();
+                }
+                return Err(StorageError::TransientIo(e.kind()));
+            }
+        }
+    }
+    if scrub {
+        scrub_bytes(&mut out[total..]);
+    }
+    out.truncate(total);
+    Ok(())
 }
 
 fn read_bounded_into(
-    file: File,
+    mut file: File,
+    hinted_len: u64,
     max_bytes: u64,
     out: &mut Vec<u8>,
     scrub_on_err: bool,
 ) -> Result<(), StorageError> {
-    if let Err(e) = file.take(max_bytes.saturating_add(1)).read_to_end(out) {
-        if scrub_on_err {
-            scrub_vec_capacity(out);
-        }
-        return Err(StorageError::TransientIo(e.kind()));
-    }
-    if (out.len() as u64) > max_bytes {
-        if scrub_on_err {
-            scrub_vec_capacity(out);
-        }
-        return Err(StorageError::LimitExceeded);
-    }
-    Ok(())
+    read_bounded_from_reader(&mut file, hinted_len, max_bytes, out, scrub_on_err)
 }
 
 /// Validates `path` via Local OS Path Guard + `PathOpenGuard` and reads up to `max_bytes` into a
@@ -470,16 +565,19 @@ fn read_bounded_into(
 pub fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, StorageError> {
     validate_local_output_path(path)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
-    let file = open_regular_file_nofollow(path, false)?;
+    let (file, hinted_len) = open_regular_file_nofollow(path, false)?;
     let mut buf = Vec::new();
-    read_bounded_into(file, max_bytes, &mut buf, false)?;
+    read_bounded_into(file, hinted_len, max_bytes, &mut buf, false)?;
     Ok(buf)
 }
 
 /// Validates `path` via Local OS Path Guard + `PathOpenGuard` (enforcing Windows owner-only ACL
 /// verification via `acl_enforcer`) and reads up to `max_bytes` directly into caller-owned `out`.
 ///
-/// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
+/// Pre-allocates tightly from verified file-descriptor metadata to avoid unscrubbed heap
+/// reallocations during steady-state reads, scrubs any displaced allocation on concurrent growth,
+/// and scrubs `out` across its full allocated capacity on error via
+/// `liminika_codec::scrub_vec_capacity`.
 ///
 /// # Errors
 /// Returns [`StorageError`] on path guard rejection, overly permissive ACL, ceiling overflow,
@@ -515,14 +613,17 @@ pub fn read_secret_seed_into(
         }
         return Err(StorageError::Acl(err));
     }
-    let file = open_regular_file_nofollow(path, true)?;
-    read_bounded_into(file, max_bytes, out, true)
+    let (file, hinted_len) = open_regular_file_nofollow(path, true)?;
+    read_bounded_into(file, hinted_len, max_bytes, out, true)
 }
 
 /// Validates `path` via Local OS Path Guard + `PathOpenGuard` (enforcing Unix `0o600` owner-only
 /// permissions for secret key files) and reads up to `max_bytes` directly into caller-owned `out`.
 ///
-/// On error, scrubs `out` across its full allocated capacity via `liminika_codec::scrub_vec_capacity`.
+/// Pre-allocates tightly from verified file-descriptor metadata to avoid unscrubbed heap
+/// reallocations during steady-state reads, scrubs any displaced allocation on concurrent growth,
+/// and scrubs `out` across its full allocated capacity on error via
+/// `liminika_codec::scrub_vec_capacity`.
 ///
 /// # Errors
 /// Returns [`StorageError`] on path guard rejection, overly permissive mode, ceiling overflow,
@@ -536,8 +637,8 @@ pub fn read_secret_seed_into(
     scrub_vec_capacity(out);
     validate_local_output_path(path)?;
     reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
-    let file = open_regular_file_nofollow(path, true)?;
-    read_bounded_into(file, max_bytes, out, true)
+    let (file, hinted_len) = open_regular_file_nofollow(path, true)?;
+    read_bounded_into(file, hinted_len, max_bytes, out, true)
 }
 
 /// Validates a confined relative path under `root` and reads up to `max_bytes` via `PathOpenGuard`,
@@ -555,13 +656,13 @@ pub fn read_confined_bounded_file(
     if !checked.target_exists {
         return Ok(None);
     }
-    let file = match open_regular_file_nofollow(&checked.path, false) {
+    let (file, hinted_len) = match open_regular_file_nofollow(&checked.path, false) {
         Ok(f) => f,
         Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    read_bounded_into(file, max_bytes, &mut bytes, false)?;
+    read_bounded_into(file, hinted_len, max_bytes, &mut bytes, false)?;
     Ok(Some((checked.path, bytes)))
 }
 
@@ -659,6 +760,7 @@ pub fn write_atomic_local_file(
 /// `!overwrite`, or filesystem I/O error.
 pub fn ensure_local_output_creatable(path: &Path, overwrite: bool) -> Result<(), StorageError> {
     validate_local_output_path(path)?;
+    reject_deepest_existing_ancestor_reparse(parent_dir_for_save(path))?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
@@ -708,10 +810,8 @@ pub(crate) fn quarantine_corrupt_confined_key(root_dir: &Path, rel_key: &Validat
 }
 
 fn prepare_local_write_target(path: &Path, overwrite: bool) -> Result<&Path, StorageError> {
-    validate_local_output_path(path)?;
-    let parent_dir = parent_dir_for_save(path);
-    reject_deepest_existing_ancestor_reparse(parent_dir)?;
     ensure_local_output_creatable(path, overwrite)?;
+    let parent_dir = parent_dir_for_save(path);
     ensure_safe_dir_all(parent_dir)?;
     Ok(parent_dir)
 }
@@ -1143,13 +1243,13 @@ pub(crate) fn read_confined_slot_file(
         }
         return Err(StorageError::Acl(err));
     }
-    let file = match open_regular_file_nofollow(&checked.path, true) {
+    let (file, hinted_len) = match open_regular_file_nofollow(&checked.path, true) {
         Ok(f) => f,
         Err(StorageError::TransientIo(std::io::ErrorKind::NotFound)) => return Ok(None),
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    read_bounded_into(file, max_bytes, &mut bytes, true)?;
+    read_bounded_into(file, hinted_len, max_bytes, &mut bytes, true)?;
     Ok(Some(bytes))
 }
 
