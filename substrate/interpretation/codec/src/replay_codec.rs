@@ -290,13 +290,16 @@ impl ConfinedReplaySnapshot {
         digest_port: &dyn DigestPort,
         expected_blake3: &[u8; 32],
     ) -> bool {
-        let mut actual = [0u8; 32];
-        if digest_port.digest_chunks(HashScheme::Blake3, &[&self.opaque_payload], &mut actual)
-            != Ok(32)
+        let mut actual = ScrubBytesGuard::<32>::zeroed();
+        if digest_port.digest_chunks(
+            HashScheme::Blake3,
+            &[&self.opaque_payload],
+            actual.as_mut_array(),
+        ) != Ok(32)
         {
             return false;
         }
-        ct_eq_32(&actual, expected_blake3)
+        ct_eq_32(actual.as_slice(), expected_blake3)
     }
 
     /// Deterministically zeroes all sensitive payload and record memory across full capacity.
@@ -558,7 +561,45 @@ pub fn store_level2_replay_blob(
 }
 
 /// Loads, verifies binding against `(expected_public_base_crc32, expected_level1_blake3)`, and
-/// decrypts a Level-2 `LMSR` replay snapshot from [`LocalBlobStore`].
+/// decrypts a Level-2 `LMSR` replay snapshot from [`LocalBlobStore`] enforcing `min_seal_scheme`
+/// fail-closed (rejecting `min_seal_scheme == 0` with [`TraceCodecError::UnsupportedSealScheme`]
+/// and any lower-scheme blob with [`TraceCodecError::SealSchemeDowngrade`]).
+///
+/// # Errors
+/// Returns [`TraceCodecError`] if `min_seal_scheme == 0`, the blob is missing, fails AEAD/framing
+/// or scheme-floor verification, or does not match the expected Level-1 binding.
+pub fn load_level2_replay_blob_with_min_scheme(
+    store: &dyn LocalBlobStore,
+    key: &str,
+    min_seal_scheme: u16,
+    expected_public_base_crc32: u32,
+    expected_level1_blake3: [u8; 32],
+    keys: &dyn DekWrapPort,
+    aead: &dyn AeadCipherPort,
+) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
+    if min_seal_scheme == 0 {
+        return Err(TraceCodecError::UnsupportedSealScheme(0));
+    }
+    let rel_key = crate::path_policy::ValidatedRelKey::parse(key)
+        .map_err(crate::ports::StorageError::from)?;
+    let Some(raw_bytes) = store.get_blob(&rel_key, LMSR_MAX_FRAME_BYTES)? else {
+        return Err(TraceCodecError::MissingBlob);
+    };
+    let raw = ScrubVecGuard::new(raw_bytes);
+    let snap = unseal_level2_replay_snapshot(&raw, min_seal_scheme, keys, aead)?;
+    drop(raw);
+    if snap.public_base_crc32 != expected_public_base_crc32
+        || !ct_eq_32(&snap.level1_blake3, &expected_level1_blake3)
+    {
+        return Err(TraceCodecError::BindingMismatch);
+    }
+    Ok(snap)
+}
+
+/// Loads, verifies binding against `(expected_public_base_crc32, expected_level1_blake3)`, and
+/// decrypts a Level-2 `LMSR` replay snapshot from [`LocalBlobStore`] under the default scheme `1`
+/// floor. Use [`load_level2_replay_blob_with_min_scheme`] to enforce scheme-`2` downgrade
+/// rejection.
 ///
 /// # Errors
 /// Returns [`TraceCodecError`] if the blob is missing, fails AEAD/framing verification, or does
@@ -571,21 +612,15 @@ pub fn load_level2_replay_blob(
     keys: &dyn DekWrapPort,
     aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
-    let rel_key = crate::path_policy::ValidatedRelKey::parse(key)
-        .map_err(crate::ports::StorageError::from)?;
-    let Some(raw_bytes) = store.get_blob(&rel_key, LMSR_MAX_FRAME_BYTES)? else {
-        return Err(TraceCodecError::MissingBlob);
-    };
-    let raw = ScrubVecGuard::new(raw_bytes);
-    let snap =
-        unseal_level2_replay_snapshot(&raw, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, keys, aead)?;
-    drop(raw);
-    if snap.public_base_crc32 != expected_public_base_crc32
-        || !ct_eq_32(&snap.level1_blake3, &expected_level1_blake3)
-    {
-        return Err(TraceCodecError::BindingMismatch);
-    }
-    Ok(snap)
+    load_level2_replay_blob_with_min_scheme(
+        store,
+        key,
+        LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+        expected_public_base_crc32,
+        expected_level1_blake3,
+        keys,
+        aead,
+    )
 }
 
 #[cfg(test)]
@@ -1002,5 +1037,143 @@ mod tests {
             seal_level2_replay_snapshot(&oversized_payload, &kek, &cipher, &nonces).unwrap_err(),
             TraceCodecError::LimitExceeded
         );
+    }
+
+    #[test]
+    fn load_level2_replay_blob_with_min_scheme_rejects_zero_and_scheme1_downgrade() {
+        use crate::key_wrap::{
+            DekWrapContext, DekWrapError, SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305, WrapKeyRole,
+            WrappedDek,
+        };
+
+        struct Scheme2ReplayWrap([u8; 32]);
+        impl DekWrapPort for Scheme2ReplayWrap {
+            fn supports_role(&self, role: WrapKeyRole) -> bool {
+                role == WrapKeyRole::Primary
+            }
+            fn wrap_dek(
+                &self,
+                dek: &SealDek,
+                ctx: &DekWrapContext,
+                aead: &dyn AeadCipherPort,
+                nonces: &dyn TempNonceSource,
+            ) -> Result<WrappedDek, DekWrapError> {
+                let n = nonces.next_nonce_24()?;
+                let mut ct = *dek.as_bytes();
+                let mut tag = [0u8; 16];
+                aead.seal_in_place(
+                    AeadScheme::XChaCha20Poly1305,
+                    &self.0,
+                    &n,
+                    ctx.canonical_aad(),
+                    &mut ct,
+                    &mut tag,
+                )
+                .map_err(|e| DekWrapError::Crypto(e.into()))?;
+                let mut raw = Vec::with_capacity(72);
+                raw.extend_from_slice(&n);
+                raw.extend_from_slice(&ct);
+                raw.extend_from_slice(&tag);
+                WrappedDek::try_new(raw)
+            }
+            fn unwrap_dek(
+                &self,
+                wrapped: &WrappedDek,
+                ctx: &DekWrapContext,
+                aead: &dyn AeadCipherPort,
+            ) -> Result<SealDek, DekWrapError> {
+                let b = wrapped.as_bytes();
+                if b.len() != 72 {
+                    return Err(DekWrapError::InvalidWrappedDek);
+                }
+                let mut n = [0u8; 24];
+                n.copy_from_slice(&b[0..24]);
+                let mut pt = [0u8; 32];
+                pt.copy_from_slice(&b[24..56]);
+                if aead
+                    .open_in_place(
+                        AeadScheme::XChaCha20Poly1305,
+                        &self.0,
+                        &n,
+                        ctx.canonical_aad(),
+                        &mut pt,
+                        &b[56..72],
+                    )
+                    .is_err()
+                {
+                    scrub_bytes(&mut pt);
+                    return Err(DekWrapError::AuthenticationFailed);
+                }
+                SealDek::from_bytes_zeroizing(&mut pt)
+                    .map_err(|_| DekWrapError::AuthenticationFailed)
+            }
+        }
+
+        let cipher = TestReplayCipher;
+        let nonces = CounterNonceSource::new(711);
+        let mut raw_k1 = [0x21u8; 32];
+        let kek1 = SlotKek::from_bytes_zeroizing(&mut raw_k1).expect("kek1");
+        let wrap2 = Scheme2ReplayWrap([0x62u8; 32]);
+        let blobs = MemoryBlobStore::new();
+        let l1_digest = [0x44u8; 32];
+        let payload = Level2ReplayPayload {
+            public_base_crc32: 0x1234_5678,
+            level1_blake3: l1_digest,
+            confined_records: &[],
+            opaque_payload: b"confined-replay-opaque",
+        };
+        let expected_opaque_digest = cipher.digest_32(&[payload.opaque_payload]);
+
+        store_level2_replay_blob(&blobs, "replay/s1.lmsr", &payload, &kek1, &cipher, &nonces)
+            .expect("store scheme 1");
+        store_level2_replay_blob(&blobs, "replay/s2.lmsr", &payload, &wrap2, &cipher, &nonces)
+            .expect("store scheme 2");
+
+        // 1. min_seal_scheme == 0 fails closed before storage access.
+        assert_eq!(
+            load_level2_replay_blob_with_min_scheme(
+                &blobs,
+                "replay/s1.lmsr",
+                0,
+                0x1234_5678,
+                l1_digest,
+                &kek1,
+                &cipher,
+            )
+            .unwrap_err(),
+            TraceCodecError::UnsupportedSealScheme(0)
+        );
+
+        // 2. Scheme-1 blob rejected under min_seal_scheme == 2.
+        assert_eq!(
+            load_level2_replay_blob_with_min_scheme(
+                &blobs,
+                "replay/s1.lmsr",
+                SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305,
+                0x1234_5678,
+                l1_digest,
+                &kek1,
+                &cipher,
+            )
+            .unwrap_err(),
+            TraceCodecError::SealSchemeDowngrade {
+                min_required: SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305,
+                found: LMSR_SEAL_SCHEME_XCHACHA20_POLY1305,
+            }
+        );
+
+        // 3. Scheme-2 blob accepted under min_seal_scheme == 2 and passes scrubbed digest check.
+        let snap2 = load_level2_replay_blob_with_min_scheme(
+            &blobs,
+            "replay/s2.lmsr",
+            SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305,
+            0x1234_5678,
+            l1_digest,
+            &wrap2,
+            &cipher,
+        )
+        .expect("load scheme 2");
+        assert!(snap2.verify_opaque_payload_digest(&cipher, &expected_opaque_digest));
+        assert!(!snap2.verify_opaque_payload_digest(&cipher, &[0xFFu8; 32]));
     }
 }

@@ -119,15 +119,20 @@ enum ReleaseDeleteRank {
 /// Pure `8 x 8 = 64`-state deterministic A/B slot resolver.
 ///
 /// Enforces a strict monotonic severity precedence:
-/// 1. Any `Acl` (11 cells) fails closed unconditionally with `SlotSealError::Acl` (confirmed
+/// 1. Any `Acl` (`15` cells) fails closed unconditionally with `SlotSealError::Acl` (confirmed
 ///    ownership/permission tamper takes priority over transient I/O and all other states).
-/// 2. Any remaining `TransientIo` (9 cells) fails closed with `TransientIo` (zero fallback, zero
-///    quarantine).
-/// 3. Any remaining `KeyUnwrapFailed` (7 cells) fails closed unconditionally with
+/// 2. Any remaining `TransientIo` (`13` cells) fails closed with `TransientIo` (zero fallback,
+///    zero quarantine).
+/// 3. Any remaining `KeyProviderUnavailable` (`11` cells) fails closed with
+///    `KeyProviderUnavailable` (temporary external wrap-provider outage is never treated as
+///    corruption).
+/// 4. Any remaining `KeyUnwrapFailed` (`9` cells) fails closed unconditionally with
 ///    `KeyUnwrapFailed` (never trusting an unauthenticated plaintext `save_seq`).
-/// 4. `(Valid(N), Valid(N))` fails closed with `IntegrityUndefined` (clone/rollback rejection).
-/// 5. `(Valid(N), Corrupt)` / `(Corrupt, Valid(N))` returns the healthy slot plus
-///    `SlotHealth::DegradedCorruptPeer` without mutating storage.
+/// 5. Any remaining `NonCorruptFailClosed` (`7` cells) fails closed with its preserved error.
+/// 6. Among the remaining `9` `{Absent, Valid, Corrupt}` cells, `(Valid(N), Valid(N))` fails
+///    closed with `IntegrityUndefined` (clone/rollback rejection), while `(Valid(N), Corrupt)` /
+///    `(Corrupt, Valid(N))` returns the healthy slot plus `SlotHealth::DegradedCorruptPeer`
+///    without mutating storage.
 pub(super) fn resolve_slot_pair(
     slot_a: SlotProbe,
     slot_b: SlotProbe,

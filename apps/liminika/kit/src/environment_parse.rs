@@ -101,7 +101,15 @@ pub fn validate_host_path(
     platform: HostPlatform,
     slot: EnvironmentSlot,
 ) -> Result<(), EnvironmentError> {
-    let allow_trailing_sep = slot.is_directory();
+    validate_host_path_with_dir_policy(raw, platform, slot, slot.is_directory())
+}
+
+fn validate_host_path_with_dir_policy(
+    raw: &str,
+    platform: HostPlatform,
+    slot: EnvironmentSlot,
+    allow_trailing_sep: bool,
+) -> Result<(), EnvironmentError> {
     if raw.trim().is_empty() {
         return Err(EnvironmentError::EmptyValue(slot));
     }
@@ -298,7 +306,7 @@ pub fn absolutize_cli_path(
     }
 
     let base = cwd.ok_or(EnvironmentError::RelativePathNotAllowed(slot))?;
-    validate_host_path(base, platform, slot)?;
+    validate_host_path_with_dir_policy(base, platform, slot, true)?;
     let win = platform == HostPlatform::Windows;
     if !slot.is_directory() && (raw.ends_with('/') || (win && raw.ends_with('\\'))) {
         return Err(invalid_path(slot, PathGuardError::MissingFileName));
@@ -619,4 +627,79 @@ pub(crate) fn validate_config_paths(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolutize_cli_path_handles_root_and_trailing_sep_cwd_without_relaxing_security() {
+        // Root and trailing-separator cwds resolve relative file slots cleanly across all OSes.
+        assert_eq!(
+            absolutize_cli_path(
+                "lmnk.conf",
+                Some("/"),
+                HostPlatform::Linux,
+                EnvironmentSlot::ConfigPath
+            ),
+            Ok("/lmnk.conf".to_string())
+        );
+        assert_eq!(
+            absolutize_cli_path(
+                "sub/model.gguf",
+                Some("/work/"),
+                HostPlatform::MacOs,
+                EnvironmentSlot::ModelPath
+            ),
+            Ok("/work/sub/model.gguf".to_string())
+        );
+        assert_eq!(
+            absolutize_cli_path(
+                r"models\weights.gguf",
+                Some(r"C:\"),
+                HostPlatform::Windows,
+                EnvironmentSlot::ModelPath
+            ),
+            Ok(r"C:\models\weights.gguf".to_string())
+        );
+        assert_eq!(
+            absolutize_cli_path(
+                "server.exe",
+                Some(r"\\?\C:\"),
+                HostPlatform::Windows,
+                EnvironmentSlot::InferenceBin
+            ),
+            Ok(r"\\?\C:\server.exe".to_string())
+        );
+        assert_eq!(
+            absolutize_cli_path(
+                "lmnk.conf",
+                Some(r"C:\work\"),
+                HostPlatform::Windows,
+                EnvironmentSlot::ConfigPath
+            ),
+            Ok(r"C:\work\lmnk.conf".to_string())
+        );
+
+        // Security invariants remain strict on both `cwd` and the joined file path.
+        for (bad_raw, bad_cwd, plat) in [
+            (".", Some("/"), HostPlatform::Linux),
+            ("./", Some("/"), HostPlatform::Linux),
+            (".", Some(r"C:\"), HostPlatform::Windows),
+            ("..", Some("/"), HostPlatform::Linux),
+            ("../escape.conf", Some("/work"), HostPlatform::Linux),
+            ("lmnk.conf", Some("/work/\0evil"), HostPlatform::Linux),
+            ("lmnk.conf", Some("/work/\u{202E}bidi"), HostPlatform::Linux),
+            ("lmnk.conf", Some(r"C:\work:ads"), HostPlatform::Windows),
+            ("lmnk.conf", Some(r"\\server\share"), HostPlatform::Windows),
+            ("lmnk.conf", Some("relative/cwd"), HostPlatform::Linux),
+            ("dir/", Some("/"), HostPlatform::Linux),
+        ] {
+            assert!(
+                absolutize_cli_path(bad_raw, bad_cwd, plat, EnvironmentSlot::ConfigPath).is_err(),
+                "must fail closed for raw={bad_raw:?}, cwd={bad_cwd:?}, plat={plat:?}"
+            );
+        }
+    }
 }

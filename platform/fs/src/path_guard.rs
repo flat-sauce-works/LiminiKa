@@ -126,19 +126,13 @@ const fn is_known_os_system_ancestor_symlink(_path: &Path) -> bool {
     false
 }
 
-/// Walks every existing ancestor component of `dir` top-down from root to leaf and fails closed if
-/// any ancestor (other than a strictly matched OS-managed root directory symlink such as macOS
-/// `/var` or `/tmp`) is a symbolic link or Windows NTFS reparse point.
-///
-/// # Errors
-/// Returns [`PathGuardError`] if any existing ancestor is a symlink/reparse point or cannot be
-/// inspected.
-pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGuardError> {
-    if dir.as_os_str().is_empty() || dir == Path::new(".") {
-        return Ok(());
-    }
+fn walk_ancestor_reparse_pass(dir: &Path) -> Result<(bool, bool), PathGuardError> {
     let mut cur = PathBuf::new();
     let mut depth = 0usize;
+    let mut saw_parent_dir = false;
+    let mut missing_or_nondir = false;
+    let mut parent_after_missing = false;
+
     for comp in dir.components() {
         match comp {
             Component::Prefix(prefix_comp) => {
@@ -149,21 +143,26 @@ pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGu
                 }
                 cur.push(prefix_comp.as_os_str());
             }
-            Component::RootDir => {
-                cur.push(comp.as_os_str());
-            }
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {
                 if cur.as_os_str().is_empty() {
                     cur.push(comp.as_os_str());
                 }
             }
             Component::ParentDir => {
+                saw_parent_dir = true;
+                if missing_or_nondir {
+                    parent_after_missing = true;
+                }
                 cur.push(comp.as_os_str());
                 depth = depth.saturating_add(1);
             }
             Component::Normal(seg) => {
                 cur.push(seg);
                 depth = depth.saturating_add(1);
+                if missing_or_nondir {
+                    continue;
+                }
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
                         if is_symlink_or_reparse_point(&meta)
@@ -171,9 +170,12 @@ pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGu
                         {
                             return Err(PathGuardError::SymlinkComponent { depth });
                         }
+                        if !meta.is_dir() {
+                            missing_or_nondir = true;
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(());
+                        missing_or_nondir = true;
                     }
                     Err(_) => {
                         return Err(PathGuardError::DisallowedPathSyntax(
@@ -182,6 +184,39 @@ pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGu
                     }
                 }
             }
+        }
+    }
+    Ok((saw_parent_dir, parent_after_missing))
+}
+
+/// Walks every existing ancestor component of `dir` top-down from root to leaf (covering both the
+/// raw component walk and, when `..` is present, the lexically normalized ancestor chain) and
+/// fails closed if any ancestor (other than a strictly matched OS-managed root directory symlink
+/// such as macOS `/var` or `/tmp`) is a symbolic link or Windows NTFS reparse point, or if `..`
+/// follows a non-existent or non-directory component.
+///
+/// # Errors
+/// Returns [`PathGuardError`] if any existing ancestor is a symlink/reparse point, if `..`
+/// traverses across a missing or non-directory segment, or if metadata cannot be inspected.
+pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGuardError> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let (saw_parent_dir, parent_after_missing) = walk_ancestor_reparse_pass(dir)?;
+    if saw_parent_dir {
+        let resolved = if dir.is_absolute() {
+            lexical_normalize_path(dir)
+        } else {
+            let abs = std::path::absolute(dir).map_err(|_| {
+                PathGuardError::DisallowedPathSyntax(PathSyntaxReason::MetadataInspectionFailed)
+            })?;
+            lexical_normalize_path(&abs)
+        };
+        let _ = walk_ancestor_reparse_pass(&resolved)?;
+        if parent_after_missing {
+            return Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::ParentTraversalInRoot,
+            ));
         }
     }
     Ok(())
@@ -1617,5 +1652,122 @@ mod tests {
             validate_local_output_path(&bad_utf8_path),
             Err(PathGuardError::InvalidUtf8)
         );
+    }
+
+    #[test]
+    fn reject_ancestor_reparse_blocks_parent_dir_lexical_collapse_across_links() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "liminika_parent_collapse_reparse_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_target = base.join("real_target");
+        let existing_sub = base.join("existing_sub");
+        let benign_dir = base.join("benign_dir");
+        let regular_file = base.join("plain_file.txt");
+        fs::create_dir_all(&real_target).expect("mkdir real_target");
+        fs::create_dir_all(&existing_sub).expect("mkdir existing_sub");
+        fs::create_dir_all(&benign_dir).expect("mkdir benign_dir");
+        fs::write(&regular_file, b"regular").expect("write regular file");
+
+        let link_dir = base.join("evil_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_target, &link_dir).expect("symlink dir");
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_dir.to_string_lossy(),
+                    &real_target.to_string_lossy(),
+                ])
+                .output()
+                .expect("run cmd mklink /J");
+            assert!(
+                out.status.success(),
+                "mklink /J must succeed on NTFS: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            // 1. Nonexistent segment + `..` collapsing into junction/symlink -> SymlinkComponent.
+            let single_collapse = base
+                .join("nonexistent")
+                .join("..")
+                .join("evil_link")
+                .join("sub");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&single_collapse),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+
+            // 2. Multi-segment `a/b/../../evil_link/sub` lexical collapse -> SymlinkComponent.
+            let multi_collapse = base
+                .join("missing_a")
+                .join("missing_b")
+                .join("..")
+                .join("..")
+                .join("evil_link")
+                .join("sub");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&multi_collapse),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+
+            // 3. Regular file + `..` collapsing into junction/symlink -> SymlinkComponent.
+            let file_collapse = base
+                .join("plain_file.txt")
+                .join("..")
+                .join("evil_link")
+                .join("sub");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&file_collapse),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+
+            // 4. Existing junction/symlink followed by `../benign_dir` -> SymlinkComponent.
+            let through_then_up = link_dir.join("..").join("benign_dir");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&through_then_up),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+
+            // 5. Existing real directory + `../evil_link/sub` -> SymlinkComponent.
+            let existing_then_link = existing_sub.join("..").join("evil_link").join("sub");
+            assert!(matches!(
+                reject_deepest_existing_ancestor_reparse(&existing_then_link),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
+
+            // 6. Nonexistent + `../benign_dir` (no link, but parent traversal after missing
+            //    segment) -> fail-closed ParentTraversalInRoot across all OSes.
+            let missing_then_benign = base.join("nonexistent").join("..").join("benign_dir");
+            assert_eq!(
+                reject_deepest_existing_ancestor_reparse(&missing_then_benign),
+                Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::ParentTraversalInRoot
+                ))
+            );
+
+            // 7. Legitimate existing directory + `../benign_dir/new_child` -> accepted.
+            let benign_parent_walk = existing_sub.join("..").join("benign_dir").join("new_child");
+            assert_eq!(
+                reject_deepest_existing_ancestor_reparse(&benign_parent_walk),
+                Ok(())
+            );
+
+            let _ = fs::remove_dir(&link_dir);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

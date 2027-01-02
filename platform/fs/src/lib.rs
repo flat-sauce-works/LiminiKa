@@ -18,6 +18,8 @@
 
 /// Physical local filesystem I/O shell (`std::fs` confined here and in [`path_guard`]).
 pub mod fs_io;
+#[cfg(test)]
+mod fs_io_tests;
 /// Pure-ASCII, zero-`unsafe` host system memory parser and Linux `/proc/meminfo` probe.
 pub mod host_memory;
 /// Local OS path guard and confined-directory symlink/reparse sanitizer.

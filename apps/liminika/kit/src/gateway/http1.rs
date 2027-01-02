@@ -663,7 +663,7 @@ fn read_header_block<S: InboundStream>(
                 }
                 return Err(GatewayError::MalformedRequest);
             }
-            Ok(_) => {
+            Ok(1) => {
                 let b = one[0];
                 if b == 0 {
                     return Err(GatewayError::MalformedRequest);
@@ -683,6 +683,7 @@ fn read_header_block<S: InboundStream>(
                     return Ok(HeaderReadOutcome::Complete);
                 }
             }
+            Ok(_) => return Err(GatewayError::Io(io::ErrorKind::InvalidData)),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(
@@ -1122,6 +1123,28 @@ mod tests {
         assert_eq!(
             serve_http1_connection(&mut mid_hdr_rst, &policy, cfg, &OkEchoHandler),
             Err(GatewayError::Io(io::ErrorKind::ConnectionReset))
+        );
+
+        // 6. Pathological stream returning `n > buf.len()` on 1-byte header read fails closed.
+        struct OversizedHeaderReadStream;
+        impl std::io::Read for OversizedHeaderReadStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(buf.len().saturating_add(1))
+            }
+        }
+        impl std::io::Write for OversizedHeaderReadStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl InboundStream for OversizedHeaderReadStream {}
+        let mut oversized_hdr = OversizedHeaderReadStream;
+        assert_eq!(
+            serve_http1_connection(&mut oversized_hdr, &policy, cfg, &OkEchoHandler),
+            Err(GatewayError::Io(io::ErrorKind::InvalidData))
         );
     }
 }

@@ -130,6 +130,12 @@ impl Drop for ScrubBytes {
 fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         match reader.read(buf) {
+            Ok(n) if n > buf.len() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "reader returned byte count exceeding buffer length",
+                ));
+            }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             other => return other,
         }
@@ -1191,6 +1197,93 @@ mod tests {
         assert_eq!(
             err4,
             WireProtocolError::Http(HttpError::HttpStatus { status: 400 })
+        );
+    }
+
+    #[test]
+    fn read_retry_eintr_rejects_byte_count_exceeding_buffer_len_without_panic() {
+        struct OversizedCountReader<'a> {
+            prefix: &'a [u8],
+            pos: usize,
+        }
+        impl Read for OversizedCountReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.prefix.len() {
+                    let take = (self.prefix.len() - self.pos).min(buf.len());
+                    buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+                    self.pos += take;
+                    return Ok(take);
+                }
+                Ok(buf.len().saturating_add(1))
+            }
+        }
+
+        // 1. Oversized count during response header read fails closed with Io(InvalidData).
+        let mut head_bad = OversizedCountReader {
+            prefix: b"",
+            pos: 0,
+        };
+        assert_eq!(
+            stream_http_sse::<_, WireProtocolError, _>(
+                &mut head_bad,
+                WireDialect::OpenAiChatCompletions,
+                DEFAULT_MAX_RESPONSE_BYTES,
+                |_| Ok(StreamControl::Continue),
+            ),
+            Err(WireProtocolError::Io {
+                kind: std::io::ErrorKind::InvalidData,
+            })
+        );
+
+        // 2. Oversized count during Content-Length body read fails closed without underflow/panic.
+        let mut cl_bad = OversizedCountReader {
+            prefix: b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n",
+            pos: 0,
+        };
+        assert_eq!(
+            stream_http_sse::<_, WireProtocolError, _>(
+                &mut cl_bad,
+                WireDialect::OpenAiChatCompletions,
+                DEFAULT_MAX_RESPONSE_BYTES,
+                |_| Ok(StreamControl::Continue),
+            ),
+            Err(WireProtocolError::Io {
+                kind: std::io::ErrorKind::InvalidData,
+            })
+        );
+
+        // 3. Oversized count during Chunked body read fails closed without underflow/panic.
+        let mut chunked_bad = OversizedCountReader {
+            prefix: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n",
+            pos: 0,
+        };
+        assert_eq!(
+            stream_http_sse::<_, WireProtocolError, _>(
+                &mut chunked_bad,
+                WireDialect::OpenAiChatCompletions,
+                DEFAULT_MAX_RESPONSE_BYTES,
+                |_| Ok(StreamControl::Continue),
+            ),
+            Err(WireProtocolError::Io {
+                kind: std::io::ErrorKind::InvalidData,
+            })
+        );
+
+        // 4. Oversized count during HTTP 400 error-body probe returns HttpStatus safely.
+        let mut probe_bad = OversizedCountReader {
+            prefix: b"HTTP/1.1 400 Bad Request\r\nContent-Length: 64\r\n\r\n",
+            pos: 0,
+        };
+        assert_eq!(
+            stream_http_sse::<_, WireProtocolError, _>(
+                &mut probe_bad,
+                WireDialect::OpenAiChatCompletions,
+                DEFAULT_MAX_RESPONSE_BYTES,
+                |_| Ok(StreamControl::Continue),
+            ),
+            Err(WireProtocolError::Http(HttpError::HttpStatus {
+                status: 400
+            }))
         );
     }
 }

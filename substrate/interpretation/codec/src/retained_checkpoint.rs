@@ -437,7 +437,7 @@ pub(crate) fn encode_watermark_checkpoint(
                 .ok_or(RetainedStoreError::LimitExceeded)?,
         )
         .ok_or(RetainedStoreError::LimitExceeded)?;
-    let mut out = Vec::with_capacity(total_len);
+    let mut out = ScrubVecGuard::new(Vec::with_capacity(total_len));
     out.extend_from_slice(&RETAINED_WATERMARK_CHECKPOINT_SCHEMA_V1.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(watermarks.len() as u32).to_le_bytes());
@@ -451,7 +451,7 @@ pub(crate) fn encode_watermark_checkpoint(
         out.push(u8::from(wm.revoked));
         out.extend_from_slice(&[0u8; 7]);
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// Parses and validates a canonical `align(8)` `ScopeWatermark` checkpoint fail-closed.
@@ -1106,5 +1106,47 @@ mod tests {
                 .is_some(),
             "rollback must NEVER delete pre-existing content-addressed blob D1"
         );
+    }
+
+    #[test]
+    fn encode_watermark_checkpoint_rejects_zero_scope_key_and_roundtrips_valid_entries() {
+        let mut bad = BTreeMap::new();
+        bad.insert(
+            0u64,
+            ScopeWatermark {
+                latest_generation: 3,
+                revoked: true,
+            },
+        );
+        bad.insert(
+            9u64,
+            ScopeWatermark {
+                latest_generation: 4,
+                revoked: false,
+            },
+        );
+        assert_eq!(
+            encode_watermark_checkpoint(&bad),
+            Err(RetainedStoreError::MalformedPayload)
+        );
+
+        let mut good = BTreeMap::new();
+        good.insert(
+            7u64,
+            ScopeWatermark {
+                latest_generation: 2,
+                revoked: false,
+            },
+        );
+        good.insert(
+            42u64,
+            ScopeWatermark {
+                latest_generation: 9,
+                revoked: true,
+            },
+        );
+        let raw = encode_watermark_checkpoint(&good).expect("encode valid watermarks");
+        let decoded = decode_watermark_checkpoint(&raw).expect("decode valid watermarks");
+        assert_eq!(decoded, good);
     }
 }
