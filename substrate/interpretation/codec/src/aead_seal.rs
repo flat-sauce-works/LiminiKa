@@ -409,7 +409,7 @@ pub(crate) fn encode_single_wrap_header(
     match seal_scheme_id {
         SEAL_SCHEME_XCHACHA20_POLY1305 => {
             let raw = wrapped.as_bytes();
-            if raw.len() != LOCAL_KEYWRAP_WIRE_BYTES {
+            if raw.len() != LOCAL_KEYWRAP_WIRE_BYTES || raw[0..24] == [0u8; 24] {
                 return Err(SealCryptoReject::MalformedFrame);
             }
             let mut out = vec![0u8; SINGLE_LOCAL_HEADER_BYTES];
@@ -455,16 +455,18 @@ pub(crate) fn encode_dual_wrap_header(
             out[0..56].copy_from_slice(prefix56);
             out[8..10].copy_from_slice(&(LMSL_HEADER_BYTES as u16).to_le_bytes());
             if let Some(p) = primary {
-                if p.len() != LOCAL_KEYWRAP_WIRE_BYTES {
+                let raw = p.as_bytes();
+                if raw.len() != LOCAL_KEYWRAP_WIRE_BYTES || raw[0..24] == [0u8; 24] {
                     return Err(SealCryptoReject::MalformedFrame);
                 }
-                out[56..128].copy_from_slice(p.as_bytes());
+                out[56..128].copy_from_slice(raw);
             }
             if let Some(r) = recovery {
-                if r.len() != LOCAL_KEYWRAP_WIRE_BYTES {
+                let raw = r.as_bytes();
+                if raw.len() != LOCAL_KEYWRAP_WIRE_BYTES || raw[0..24] == [0u8; 24] {
                     return Err(SealCryptoReject::MalformedFrame);
                 }
-                out[128..200].copy_from_slice(r.as_bytes());
+                out[128..200].copy_from_slice(raw);
             }
             out[200..224].copy_from_slice(payload_nonce);
             Ok(out)
@@ -660,17 +662,22 @@ pub(crate) fn seal_prepared_bucket_xchacha20(
         return Err(SealCryptoReject::Crypto(CryptoError::InvalidNonce));
     }
     let mut tag = [0u8; AEAD_TAG_BYTES];
-    let tag_len = aead
-        .seal_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            dek.as_bytes(),
-            payload_nonce,
-            payload_aad,
-            bucket,
-            &mut tag,
-        )
-        .map_err(|e| SealCryptoReject::Crypto(CryptoError::from(e)))?;
+    let tag_len = match aead.seal_in_place(
+        AeadScheme::XChaCha20Poly1305,
+        dek.as_bytes(),
+        payload_nonce,
+        payload_aad,
+        bucket,
+        &mut tag,
+    ) {
+        Ok(len) => len,
+        Err(e) => {
+            scrub_bytes(bucket);
+            return Err(SealCryptoReject::Crypto(CryptoError::from(e)));
+        }
+    };
     if tag_len != AEAD_TAG_BYTES {
+        scrub_bytes(bucket);
         return Err(SealCryptoReject::Crypto(CryptoError::MalformedPayload));
     }
     Ok(tag)
@@ -717,4 +724,91 @@ pub(crate) fn open_padded_bucket_xchacha20(
         return Err(SealCryptoReject::AuthenticationFailed);
     }
     Ok((bucket, payload_end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::CoreCryptoError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SentinelScribblingAead {
+        writes: AtomicUsize,
+        mode: u8, // 0 = Err after scribble, 1 = Ok(99) dishonest tag_len after scribble
+    }
+
+    impl AeadCipherPort for SentinelScribblingAead {
+        fn seal_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            _nonce: &[u8],
+            _aad: &[u8],
+            buffer: &mut [u8],
+            _tag_out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            buffer.fill(0xA5);
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if self.mode == 0 {
+                Err(CoreCryptoError::AuthenticationFailed)
+            } else {
+                Ok(99)
+            }
+        }
+
+        fn open_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            _nonce: &[u8],
+            _aad: &[u8],
+            buffer: &mut [u8],
+            _tag: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            buffer.fill(0x5A);
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Err(CoreCryptoError::AuthenticationFailed)
+        }
+    }
+
+    #[test]
+    fn dishonest_aead_scribbling_buffer_before_err_or_bad_tag_len_is_scrubbed_immediately() {
+        let mut raw_dek = [0x3Cu8; 32];
+        let dek = SealDek::from_bytes_zeroizing(&mut raw_dek).expect("dek");
+        let nonce = [0x11u8; 24];
+
+        for mode in [0u8, 1u8] {
+            let aead = SentinelScribblingAead {
+                writes: AtomicUsize::new(0),
+                mode,
+            };
+            let mut bucket = ScrubVecGuard::new(vec![0x77u8; 64]);
+            let err = seal_prepared_bucket_xchacha20(&dek, &aead, &nonce, b"aad", &mut bucket)
+                .expect_err("dishonest AEAD must fail closed");
+            assert!(matches!(err, SealCryptoReject::Crypto(_)));
+            assert_eq!(aead.writes.load(Ordering::SeqCst), 1);
+            assert!(
+                bucket.iter().all(|&b| b == 0),
+                "bucket must be zero-scrubbed immediately on AEAD failure (mode={mode})"
+            );
+        }
+
+        let open_aead = SentinelScribblingAead {
+            writes: AtomicUsize::new(0),
+            mode: 0,
+        };
+        let err = open_padded_bucket_xchacha20(
+            &dek,
+            &open_aead,
+            &nonce,
+            b"aad",
+            &[0x22u8; 64],
+            &[0x33u8; 16],
+            4,
+        )
+        .err()
+        .expect("dishonest open must fail closed");
+        assert_eq!(err, SealCryptoReject::AuthenticationFailed);
+        assert_eq!(open_aead.writes.load(Ordering::SeqCst), 1);
+    }
 }

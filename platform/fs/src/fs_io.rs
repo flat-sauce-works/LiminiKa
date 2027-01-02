@@ -159,6 +159,11 @@ fn next_nonce_temp_path(
     let nonce = nonce_source
         .next_nonce_16()
         .map_err(|_| StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed))?;
+    if nonce == [0u8; 16] {
+        return Err(StorageError::IntegrityUndefined(
+            IntegrityFailureKind::RngFailed,
+        ));
+    }
     let hi = u64::from_le_bytes([
         nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
     ]);

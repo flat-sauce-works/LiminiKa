@@ -154,19 +154,23 @@ pub fn serve_gateway_sequential<P: InboundGatewayPort, H: GatewayHandler>(
 ) -> Result<GatewayServerStats, GatewayError> {
     let mut stats = GatewayServerStats::default();
     loop {
-        match port.accept_next()? {
-            InboundAccept::Connection(mut stream) => {
+        match port.accept_next() {
+            Ok(InboundAccept::Connection(mut stream)) => {
                 stats.accepted_connections += 1;
                 let conn =
                     http1::serve_http1_connection_keep_stats(&mut stream, policy, config, handler);
                 stats.requests_handled += conn.requests_handled;
                 stats.rejections_emitted += conn.rejections_emitted;
             }
-            InboundAccept::Idle => continue,
-            InboundAccept::Saturated => {
+            Ok(InboundAccept::Idle) => continue,
+            Ok(InboundAccept::Saturated) => {
                 stats.saturated_rejections += 1;
             }
-            InboundAccept::Shutdown => break,
+            Ok(InboundAccept::Shutdown) => break,
+            Err(err) => {
+                port.request_shutdown();
+                return Err(err);
+            }
         }
     }
     Ok(stats)

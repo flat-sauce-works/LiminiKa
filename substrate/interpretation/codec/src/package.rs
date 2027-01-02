@@ -403,6 +403,10 @@ impl LmnkPackageBuilder {
         });
         if let Some(kp) = signing_key {
             let sig_scheme = kp.scheme();
+            let pk = kp.verifying_key_bytes();
+            if pk.len() != sig_scheme.public_key_len() || pk.iter().all(|&b| b == 0) {
+                return Err(LmnkPackageError::Integrity(IntegrityError::InvalidKey));
+            }
             let msg = build_archive_sig_message(hash_scheme, sig_scheme, digest.as_slice())?;
             let sig = kp
                 .sign_message(msg.as_bytes())

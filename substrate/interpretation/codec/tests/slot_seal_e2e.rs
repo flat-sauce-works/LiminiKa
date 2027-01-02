@@ -5,234 +5,23 @@
 //! preservation, recovery-only KEK guards, semantic-rejection anti-rollback isolation, and
 //! concurrent `Arc<SealedSlotPipeline>` serialization.
 
+mod crypto_common;
+mod slot_common;
+
 use std::sync::{Arc, Barrier};
 
+use crypto_common::{TestAuthCrypto, make_kek};
 use liminika_codec::{
-    AeadCipherPort, AeadScheme, CoreCryptoError, CounterNonceSource, DecayUnitSec, DekWrapPort,
-    DigestPort, DormantSpaceState, HashScheme, HumanExportWitness, IntegrityPolicy,
-    KEYWRAP_FLAG_RECOVERY, KeyWrapEntry, LMNKL_SCHEMA_VERSION, LMSL_HEADER_BYTES,
-    LMSL_MAX_FRAME_BYTES, LmslHeader, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES,
-    RUNTIME_TRACE_CAP, RawSlotStore, RootDomain, STATE_META_FLAG_EVER_CONFIDENTIAL,
-    STATE_META_FLAG_LOCAL_ONLY, SealedSlotPipeline, SigScheme, SignatureVerifierPort, SlotHealth,
-    SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceStateMeta,
-    SpaceStateStore, StateIoError, StateLoadExpectation, WallClockSec,
-    compute_space_binding_blake3, scrub_bytes, unseal_slot_bytes,
+    HumanExportWitness, IntegrityPolicy, KEYWRAP_FLAG_RECOVERY, KeyWrapEntry, LMSL_HEADER_BYTES,
+    LMSL_MAX_FRAME_BYTES, LmslHeader, MemorySlotStore, RawSlotStore, RootDomain, SlotHealth,
+    SlotId, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceStateStore, StateIoError,
+    StateLoadExpectation, compute_space_binding_blake3, unseal_slot_bytes,
 };
-use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
-use liminika_kernel::{KernelState, PhysicalBoundSpec};
-use liminika_liminal::{BoundaryPulse, LogicalEpoch};
+use liminika_liminal::LogicalEpoch;
+use slot_common::{TestPipe as Pipe, make_state, mk_exp, mk_pipe, mk_ring};
 
 use SlotId as S;
 use SlotRecoveryAction as RA;
-
-#[derive(Clone, Copy)]
-struct TestAuthCipher;
-
-impl TestAuthCipher {
-    fn crc_out<const N: usize>(acc: &mut Vec<u8>) -> [u8; N] {
-        let mut out = [0u8; N];
-        for i in 0..(N / 4) {
-            acc.push(i as u8);
-            out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(acc).to_le_bytes());
-        }
-        out
-    }
-
-    fn keyed_tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        let mut acc = Vec::with_capacity(78 + aad.len() + ct.len());
-        acc.extend_from_slice(b"TEST-AUTH-TAG\0");
-        acc.extend_from_slice(key);
-        acc.extend_from_slice(nonce);
-        acc.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-        acc.extend_from_slice(aad);
-        acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
-        acc.extend_from_slice(ct);
-        Self::crc_out(&mut acc)
-    }
-
-    fn apply_keystream(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) {
-        let mut seed = [0u8; 60];
-        seed[0..32].copy_from_slice(key);
-        seed[32..56].copy_from_slice(nonce);
-        for (idx, chunk) in buf.chunks_mut(4).enumerate() {
-            seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
-            let mask = compute_crc32_ieee(&seed).to_le_bytes();
-            for (b, m) in chunk.iter_mut().zip(mask.iter()) {
-                *b ^= *m;
-            }
-        }
-    }
-
-    fn check_kn(
-        key: &[u8],
-        nonce: &[u8],
-        buf: &mut [u8],
-    ) -> Result<([u8; 32], [u8; 24]), CoreCryptoError> {
-        let Ok(k) = <[u8; 32]>::try_from(key) else {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidKey);
-        };
-        let Ok(n) = <[u8; 24]>::try_from(nonce) else {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidNonce);
-        };
-        if k.iter().all(|&b| b == 0) {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        if n == [0u8; 24] {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidNonce);
-        }
-        Ok((k, n))
-    }
-}
-
-impl DigestPort for TestAuthCipher {
-    fn digest_chunks(
-        &self,
-        scheme: HashScheme,
-        chunks: &[&[u8]],
-        out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let need = scheme.digest_len();
-        if out.len() < need {
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        let mut acc = Vec::new();
-        acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
-        for c in chunks {
-            acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
-            acc.extend_from_slice(c);
-        }
-        let d: [u8; 32] = Self::crc_out(&mut acc);
-        out[..32].copy_from_slice(&d);
-        Ok(need)
-    }
-}
-
-impl AeadCipherPort for TestAuthCipher {
-    fn seal_in_place(
-        &self,
-        scheme: AeadScheme,
-        k: &[u8],
-        n: &[u8],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag_out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let (k_arr, n_arr) = Self::check_kn(k, n, buf)?;
-        if tag_out.len() < scheme.tag_len() {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        Self::apply_keystream(&k_arr, &n_arr, buf);
-        let tag = Self::keyed_tag(&k_arr, &n_arr, aad, buf);
-        tag_out[..16].copy_from_slice(&tag);
-        Ok(16)
-    }
-    fn open_in_place(
-        &self,
-        scheme: AeadScheme,
-        k: &[u8],
-        n: &[u8],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        let (k_arr, n_arr) = Self::check_kn(k, n, buf)?;
-        if tag.len() != scheme.tag_len() {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidLength);
-        }
-        if Self::keyed_tag(&k_arr, &n_arr, aad, buf).as_slice() != tag {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::AuthenticationFailed);
-        }
-        Self::apply_keystream(&k_arr, &n_arr, buf);
-        Ok(())
-    }
-}
-
-impl SignatureVerifierPort for TestAuthCipher {
-    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
-        let arr: &[u8; 32] = pk.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
-        if pk.len() != scheme.public_key_len() || arr.iter().all(|&b| b == 0) {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        Ok(())
-    }
-    fn verify_strict(
-        &self,
-        _: SigScheme,
-        _: &[u8],
-        _: &[u8],
-        _: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        Err(CoreCryptoError::SignatureVerificationFailed)
-    }
-}
-
-type Pipe<St> = SealedSlotPipeline<St, TestAuthCipher, CounterNonceSource>;
-
-fn make_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
-    let mut ks = KernelState::new(4_000, 0);
-    ks.epoch_id = LogicalEpoch::new(epoch);
-    let mut pulse = BoundaryPulse::zeroed();
-    pulse.epoch_id = LogicalEpoch::new(epoch);
-    let bounds = [
-        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
-        PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
-    ];
-    DormantSpaceState {
-        meta: SpaceStateMeta {
-            schema_version: LMNKL_SCHEMA_VERSION,
-            logical_epoch_id: LogicalEpoch::new(epoch),
-            last_active_unix_sec: WallClockSec::new(1_700_000_000 + u64::from(epoch)),
-            decay_unit_sec: DecayUnitSec::new(60),
-            topology_crc32: topo_crc,
-            phase_window_bits: 0,
-            origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
-            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
-            bound_axis_count: RUNTIME_BOUND_AXES as u8,
-            last_pulse: pulse,
-        },
-        kernel_state: ks,
-        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
-        bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
-    }
-}
-
-fn make_kek(byte: u8) -> SlotKek {
-    let mut raw = [byte; 32];
-    let kek = SlotKek::from_bytes_zeroizing(&mut raw).unwrap();
-    assert_eq!(raw, [0u8; 32]);
-    kek
-}
-
-fn mk_ring(p: u8, r: Option<u8>) -> SlotKeyRing {
-    SlotKeyRing::new(make_kek(p), r.map(make_kek)).unwrap()
-}
-
-fn mk_pipe<St: RawSlotStore>(store: St, nonce: u64, keys: Box<dyn DekWrapPort>) -> Pipe<St> {
-    SealedSlotPipeline::new(
-        store,
-        TestAuthCipher,
-        CounterNonceSource::new(nonce),
-        keys,
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )
-}
-
-fn mk_exp(crc: u32, bind: [u8; 32]) -> StateLoadExpectation {
-    StateLoadExpectation {
-        topology_crc32: crc,
-        space_binding_blake3: bind,
-        is_local_only: true,
-        parent_count: 0,
-    }
-}
 
 fn rk(raw: &str) -> liminika_codec::ValidatedRelKey {
     liminika_codec::ValidatedRelKey::parse(raw).expect("valid test rel key")
@@ -251,7 +40,7 @@ fn wr(s: &impl RawSlotStore, rel: &str, bytes: &[u8]) {
 #[test]
 fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recovery_actions() {
     let bind =
-        compute_space_binding_blake3(&TestAuthCipher, "bp_replace", "s0", RootDomain::State, true);
+        compute_space_binding_blake3(&TestAuthCrypto, "bp_replace", "s0", RootDomain::State, true);
     let exp = mk_exp(0x5555, bind);
     let rel = "spaces/replace_keys.lmnkl";
     let (fa, fb) = ("spaces/replace_keys.a.lmnkl", "spaces/replace_keys.b.lmnkl");
@@ -470,7 +259,7 @@ fn shared_arc_pipeline_serializes_concurrent_saves_loads_and_key_replacement() {
     assert_send_sync_store::<Arc<Pipe<MemorySlotStore>>>();
 
     let bind = compute_space_binding_blake3(
-        &TestAuthCipher,
+        &TestAuthCrypto,
         "bp_concurrent",
         "s0",
         RootDomain::State,
@@ -524,7 +313,7 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
         Box::new(mk_ring(0x31, Some(0x42))),
     );
     let bind = compute_space_binding_blake3(
-        &TestAuthCipher,
+        &TestAuthCrypto,
         "workload.lmnk",
         "local_mem",
         RootDomain::State,
@@ -576,7 +365,7 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     // 3. Pathless topology_crc32 change: outer LMSL succeeds, inner LMNK catches TopologyCrcMismatch.
     let a_bytes = rd(pipe.raw_store(), fa);
     let ring = mk_ring(0x31, Some(0x42));
-    let unsealed = unseal_slot_bytes(&a_bytes, S::SlotA, bind, 1, &ring, &TestAuthCipher);
+    let unsealed = unseal_slot_bytes(&a_bytes, S::SlotA, bind, 1, &ring, &TestAuthCrypto);
     assert!(!unsealed.unwrap().inner_lmnk.is_empty());
     assert!(matches!(
         pipe.load_with_health(rel, mk_exp(0xDEAD_0001, bind)),
@@ -591,7 +380,7 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     let mut bad_payload = b_bytes.clone();
     bad_payload[LMSL_HEADER_BYTES + 8] ^= 0x01;
     assert_eq!(
-        unseal_slot_bytes(&bad_payload, S::SlotB, bind, 1, &ring, &TestAuthCipher).err(),
+        unseal_slot_bytes(&bad_payload, S::SlotB, bind, 1, &ring, &TestAuthCrypto).err(),
         Some(SlotSealError::AuthenticationFailed)
     );
     wr(pipe.raw_store(), fa, &b_bytes);
@@ -671,7 +460,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
 
     let topo_crc = 0x51A7_E042;
     let bind = compute_space_binding_blake3(
-        &TestAuthCipher,
+        &TestAuthCrypto,
         "fault.lmnk",
         "space_a",
         RootDomain::State,
@@ -711,7 +500,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
 
     let valid_frame = rd(pipe.raw_store(), fa);
     let ring = mk_ring(0xA1, Some(0xB2));
-    let unsealed = unseal_slot_bytes(&valid_frame, S::SlotA, bind, 1, &ring, &TestAuthCipher)
+    let unsealed = unseal_slot_bytes(&valid_frame, S::SlotA, bind, 1, &ring, &TestAuthCrypto)
         .expect("unseal valid LMSL frame");
     let valid_inner = unsealed.inner_lmnk.clone();
     assert!(
@@ -719,15 +508,15 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
             &valid_inner,
             exp,
             &IntegrityPolicy::RequireContentHash,
-            &TestAuthCipher,
-            &TestAuthCipher,
+            &TestAuthCrypto,
+            &TestAuthCrypto,
         )
         .is_ok()
     );
 
     // 2. 0-byte truncation (both outer LMSL and inner LMNK).
     assert_eq!(
-        unseal_slot_bytes(&[], S::SlotA, bind, 1, &ring, &TestAuthCipher)
+        unseal_slot_bytes(&[], S::SlotA, bind, 1, &ring, &TestAuthCrypto)
             .err()
             .unwrap(),
         SlotSealError::MalformedFrame
@@ -737,8 +526,8 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
             &[],
             exp,
             &IntegrityPolicy::RequireContentHash,
-            &TestAuthCipher,
-            &TestAuthCipher,
+            &TestAuthCrypto,
+            &TestAuthCrypto,
         ),
         Err(StateIoError::Integrity(
             liminika_codec::IntegrityError::Container(ContainerError::BufferTooSmall)
@@ -757,7 +546,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
                 bind,
                 1,
                 &ring,
-                &TestAuthCipher
+                &TestAuthCrypto
             )
             .is_err(),
             "LMSL torn-write cut at {cut}/{} must fail closed",
@@ -772,7 +561,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         let mut flipped = valid_frame.clone();
         flipped[off] ^= 1u8 << ((off % 8) as u8);
         assert!(
-            unseal_slot_bytes(&flipped, S::SlotA, bind, 1, &ring, &TestAuthCipher).is_err(),
+            unseal_slot_bytes(&flipped, S::SlotA, bind, 1, &ring, &TestAuthCrypto).is_err(),
             "1-bit bitrot at LMSL offset {off}/{} must be rejected",
             valid_frame.len()
         );
@@ -786,8 +575,8 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
                 &flipped,
                 exp,
                 &IntegrityPolicy::RequireContentHash,
-                &TestAuthCipher,
-                &TestAuthCipher,
+                &TestAuthCrypto,
+                &TestAuthCrypto,
             )
             .is_err(),
             "1-bit bitrot at inner LMNK offset {off}/{} must be rejected",
@@ -816,7 +605,7 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
 
     let topo_crc = 0x51A7_E004;
     let bind = compute_space_binding_blake3(
-        &TestAuthCipher,
+        &TestAuthCrypto,
         "barrier.lmnk",
         "confined",
         RootDomain::State,
@@ -839,14 +628,14 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
     let expect_local = mk_exp(topo_crc, bind);
     let expect_wrong_bind = mk_exp(topo_crc, wrong_bind);
 
-    let raw = encode_lmnkl_with_port(&state, &TestAuthCipher, None).expect("encode inner");
+    let raw = encode_lmnkl_with_port(&state, &TestAuthCrypto, None).expect("encode inner");
     assert_eq!(
         decode_lmnkl_for_space_with_port(
             &raw,
             expect_public,
             &IntegrityPolicy::RequireContentHash,
-            &TestAuthCipher,
-            &TestAuthCipher,
+            &TestAuthCrypto,
+            &TestAuthCrypto,
         )
         .unwrap_err(),
         StateIoError::ConfidentialDowngradeDenied
@@ -855,8 +644,8 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         &raw,
         expect_local,
         &IntegrityPolicy::RequireContentHash,
-        &TestAuthCipher,
-        &TestAuthCipher,
+        &TestAuthCrypto,
+        &TestAuthCrypto,
     )
     .expect("local_only space accepts confidential state");
     assert!(ok.has_confidential_markers());
@@ -883,4 +672,254 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         .expect("local_only reload succeeds")
         .expect("saved state exists");
     assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(4));
+}
+
+#[test]
+fn storage_port_oversized_read_asymmetric_acl_and_import_conflict_contracts() {
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::sync::Mutex;
+
+    use liminika_codec::{AclEnforceError, LMSL_MAGIC, StorageError, ValidatedRelKey};
+
+    #[derive(Clone, Copy)]
+    enum SlotFault {
+        Acl,
+        TransientIo,
+        OversizedFuturePq,
+        OversizedValidSeq(u64),
+    }
+
+    struct AdversarialSlotStore {
+        inner: MemorySlotStore,
+        read_faults: Mutex<BTreeMap<String, SlotFault>>,
+        force_create_new_exists: std::sync::atomic::AtomicBool,
+        deleted_order: Mutex<Vec<String>>,
+    }
+
+    impl AdversarialSlotStore {
+        fn new() -> Self {
+            Self {
+                inner: MemorySlotStore::new(),
+                read_faults: Mutex::new(BTreeMap::new()),
+                force_create_new_exists: std::sync::atomic::AtomicBool::new(false),
+                deleted_order: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_fault(&self, key: &str, fault: SlotFault) {
+            self.read_faults
+                .lock()
+                .expect("lock")
+                .insert(key.to_string(), fault);
+        }
+
+        fn clear_faults(&self) {
+            self.read_faults.lock().expect("lock").clear();
+        }
+    }
+
+    impl RawSlotStore for AdversarialSlotStore {
+        fn read_confined_slot(
+            &self,
+            rel_key: &ValidatedRelKey,
+            max_bytes: u64,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
+            let fault = self
+                .read_faults
+                .lock()
+                .expect("lock")
+                .get(rel_key.as_str())
+                .copied();
+            if let Some(f) = fault {
+                match f {
+                    SlotFault::Acl => {
+                        return Err(StorageError::Acl(AclEnforceError::VerificationFailed));
+                    }
+                    SlotFault::TransientIo => {
+                        return Err(StorageError::TransientIo(io::ErrorKind::Interrupted));
+                    }
+                    SlotFault::OversizedFuturePq => {
+                        // Deliberately violates `max_bytes` with a forged scheme-3 PQ header.
+                        let mut big = vec![0u8; (LMSL_MAX_FRAME_BYTES as usize) + 16];
+                        big[0..4].copy_from_slice(&LMSL_MAGIC);
+                        big[4..6].copy_from_slice(&1u16.to_le_bytes());
+                        big[6..8].copy_from_slice(&3u16.to_le_bytes());
+                        big[8..10].copy_from_slice(&256u16.to_le_bytes());
+                        big[10] = S::SlotB.code();
+                        big[11] = 0b01;
+                        big[12..16].copy_from_slice(&4096u32.to_le_bytes());
+                        big[16..24].copy_from_slice(&99u64.to_le_bytes());
+                        return Ok(Some(big));
+                    }
+                    SlotFault::OversizedValidSeq(seq) => {
+                        let mut big = vec![0u8; (LMSL_MAX_FRAME_BYTES as usize) + 16];
+                        big[0..4].copy_from_slice(&LMSL_MAGIC);
+                        big[4..6].copy_from_slice(&1u16.to_le_bytes());
+                        big[6..8].copy_from_slice(&1u16.to_le_bytes());
+                        big[8..10].copy_from_slice(&(LMSL_HEADER_BYTES as u16).to_le_bytes());
+                        big[10] = S::SlotB.code();
+                        big[11] = 0b11;
+                        big[12..16].copy_from_slice(&4096u32.to_le_bytes());
+                        big[16..24].copy_from_slice(&seq.to_le_bytes());
+                        return Ok(Some(big));
+                    }
+                }
+            }
+            self.inner.read_confined_slot(rel_key, max_bytes)
+        }
+
+        fn write_confined_slot_atomic(
+            &self,
+            rel_key: &ValidatedRelKey,
+            bytes: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.write_confined_slot_atomic(rel_key, bytes)
+        }
+
+        fn write_confined_slot_create_new(
+            &self,
+            rel_key: &ValidatedRelKey,
+            bytes: &[u8],
+        ) -> Result<(), StorageError> {
+            if self
+                .force_create_new_exists
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(StorageError::AlreadyExists);
+            }
+            self.inner.write_confined_slot_create_new(rel_key, bytes)
+        }
+
+        fn delete_slot(&self, rel_key: &ValidatedRelKey) -> Result<(), StorageError> {
+            self.deleted_order
+                .lock()
+                .expect("lock")
+                .push(rel_key.as_str().to_string());
+            self.inner.delete_slot(rel_key)
+        }
+
+        fn quarantine_corrupt(&self, rel_key: &ValidatedRelKey) {
+            self.inner.quarantine_corrupt(rel_key);
+        }
+
+        fn sweep_orphan_temps(&self, rel_key: &ValidatedRelKey) -> Result<usize, StorageError> {
+            self.inner.sweep_orphan_temps(rel_key)
+        }
+    }
+
+    let rel = "spaces/adv_storage.lmnkl";
+    let (fa, fb) = ("spaces/adv_storage.a.lmnkl", "spaces/adv_storage.b.lmnkl");
+    let crc = 0x570A_1234;
+    let bind =
+        compute_space_binding_blake3(&TestAuthCrypto, "adv_bp", "s0", RootDomain::State, true);
+    let exp = mk_exp(crc, bind);
+    let pipe = mk_pipe(
+        AdversarialSlotStore::new(),
+        0x81,
+        Box::new(mk_ring(0x11, Some(0x22))),
+    );
+    let st1 = make_state(crc, 1);
+    let st2 = make_state(crc, 2);
+    pipe.save(rel, bind, &st1).expect("save 1");
+    pipe.save(rel, bind, &st2).expect("save 2");
+
+    // 1. Oversized RawSlotStore ignoring max_bytes (forged future PQ scheme 3) fails closed as
+    //    Corrupt(MalformedFrame) on SlotA (keeping newer healthy SlotB as DegradedCorruptPeer,
+    //    NOT UnsupportedSealScheme(3)), and when both slots are oversized fails with MalformedFrame.
+    pipe.raw_store().set_fault(fa, SlotFault::OversizedFuturePq);
+    let (_, deg) = pipe
+        .load_with_health(rel, exp)
+        .expect("healthy B survives oversized corrupt A")
+        .expect("some");
+    assert!(matches!(
+        deg,
+        SlotHealth::DegradedCorruptPeer {
+            active_slot: S::SlotB,
+            corrupt_slot: S::SlotA,
+            ..
+        }
+    ));
+    pipe.raw_store().set_fault(fb, SlotFault::OversizedFuturePq);
+    assert_eq!(
+        pipe.load_with_health(rel, exp).unwrap_err(),
+        SlotSealError::MalformedFrame
+    );
+    pipe.raw_store().clear_faults();
+
+    // 2. Asymmetric (Valid, Acl), (Acl, Valid), (TransientIo, Acl), (Acl, TransientIo):
+    //    always fails closed with SlotSealError::Acl, 0 quarantines, and healthy slot intact.
+    for (fault_a, fault_b) in [
+        (None, Some(SlotFault::Acl)),
+        (Some(SlotFault::Acl), None),
+        (Some(SlotFault::TransientIo), Some(SlotFault::Acl)),
+        (Some(SlotFault::Acl), Some(SlotFault::TransientIo)),
+    ] {
+        pipe.raw_store().clear_faults();
+        if let Some(f) = fault_a {
+            pipe.raw_store().set_fault(fa, f);
+        }
+        if let Some(f) = fault_b {
+            pipe.raw_store().set_fault(fb, f);
+        }
+        assert_eq!(
+            pipe.load_with_health(rel, exp).unwrap_err(),
+            SlotSealError::Acl(AclEnforceError::VerificationFailed)
+        );
+        assert_eq!(pipe.raw_store().inner.quarantined_count(), 0);
+    }
+    pipe.raw_store().clear_faults();
+    let (reloaded, _) = pipe
+        .load_with_health(rel, exp)
+        .expect("healthy reload after ACL clears")
+        .expect("present");
+    assert_eq!(reloaded, st2);
+
+    // 3. Import conflict (AlreadyExists) preserves existing slots byte-for-byte with 0 quarantines
+    //    on pre-existing SlotA, pre-existing SlotB, AND TOCTOU create_new AlreadyExists race.
+    let lease = pipe
+        .export_sealed_capsule(
+            HumanExportWitness::for_human_export(bind).expect("witness"),
+            rel,
+            exp,
+        )
+        .expect("export");
+    let raw_a_before = rd(&pipe.raw_store().inner, fa);
+    let raw_b_before = rd(&pipe.raw_store().inner, fb);
+    assert_eq!(
+        pipe.import_sealed_export(rel, lease.as_bytes(), exp)
+            .unwrap_err(),
+        SlotSealError::AlreadyExists
+    );
+    assert_eq!(rd(&pipe.raw_store().inner, fa), raw_a_before);
+    assert_eq!(rd(&pipe.raw_store().inner, fb), raw_b_before);
+    assert_eq!(pipe.raw_store().inner.quarantined_count(), 0);
+
+    // TOCTOU create_new race on fresh logical target: probe sees Absent, create_new sees Exists.
+    pipe.raw_store()
+        .force_create_new_exists
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        pipe.import_sealed_export("spaces/raced_import.lmnkl", lease.as_bytes(), exp)
+            .unwrap_err(),
+        SlotSealError::AlreadyExists
+    );
+    pipe.raw_store()
+        .force_create_new_exists
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(pipe.raw_store().inner.quarantined_count(), 0);
+
+    // 4. persistent_release_space treats an oversized SlotB (even with header seq=99) as
+    //    AbsentOrCorrupt and deletes SlotB strictly before healthy SlotA (seq=1).
+    pipe.raw_store()
+        .set_fault(fb, SlotFault::OversizedValidSeq(99));
+    pipe.raw_store().deleted_order.lock().expect("lock").clear();
+    pipe.persistent_release_space(rel).expect("release");
+    let order = pipe.raw_store().deleted_order.lock().expect("lock").clone();
+    let pos_b = order.iter().position(|k| k == fb).expect("slot B deleted");
+    let pos_a = order.iter().position(|k| k == fa).expect("slot A deleted");
+    assert!(
+        pos_b < pos_a,
+        "oversized slot B must be classified AbsentOrCorrupt and deleted before valid slot A: {order:?}"
+    );
 }

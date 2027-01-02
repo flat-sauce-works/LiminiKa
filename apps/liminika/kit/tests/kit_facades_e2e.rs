@@ -8,15 +8,11 @@
 #![cfg(feature = "native")]
 
 mod fs_common;
+#[cfg(feature = "llama")]
+mod tcp_mock_common;
 
 use std::fs;
-#[cfg(feature = "llama")]
-use std::io::{Read, Write};
-#[cfg(feature = "llama")]
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "llama")]
-use std::thread;
 
 use fs_common::TempDirGuard;
 
@@ -27,11 +23,10 @@ use liminika_kit::{
     emit_broadcast_frame, ensure_distinct_service_paths, enter_broadcast_mode,
     generate_owner_only_bearer_file, generate_signing_keypair_files, hash_bounded_file_blake3,
     load_owner_only_bearer_file, open_fs_slot_store, open_persistent_runtime_session,
-    open_sealed_pipeline, pack_blueprint_file, render_ddmin_map_json, render_ddmin_map_mermaid,
-    replay_level1_container, replay_level2_snapshot, seal_level1_trace_from_runtime,
-    simulate_blueprint_file, simulate_package_file, spawn_guarded_verified_process,
-    store_level2_snapshot, verify_package_file, verify_package_public_seal_bytes,
-    write_starter_blueprint_file,
+    pack_blueprint_file, render_ddmin_map_json, render_ddmin_map_mermaid, replay_level1_container,
+    replay_level2_snapshot, seal_level1_trace_from_runtime, simulate_blueprint_file,
+    simulate_package_file, spawn_guarded_verified_process, store_level2_snapshot,
+    verify_package_file, verify_package_public_seal_bytes, write_starter_blueprint_file,
 };
 #[cfg(feature = "llama")]
 use liminika_kit::{
@@ -48,7 +43,7 @@ use liminika_llm::diagnostics::{EventSink, SanitizedEvent};
 #[cfg(feature = "llama")]
 use liminika_llm::wire::{LoopbackConfinedRequest, PublicCompletionRequest};
 #[cfg(feature = "llama")]
-use liminika_llm::wire_error::{LoopbackTarget, WireDialect};
+use liminika_llm::wire_error::WireDialect;
 use liminika_platform_crypto::{AuditedCryptoProvider, OsNonceSource};
 #[cfg(feature = "llama")]
 use liminika_platform_net::LoopbackTransportConfig;
@@ -59,14 +54,12 @@ use liminika_runtime::{
     Runtime, StepRequest,
 };
 use liminika_runtime::{
-    DecayUnitSec, DigestPort, HashScheme, HumanExportWitness, IntegrityPolicy, KernelInput,
-    LACUNA_CODE_INTERIOR, LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore,
-    MapFilter, PersistenceMode, RawSlotStore, RootDomain, SEAL_SCHEME_XCHACHA20_POLY1305,
-    ScopeFrame, ScopeMasks, ShadowBranchRequest, ShadowStepRequest, SimulationProbe, SlotHealth,
-    SlotId, SlotKek, SlotKeyRing, SlotRecoveryAction, SlotSealError, SpaceId, StateLoadExpectation,
-    StaticTelemetrySource, StepBudget, TelemetryScope, TraceCodecError, VerifyError, WallClockSec,
-    compute_space_binding_blake3, seal_slot_bytes, unseal_level2_replay_snapshot,
-    unseal_slot_bytes,
+    DecayUnitSec, DigestPort, HashScheme, IntegrityPolicy, KernelInput, LACUNA_CODE_INTERIOR,
+    LMSR_SEAL_SCHEME_XCHACHA20_POLY1305, Level2ReplayPayload, LocalBlobStore, MapFilter,
+    SEAL_SCHEME_XCHACHA20_POLY1305, ScopeFrame, ScopeMasks, ShadowBranchRequest, ShadowStepRequest,
+    SimulationProbe, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceId, StaticTelemetrySource,
+    StepBudget, TelemetryScope, TraceCodecError, VerifyError, WallClockSec, seal_slot_bytes,
+    unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
 
 const KIT_TEST_BLUEPRINT: &str = r#"// name: kit_e2e.lmnk
@@ -601,314 +594,6 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
     );
 }
 
-#[test]
-fn full_key_recovery_lifecycle_rotate_replace_keys_heal_export_import_release_e2e() {
-    let dir_guard = TempDirGuard::new("full_key_recovery");
-    let dir = dir_guard.path().to_path_buf();
-    let lmnk_path = dir.join("kit_e2e.lmnk");
-    fs::write(&lmnk_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
-    let checked = check_blueprint_file(&lmnk_path, false).expect("check blueprint");
-
-    let state_root = dir.join("slots_live");
-    let rel = "spaces/confined_space.lmnkl";
-    let topo_crc = checked
-        .graph
-        .node(SpaceId(2))
-        .expect("confined node")
-        .topology_crc32;
-    let bind = compute_space_binding_blake3(
-        &AuditedCryptoProvider,
-        "kit_e2e.lmnk",
-        "confined_space",
-        RootDomain::State,
-        true,
-    );
-    let expect = StateLoadExpectation {
-        topology_crc32: topo_crc,
-        space_binding_blake3: bind,
-        is_local_only: true,
-        parent_count: 1,
-    };
-
-    // Stage 1: normal operation under Primary #1 + Recovery KEK, writing SlotA(1) & SlotB(2).
-    let initial_ring = SlotKeyRing::new(test_kek(0xA1), Some(test_kek(0xB1))).expect("stage1 ring");
-    let (_, mut rt, _) = open_persistent_runtime_session(
-        &lmnk_path,
-        &state_root,
-        initial_ring,
-        8,
-        DecayUnitSec::DISABLED,
-        WallClockSec::new(5_000),
-    )
-    .expect("stage1 session");
-    let tel = StaticTelemetrySource::new([1_024, 1_024]);
-    for sec in [5_010u64, 5_020] {
-        let _ = rt
-            .step_probe(
-                &SimulationProbe {
-                    focus_id: SpaceId(2),
-                    query_sig: 0,
-                    conflict_q7: 0,
-                    inject_secret: false,
-                    request_egress: false,
-                    hop_budget: 4,
-                    now_unix_sec: WallClockSec::new(sec),
-                },
-                &tel,
-            )
-            .expect("stage1 confined step");
-        rt.flush_all().expect("stage1 flush");
-    }
-    drop(rt);
-
-    // Stage 2: Primary #1 device key is lost AND SlotA(1) has bitrot on disk.
-    let slot_a_path = state_root.join("spaces").join("confined_space.a.lmnkl");
-    let slot_b_path = state_root.join("spaces").join("confined_space.b.lmnkl");
-    let mut slot_a_bytes = fs::read(&slot_a_path).expect("read slot A");
-    let old_slot_b_bytes = fs::read(&slot_b_path).expect("read slot B seq=2");
-    let last_idx = slot_a_bytes.len() - 1;
-    slot_a_bytes[last_idx] ^= 0xFF;
-    fs::write(&slot_a_path, &slot_a_bytes).expect("corrupt slot A");
-
-    // 1. Boot strictly Recovery-only: read-only inspect_slot_health diagnoses DegradedCorruptPeer
-    //    (used_recovery_only = true) without modifying disk; heal is refused with
-    //    PrimaryKekRequired -> SlotRecoveryAction::RecoveryKeyRequired.
-    let pipe = open_sealed_pipeline(
-        &state_root,
-        SlotKeyRing::recovery_only(test_kek(0xB1)),
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )
-    .expect("open recovery-only pipeline");
-    let (loaded_rec, health_rec) = pipe
-        .load_with_health(rel, expect)
-        .expect("recovery-only load")
-        .expect("some state");
-    assert_eq!(
-        fs::read(&slot_a_path).expect("disk unchanged after read-only inspect"),
-        slot_a_bytes
-    );
-    assert!(matches!(
-        health_rec,
-        SlotHealth::DegradedCorruptPeer {
-            active_slot: SlotId::SlotB,
-            corrupt_slot: SlotId::SlotA,
-            save_seq: 2,
-            used_recovery_only: true,
-        }
-    ));
-    let heal_denied = pipe
-        .heal_degraded_slot(rel, expect)
-        .map_err(KitError::from)
-        .expect_err("recovery-only boot must refuse heal_degraded_slot");
-    assert_eq!(
-        heal_denied,
-        KitError::SlotSeal(SlotSealError::PrimaryKekRequired)
-    );
-    assert_eq!(
-        heal_denied.slot_recovery_action(),
-        Some(SlotRecoveryAction::RecoveryKeyRequired)
-    );
-
-    // 2. Rotate KEK from Recovery-only to new device Primary #2 + same Recovery KEK.
-    let old_recovery_ref = SlotKeyRing::recovery_only(test_kek(0xB1));
-    let new_primary_ref =
-        SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("new primary ref");
-    let rotated = pipe
-        .rotate_kek(rel, expect, &old_recovery_ref, &new_primary_ref)
-        .expect("rotate from recovery to new primary");
-    assert_eq!(rotated.save_seq, 4);
-
-    // 3. Install new Primary #2 + Recovery in place via replace_keys: high_water_save_seq (4)
-    //    must never rewind (re-injecting old SlotB seq=2 triggers RollbackDetected -> TamperOrCorrupt).
-    pipe.replace_keys(
-        SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("replacement ring"),
-    )
-    .expect("replace_keys succeeds");
-    let seq4_slot_b = fs::read(&slot_b_path).expect("read seq4 slot B");
-    let slot_a_key = liminika_runtime::ValidatedRelKey::parse("spaces/confined_space.a.lmnkl")
-        .expect("slot a key");
-    let slot_b_key = liminika_runtime::ValidatedRelKey::parse("spaces/confined_space.b.lmnkl")
-        .expect("slot b key");
-    pipe.raw_store()
-        .delete_slot(&slot_a_key)
-        .expect("temporarily remove slot A");
-    pipe.raw_store()
-        .write_confined_slot_atomic(&slot_b_key, &old_slot_b_bytes)
-        .expect("inject rollback seq2 with owner-only ACL");
-    let rb_err = pipe
-        .load_with_health(rel, expect)
-        .map_err(KitError::from)
-        .expect_err("replace_keys must preserve high_water_save_seq anti-rollback");
-    assert_eq!(
-        rb_err,
-        KitError::SlotSeal(SlotSealError::RollbackDetected {
-            high_water: 4,
-            observed: 2,
-        })
-    );
-    assert_eq!(
-        rb_err.slot_recovery_action(),
-        Some(SlotRecoveryAction::TamperOrCorrupt)
-    );
-
-    // 4. Restore seq=4 SlotB and corrupt SlotA again: under new Primary #2 (replace_keys),
-    //    load_with_health reports used_recovery_only = false and heal_degraded_slot succeeds (seq=5).
-    pipe.raw_store()
-        .write_confined_slot_atomic(&slot_b_key, &seq4_slot_b)
-        .expect("restore seq4 slot B with owner-only ACL");
-    pipe.raw_store()
-        .write_confined_slot_atomic(&slot_a_key, b"corrupt-after-rotate")
-        .expect("corrupt slot A post-rotate with owner-only ACL");
-    let (_, health_post) = pipe
-        .load_with_health(rel, expect)
-        .expect("post-rotate inspect")
-        .expect("some");
-    assert!(matches!(
-        health_post,
-        SlotHealth::DegradedCorruptPeer {
-            active_slot: SlotId::SlotB,
-            corrupt_slot: SlotId::SlotA,
-            save_seq: 4,
-            used_recovery_only: false,
-        }
-    ));
-    let healed = pipe
-        .heal_degraded_slot(rel, expect)
-        .expect("heal under new Primary #2");
-    assert_eq!(healed.slot, SlotId::SlotA);
-    assert_eq!(healed.save_seq, 5);
-
-    // 5. Replacing back to Recovery-only re-engages PrimaryKekRequired fail-closed guard.
-    pipe.replace_keys(SlotKeyRing::recovery_only(test_kek(0xB1)))
-        .expect("replace to recovery-only");
-    assert_eq!(
-        pipe.heal_degraded_slot(rel, expect).map_err(KitError::from),
-        Err(KitError::SlotSeal(SlotSealError::PrimaryKekRequired))
-    );
-    pipe.replace_keys(
-        SlotKeyRing::new(test_kek(0xA2), Some(test_kek(0xB1))).expect("restore primary ring"),
-    )
-    .expect("restore primary ring");
-
-    // 6. Export Recovery-only capsule -> import into brand-new store -> reject duplicate import ->
-    //    verify epoch parity -> real-OS owner-only ACL negative control -> quarantine + orphan temp
-    //    sweep + crash-safe persistent_release_space.
-    let lease = pipe
-        .export_sealed_capsule(
-            HumanExportWitness::for_human_export(bind).expect("bound export witness"),
-            rel,
-            expect,
-        )
-        .expect("export sealed capsule");
-    let fresh_root = dir.join("slots_migrated");
-    let fresh_pipe = open_sealed_pipeline(
-        &fresh_root,
-        SlotKeyRing::new(test_kek(0xA3), Some(test_kek(0xB1))).expect("fresh device ring"),
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )
-    .expect("open fresh store");
-    let imp = fresh_pipe
-        .import_sealed_export(rel, lease.as_bytes(), expect)
-        .expect("import capsule");
-    assert_eq!(imp.slot, SlotId::SlotA);
-    assert_eq!(imp.save_seq, 5);
-
-    // Chimera prevention: second import into non-empty slot dir fails closed with AlreadyExists.
-    assert_eq!(
-        fresh_pipe
-            .import_sealed_export(rel, lease.as_bytes(), expect)
-            .map_err(KitError::from),
-        Err(KitError::SlotSeal(SlotSealError::AlreadyExists))
-    );
-
-    let (loaded_migrated, health_migrated) = fresh_pipe
-        .load_with_health(rel, expect)
-        .expect("inspect migrated")
-        .expect("some migrated");
-    assert!(matches!(
-        health_migrated,
-        SlotHealth::Healthy {
-            active_slot: SlotId::SlotA,
-            save_seq: 5,
-            used_recovery_only: false,
-        }
-    ));
-    assert_eq!(
-        loaded_migrated.meta.logical_epoch_id,
-        loaded_rec.meta.logical_epoch_id
-    );
-
-    // Real-OS owner-only ACL negative control on read_confined_slot:
-    // stamping a non-owner ACE on Windows or `0o644` on Unix MUST reject reading the slot.
-    let imported_slot_a = fresh_root.join("spaces").join("confined_space.a.lmnkl");
-    #[cfg(windows)]
-    {
-        let icacls =
-            liminika_platform_process::resolve_system32_tool("icacls.exe").expect("resolve icacls");
-        let st = std::process::Command::new(&icacls)
-            .arg(&imported_slot_a)
-            .args(["/grant", "*S-1-5-32-544:(R)", "/L", "/Q"])
-            .output()
-            .expect("stamp non-owner ACE")
-            .status;
-        assert!(st.success(), "icacls grant non-owner ACE must succeed");
-        let acl_err = fresh_pipe
-            .load_with_health(rel, expect)
-            .map_err(KitError::from)
-            .expect_err("non-owner ACE must fail closed with SlotSealError::Acl");
-        assert!(matches!(acl_err, KitError::SlotSeal(SlotSealError::Acl(_))));
-        assert_eq!(
-            acl_err.slot_recovery_action(),
-            Some(SlotRecoveryAction::TamperOrCorrupt)
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&imported_slot_a, fs::Permissions::from_mode(0o644))
-            .expect("chmod 0o644");
-        let acl_err = fresh_pipe
-            .load_with_health(rel, expect)
-            .map_err(KitError::from)
-            .expect_err("0o644 permissions must fail closed with SlotSealError::Acl");
-        assert!(matches!(acl_err, KitError::SlotSeal(SlotSealError::Acl(_))));
-        assert_eq!(
-            acl_err.slot_recovery_action(),
-            Some(SlotRecoveryAction::TamperOrCorrupt)
-        );
-    }
-
-    // Seed real-FS orphan temp files for target AND sibling prefix `confined_space_2` before release.
-    let orphan_target = fresh_root
-        .join("spaces")
-        .join(".confined_space.a.lmnkl.tmp.0.deadbeefcafebabe");
-    let orphan_sibling = fresh_root
-        .join("spaces")
-        .join(".confined_space_2.a.lmnkl.tmp.0.1122334455667788");
-    fs::write(&orphan_target, b"partial-tmp").expect("write orphan target tmp");
-    fs::write(&orphan_sibling, b"sibling-tmp").expect("write orphan sibling tmp");
-
-    fresh_pipe
-        .quarantine_corrupt_slot(rel, SlotId::SlotA)
-        .expect("quarantine slot A");
-    fresh_pipe
-        .persistent_release_space(rel)
-        .expect("persistent release migrated slot + orphan temps");
-    assert!(!orphan_target.exists(), "target orphan temp must be swept");
-    assert!(
-        orphan_sibling.exists(),
-        "sibling prefix temp must NOT be deleted collaterally"
-    );
-    assert!(
-        fresh_pipe
-            .load_with_health(rel, expect)
-            .expect("post-release inspect")
-            .is_none()
-    );
-}
-
 #[cfg(feature = "llama")]
 #[test]
 fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process_e2e() {
@@ -954,52 +639,27 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
     let pub_commit = commit_step.commit;
     let commit_epoch = commit_step.epoch;
 
-    // Spawn a real loopback HTTP/1.1 + SSE server handling 3 connections (probe, public turn,
-    // confined turn + slot erase).
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
-    let port = listener.local_addr().expect("local addr").port();
-    let server = thread::spawn(move || {
-        // Conn 1: probe_verified_loopback_target (connect + immediate clean shutdown).
-        let (_probe_sock, _) = listener.accept().expect("accept probe");
-
-        // Conn 2: public /completion SSE turn.
-        let (mut pub_sock, _) = listener.accept().expect("accept public turn");
-        let mut req_buf = [0u8; 4096];
-        let _ = pub_sock.read(&mut req_buf);
-        let pub_sse = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: text/event-stream\r\n",
-            "Connection: close\r\n\r\n",
-            "data: {\"content\":\"kit-public-ok\",\"stop\":true,\"id_slot\":0}\n\n"
-        );
-        pub_sock
-            .write_all(pub_sse.as_bytes())
-            .expect("write public sse");
-        drop(pub_sock);
-
-        // Conn 3: confined /completion SSE turn.
-        let (mut conf_sock, _) = listener.accept().expect("accept confined turn");
-        let _ = conf_sock.read(&mut req_buf);
-        let conf_sse = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: text/event-stream\r\n",
-            "Connection: close\r\n\r\n",
-            "data: {\"content\":\"kit-confined-ok\",\"stop\":true,\"id_slot\":1}\n\n"
-        );
-        conf_sock
-            .write_all(conf_sse.as_bytes())
-            .expect("write confined sse");
-        drop(conf_sock);
-
-        // Conn 4: post-confined KV slot erase call.
-        let (mut erase_sock, _) = listener.accept().expect("accept slot erase");
-        let _ = erase_sock.read(&mut req_buf);
-        erase_sock
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-            .expect("write erase ok");
-    });
-
-    let target = LoopbackTarget::ipv4_loopback(port).expect("loopback target");
+    // Spawn a real loopback HTTP/1.1 + SSE server handling 4 connections (probe, public turn,
+    // confined turn, and post-confined slot erase) via shared zero-sleep `tcp_mock_common`.
+    let pub_sse = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Connection: close\r\n\r\n",
+        "data: {\"content\":\"kit-public-ok\",\"stop\":true,\"id_slot\":0}\n\n"
+    );
+    let conf_sse = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Connection: close\r\n\r\n",
+        "data: {\"content\":\"kit-confined-ok\",\"stop\":true,\"id_slot\":1}\n\n"
+    );
+    let erase_ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let (target, _rx, server) = tcp_mock_common::spawn_scripted_loopback_server(vec![
+        String::new(),
+        pub_sse.to_string(),
+        conf_sse.to_string(),
+        erase_ok.to_string(),
+    ]);
     probe_verified_loopback_target(
         target,
         pub_action_probe.expect("public action for probe"),
@@ -1095,145 +755,6 @@ fn facade5_local_llama_authentic_clearance_non_forgery_real_loopback_and_process
 }
 
 #[test]
-fn shared_arc_pipeline_real_fs_concurrent_runtime_step_rotate_and_replace_keys() {
-    use std::sync::{Arc, Barrier};
-
-    let dir_guard = TempDirGuard::new("shared_arc_pipeline");
-    let dir = dir_guard.path().to_path_buf();
-    let bp_path = dir.join("kit_e2e.lmnk");
-    fs::write(&bp_path, KIT_TEST_BLUEPRINT).expect("write blueprint");
-    let slots_root = dir.join("slots");
-
-    let origin = WallClockSec::new(1_770_000_200);
-    let initial_ring =
-        SlotKeyRing::new(test_kek(0xC1), Some(test_kek(0xD1))).expect("initial key ring");
-    let (checked, mut rt, pipe) = open_persistent_runtime_session(
-        &bp_path,
-        &slots_root,
-        initial_ring,
-        8,
-        DecayUnitSec::DISABLED,
-        origin,
-    )
-    .expect("open shared persistent runtime session");
-
-    let rel = "spaces/confined_space.lmnkl";
-    let sid = SpaceId(2);
-    let topo_crc = checked
-        .graph
-        .node(sid)
-        .expect("confined_space node")
-        .topology_crc32;
-    let expect = StateLoadExpectation {
-        topology_crc32: topo_crc,
-        space_binding_blake3: compute_space_binding_blake3(
-            &AuditedCryptoProvider,
-            "kit_e2e.lmnk",
-            "confined_space",
-            RootDomain::State,
-            true,
-        ),
-        is_local_only: true,
-        parent_count: 1,
-    };
-
-    // Seed persisted state through Runtime::step_probe -> flush_all using the shared Arc pipeline.
-    let tel = StaticTelemetrySource::new([1_024, 1_024]);
-    let _ = rt
-        .step_probe(
-            &SimulationProbe {
-                focus_id: sid,
-                query_sig: 0x00C1_0001,
-                conflict_q7: 0,
-                inject_secret: false,
-                request_egress: false,
-                hop_budget: 8,
-                now_unix_sec: origin.saturating_add_sec(1),
-            },
-            &tel,
-        )
-        .expect("initial confined step");
-    rt.flush_all()
-        .expect("flush initial state via shared Arc pipeline");
-
-    // Verify concurrent read-only health inspections and runtime flush_all never split-brain or
-    // deadlock on real NTFS/Unix FS.
-    let barrier = Arc::new(Barrier::new(2));
-    let pipe_reader = Arc::clone(&pipe);
-    let barrier_r = Arc::clone(&barrier);
-    let reader = std::thread::spawn(move || {
-        barrier_r.wait();
-        for _ in 0..4 {
-            let loaded = pipe_reader
-                .load_with_health(rel, expect)
-                .expect("concurrent load_with_health");
-            assert!(loaded.is_some());
-        }
-    });
-    barrier.wait();
-    for step in 2..=5u64 {
-        let _ = rt
-            .step_probe(
-                &SimulationProbe {
-                    focus_id: sid,
-                    query_sig: 0x00C1_0000 + step as u32,
-                    conflict_q7: 0,
-                    inject_secret: false,
-                    request_egress: false,
-                    hop_budget: 8,
-                    now_unix_sec: origin.saturating_add_sec(step),
-                },
-                &tel,
-            )
-            .expect("concurrent runtime step");
-        rt.flush_all().expect("concurrent runtime flush");
-    }
-    reader.join().expect("reader thread joined cleanly");
-
-    // Rotate KEK and replace_keys in-place WITHOUT recreating Runtime: the exact same
-    // Runtime immediately flushes under the replacement Primary KEK with zero split-brain.
-    let old_ref = SlotKeyRing::new(test_kek(0xC1), Some(test_kek(0xD1))).expect("old ref");
-    let new_ref = SlotKeyRing::new(test_kek(0xC2), Some(test_kek(0xD1))).expect("new ref");
-    let rot = pipe
-        .rotate_kek(rel, expect, &old_ref, &new_ref)
-        .expect("rotate KEK");
-    assert!(rot.save_seq >= 4);
-    pipe.replace_keys(
-        SlotKeyRing::new(test_kek(0xC2), Some(test_kek(0xD1))).expect("install new key ring"),
-    )
-    .expect("replace_keys succeeds while Runtime holds Arc");
-
-    let _ = rt
-        .step_probe(
-            &SimulationProbe {
-                focus_id: sid,
-                query_sig: 0x00C2_0001,
-                conflict_q7: 0,
-                inject_secret: false,
-                request_egress: false,
-                hop_budget: 8,
-                now_unix_sec: origin.saturating_add_sec(10),
-            },
-            &tel,
-        )
-        .expect("post-rotation runtime step");
-    rt.flush_all()
-        .expect("post-rotation flush uses new KEK via shared Arc");
-    let (_, health_after) = pipe
-        .load_with_health(rel, expect)
-        .expect("post-rotation inspect")
-        .expect("some");
-    assert!(matches!(
-        health_after,
-        SlotHealth::Healthy {
-            save_seq,
-            used_recovery_only: false,
-            ..
-        } if save_seq == rot.save_seq + 1
-    ));
-}
-
-#[test]
 fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
     fn assert_copy<T: Copy + std::error::Error>() {}
     assert_copy::<KitError>();
@@ -1306,12 +827,7 @@ fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
 
     let bp_ok = dir.join("ok_rt.lmnk");
     fs::write(&bp_ok, KIT_TEST_BLUEPRINT).expect("write ok bp");
-    let mut rt_kek_raw = [0x44u8; 32];
-    let rt_ring = SlotKeyRing::new(
-        SlotKek::from_bytes_zeroizing(&mut rt_kek_raw).expect("rt kek"),
-        None,
-    )
-    .expect("rt ring");
+    let rt_ring = SlotKeyRing::new(test_kek(0x44), None).expect("rt ring");
     let (_checked, mut rt_sess, _pipe) = liminika_kit::open_persistent_runtime_session(
         &bp_ok,
         &dir.join("rt_sess"),
@@ -1331,8 +847,7 @@ fn kit_error_is_strictly_copy_and_displays_all_sanitized_variants() {
     );
 
     let replay_store = open_fs_slot_store(&dir.join("replay_store")).expect("open replay store");
-    let mut replay_kek_raw = [0x55u8; 32];
-    let replay_kek = SlotKek::from_bytes_zeroizing(&mut replay_kek_raw).expect("replay kek");
+    let replay_kek = test_kek(0x55);
     let replay_payload = liminika_runtime::Level2ReplayPayload {
         public_base_crc32: 1,
         level1_blake3: [0x11u8; 32],

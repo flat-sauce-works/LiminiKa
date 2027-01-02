@@ -388,7 +388,13 @@ where
             .slots
             .read_confined_slot(phys_path, LMSL_MAX_FRAME_BYTES)
         {
-            Ok(Some(bytes)) => Ok(Ok(ScrubVecGuard::new(bytes))),
+            Ok(Some(bytes)) => {
+                let guard = ScrubVecGuard::new(bytes);
+                if (guard.len() as u64) > LMSL_MAX_FRAME_BYTES {
+                    return Ok(Err(SlotProbe::Corrupt(SlotSealError::MalformedFrame)));
+                }
+                Ok(Ok(guard))
+            }
             Ok(None) => Ok(Err(SlotProbe::Absent)),
             Err(StorageError::PathGuard(pg)) => Err(SlotSealError::PathGuard(pg)),
             Err(StorageError::LimitExceeded) => {
@@ -1050,6 +1056,9 @@ where
         {
             Ok(Some(bytes)) => {
                 let raw = ScrubVecGuard::new(bytes);
+                if (raw.len() as u64) > LMSL_MAX_FRAME_BYTES {
+                    return Ok(ReleaseDeleteRank::AbsentOrCorrupt);
+                }
                 match peek_lmsl_release_save_seq(&raw) {
                     Some(seq) => Ok(ReleaseDeleteRank::ValidHeaderSeq(seq)),
                     None => Ok(ReleaseDeleteRank::AbsentOrCorrupt),

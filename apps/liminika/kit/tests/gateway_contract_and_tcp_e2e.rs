@@ -824,3 +824,394 @@ fn gateway_real_loopback_tcp_veto_smuggling_cross_site_auth_slowloris_and_satura
     assert!(sat_stats.saturated_rejections >= 1);
     assert_eq!(sat_stats.requests_handled, 2);
 }
+
+#[test]
+fn gateway_port_accept_error_shutdown_join_and_inbound_stream_rare_edges() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use liminika_kit::{InboundAccept, InboundGatewayPort};
+
+    struct RareEdgeStream {
+        input: Vec<u8>,
+        pos: usize,
+        output: Vec<u8>,
+        inject_read_interrupted_every: usize,
+        read_calls: usize,
+        read_interrupts: usize,
+        inject_write_interrupted_every: usize,
+        write_calls: usize,
+        write_interrupts: usize,
+        flush_interrupts_remaining: usize,
+        flush_interrupts_fired: usize,
+        max_read_chunk: usize,
+        max_write_chunk: usize,
+        return_write_zero_after: Option<usize>,
+        return_write_zero_err: bool,
+        dishonest_write_overshoot: bool,
+        dishonest_read_overshoot: bool,
+        begin_err_on_turn: Option<usize>,
+        begin_turns: usize,
+    }
+
+    impl RareEdgeStream {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                input,
+                pos: 0,
+                output: Vec::new(),
+                inject_read_interrupted_every: 0,
+                read_calls: 0,
+                read_interrupts: 0,
+                inject_write_interrupted_every: 0,
+                write_calls: 0,
+                write_interrupts: 0,
+                flush_interrupts_remaining: 0,
+                flush_interrupts_fired: 0,
+                max_read_chunk: usize::MAX,
+                max_write_chunk: usize::MAX,
+                return_write_zero_after: None,
+                return_write_zero_err: false,
+                dishonest_write_overshoot: false,
+                dishonest_read_overshoot: false,
+                begin_err_on_turn: None,
+                begin_turns: 0,
+            }
+        }
+
+        fn response_text(&self) -> String {
+            String::from_utf8_lossy(&self.output).into_owned()
+        }
+    }
+
+    impl Read for RareEdgeStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.read_calls += 1;
+            if self.inject_read_interrupted_every > 0
+                && self
+                    .read_calls
+                    .is_multiple_of(self.inject_read_interrupted_every)
+            {
+                self.read_interrupts += 1;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR read"));
+            }
+            if self.dishonest_read_overshoot && buf.len() > 1 {
+                return Ok(buf.len().saturating_add(1));
+            }
+            if self.pos >= self.input.len() {
+                return Ok(0);
+            }
+            let n = (self.input.len() - self.pos)
+                .min(buf.len())
+                .min(self.max_read_chunk);
+            buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl io::Write for RareEdgeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
+            if self.inject_write_interrupted_every > 0
+                && self
+                    .write_calls
+                    .is_multiple_of(self.inject_write_interrupted_every)
+            {
+                self.write_interrupts += 1;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR write"));
+            }
+            if self.dishonest_write_overshoot {
+                return Ok(buf.len().saturating_add(1));
+            }
+            if let Some(after) = self.return_write_zero_after
+                && self.output.len() >= after
+            {
+                if self.return_write_zero_err {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero err"));
+                }
+                return Ok(0);
+            }
+            let n = buf.len().min(self.max_write_chunk);
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush_interrupts_remaining > 0 {
+                self.flush_interrupts_remaining -= 1;
+                self.flush_interrupts_fired += 1;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR flush"));
+            }
+            Ok(())
+        }
+    }
+
+    impl InboundStream for RareEdgeStream {
+        fn begin_next_request(&mut self) -> Result<bool, GatewayError> {
+            let turn = self.begin_turns;
+            self.begin_turns += 1;
+            if self.begin_err_on_turn == Some(turn) {
+                return Err(GatewayError::TimedOut);
+            }
+            Ok(true)
+        }
+
+        fn enter_streaming_mode(&mut self) {}
+    }
+
+    let host = ExpectedLoopbackHost::ipv4_loopback(18_090).expect("host");
+    let tok = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("tok");
+    let policy = InboundSecurityPolicy::new(host, tok, 128).expect("policy");
+    let cfg = Http1Config::conservative();
+
+    // 1. ErrorKind::Interrupted on header read, body read, write, AND flush + 1-byte short
+    //    reads and 1-byte short writes across both HTTP/1.1 Keep-Alive and SSE.
+    let mut ka_stream = RareEdgeStream::new(build_shared_keepalive_sequence("127.0.0.1:18090"));
+    ka_stream.inject_read_interrupted_every = 3;
+    ka_stream.inject_write_interrupted_every = 5;
+    ka_stream.flush_interrupts_remaining = 2;
+    ka_stream.max_read_chunk = 1;
+    ka_stream.max_write_chunk = 1;
+    let ka_sum =
+        serve_http1_connection(&mut ka_stream, &policy, cfg, &ContractGatewayHandler).expect("ka");
+    assert_eq!(ka_sum.requests_handled, 3);
+    assert!(ka_stream.read_interrupts >= 5);
+    assert!(ka_stream.write_interrupts >= 5);
+    assert_eq!(ka_stream.flush_interrupts_fired, 2);
+    assert_eq!(
+        ka_stream.write_calls - ka_stream.write_interrupts,
+        ka_stream.output.len()
+    );
+    assert_shared_keepalive_contract_response(&ka_stream.response_text());
+
+    let sse_req = format!(
+        "GET /stream HTTP/1.1\r\nHost: 127.0.0.1:18090\r\nAuthorization: Bearer {SHARED_BEARER}\r\n\r\n"
+    );
+    let mut sse_stream = RareEdgeStream::new(sse_req.as_bytes().to_vec());
+    sse_stream.max_write_chunk = 1;
+    sse_stream.inject_write_interrupted_every = 7;
+    sse_stream.flush_interrupts_remaining = 1;
+    let sse_sum = serve_http1_connection(&mut sse_stream, &policy, cfg, &ContractGatewayHandler)
+        .expect("sse");
+    assert_eq!(sse_sum.requests_handled, 1);
+    assert!(sse_stream.write_interrupts >= 2);
+    assert_eq!(sse_stream.flush_interrupts_fired, 1);
+    assert_shared_sse_contract_response(&sse_stream.response_text());
+
+    // 2. WriteZero (both Ok(0) and Err(WriteZero)) fails closed on send_response and begin_sse.
+    let single_get = format!(
+        concat!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:18090\r\n",
+            "Authorization: Bearer {t}\r\nConnection: close\r\n\r\n"
+        ),
+        t = SHARED_BEARER
+    );
+    for (raw_req, return_err) in [
+        (single_get.as_bytes(), false),
+        (single_get.as_bytes(), true),
+        (sse_req.as_bytes(), false),
+    ] {
+        let mut wz = RareEdgeStream::new(raw_req.to_vec());
+        wz.max_write_chunk = 8;
+        wz.return_write_zero_after = Some(8);
+        wz.return_write_zero_err = return_err;
+        assert_eq!(
+            serve_http1_connection(&mut wz, &policy, cfg, &ContractGatewayHandler).unwrap_err(),
+            GatewayError::Io(io::ErrorKind::WriteZero)
+        );
+    }
+
+    // 3. begin_next_request -> Err on turn 0 propagates directly; on turn 2 propagates in
+    //    serve_http1_connection while preserving turn-1 stats in serve_gateway_sequential.
+    let mut b0 = RareEdgeStream::new(single_get.as_bytes().to_vec());
+    b0.begin_err_on_turn = Some(0);
+    assert_eq!(
+        serve_http1_connection(&mut b0, &policy, cfg, &ContractGatewayHandler).unwrap_err(),
+        GatewayError::TimedOut
+    );
+    let mut b1 = RareEdgeStream::new(build_shared_keepalive_sequence("127.0.0.1:18090"));
+    b1.begin_err_on_turn = Some(1);
+    assert_eq!(
+        serve_http1_connection(&mut b1, &policy, cfg, &ContractGatewayHandler).unwrap_err(),
+        GatewayError::TimedOut
+    );
+    assert!(b1.response_text().starts_with("HTTP/1.1 200 OK\r\n"));
+
+    // 4. Dishonest InboundStream::write / Read::read returning n > buf.len() fail closed with
+    //    GatewayError::Io(InvalidData) and zero slice panics.
+    let mut bad_w = RareEdgeStream::new(single_get.as_bytes().to_vec());
+    bad_w.dishonest_write_overshoot = true;
+    assert_eq!(
+        serve_http1_connection(&mut bad_w, &policy, cfg, &ContractGatewayHandler).unwrap_err(),
+        GatewayError::Io(io::ErrorKind::InvalidData)
+    );
+    let post_body = format!(
+        concat!(
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:18090\r\n",
+            "Authorization: Bearer {t}\r\nContent-Length: 8\r\n\r\n12345678"
+        ),
+        t = SHARED_BEARER
+    );
+    let mut bad_r = RareEdgeStream::new(post_body.into_bytes());
+    bad_r.dishonest_read_overshoot = true;
+    assert_eq!(
+        serve_http1_connection(&mut bad_r, &policy, cfg, &ContractGatewayHandler).unwrap_err(),
+        GatewayError::Io(io::ErrorKind::InvalidData)
+    );
+
+    // 5. serve_gateway_sequential fires request_shutdown on accept_next() -> Err.
+    struct SequentialAcceptErrPort {
+        host: ExpectedLoopbackHost,
+        shutdown_called: AtomicBool,
+        step: AtomicUsize,
+        first_req: Vec<u8>,
+    }
+
+    impl InboundGatewayPort for SequentialAcceptErrPort {
+        type Stream = RareEdgeStream;
+
+        fn expected_host(&self) -> ExpectedLoopbackHost {
+            self.host
+        }
+
+        fn accept_next(&self) -> Result<InboundAccept<Self::Stream>, GatewayError> {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let mut s = RareEdgeStream::new(self.first_req.clone());
+                s.begin_err_on_turn = Some(1);
+                Ok(InboundAccept::Connection(s))
+            } else {
+                Err(GatewayError::Io(io::ErrorKind::BrokenPipe))
+            }
+        }
+
+        fn request_shutdown(&self) {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+        }
+
+        fn is_shutdown(&self) -> bool {
+            self.shutdown_called.load(Ordering::SeqCst)
+        }
+    }
+
+    let seq_port = SequentialAcceptErrPort {
+        host,
+        shutdown_called: AtomicBool::new(false),
+        step: AtomicUsize::new(0),
+        first_req: build_shared_keepalive_sequence("127.0.0.1:18090"),
+    };
+    assert_eq!(
+        serve_gateway_sequential(&seq_port, &policy, cfg, &ContractGatewayHandler).unwrap_err(),
+        GatewayError::Io(io::ErrorKind::BrokenPipe)
+    );
+    assert!(seq_port.is_shutdown());
+
+    // 6. serve_gateway_threaded: deterministic zero-sleep Barrier + Condvar synchronization proves
+    //    that when accept_next() returns Err while a worker is actively mid-request,
+    //    request_shutdown() fires BEFORE the worker is released and serve_gateway_threaded joins
+    //    the worker cleanly (0 hangs, 0 thread leaks) before propagating the exact accept Err.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::{Barrier, Condvar, Mutex};
+
+        struct BarrierSync {
+            worker_entered: Barrier,
+            shutdown_pair: (Mutex<bool>, Condvar),
+            worker_completed: AtomicBool,
+        }
+
+        struct ThreadedAcceptErrPort {
+            host: ExpectedLoopbackHost,
+            sync: Arc<BarrierSync>,
+            step: AtomicUsize,
+            req: Vec<u8>,
+        }
+
+        impl InboundGatewayPort for ThreadedAcceptErrPort {
+            type Stream = RareEdgeStream;
+
+            fn expected_host(&self) -> ExpectedLoopbackHost {
+                self.host
+            }
+
+            fn accept_next(&self) -> Result<InboundAccept<Self::Stream>, GatewayError> {
+                match self.step.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(InboundAccept::Connection(RareEdgeStream::new(
+                        self.req.clone(),
+                    ))),
+                    1 => {
+                        // Deterministically wait until worker 1 is executing inside handle().
+                        self.sync.worker_entered.wait();
+                        Err(GatewayError::Io(io::ErrorKind::BrokenPipe))
+                    }
+                    _ => Ok(InboundAccept::Shutdown),
+                }
+            }
+
+            fn request_shutdown(&self) {
+                let (lock, cv) = &self.sync.shutdown_pair;
+                let mut flag = lock.lock().expect("lock");
+                *flag = true;
+                cv.notify_all();
+            }
+
+            fn is_shutdown(&self) -> bool {
+                *self.sync.shutdown_pair.0.lock().expect("lock")
+            }
+        }
+
+        struct BarrierHandler {
+            sync: Arc<BarrierSync>,
+        }
+
+        impl GatewayHandler for BarrierHandler {
+            fn handle<S: InboundStream>(
+                &self,
+                req: &GatewayRequest<'_>,
+                responder: &mut GatewayResponder<'_, S>,
+            ) -> Result<(), GatewayError> {
+                let _g = req.auth_guard();
+                // Signal accept thread that this worker is live mid-request.
+                self.sync.worker_entered.wait();
+                // Block deterministically until serve_gateway_threaded invokes request_shutdown().
+                let (lock, cv) = &self.sync.shutdown_pair;
+                let mut flag = lock.lock().expect("lock");
+                while !*flag {
+                    flag = cv.wait(flag).expect("cv wait");
+                }
+                drop(flag);
+                self.sync.worker_completed.store(true, Ordering::SeqCst);
+                responder.send_response_and_close(200, "OK", "text/plain", &[], b"drained")
+            }
+        }
+
+        let sync = Arc::new(BarrierSync {
+            worker_entered: Barrier::new(2),
+            shutdown_pair: (Mutex::new(false), Condvar::new()),
+            worker_completed: AtomicBool::new(false),
+        });
+        let t_port = ThreadedAcceptErrPort {
+            host,
+            sync: Arc::clone(&sync),
+            step: AtomicUsize::new(0),
+            req: single_get.into_bytes(),
+        };
+        let t_tok = ConfinedInboundBearerToken::from_str_checked(SHARED_BEARER).expect("tok");
+        let t_pol = Arc::new(InboundSecurityPolicy::new(host, t_tok, 128).expect("pol"));
+        let err = serve_gateway_threaded(
+            &t_port,
+            t_pol,
+            cfg,
+            Arc::new(BarrierHandler {
+                sync: Arc::clone(&sync),
+            }),
+        )
+        .expect_err("accept_next Err must propagate after shutdown and worker join");
+        assert_eq!(err, GatewayError::Io(io::ErrorKind::BrokenPipe));
+        assert!(t_port.is_shutdown());
+        assert!(
+            sync.worker_completed.load(Ordering::SeqCst),
+            "serve_gateway_threaded must join active worker before returning accept Err"
+        );
+    }
+}

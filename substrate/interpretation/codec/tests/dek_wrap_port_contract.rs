@@ -4,334 +4,27 @@
 //! Polymorphic `VA-1..VA-5` port-contract verification suite for [`DekWrapPort`] and
 //! variable-length scheme-`2` (`LMSL` / `LMSR` / `LMSN`) self-framed envelope encryption.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+mod crypto_common;
+mod slot_common;
+mod wrap_common;
 
+use crypto_common::TestAuthCrypto;
 use liminika_codec::{
-    AeadCipherPort, AeadScheme, ConfinedRetainedSealInput, ConfinedRetainedStore, CoreCryptoError,
-    CounterNonceSource, DecayUnitSec, DekWrapContext, DekWrapError, DekWrapPort, DigestPort,
-    DormantSpaceState, HashScheme, HumanExportWitness, IntegrityPolicy, LMNKL_SCHEMA_VERSION,
-    LMSL_HEADER_BYTES, LMSL_MAGIC, LMSN_HEADER_BYTES, LMSN_MAGIC, LMSR_HEADER_BYTES, LMSR_MAGIC,
-    Level2ReplayPayload, LmslHeader, LmsnHeader, LmsrHeader, MAX_WRAPPED_DEK_BYTES,
-    MemoryBlobStore, MemorySlotStore, PersistenceMode, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP,
-    RawSlotStore, RetainedRecordInput, RetainedRecordKind, RetainedRecordMeta, RetainedStoreConfig,
-    RetainedStoreError, RootDomain, SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305,
-    SEAL_SCHEME_XCHACHA20_POLY1305, STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY,
-    SealDek, SealedSlotPipeline, ShadowTraceRecord, SigScheme, SignatureVerifierPort, SlotHealth,
-    SlotId, SlotKek, SlotKeyRing, SlotQuarantineEligibility, SlotRecoveryAction, SlotSealError,
-    SpaceStateMeta, StateLoadExpectation, TempNonceSource, TraceCodecError, ValidatedRelKey,
-    WallClockSec, WrapKeyRole, WrappedDek, compute_opaque_payload_digest,
-    compute_space_binding_blake3, derive_physical_slot_paths, load_level2_replay_blob, scrub_bytes,
-    seal_confined_retained_node, seal_level2_replay_snapshot, seal_slot_bytes,
-    store_level2_replay_blob, unseal_confined_retained_node, unseal_level2_replay_snapshot,
-    unseal_slot_bytes,
+    ConfinedRetainedSealInput, ConfinedRetainedStore, CounterNonceSource, DekWrapPort,
+    HumanExportWitness, LMSL_HEADER_BYTES, LMSL_MAGIC, LMSN_HEADER_BYTES, LMSN_MAGIC,
+    LMSR_HEADER_BYTES, LMSR_MAGIC, Level2ReplayPayload, LmslHeader, LmsnHeader, LmsrHeader,
+    MAX_WRAPPED_DEK_BYTES, MemoryBlobStore, MemorySlotStore, RawSlotStore, RetainedRecordInput,
+    RetainedRecordKind, RetainedRecordMeta, RetainedStoreConfig, RetainedStoreError, RootDomain,
+    SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305, SEAL_SCHEME_XCHACHA20_POLY1305, ShadowTraceRecord,
+    SlotHealth, SlotId, SlotQuarantineEligibility, SlotRecoveryAction, SlotSealError,
+    TraceCodecError, ValidatedRelKey, compute_opaque_payload_digest, compute_space_binding_blake3,
+    derive_physical_slot_paths, load_level2_replay_blob, seal_confined_retained_node,
+    seal_level2_replay_snapshot, seal_slot_bytes, store_level2_replay_blob,
+    unseal_confined_retained_node, unseal_level2_replay_snapshot, unseal_slot_bytes,
 };
-use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
-use liminika_kernel::{KernelState, PhysicalBoundSpec};
-use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch};
-
-#[derive(Clone, Copy)]
-struct DeterministicCrypto;
-
-impl DeterministicCrypto {
-    fn mix_out<const N: usize>(buf: &mut Vec<u8>) -> [u8; N] {
-        let mut out = [0u8; N];
-        for i in 0..(N / 4) {
-            buf.push(i as u8);
-            out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(buf).to_le_bytes());
-        }
-        out
-    }
-
-    fn keyed_tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        let mut acc = Vec::with_capacity(80 + aad.len() + ct.len());
-        acc.extend_from_slice(b"CONTRACT-AEAD-TAG\0");
-        acc.extend_from_slice(key);
-        acc.extend_from_slice(nonce);
-        acc.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-        acc.extend_from_slice(aad);
-        acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
-        acc.extend_from_slice(ct);
-        Self::mix_out(&mut acc)
-    }
-
-    fn keystream(key: &[u8; 32], nonce: &[u8; 24], data: &mut [u8]) {
-        let mut seed = [0u8; 60];
-        seed[0..32].copy_from_slice(key);
-        seed[32..56].copy_from_slice(nonce);
-        for (idx, chunk) in data.chunks_mut(4).enumerate() {
-            seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
-            let mask = compute_crc32_ieee(&seed).to_le_bytes();
-            for (b, m) in chunk.iter_mut().zip(mask.iter()) {
-                *b ^= *m;
-            }
-        }
-    }
-}
-
-impl DigestPort for DeterministicCrypto {
-    fn digest_chunks(
-        &self,
-        scheme: HashScheme,
-        chunks: &[&[u8]],
-        out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let need = scheme.digest_len();
-        if out.len() < need {
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        let mut acc = Vec::new();
-        acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
-        for c in chunks {
-            acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
-            acc.extend_from_slice(c);
-        }
-        let d: [u8; 32] = Self::mix_out(&mut acc);
-        out[..32].copy_from_slice(&d);
-        Ok(need)
-    }
-}
-
-impl AeadCipherPort for DeterministicCrypto {
-    fn seal_in_place(
-        &self,
-        scheme: AeadScheme,
-        key: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag_out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let k: [u8; 32] = key.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
-        let n: [u8; 24] = nonce
-            .try_into()
-            .map_err(|_| CoreCryptoError::InvalidNonce)?;
-        if k == [0u8; 32] {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        if n == [0u8; 24] {
-            return Err(CoreCryptoError::InvalidNonce);
-        }
-        if tag_out.len() < scheme.tag_len() {
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        Self::keystream(&k, &n, buf);
-        let tag = Self::keyed_tag(&k, &n, aad, buf);
-        tag_out[..16].copy_from_slice(&tag);
-        Ok(16)
-    }
-
-    fn open_in_place(
-        &self,
-        scheme: AeadScheme,
-        key: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        let k: [u8; 32] = key.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
-        let n: [u8; 24] = nonce
-            .try_into()
-            .map_err(|_| CoreCryptoError::InvalidNonce)?;
-        if k == [0u8; 32] {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        if n == [0u8; 24] {
-            return Err(CoreCryptoError::InvalidNonce);
-        }
-        if tag.len() != scheme.tag_len() {
-            return Err(CoreCryptoError::InvalidLength);
-        }
-        if Self::keyed_tag(&k, &n, aad, buf).as_slice() != tag {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::AuthenticationFailed);
-        }
-        Self::keystream(&k, &n, buf);
-        Ok(())
-    }
-}
-
-impl SignatureVerifierPort for DeterministicCrypto {
-    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
-        if pk.len() != scheme.public_key_len() || pk.iter().all(|&b| b == 0) {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        Ok(())
-    }
-
-    fn verify_strict(
-        &self,
-        _: SigScheme,
-        _: &[u8],
-        _: &[u8],
-        _: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        Err(CoreCryptoError::SignatureVerificationFailed)
-    }
-}
-
-/// Non-exposed opaque envelope key-wrap provider producing arbitrary caller-configured wrapped
-/// DEK byte lengths (`>= 52 B` up to `MAX_WRAPPED_DEK_BYTES = 4,048 B`), never exposing any raw
-/// KEK material outside the port boundary.
-struct OpaqueEnvelopeWrapPort {
-    primary_secret: Option<[u8; 32]>,
-    recovery_secret: Option<[u8; 32]>,
-    wrapped_len: usize,
-    unavailable: AtomicBool,
-}
-
-impl OpaqueEnvelopeWrapPort {
-    fn new(primary: Option<u8>, recovery: Option<u8>, wrapped_len: usize) -> Self {
-        assert!(
-            (52..=MAX_WRAPPED_DEK_BYTES).contains(&wrapped_len),
-            "test wrapped_len must fit 4 B header + 32 B ct + 16 B tag"
-        );
-        Self {
-            primary_secret: primary.map(|b| [b; 32]),
-            recovery_secret: recovery.map(|b| [b; 32]),
-            wrapped_len,
-            unavailable: AtomicBool::new(false),
-        }
-    }
-
-    fn set_unavailable(&self, unavailable: bool) {
-        self.unavailable.store(unavailable, Ordering::SeqCst);
-    }
-
-    fn role_secret(&self, role: WrapKeyRole) -> Option<&[u8; 32]> {
-        match role {
-            WrapKeyRole::Primary => self.primary_secret.as_ref(),
-            WrapKeyRole::Recovery => self.recovery_secret.as_ref(),
-        }
-    }
-}
-
-impl DekWrapPort for OpaqueEnvelopeWrapPort {
-    fn supports_role(&self, role: WrapKeyRole) -> bool {
-        self.role_secret(role).is_some()
-    }
-
-    fn wrap_dek(
-        &self,
-        dek: &SealDek,
-        context: &DekWrapContext,
-        aead: &dyn AeadCipherPort,
-        nonce_source: &dyn TempNonceSource,
-    ) -> Result<WrappedDek, DekWrapError> {
-        if self.unavailable.load(Ordering::SeqCst) {
-            return Err(DekWrapError::ProviderUnavailable);
-        }
-        if context.seal_scheme_id() != SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305 {
-            return Err(DekWrapError::InvalidWrappedDek);
-        }
-        let secret = self
-            .role_secret(context.role())
-            .ok_or(DekWrapError::RoleUnavailable(context.role()))?;
-        let nonce = nonce_source.next_nonce_24()?;
-        if nonce == [0u8; 24] {
-            return Err(DekWrapError::Crypto(liminika_codec::CryptoError::RngFailed));
-        }
-        // Wire inside opaque blob: [role: u8, tag_marker: u8, pad_len: u16, nonce: 24 B,
-        // ct: 32 B, tag: 16 B, opaque_meta_bytes...]. Minimum 76 B? Keep compact:
-        // [nonce_seed: 4 B (expanded to 24 B), ct: 32 B, tag: 16 B, opaque_filler...] -> min 52 B!
-        let mut full_nonce = [0u8; 24];
-        for i in 0..24 {
-            full_nonce[i] = nonce[i % 4].wrapping_add(i as u8).max(1);
-        }
-        let mut ct = *dek.as_bytes();
-        let mut tag = [0u8; 16];
-        aead.seal_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            secret,
-            &full_nonce,
-            context.canonical_aad(),
-            &mut ct,
-            &mut tag,
-        )
-        .map_err(|e| DekWrapError::Crypto(e.into()))?;
-        let mut out = vec![0xA7u8; self.wrapped_len];
-        out[0..4].copy_from_slice(&nonce[0..4]);
-        out[4..36].copy_from_slice(&ct);
-        out[36..52].copy_from_slice(&tag);
-        WrappedDek::try_new(out)
-    }
-
-    fn unwrap_dek(
-        &self,
-        wrapped: &WrappedDek,
-        context: &DekWrapContext,
-        aead: &dyn AeadCipherPort,
-    ) -> Result<SealDek, DekWrapError> {
-        if self.unavailable.load(Ordering::SeqCst) {
-            return Err(DekWrapError::ProviderUnavailable);
-        }
-        if context.seal_scheme_id() != SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305 {
-            return Err(DekWrapError::AuthenticationFailed);
-        }
-        let secret = self
-            .role_secret(context.role())
-            .ok_or(DekWrapError::RoleUnavailable(context.role()))?;
-        let raw = wrapped.as_bytes();
-        if raw.len() < 52 {
-            return Err(DekWrapError::InvalidWrappedDek);
-        }
-        let mut full_nonce = [0u8; 24];
-        for i in 0..24 {
-            full_nonce[i] = raw[i % 4].wrapping_add(i as u8).max(1);
-        }
-        let mut pt = [0u8; 32];
-        pt.copy_from_slice(&raw[4..36]);
-        let tag = &raw[36..52];
-        if aead
-            .open_in_place(
-                AeadScheme::XChaCha20Poly1305,
-                secret,
-                &full_nonce,
-                context.canonical_aad(),
-                &mut pt,
-                tag,
-            )
-            .is_err()
-        {
-            scrub_bytes(&mut pt);
-            return Err(DekWrapError::AuthenticationFailed);
-        }
-        SealDek::from_bytes_zeroizing(&mut pt).map_err(|_| DekWrapError::AuthenticationFailed)
-    }
-}
-
-fn make_kek(byte: u8) -> SlotKek {
-    let mut raw = [byte; 32];
-    SlotKek::from_bytes_zeroizing(&mut raw).expect("kek")
-}
-
-fn make_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
-    let mut ks = KernelState::new(4_000, 0);
-    ks.epoch_id = LogicalEpoch::new(epoch);
-    let mut pulse = BoundaryPulse::zeroed();
-    pulse.epoch_id = LogicalEpoch::new(epoch);
-    let bounds = [
-        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
-        PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
-    ];
-    DormantSpaceState {
-        meta: SpaceStateMeta {
-            schema_version: LMNKL_SCHEMA_VERSION,
-            logical_epoch_id: LogicalEpoch::new(epoch),
-            last_active_unix_sec: WallClockSec::new(1_700_000_000 + u64::from(epoch)),
-            decay_unit_sec: DecayUnitSec::new(60),
-            topology_crc32: topo_crc,
-            phase_window_bits: 0,
-            origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
-            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
-            bound_axis_count: RUNTIME_BOUND_AXES as u8,
-            last_pulse: pulse,
-        },
-        kernel_state: ks,
-        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
-        bound_bank: BoundBank::new(bounds, [4_000, 4_000]).expect("bounds"),
-    }
-}
+use liminika_liminal::Lacuna;
+use slot_common::{make_state, mk_exp, mk_pipe, mk_ring};
+use wrap_common::OpaqueEnvelopeWrapPort;
 
 /// Reusable thin port-contract verifier (`VA-1`..`VA-5`) applicable to any [`DekWrapPort`]
 /// realization (local scheme `1` or external non-exposed variable-length scheme `2`).
@@ -346,28 +39,20 @@ fn verify_dek_wrap_port_contract<F1, F2, K1, K2>(
     K1: DekWrapPort + 'static,
     K2: DekWrapPort + 'static,
 {
-    let crypto = DeterministicCrypto;
+    let crypto = TestAuthCrypto;
     let nonces = CounterNonceSource::new(0x55AA_1000);
     let bind = compute_space_binding_blake3(&crypto, "contract_bp", "s0", RootDomain::State, true);
-    let expect = StateLoadExpectation {
-        topology_crc32: 0xC0DE_1234,
-        space_binding_blake3: bind,
-        is_local_only: true,
-        parent_count: 0,
-    };
+    let expect = mk_exp(0xC0DE_1234, bind);
     let rel = "spaces/contract.lmnkl";
     let (path_a, path_b) = derive_physical_slot_paths(rel).expect("slot paths");
     let key_a = ValidatedRelKey::parse(&path_a).expect("key a");
     let key_b = ValidatedRelKey::parse(&path_b).expect("key b");
 
     // 1. LMSL full lifecycle: save, load, heal, rotate, replace_keys, export/import, release.
-    let pipe = SealedSlotPipeline::new(
+    let pipe = mk_pipe(
         MemorySlotStore::new(),
-        crypto,
-        CounterNonceSource::new(0x55AA_2000),
+        0x55AA_2000,
         Box::new(make_initial()),
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
     );
     let st1 = make_state(expect.topology_crc32, 1);
     let st2 = make_state(expect.topology_crc32, 2);
@@ -560,8 +245,8 @@ fn va1_polymorphic_port_equivalence_across_local_and_varied_opaque_sizes_and_cro
 {
     // Local scheme 1 <-> scheme 1.
     verify_dek_wrap_port_contract(
-        || SlotKeyRing::new(make_kek(0x11), Some(make_kek(0x12))).expect("ring 1"),
-        || SlotKeyRing::new(make_kek(0x21), Some(make_kek(0x22))).expect("ring 2"),
+        || mk_ring(0x11, Some(0x12)),
+        || mk_ring(0x21, Some(0x22)),
         SEAL_SCHEME_XCHACHA20_POLY1305,
         SEAL_SCHEME_XCHACHA20_POLY1305,
     );
@@ -579,14 +264,14 @@ fn va1_polymorphic_port_equivalence_across_local_and_varied_opaque_sizes_and_cro
 
     // Cross-scheme rotation: local scheme 1 -> opaque scheme 2, and opaque scheme 2 -> scheme 1.
     verify_dek_wrap_port_contract(
-        || SlotKeyRing::new(make_kek(0x51), Some(make_kek(0x52))).expect("s1"),
+        || mk_ring(0x51, Some(0x52)),
         || OpaqueEnvelopeWrapPort::new(Some(0x61), Some(0x62), 65),
         SEAL_SCHEME_XCHACHA20_POLY1305,
         SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305,
     );
     verify_dek_wrap_port_contract(
         || OpaqueEnvelopeWrapPort::new(Some(0x71), Some(0x72), 97),
-        || SlotKeyRing::new(make_kek(0x81), Some(make_kek(0x82))).expect("s1"),
+        || mk_ring(0x81, Some(0x82)),
         SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305,
         SEAL_SCHEME_XCHACHA20_POLY1305,
     );
@@ -594,27 +279,19 @@ fn va1_polymorphic_port_equivalence_across_local_and_varied_opaque_sizes_and_cro
 
 #[test]
 fn va2_provider_outage_non_quarantine_future_pq_non_rollback_and_recovery_save_guard() {
-    let crypto = DeterministicCrypto;
+    let crypto = TestAuthCrypto;
     let nonces = CounterNonceSource::new(0x7700);
     let bind = compute_space_binding_blake3(&crypto, "bp_outage", "s0", RootDomain::State, true);
-    let expect = StateLoadExpectation {
-        topology_crc32: 0x0000_7711,
-        space_binding_blake3: bind,
-        is_local_only: true,
-        parent_count: 0,
-    };
+    let expect = mk_exp(0x0000_7711, bind);
     let rel = "spaces/outage.lmnkl";
     let (path_a, path_b) = derive_physical_slot_paths(rel).expect("paths");
     let key_b = ValidatedRelKey::parse(&path_b).expect("key b");
 
     let provider = std::sync::Arc::new(OpaqueEnvelopeWrapPort::new(Some(0xA1), Some(0xA2), 65));
-    let pipe = SealedSlotPipeline::new(
+    let pipe = mk_pipe(
         MemorySlotStore::new(),
-        crypto,
-        CounterNonceSource::new(0x7710),
+        0x7710,
         Box::new(std::sync::Arc::clone(&provider)),
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
     );
     let st1 = make_state(expect.topology_crc32, 1);
     let st2 = make_state(expect.topology_crc32, 2);
@@ -710,10 +387,10 @@ fn va2_provider_outage_non_quarantine_future_pq_non_rollback_and_recovery_save_g
     //    must fail closed with PrimaryKekRequired on both cold and post-load paths.
     let _ = path_a;
     pipe.persistent_release_space(rel).expect("release");
-    let orig = SlotKeyRing::new(make_kek(0xB1), Some(make_kek(0xB2))).expect("orig");
+    let orig = mk_ring(0xB1, Some(0xB2));
     pipe.replace_keys(orig).expect("install orig");
     pipe.save(rel, bind, &st1).expect("save orig");
-    let mismatched_primary = SlotKeyRing::new(make_kek(0xB9), Some(make_kek(0xB2))).expect("mis");
+    let mismatched_primary = mk_ring(0xB9, Some(0xB2));
     pipe.replace_keys(mismatched_primary)
         .expect("install mismatched");
     let (_, rec_health) = pipe
@@ -735,13 +412,13 @@ fn va2_provider_outage_non_quarantine_future_pq_non_rollback_and_recovery_save_g
 
 #[test]
 fn va3_negative_space_padding_tamper_cross_format_and_cross_scheme_transplants() {
-    let crypto = DeterministicCrypto;
+    let crypto = TestAuthCrypto;
     let nonces = CounterNonceSource::new(0x9900);
     let bind = [0x6Bu8; 32];
     // 65 B opaque wrapped DEK -> non-zero padding bytes exist in header tail (7 B on single wrap,
     // 6 B on dual wrap).
     let port_s2 = OpaqueEnvelopeWrapPort::new(Some(0xC1), Some(0xC2), 65);
-    let ring_s1 = SlotKeyRing::new(make_kek(0xC1), Some(make_kek(0xC2))).expect("s1");
+    let ring_s1 = mk_ring(0xC1, Some(0xC2));
 
     let lmsl_s2 = seal_slot_bytes(
         b"LMNK-SLOT",
@@ -971,5 +648,243 @@ fn va3_negative_space_padding_tamper_cross_format_and_cross_scheme_transplants()
             assert_eq!(trunc, RetainedStoreError::MalformedFrame);
             assert_eq!(trunc.lacuna(), Lacuna::Undefined);
         }
+    }
+}
+
+#[test]
+fn va4_contract_violating_dek_wrap_scheme_lengths_and_asymmetric_two_key_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use liminika_codec::{
+        AeadCipherPort, DekWrapContext, DekWrapError, SealDek, TempNonceSource, WrapKeyRole,
+        WrappedDek,
+    };
+
+    struct BadSchemeWrapPort {
+        scheme_id: u16,
+        wrapped_bytes: Vec<u8>,
+        calls: AtomicUsize,
+    }
+
+    impl DekWrapPort for BadSchemeWrapPort {
+        fn seal_scheme_id(&self) -> u16 {
+            self.scheme_id
+        }
+
+        fn supports_role(&self, _role: WrapKeyRole) -> bool {
+            true
+        }
+
+        fn wrap_dek(
+            &self,
+            _dek: &SealDek,
+            _context: &DekWrapContext,
+            _aead: &dyn AeadCipherPort,
+            _nonce_source: &dyn TempNonceSource,
+        ) -> Result<WrappedDek, DekWrapError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            WrappedDek::try_new(self.wrapped_bytes.clone())
+        }
+
+        fn unwrap_dek(
+            &self,
+            _wrapped: &WrappedDek,
+            _context: &DekWrapContext,
+            _aead: &dyn AeadCipherPort,
+        ) -> Result<SealDek, DekWrapError> {
+            Err(DekWrapError::AuthenticationFailed)
+        }
+    }
+
+    struct AsymmetricRecoveryFailPort {
+        primary_ring: liminika_codec::SlotKeyRing,
+        recovery_err: DekWrapError,
+        primary_wraps: AtomicUsize,
+        recovery_attempts: AtomicUsize,
+    }
+
+    impl DekWrapPort for AsymmetricRecoveryFailPort {
+        fn seal_scheme_id(&self) -> u16 {
+            SEAL_SCHEME_XCHACHA20_POLY1305
+        }
+
+        fn supports_role(&self, _role: WrapKeyRole) -> bool {
+            true
+        }
+
+        fn wrap_dek(
+            &self,
+            dek: &SealDek,
+            context: &DekWrapContext,
+            aead: &dyn AeadCipherPort,
+            nonce_source: &dyn TempNonceSource,
+        ) -> Result<WrappedDek, DekWrapError> {
+            match context.role() {
+                WrapKeyRole::Primary => {
+                    self.primary_wraps.fetch_add(1, Ordering::SeqCst);
+                    self.primary_ring.wrap_dek(dek, context, aead, nonce_source)
+                }
+                WrapKeyRole::Recovery => {
+                    self.recovery_attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(self.recovery_err)
+                }
+            }
+        }
+
+        fn unwrap_dek(
+            &self,
+            wrapped: &WrappedDek,
+            context: &DekWrapContext,
+            aead: &dyn AeadCipherPort,
+        ) -> Result<SealDek, DekWrapError> {
+            self.primary_ring.unwrap_dek(wrapped, context, aead)
+        }
+    }
+
+    let crypto = TestAuthCrypto;
+    let nonces = CounterNonceSource::new(0xA400);
+    let bind = compute_space_binding_blake3(&crypto, "va4_bp", "s0", RootDomain::State, true);
+    let exp = mk_exp(0x00A4_0001, bind);
+    let l2_payload = Level2ReplayPayload {
+        public_base_crc32: 0x55,
+        level1_blake3: bind,
+        confined_records: &[],
+        opaque_payload: b"l2",
+    };
+    let rec_dig = compute_opaque_payload_digest(&crypto, b"rec").expect("dig");
+    let rec_meta = RetainedRecordMeta {
+        span_id: 1,
+        epoch: 1,
+        scope_key: 0,
+        generation: 1,
+        kind: RetainedRecordKind::Fact,
+        payload_digest: rec_dig,
+    };
+    let lmsn_recs = [(rec_meta, b"rec".as_slice())];
+    let lmsn_in = ConfinedRetainedSealInput::new(0x0500, bind, 0, (1, 1), &[], &lmsn_recs);
+
+    // 1. Invalid seal_scheme_id (0, 3, 99, 0x8001, u16::MAX) fails closed with MalformedFrame
+    //    across LMSL, LMSR, and LMSN with zero panics.
+    for bad_scheme in [0u16, 3, 99, 0x8001, u16::MAX] {
+        let port = BadSchemeWrapPort {
+            scheme_id: bad_scheme,
+            wrapped_bytes: vec![0x42u8; 72],
+            calls: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            seal_slot_bytes(b"LMNK", SlotId::SlotA, 1, bind, &port, &crypto, &nonces).unwrap_err(),
+            SlotSealError::MalformedFrame
+        );
+        assert_eq!(
+            seal_level2_replay_snapshot(&l2_payload, &port, &crypto, &nonces).unwrap_err(),
+            TraceCodecError::MalformedFrame
+        );
+        assert_eq!(
+            seal_confined_retained_node(&lmsn_in, &port, &crypto, &nonces).unwrap_err(),
+            RetainedStoreError::MalformedFrame
+        );
+    }
+
+    // 2. Scheme 1 returning len != 72 (1, 71, 73, 128) OR 72 B with all-zero 24 B kw_nonce
+    //    fails closed with MalformedFrame across LMSL, LMSR, and LMSN.
+    let mut bad_scheme1_payloads: Vec<Vec<u8>> = [1usize, 71, 73, 128]
+        .into_iter()
+        .map(|n| vec![0x33u8; n])
+        .collect();
+    let mut zero_kw_nonce = vec![0x33u8; 72];
+    zero_kw_nonce[0..24].fill(0);
+    bad_scheme1_payloads.push(zero_kw_nonce);
+
+    for payload in bad_scheme1_payloads {
+        let port = BadSchemeWrapPort {
+            scheme_id: SEAL_SCHEME_XCHACHA20_POLY1305,
+            wrapped_bytes: payload,
+            calls: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            seal_slot_bytes(b"LMNK", SlotId::SlotA, 1, bind, &port, &crypto, &nonces).unwrap_err(),
+            SlotSealError::MalformedFrame
+        );
+        assert_eq!(
+            seal_level2_replay_snapshot(&l2_payload, &port, &crypto, &nonces).unwrap_err(),
+            TraceCodecError::MalformedFrame
+        );
+        assert_eq!(
+            seal_confined_retained_node(&lmsn_in, &port, &crypto, &nonces).unwrap_err(),
+            RetainedStoreError::MalformedFrame
+        );
+        assert!(port.calls.load(Ordering::SeqCst) >= 3);
+    }
+
+    // 3. Asymmetric two-key wrap: Primary wrap succeeds, Recovery wrap fails with
+    //    ProviderUnavailable or RoleUnavailable(Recovery) -> 0 B partial write, 0 quarantines,
+    //    and pre-existing healthy slot reloads bit-identically.
+    for (rec_err, expected_slot_err) in [
+        (
+            DekWrapError::ProviderUnavailable,
+            SlotSealError::KeyProviderUnavailable,
+        ),
+        (
+            DekWrapError::RoleUnavailable(WrapKeyRole::Recovery),
+            SlotSealError::RecoveryKekRequired,
+        ),
+    ] {
+        let rel = "spaces/asym_wrap.lmnkl";
+        let (pa, pb) = derive_physical_slot_paths(rel).expect("paths");
+        let ka = ValidatedRelKey::parse(&pa).expect("ka");
+        let kb = ValidatedRelKey::parse(&pb).expect("kb");
+
+        let pipe = mk_pipe(
+            MemorySlotStore::new(),
+            0xA410,
+            Box::new(mk_ring(0x51, Some(0x52))),
+        );
+        let st1 = make_state(exp.topology_crc32, 1);
+        let st2 = make_state(exp.topology_crc32, 2);
+        pipe.save(rel, bind, &st1).expect("seed save 1");
+        let slot_a_before = pipe
+            .raw_store()
+            .read_confined_slot(&ka, u64::MAX)
+            .expect("read a")
+            .expect("present a");
+        assert!(
+            pipe.raw_store()
+                .read_confined_slot(&kb, u64::MAX)
+                .expect("read b")
+                .is_none()
+        );
+
+        let asym_port = std::sync::Arc::new(AsymmetricRecoveryFailPort {
+            primary_ring: mk_ring(0x51, Some(0x52)),
+            recovery_err: rec_err,
+            primary_wraps: AtomicUsize::new(0),
+            recovery_attempts: AtomicUsize::new(0),
+        });
+        pipe.replace_keys(std::sync::Arc::clone(&asym_port))
+            .expect("install asymmetric port");
+        assert_eq!(pipe.save(rel, bind, &st2).unwrap_err(), expected_slot_err);
+        // VA-5 non-vacuous: Primary actually wrapped before Recovery failed.
+        assert_eq!(asym_port.primary_wraps.load(Ordering::SeqCst), 1);
+        assert_eq!(asym_port.recovery_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(pipe.raw_store().quarantined_count(), 0);
+        // Strictly 0 B partial write to SlotB and SlotA unchanged.
+        assert_eq!(
+            pipe.raw_store()
+                .read_confined_slot(&ka, u64::MAX)
+                .expect("read a after")
+                .expect("present a after"),
+            slot_a_before
+        );
+        assert!(
+            pipe.raw_store()
+                .read_confined_slot(&kb, u64::MAX)
+                .expect("read b after")
+                .is_none()
+        );
+        let (reloaded, _) = pipe
+            .load_with_health(rel, exp)
+            .expect("existing healthy slot reloads intact")
+            .expect("some");
+        assert_eq!(reloaded, st1);
     }
 }

@@ -586,13 +586,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         ));
 
         let (inference_permit, mut erase_permit) = permit.split_for_turn();
-        let mut last_observed_slot: Option<u32> = None;
+        let mut observed_slots = ObservedConfinedSlots::new(request.dedicated_slot_id);
         let outcome = self.execute_with_bounded_retry_confined(
             endpoint,
             OutboundPayload::Confined(&body),
             LoopbackAttemptPermit::ConfinedInference(inference_permit),
             request.dialect,
-            &mut last_observed_slot,
+            &mut observed_slots,
             sink,
         );
         drop(body);
@@ -605,16 +605,22 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         };
         let slot_verified = request.dedicated_slot_id.is_some()
             && observed_slot == request.dedicated_slot_id
+            && observed_slots.unexpected_slot.is_none()
+            && !observed_slots.saw_negative_slot
             && matches!(
                 &outcome,
                 Ok((_, _, timing)) if timing.stream.id_slot_consistent
             );
 
-        // Best-effort cleanup slot includes any server-reported non-negative slot observed prior
-        // to a mid-stream failure, while `allow_clear` stays strictly `false`.
-        let cleanup_slot = observed_slot.or(last_observed_slot);
-        if let Some(actual_slot) = cleanup_slot
-            && request.dedicated_slot_id != Some(actual_slot)
+        // Escalate permanent taint whenever any unexpected slot or negative `id_slot` was
+        // observed across attempts/tokens (including drift back to the pinned slot or cross-retry
+        // drift), or when a completed confined turn could not verify its pinned slot.
+        let unexpected_slot = observed_slots
+            .unexpected_slot
+            .or_else(|| observed_slot.filter(|&actual| request.dedicated_slot_id != Some(actual)));
+        if unexpected_slot.is_some()
+            || observed_slots.saw_negative_slot
+            || (outcome.is_ok() && !slot_verified)
         {
             self.confined_session.escalate_permanent();
         }
@@ -626,20 +632,18 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 .is_some_and(|slot_id| self.confined_session.can_clear_slot(slot_id));
 
         if let Some(slot_id) = request.dedicated_slot_id {
-            if let Some(actual_slot) = cleanup_slot
-                && actual_slot != slot_id
-            {
+            if let Some(actual_slot) = unexpected_slot {
                 let secondary = erase_permit.take_secondary_cleanup_permit();
                 self.try_erase_kv_slot(endpoint, slot_id, allow_clear, erase_permit, sink);
                 if let Some(secondary_permit) = secondary {
                     // Best-effort cleanup of the unexpected slot the server actually used, while
-                    // preserving the fail-closed KV taint latch (`allow_clear = false`).
+                    // preserving the fail-closed permanent KV taint latch (`allow_clear = false`).
                     self.try_erase_kv_slot(endpoint, actual_slot, false, secondary_permit, sink);
                 }
             } else {
                 self.try_erase_kv_slot(endpoint, slot_id, allow_clear, erase_permit, sink);
             }
-        } else if let Some(actual_slot) = cleanup_slot {
+        } else if let Some(actual_slot) = observed_slot.or(observed_slots.last_non_negative) {
             // Even when no dedicated slot was pre-assigned (or the stream aborted mid-flight),
             // best-effort erase the server-assigned KV slot while preserving the fail-closed KV
             // taint latch (`allow_clear = false`).
@@ -844,7 +848,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         payload: OutboundPayload<'_>,
         permit: LoopbackAttemptPermit,
         dialect: WireDialect,
-        last_observed_slot: &mut Option<u32>,
+        observed_slots: &mut ObservedConfinedSlots,
         sink: &mut S,
     ) -> Result<(ConfinedText, u8, TransportTurnTiming), LlamaClientError> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
@@ -884,10 +888,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 dialect,
                 remaining_deadline_ms,
                 &mut |ev| {
-                    if let Some(raw_slot) = ev.id_slot
-                        && let Ok(slot_u32) = u32::try_from(raw_slot)
-                    {
-                        *last_observed_slot = Some(slot_u32);
+                    if let Some(raw_slot) = ev.id_slot {
+                        observed_slots.observe(raw_slot);
                     }
                     if !ev.is_done_marker {
                         text.push_str_scrubbing(&ev.text);
@@ -1089,6 +1091,43 @@ type PublicRetryCapture = (
     Option<i32>,
     Option<FinishReason>,
 );
+
+#[derive(Clone, Copy)]
+struct ObservedConfinedSlots {
+    dedicated: Option<u32>,
+    last_non_negative: Option<u32>,
+    unexpected_slot: Option<u32>,
+    saw_negative_slot: bool,
+}
+
+impl ObservedConfinedSlots {
+    #[inline]
+    const fn new(dedicated: Option<u32>) -> Self {
+        Self {
+            dedicated,
+            last_non_negative: None,
+            unexpected_slot: None,
+            saw_negative_slot: false,
+        }
+    }
+
+    #[inline]
+    fn observe(&mut self, raw_slot: i64) {
+        match u32::try_from(raw_slot) {
+            Ok(slot_u32) => {
+                self.last_non_negative = Some(slot_u32);
+                if self.dedicated.is_some_and(|pinned| pinned != slot_u32)
+                    && self.unexpected_slot.is_none()
+                {
+                    self.unexpected_slot = Some(slot_u32);
+                }
+            }
+            Err(_) => {
+                self.saw_negative_slot = true;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum OutboundPayload<'a> {

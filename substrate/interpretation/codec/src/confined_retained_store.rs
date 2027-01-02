@@ -725,6 +725,9 @@ impl ConfinedRetainedStore {
             return Err(RetainedStoreError::MissingNode);
         };
         let raw = ScrubVecGuard::new(raw_bytes);
+        if (raw.len() as u64) > LMSN_MAX_SEAL_BYTES {
+            return Err(RetainedStoreError::LimitExceeded);
+        }
         let actual_digest = compute_opaque_payload_digest(digest_port, &raw)?;
         if !ct_eq_32(&actual_digest, node_digest) {
             return Err(RetainedStoreError::DigestMismatch);
@@ -930,6 +933,9 @@ impl ConfinedRetainedStore {
             return Err(RetainedStoreError::MissingNode);
         };
         let raw = ScrubVecGuard::new(raw_bytes);
+        if (raw.len() as u64) > LMSN_MAX_SEAL_BYTES {
+            return Err(RetainedStoreError::LimitExceeded);
+        }
         let actual_digest = compute_opaque_payload_digest(state.digest_port, &raw)?;
         if !ct_eq_32(&actual_digest, &expected_digest) {
             return Err(RetainedStoreError::DigestMismatch);

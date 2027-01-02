@@ -87,6 +87,167 @@ fn host_telemetry_port_handles_unobserved_partial_override_and_board_projection(
 }
 
 #[test]
+fn custom_host_telemetry_port_unnormalized_and_overflow_samples_fail_closed() {
+    struct RawHostPort(HostResourceSample);
+
+    impl HostTelemetryPort for RawHostPort {
+        fn sample_host_resources(&self) -> HostResourceSample {
+            self.0
+        }
+    }
+
+    // 1. Adversarial unnormalized / zero-total / available>total / free>total samples bypass
+    //    constructors via a custom HostTelemetryPort -> sample_public_host_axis() MUST fail closed
+    //    to Lacuna::Unobserved (None) without panicking or dividing by zero.
+    let invalid_samples = [
+        HostResourceSample {
+            host_memory: HostMemorySample {
+                total_mib: Some(0),
+                available_mib: Some(0),
+            },
+            device_memory: DeviceMemorySample {
+                free_mib: Some(0),
+                total_mib: Some(0),
+            },
+            host_temp_c: None,
+        },
+        HostResourceSample {
+            host_memory: HostMemorySample {
+                total_mib: Some(0),
+                available_mib: Some(1),
+            },
+            device_memory: DeviceMemorySample {
+                free_mib: Some(1),
+                total_mib: Some(0),
+            },
+            host_temp_c: Some(55),
+        },
+        HostResourceSample {
+            host_memory: HostMemorySample {
+                total_mib: Some(100),
+                available_mib: Some(101),
+            },
+            device_memory: DeviceMemorySample {
+                free_mib: Some(200),
+                total_mib: Some(100),
+            },
+            host_temp_c: None,
+        },
+        HostResourceSample {
+            host_memory: HostMemorySample {
+                total_mib: Some(u64::MAX - 1),
+                available_mib: Some(u64::MAX),
+            },
+            device_memory: DeviceMemorySample {
+                free_mib: Some(u64::MAX),
+                total_mib: Some(u64::MAX - 1),
+            },
+            host_temp_c: None,
+        },
+    ];
+    let mut board = ShadowCompositeBoard::new(
+        ExpansionPolicy::DEFAULT,
+        ShadowAblationStage::FullTreeSearch,
+    )
+    .expect("board");
+    for sample in invalid_samples {
+        let port = RawHostPort(sample);
+        let axis = port.sample_public_host_axis();
+        assert!(axis.validate().is_ok());
+        assert_eq!(axis.ram_total_mib, None);
+        assert_eq!(axis.ram_used_mib, None);
+        assert_eq!(axis.device_mem_total_mib, None);
+        assert_eq!(axis.device_mem_used_mib, None);
+        assert_eq!(axis.observed_headroom_q7, None);
+        assert_eq!(axis.effective_headroom_q7(), None);
+        assert!(!axis.has_control_signal());
+        let step = board
+            .step_public(
+                &CompositeTurnRequest {
+                    ablation_stage: Some(ShadowAblationStage::FullTreeSearch),
+                    host_axis: Some(axis),
+                    ..CompositeTurnRequest::default()
+                },
+                &NullContextProvider,
+            )
+            .expect("board handles unobserved fallback");
+        assert!(!step.pressure_contracted());
+        assert_eq!(step.effective_plan.expand_width_cap(), 4);
+    }
+
+    // 2. u64::MAX and tiny-total boundary cases never panic, never overflow, and keep MiB fields
+    //    safely None when exceeding u32::MAX while computing bounded Q0.7 headroom (0..=128).
+    for (free, total, expected_hr) in [
+        (0u64, 1u64, 0u8),
+        (1, 1, 128),
+        (0, u64::MAX, 0),
+        (
+            1_024,
+            u64::MAX,
+            derive_device_mem_headroom_q7(1_024, u32::MAX),
+        ),
+        (u64::MAX, u64::MAX, 128),
+    ] {
+        let port = RawHostPort(HostResourceSample {
+            host_memory: HostMemorySample {
+                total_mib: Some(u64::MAX),
+                available_mib: Some(free),
+            },
+            device_memory: DeviceMemorySample {
+                free_mib: Some(free),
+                total_mib: Some(total),
+            },
+            host_temp_c: None,
+        });
+        let axis = port.sample_public_host_axis();
+        assert!(axis.validate().is_ok());
+        assert_eq!(axis.ram_total_mib, None);
+        assert_eq!(axis.ram_used_mib, None);
+        assert_eq!(axis.observed_headroom_q7, Some(expected_hr));
+        assert!(expected_hr <= 128);
+        if total > u64::from(u32::MAX) {
+            assert_eq!(axis.device_mem_total_mib, None);
+            assert_eq!(axis.device_mem_used_mib, None);
+        } else {
+            assert_eq!(axis.device_mem_total_mib, Some(total as u32));
+        }
+    }
+
+    // 3. Mixed valid + invalid axes isolate faults per axis: invalid host_memory collapses to
+    //    None WITHOUT erasing valid device_memory headroom, and OverrideHostTelemetry normalizes.
+    let mixed = RawHostPort(HostResourceSample {
+        host_memory: HostMemorySample {
+            total_mib: Some(512),
+            available_mib: Some(1_024),
+        },
+        device_memory: DeviceMemorySample {
+            free_mib: Some(600),
+            total_mib: Some(8_192),
+        },
+        host_temp_c: Some(72),
+    });
+    let mixed_axis = mixed.sample_public_host_axis();
+    assert_eq!(mixed_axis.ram_total_mib, None);
+    assert_eq!(mixed_axis.ram_used_mib, None);
+    assert_eq!(mixed_axis.device_mem_total_mib, Some(8_192));
+    assert_eq!(mixed_axis.device_mem_used_mib, Some(7_592));
+    assert_eq!(
+        mixed_axis.observed_headroom_q7,
+        Some(derive_device_mem_headroom_q7(600, 8_192))
+    );
+    assert_eq!(mixed_axis.host_temp_c, Some(72));
+
+    let wrapped = OverrideHostTelemetry::wrap(mixed).with_host_memory(HostMemorySample {
+        total_mib: Some(16_384),
+        available_mib: Some(4_096),
+    });
+    let wrapped_axis = wrapped.sample_public_host_axis();
+    assert_eq!(wrapped_axis.ram_total_mib, Some(16_384));
+    assert_eq!(wrapped_axis.ram_used_mib, Some(12_288));
+    assert_eq!(wrapped_axis.device_mem_total_mib, Some(8_192));
+}
+
+#[test]
 fn public_retained_stats_snapshot_tracks_4d_rollups_and_isolates_confined_zone_inv09() {
     let backend = WasmDeterministicCryptoBackend;
     let store = MemoryBlobStore::new();
