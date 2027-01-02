@@ -73,11 +73,16 @@ impl StreamTransport for TcpLoopbackTransport {
         }
         let mut stopwatch = MonotonicStopwatch::start_with_deadline_ms(effective_deadline_ms)?;
         let connect_res = match params.permit {
-            LoopbackAttemptPermit::Public(p) => self.connector.connect_with_permit_within(
-                params.endpoint,
-                p,
-                Some(effective_deadline_ms),
-            ),
+            LoopbackAttemptPermit::Public(p) => {
+                if !p.is_public_only() {
+                    return Err(LlamaClientError::FailClosedAborted);
+                }
+                self.connector.connect_with_permit_within(
+                    params.endpoint,
+                    p,
+                    Some(effective_deadline_ms),
+                )
+            }
             LoopbackAttemptPermit::ConfinedInference(p) => self
                 .connector
                 .connect_confined_primary_within(params.endpoint, p, Some(effective_deadline_ms)),

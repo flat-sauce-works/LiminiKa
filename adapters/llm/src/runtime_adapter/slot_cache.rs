@@ -840,6 +840,9 @@ impl LlmSlotCache {
                 kind: std::io::ErrorKind::NotFound,
                 slot: Some(slot),
             })?;
+        if raw.len() > MAX_LMNKC_BYTES {
+            return Err(map_storage_err(StorageError::LimitExceeded, Some(slot)));
+        }
 
         let payload_crc32 = compute_crc32_ieee(&raw);
         let decoded = match CalibrationProfile::decode(&raw, &self.expected_fingerprint) {
@@ -1245,5 +1248,81 @@ mod tests {
             .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
             .expect("reload confined lmnkc");
         assert!(loaded.is_confined());
+    }
+
+    #[test]
+    fn oversized_raw_slot_store_return_fails_closed_with_io_invalid_data_before_decode() {
+        struct OversizedKeyStore;
+
+        impl RawSlotStore for OversizedKeyStore {
+            fn read_confined_slot(
+                &self,
+                _rel_key: &liminika_runtime::ValidatedRelKey,
+                _max_bytes: u64,
+            ) -> Result<Option<Vec<u8>>, StorageError> {
+                Ok(Some(vec![0x5Au8; MAX_LMNKC_BYTES + 16]))
+            }
+
+            fn write_confined_slot_atomic(
+                &self,
+                _rel_key: &liminika_runtime::ValidatedRelKey,
+                _bytes: &[u8],
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn write_confined_slot_create_new(
+                &self,
+                _rel_key: &liminika_runtime::ValidatedRelKey,
+                _bytes: &[u8],
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn quarantine_corrupt(&self, _rel_key: &liminika_runtime::ValidatedRelKey) {}
+
+            fn delete_slot(
+                &self,
+                _rel_key: &liminika_runtime::ValidatedRelKey,
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+
+            fn sweep_orphan_temps(
+                &self,
+                _rel_key: &liminika_runtime::ValidatedRelKey,
+            ) -> Result<usize, StorageError> {
+                Ok(0)
+            }
+        }
+
+        let geom = RopeGeometry {
+            layout: RopeLayout::HalfSplit,
+            head_dim: 8,
+            rotary_dim: 8,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            num_layers: 1,
+        };
+        let fp = CalibrationFingerprint::new(0xBC, [0u8; 32], &["probe"], geom);
+        let mut cache = LlmSlotCache::new(
+            Box::new(OversizedKeyStore),
+            fp,
+            SlotMatchConfig::default(),
+            4,
+        );
+        cache
+            .register_confined_slot(ExecutorSlotId(1), "confined/oversized.lmnkc")
+            .expect("register");
+        let err = cache
+            .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
+            .expect_err("oversized slot store return must fail closed");
+        assert!(matches!(
+            err,
+            LlmRuntimeError::Io {
+                kind: std::io::ErrorKind::InvalidData,
+                slot: Some(ExecutorSlotId(1)),
+            }
+        ));
     }
 }

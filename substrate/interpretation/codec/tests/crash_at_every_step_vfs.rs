@@ -16,184 +16,36 @@
 //!    `step_kernel` clearances, `EgressPermit`, `VerifiedLaunchPermit`, and
 //!    `LoopbackConfinedPermit`.
 
+mod crypto_common;
+mod slot_common;
+mod wrap_common;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use crypto_common::{TestAuthCrypto, make_kek};
 use liminika_codec::{
-    AeadCipherPort, AeadScheme, BaseArtifactPolicy, ConfinedRetainedStore, CoreCryptoError,
-    CounterNonceSource, DecayUnitSec, DekWrapPort, DigestPort, DormantSpaceState, EgressPermit,
-    HashScheme, HumanExportWitness, IntegrityPolicy, LMNKL_SCHEMA_VERSION, LMSN_MAX_SEAL_BYTES,
-    LocalBlobStore, LoopbackConfinedPermit, NetError, PathCollisionIndex, PersistenceMode,
-    ProcessError, PublicRetainedStore, RUNTIME_BOUND_AXES, RUNTIME_TRACE_CAP, RawSlotStore,
-    RetainedRecordInput, RetainedRecordKind, RetainedStoreConfig, RetainedStoreError, RootDomain,
-    STATE_META_FLAG_EVER_CONFIDENTIAL, STATE_META_FLAG_LOCAL_ONLY, SealedSlotPipeline, SigScheme,
-    SignatureVerifierPort, SlotHealth, SlotId, SlotKek, SlotKeyRing, SlotSealError, SpaceStateMeta,
-    StateLoadExpectation, StorageError, VerifiedLaunchPermit, WallClockSec,
-    compute_space_binding_blake3, confined_retained_blob_key, derive_physical_slot_paths,
-    is_orphan_temp_for_target, public_retained_blob_key, scrub_bytes, scrub_vec_capacity,
+    BaseArtifactPolicy, ConfinedRetainedStore, CounterNonceSource, EgressPermit,
+    HumanExportWitness, LMSN_MAX_SEAL_BYTES, LocalBlobStore, LoopbackConfinedPermit, NetError,
+    PathCollisionIndex, ProcessError, PublicRetainedStore, RawSlotStore, RetainedRecordInput,
+    RetainedRecordKind, RetainedStoreConfig, RetainedStoreError, RootDomain, SlotHealth, SlotId,
+    SlotSealError, StorageError, VerifiedLaunchPermit, compute_space_binding_blake3,
+    confined_retained_blob_key, derive_physical_slot_paths, is_orphan_temp_for_target,
+    public_retained_blob_key, scrub_vec_capacity,
 };
-use liminika_core::{BoundBank, TraceBank, compute_crc32_ieee};
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
     LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy,
     SpaceTopology, step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_EXTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, PolicyTag, PortObservation,
-    Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks,
+    LACUNA_CODE_EXTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, PolicyTag, PortObservation, Q7_MAX,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, ScopeMasks,
 };
-
-#[derive(Clone, Copy)]
-struct DeterministicAuthCrypto;
-
-impl DeterministicAuthCrypto {
-    fn crc_out<const N: usize>(acc: &mut Vec<u8>) -> [u8; N] {
-        let mut out = [0u8; N];
-        for i in 0..(N / 4) {
-            acc.push(i as u8);
-            out[i * 4..(i + 1) * 4].copy_from_slice(&compute_crc32_ieee(acc).to_le_bytes());
-        }
-        out
-    }
-
-    fn keyed_tag(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        let mut acc = Vec::with_capacity(80 + aad.len() + ct.len());
-        acc.extend_from_slice(b"VFS-AUTH-TAG-V1\0");
-        acc.extend_from_slice(key);
-        acc.extend_from_slice(nonce);
-        acc.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-        acc.extend_from_slice(aad);
-        acc.extend_from_slice(&(ct.len() as u64).to_le_bytes());
-        acc.extend_from_slice(ct);
-        Self::crc_out(&mut acc)
-    }
-
-    fn apply_keystream(key: &[u8; 32], nonce: &[u8; 24], buf: &mut [u8]) {
-        let mut seed = [0u8; 60];
-        seed[0..32].copy_from_slice(key);
-        seed[32..56].copy_from_slice(nonce);
-        for (idx, chunk) in buf.chunks_mut(4).enumerate() {
-            seed[56..60].copy_from_slice(&(idx as u32).to_le_bytes());
-            let mask = compute_crc32_ieee(&seed).to_le_bytes();
-            for (b, m) in chunk.iter_mut().zip(mask.iter()) {
-                *b ^= *m;
-            }
-        }
-    }
-
-    fn validate_kn(
-        key: &[u8],
-        nonce: &[u8],
-        buf: &mut [u8],
-    ) -> Result<([u8; 32], [u8; 24]), CoreCryptoError> {
-        let Ok(k) = <[u8; 32]>::try_from(key) else {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidKey);
-        };
-        let Ok(n) = <[u8; 24]>::try_from(nonce) else {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidNonce);
-        };
-        if k.iter().all(|&b| b == 0) {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        if n == [0u8; 24] {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidNonce);
-        }
-        Ok((k, n))
-    }
-}
-
-impl DigestPort for DeterministicAuthCrypto {
-    fn digest_chunks(
-        &self,
-        scheme: HashScheme,
-        chunks: &[&[u8]],
-        out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let need = scheme.digest_len();
-        if out.len() < need {
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        let mut acc = Vec::new();
-        acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
-        for c in chunks {
-            acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
-            acc.extend_from_slice(c);
-        }
-        let digest: [u8; 32] = Self::crc_out(&mut acc);
-        out[..32].copy_from_slice(&digest);
-        Ok(need)
-    }
-}
-
-impl AeadCipherPort for DeterministicAuthCrypto {
-    fn seal_in_place(
-        &self,
-        scheme: AeadScheme,
-        k: &[u8],
-        n: &[u8],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag_out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let (k_arr, n_arr) = Self::validate_kn(k, n, buf)?;
-        if tag_out.len() < scheme.tag_len() {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        Self::apply_keystream(&k_arr, &n_arr, buf);
-        let tag = Self::keyed_tag(&k_arr, &n_arr, aad, buf);
-        tag_out[..16].copy_from_slice(&tag);
-        Ok(16)
-    }
-
-    fn open_in_place(
-        &self,
-        scheme: AeadScheme,
-        k: &[u8],
-        n: &[u8],
-        aad: &[u8],
-        buf: &mut [u8],
-        tag: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        let (k_arr, n_arr) = Self::validate_kn(k, n, buf)?;
-        if tag.len() != scheme.tag_len() {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::InvalidLength);
-        }
-        if Self::keyed_tag(&k_arr, &n_arr, aad, buf).as_slice() != tag {
-            scrub_bytes(buf);
-            return Err(CoreCryptoError::AuthenticationFailed);
-        }
-        Self::apply_keystream(&k_arr, &n_arr, buf);
-        Ok(())
-    }
-}
-
-impl SignatureVerifierPort for DeterministicAuthCrypto {
-    fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
-        let arr: &[u8; 32] = pk.try_into().map_err(|_| CoreCryptoError::InvalidKey)?;
-        if pk.len() != scheme.public_key_len() || arr.iter().all(|&b| b == 0) {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        Ok(())
-    }
-
-    fn verify_strict(
-        &self,
-        _: SigScheme,
-        _: &[u8],
-        _: &[u8],
-        _: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        Err(CoreCryptoError::SignatureVerificationFailed)
-    }
-}
+use slot_common::{make_state, mk_exp, mk_pipe, mk_ring};
+use wrap_common::OpaqueEnvelopeWrapPort;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaultMode {
@@ -462,75 +314,19 @@ impl LocalBlobStore for FaultInjectingStore {
     }
 }
 
-type FaultPipe =
-    SealedSlotPipeline<FaultInjectingStore, DeterministicAuthCrypto, CounterNonceSource>;
-
-fn make_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
-    let mut ks = KernelState::new(4_000, 0);
-    ks.epoch_id = LogicalEpoch::new(epoch);
-    let mut pulse = BoundaryPulse::zeroed();
-    pulse.epoch_id = LogicalEpoch::new(epoch);
-    let bounds = [
-        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
-        PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
-    ];
-    DormantSpaceState {
-        meta: SpaceStateMeta {
-            schema_version: LMNKL_SCHEMA_VERSION,
-            logical_epoch_id: LogicalEpoch::new(epoch),
-            last_active_unix_sec: WallClockSec::new(1_700_000_000 + u64::from(epoch)),
-            decay_unit_sec: DecayUnitSec::new(60),
-            topology_crc32: topo_crc,
-            phase_window_bits: 0,
-            origin_flags: STATE_META_FLAG_LOCAL_ONLY | STATE_META_FLAG_EVER_CONFIDENTIAL,
-            last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
-            bound_axis_count: RUNTIME_BOUND_AXES as u8,
-            last_pulse: pulse,
-        },
-        kernel_state: ks,
-        trace_bank: TraceBank::<RUNTIME_TRACE_CAP>::empty(),
-        bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
-    }
-}
-
-fn make_kek(byte: u8) -> SlotKek {
-    let mut raw = [byte; 32];
-    SlotKek::from_bytes_zeroizing(&mut raw).expect("kek")
-}
-
-fn mk_ring(primary: u8, recovery: Option<u8>) -> SlotKeyRing {
-    SlotKeyRing::new(make_kek(primary), recovery.map(make_kek)).expect("keyring")
-}
-
-fn mk_pipe(store: FaultInjectingStore, nonce: u64, keys: Box<dyn DekWrapPort>) -> FaultPipe {
-    SealedSlotPipeline::new(
-        store,
-        DeterministicAuthCrypto,
-        CounterNonceSource::new(nonce),
-        keys,
-        PersistenceMode::Persistent,
-        IntegrityPolicy::RequireContentHash,
-    )
-}
-
 #[test]
 fn sealed_slot_pipeline_crash_at_every_step_atomicity_and_recovery() {
     let rel = "spaces/crash_slot.lmnkl";
     let (slot_a, slot_b) = derive_physical_slot_paths(rel).expect("slot paths");
     let crc = 0x51A7_C0DE;
     let bind = compute_space_binding_blake3(
-        &DeterministicAuthCrypto,
+        &TestAuthCrypto,
         "crash_vfs",
         "crash_slot",
         RootDomain::State,
         true,
     );
-    let expect = StateLoadExpectation {
-        topology_crc32: crc,
-        space_binding_blake3: bind,
-        is_local_only: true,
-        parent_count: 0,
-    };
+    let expect = mk_exp(crc, bind);
 
     // Baseline seeded with 3 alternating saves (SlotA=1, SlotB=2, SlotA=3).
     let base_store = FaultInjectingStore::new();
@@ -763,7 +559,7 @@ fn sealed_slot_pipeline_crash_at_every_step_atomicity_and_recovery() {
 
 #[test]
 fn public_retained_store_crash_at_every_step_rollup_and_watermark() {
-    let crypto = DeterministicAuthCrypto;
+    let crypto = TestAuthCrypto;
     let domain = 0x8000_C001u64;
     let cfg = RetainedStoreConfig {
         leaf_record_capacity: 2,
@@ -910,7 +706,7 @@ fn public_retained_store_crash_at_every_step_rollup_and_watermark() {
 #[test]
 fn confined_retained_store_crash_at_every_step_lmsn_and_depth3_purge() {
     const CANARY: &[u8] = b"CONFINED_VFS_SECRET_CANARY_9821";
-    let crypto = DeterministicAuthCrypto;
+    let crypto = TestAuthCrypto;
     let nonces = CounterNonceSource::new(0xBEEF_CAFE_0001);
     let kek = make_kek(0x7A);
     let space_bind = [0x55u8; 32];
@@ -1198,124 +994,18 @@ fn capability_negative_space_and_monotonic_attenuation_exhaustive() {
     assert!(clean.take_secondary_cleanup_permit().is_none());
 }
 
-struct OpaqueCrashWrapPort {
-    primary_seed: u8,
-    recovery_seed: u8,
-    wrapped_len: usize,
-    unavailable: std::sync::atomic::AtomicBool,
-}
-
-impl OpaqueCrashWrapPort {
-    fn new(primary_seed: u8, recovery_seed: u8, wrapped_len: usize) -> Self {
-        Self {
-            primary_seed,
-            recovery_seed,
-            wrapped_len,
-            unavailable: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    fn secret(&self, role: liminika_codec::WrapKeyRole) -> [u8; 32] {
-        match role {
-            liminika_codec::WrapKeyRole::Primary => [self.primary_seed; 32],
-            liminika_codec::WrapKeyRole::Recovery => [self.recovery_seed; 32],
-        }
-    }
-}
-
-impl DekWrapPort for OpaqueCrashWrapPort {
-    fn supports_role(&self, _role: liminika_codec::WrapKeyRole) -> bool {
-        true
-    }
-
-    fn wrap_dek(
-        &self,
-        dek: &liminika_codec::SealDek,
-        context: &liminika_codec::DekWrapContext,
-        aead: &dyn AeadCipherPort,
-        nonce_source: &dyn liminika_codec::TempNonceSource,
-    ) -> Result<liminika_codec::WrappedDek, liminika_codec::DekWrapError> {
-        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(liminika_codec::DekWrapError::ProviderUnavailable);
-        }
-        if context.seal_scheme_id() != liminika_codec::SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305 {
-            return Err(liminika_codec::DekWrapError::InvalidWrappedDek);
-        }
-        let secret = self.secret(context.role());
-        let nonce = nonce_source.next_nonce_24()?;
-        let mut ct = *dek.as_bytes();
-        let mut tag = [0u8; 16];
-        aead.seal_in_place(
-            AeadScheme::XChaCha20Poly1305,
-            &secret,
-            &nonce,
-            context.canonical_aad(),
-            &mut ct,
-            &mut tag,
-        )
-        .map_err(|e| liminika_codec::DekWrapError::Crypto(e.into()))?;
-        let mut out = vec![0x5Eu8; self.wrapped_len];
-        out[0..24].copy_from_slice(&nonce);
-        out[24..56].copy_from_slice(&ct);
-        out[56..72].copy_from_slice(&tag);
-        liminika_codec::WrappedDek::try_new(out)
-    }
-
-    fn unwrap_dek(
-        &self,
-        wrapped: &liminika_codec::WrappedDek,
-        context: &liminika_codec::DekWrapContext,
-        aead: &dyn AeadCipherPort,
-    ) -> Result<liminika_codec::SealDek, liminika_codec::DekWrapError> {
-        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(liminika_codec::DekWrapError::ProviderUnavailable);
-        }
-        if context.seal_scheme_id() != liminika_codec::SEAL_SCHEME_OPAQUE_WRAP_XCHACHA20_POLY1305 {
-            return Err(liminika_codec::DekWrapError::AuthenticationFailed);
-        }
-        let secret = self.secret(context.role());
-        let raw = wrapped.as_bytes();
-        if raw.len() < 72 {
-            return Err(liminika_codec::DekWrapError::InvalidWrappedDek);
-        }
-        let mut pt = [0u8; 32];
-        pt.copy_from_slice(&raw[24..56]);
-        if aead
-            .open_in_place(
-                AeadScheme::XChaCha20Poly1305,
-                &secret,
-                &raw[0..24],
-                context.canonical_aad(),
-                &mut pt,
-                &raw[56..72],
-            )
-            .is_err()
-        {
-            scrub_bytes(&mut pt);
-            return Err(liminika_codec::DekWrapError::AuthenticationFailed);
-        }
-        liminika_codec::SealDek::from_bytes_zeroizing(&mut pt)
-            .map_err(|_| liminika_codec::DekWrapError::AuthenticationFailed)
-    }
-}
-
 #[test]
 fn va2_scheme2_variable_wrap_crash_at_every_step_rotation_and_lmsn_recovery() {
     let rel = "spaces/crash_s2.lmnkl";
     let crc = 0x52A7_C0DE;
     let bind = compute_space_binding_blake3(
-        &DeterministicAuthCrypto,
+        &TestAuthCrypto,
         "crash_s2_bp",
         "s2",
         RootDomain::State,
         true,
     );
-    let exp = StateLoadExpectation {
-        topology_crc32: crc,
-        space_binding_blake3: bind,
-        is_local_only: true,
-        parent_count: 0,
-    };
+    let exp = mk_exp(crc, bind);
     let st1 = make_state(crc, 1);
     let st2 = make_state(crc, 2);
 
@@ -1324,8 +1014,8 @@ fn va2_scheme2_variable_wrap_crash_at_every_step_rotation_and_lmsn_recovery() {
     for mode in [FaultMode::TransientSingle, FaultMode::HardPowerCut] {
         for cut_step in 1u64..=8 {
             let store = FaultInjectingStore::new();
-            let old_k = Arc::new(OpaqueCrashWrapPort::new(0x11, 0x12, 75));
-            let new_k = Arc::new(OpaqueCrashWrapPort::new(0x21, 0x22, 91));
+            let old_k = Arc::new(OpaqueEnvelopeWrapPort::new(Some(0x11), Some(0x12), 75));
+            let new_k = Arc::new(OpaqueEnvelopeWrapPort::new(Some(0x21), Some(0x22), 91));
             let pipe = mk_pipe(
                 store.clone(),
                 0x8800 + cut_step,
@@ -1373,20 +1063,16 @@ fn va2_scheme2_variable_wrap_crash_at_every_step_rotation_and_lmsn_recovery() {
 
     // 2. ProviderUnavailable during load never quarantines healthy scheme-2 slots.
     let store = FaultInjectingStore::new();
-    let provider = Arc::new(OpaqueCrashWrapPort::new(0x31, 0x32, 75));
+    let provider = Arc::new(OpaqueEnvelopeWrapPort::new(Some(0x31), Some(0x32), 75));
     let pipe = mk_pipe(store.clone(), 0x9000, Box::new(Arc::clone(&provider)));
     pipe.save(rel, bind, &st1).expect("save 1");
     pipe.save(rel, bind, &st2).expect("save 2");
-    provider
-        .unavailable
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    provider.set_unavailable(true);
     assert_eq!(
         pipe.load_with_health(rel, exp).unwrap_err(),
         SlotSealError::KeyProviderUnavailable
     );
-    provider
-        .unavailable
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    provider.set_unavailable(false);
     let (loaded, _) = pipe
         .load_with_health(rel, exp)
         .expect("reload after outage")
@@ -1419,8 +1105,8 @@ fn va2_scheme2_variable_wrap_crash_at_every_step_rotation_and_lmsn_recovery() {
                     },
                     &blob_store,
                     &*provider,
-                    &DeterministicAuthCrypto,
-                    &DeterministicAuthCrypto,
+                    &TestAuthCrypto,
+                    &TestAuthCrypto,
                     &nonces,
                 )
                 .unwrap_err();
@@ -1439,8 +1125,8 @@ fn va2_scheme2_variable_wrap_crash_at_every_step_rotation_and_lmsn_recovery() {
                 },
                 &blob_store,
                 &*provider,
-                &DeterministicAuthCrypto,
-                &DeterministicAuthCrypto,
+                &TestAuthCrypto,
+                &TestAuthCrypto,
                 &nonces,
             )
             .expect("retry append succeeds atomically");
@@ -1454,8 +1140,8 @@ fn va2_scheme2_variable_wrap_crash_at_every_step_rotation_and_lmsn_recovery() {
             &[root.0],
             &blob_store,
             &*provider,
-            &DeterministicAuthCrypto,
-            &DeterministicAuthCrypto,
+            &TestAuthCrypto,
+            &TestAuthCrypto,
         )
         .expect("expand scheme 2");
     assert_eq!(batch.len(), 4);

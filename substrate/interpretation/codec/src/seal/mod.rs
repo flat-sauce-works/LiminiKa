@@ -92,18 +92,23 @@ pub fn compute_space_binding_blake3(
     let name_len = (space_name.len() as u64).to_le_bytes();
     let dom_zone = [domain.code(), u8::from(is_local_only)];
     let mut out = [0u8; 32];
-    let _ = digest_port.digest_chunks(
-        HashScheme::Blake3,
-        &[
-            DOMAIN_SPACE_BIND,
-            &scope_len,
-            blueprint_scope.as_bytes(),
-            &name_len,
-            space_name.as_bytes(),
-            &dom_zone,
-        ],
-        &mut out,
-    );
+    if !matches!(
+        digest_port.digest_chunks(
+            HashScheme::Blake3,
+            &[
+                DOMAIN_SPACE_BIND,
+                &scope_len,
+                blueprint_scope.as_bytes(),
+                &name_len,
+                space_name.as_bytes(),
+                &dom_zone,
+            ],
+            &mut out,
+        ),
+        Ok(32)
+    ) {
+        crate::state_store::scrub_bytes(&mut out);
+    }
     out
 }
 

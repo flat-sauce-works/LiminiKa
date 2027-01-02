@@ -419,7 +419,13 @@ impl ConfinedByteBuffer {
                     self.scrub_and_reset();
                     return Err(GatewayError::MalformedRequest);
                 }
-                Ok(n) => read_total += n,
+                Ok(n) => {
+                    if n > len - read_total {
+                        self.scrub_and_reset();
+                        return Err(GatewayError::Io(std::io::ErrorKind::InvalidData));
+                    }
+                    read_total += n;
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err)
                     if matches!(

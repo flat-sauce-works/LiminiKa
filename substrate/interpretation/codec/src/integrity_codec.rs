@@ -693,6 +693,10 @@ pub fn seal_container_sections_with_port(
     let sig_env_opt = match signing_key {
         Some(kp) => {
             let sig_scheme = kp.scheme();
+            let pk = kp.verifying_key_bytes();
+            if pk.len() != sig_scheme.public_key_len() || pk.iter().all(|&b| b == 0) {
+                return Err(IntegrityError::InvalidKey);
+            }
             let msg = build_container_sig_message(
                 &pseudo_header,
                 hash_scheme,

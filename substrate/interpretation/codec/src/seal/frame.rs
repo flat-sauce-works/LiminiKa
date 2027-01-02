@@ -414,6 +414,9 @@ pub fn unseal_slot_bytes(
     keys: &dyn DekWrapPort,
     aead: &dyn AeadCipherPort,
 ) -> Result<UnsealedSlot, SlotSealError> {
+    if (frame_bytes.len() as u64) > super::LMSL_MAX_FRAME_BYTES {
+        return Err(SlotSealError::MalformedFrame);
+    }
     let frame = classify_seal_frame(
         Unclassified::new(frame_bytes),
         SealFramePolicy::for_lmsl(min_seal_scheme),

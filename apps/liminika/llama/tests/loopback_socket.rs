@@ -652,3 +652,44 @@ fn real_loopback_public_stable_prefix_kv_sharing_safe_rewind_and_confined_invali
     assert_eq!(client.active_public_prefix_digest(), None);
     server.join().expect("prefix server join");
 }
+
+#[test]
+fn tcp_loopback_transport_direct_calls_reject_non_public_egress_permit() {
+    use liminika_llama::{EgressPermit, LoopbackAttemptPermit, SsePostParams, StreamControl};
+
+    let mint_non_public = || {
+        let action = common::step_for_action_clearance(liminika_liminal::PolicyTag::NONE, 0)
+            .expect("action clearance");
+        EgressPermit::from_action_clearance(action, common::TEST_TOPOLOGY_CRC32, false)
+            .expect("non-public egress permit")
+    };
+
+    let ep = loopback_target_to_endpoint(LoopbackTarget::ipv4_loopback(9).expect("target"))
+        .expect("endpoint");
+    let mut transport = TcpLoopbackTransport::new(LoopbackTransportConfig::conservative());
+
+    assert_eq!(
+        transport
+            .post_public_slot_erase(ep, 0, None, mint_non_public())
+            .unwrap_err(),
+        LlamaClientError::FailClosedAborted
+    );
+    assert_eq!(
+        transport
+            .execute_sse_post(
+                SsePostParams {
+                    endpoint: ep,
+                    path: "/completion",
+                    body: b"{}",
+                    auth: None,
+                    permit: LoopbackAttemptPermit::Public(mint_non_public()),
+                    dialect: WireDialect::NativeCompletion,
+                    max_response_bytes: 4_096,
+                    remaining_deadline_ms: Some(1_000),
+                },
+                &mut |_| Ok(StreamControl::Continue),
+            )
+            .unwrap_err(),
+        LlamaClientError::FailClosedAborted
+    );
+}

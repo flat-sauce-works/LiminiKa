@@ -11,167 +11,30 @@
 //!   permanently wedging 4-way rollups.
 //! - Two-layer Depth-3 purge retirement preventing zero-binding `LMSN` sealing after RAM erasure.
 
+mod crypto_common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crypto_common::{TestAuthCrypto, make_kek};
 use liminika_codec::retained_checkpoint::public_retained_watermark_key;
 use liminika_codec::{
     AeadCipherPort, BaseArtifactError, BaseArtifactPolicy, ConfinedRetainedSealInput,
     ConfinedRetainedStore, CounterNonceSource, CryptoError, DigestPort, IntegrityError,
-    LocalBlobStore, MemoryBlobStore, PUBLIC_KEY_BYTES, PublicRetainedSigner, PublicRetainedStore,
-    RetainedRecordInput, RetainedRecordKind, RetainedRecordMeta, RetainedStoreConfig,
-    RetainedStoreError, SIGNATURE_BYTES, SignatureVerifierPort, SigningKeyPort, SlotKek,
-    StorageError, VerifyingPublicKey, compute_opaque_payload_digest, public_retained_blob_key,
-    seal_confined_retained_node,
+    LMSN_MAX_SEAL_BYTES, LMSR_MAX_FRAME_BYTES, Level2ReplayPayload, LocalBlobStore,
+    MemoryBlobStore, PUBLIC_KEY_BYTES, PUBLIC_RETAINED_LEAF_MAX_BYTES, PublicRetainedSigner,
+    PublicRetainedStore, RetainedRecordInput, RetainedRecordKind, RetainedRecordMeta,
+    RetainedStoreConfig, RetainedStoreError, RootDomain, SIGNATURE_BYTES, SigningKeyPort, SlotId,
+    SlotKeyRing, StorageError, TempNonceSource, TraceCodecError, VerifyingPublicKey,
+    compute_opaque_payload_digest, compute_space_binding_blake3, load_level2_replay_blob,
+    pack_lmnk_bytes_to_lmnkp_with_port, public_retained_blob_key, seal_confined_retained_node,
+    seal_container_sections_with_port, seal_level2_replay_snapshot, seal_slot_bytes,
+    unseal_confined_retained_node, unseal_level2_replay_snapshot, unseal_slot_bytes,
+    verify_container_integrity_with_port, verify_lmnkb_with_port,
 };
-use liminika_core::{AeadScheme, CoreCryptoError, HashScheme, SigScheme, compute_crc32_ieee};
-
-struct StubCrypto;
-
-impl DigestPort for StubCrypto {
-    fn digest_chunks(
-        &self,
-        scheme: HashScheme,
-        chunks: &[&[u8]],
-        out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        let need = scheme.digest_len();
-        if out.len() < need {
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        out[..need].fill(0);
-        let mut h0 = 0x1122_3344u32;
-        let mut h1 = 0x5566_7788u32;
-        let mut h2 = 0x99AA_BBCCu32;
-        let mut h3 = 0xDDEE_FF01u32;
-        for (ci, &chunk) in chunks.iter().enumerate() {
-            let c = compute_crc32_ieee(chunk);
-            h0 = h0.rotate_left(5) ^ c ^ (ci as u32);
-            h1 = h1
-                .wrapping_add(c.rotate_right(3))
-                .wrapping_add(chunk.len() as u32);
-            for (bi, &b) in chunk.iter().enumerate() {
-                h2 = h2.wrapping_mul(31).wrapping_add(u32::from(b) ^ (bi as u32));
-                h3 = h3.rotate_left(7) ^ u32::from(b);
-            }
-        }
-        let words = [
-            h0,
-            h1,
-            h2,
-            h3,
-            h0 ^ h2,
-            h1 ^ h3,
-            h0.wrapping_add(h1),
-            h2 ^ h3,
-        ];
-        for (i, w) in words.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        Ok(need)
-    }
-}
-
-impl SignatureVerifierPort for StubCrypto {
-    fn validate_public_key(
-        &self,
-        scheme: SigScheme,
-        public_key: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        if public_key.len() != scheme.public_key_len() || public_key.iter().all(|&b| b == 0) {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        Ok(())
-    }
-
-    fn verify_strict(
-        &self,
-        scheme: SigScheme,
-        public_key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        self.validate_public_key(scheme, public_key)?;
-        if signature.len() != scheme.signature_len() {
-            return Err(CoreCryptoError::InvalidLength);
-        }
-        let mut digest = [0u8; 32];
-        let _ = self.digest_chunks(HashScheme::Blake3, &[public_key, message], &mut digest)?;
-        if signature[..32] != digest || signature[32..64] != digest {
-            return Err(CoreCryptoError::SignatureVerificationFailed);
-        }
-        Ok(())
-    }
-}
-
-impl AeadCipherPort for StubCrypto {
-    fn seal_in_place(
-        &self,
-        scheme: AeadScheme,
-        key: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        buffer: &mut [u8],
-        tag_out: &mut [u8],
-    ) -> Result<usize, CoreCryptoError> {
-        if key.len() != scheme.key_len() {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        if nonce.len() != scheme.nonce_len() {
-            return Err(CoreCryptoError::InvalidNonce);
-        }
-        if tag_out.len() < scheme.tag_len() {
-            return Err(CoreCryptoError::BufferTooSmall);
-        }
-        let mut ks = [0u8; 32];
-        let _ = self.digest_chunks(HashScheme::Blake3, &[b"KS", key, nonce], &mut ks)?;
-        for (i, b) in buffer.iter_mut().enumerate() {
-            *b ^= ks[i % 32] ^ (i as u8);
-        }
-        let mut tag_full = [0u8; 32];
-        let _ = self.digest_chunks(
-            HashScheme::Blake3,
-            &[b"MAC", key, nonce, aad, buffer],
-            &mut tag_full,
-        )?;
-        tag_out[..16].copy_from_slice(&tag_full[..16]);
-        Ok(16)
-    }
-
-    fn open_in_place(
-        &self,
-        scheme: AeadScheme,
-        key: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        buffer: &mut [u8],
-        tag: &[u8],
-    ) -> Result<(), CoreCryptoError> {
-        if key.len() != scheme.key_len() {
-            return Err(CoreCryptoError::InvalidKey);
-        }
-        if nonce.len() != scheme.nonce_len() {
-            return Err(CoreCryptoError::InvalidNonce);
-        }
-        if tag.len() != scheme.tag_len() {
-            return Err(CoreCryptoError::InvalidLength);
-        }
-        let mut tag_full = [0u8; 32];
-        let _ = self.digest_chunks(
-            HashScheme::Blake3,
-            &[b"MAC", key, nonce, aad, buffer],
-            &mut tag_full,
-        )?;
-        if tag_full[..16] != *tag {
-            return Err(CoreCryptoError::AuthenticationFailed);
-        }
-        let mut ks = [0u8; 32];
-        let _ = self.digest_chunks(HashScheme::Blake3, &[b"KS", key, nonce], &mut ks)?;
-        for (i, b) in buffer.iter_mut().enumerate() {
-            *b ^= ks[i % 32] ^ (i as u8);
-        }
-        Ok(())
-    }
-}
+use liminika_core::{
+    AeadScheme, CONTAINER_PROFILE_STATE, CoreCryptoError, HashScheme, SectionInput, SigScheme,
+};
+use liminika_liminal::Unclassified;
 
 struct StubSigner([u8; PUBLIC_KEY_BYTES]);
 
@@ -185,7 +48,7 @@ impl SigningKeyPort for StubSigner {
     }
 
     fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let crypto = StubCrypto;
+        let crypto = TestAuthCrypto;
         let mut digest = [0u8; 32];
         let _ = crypto
             .digest_chunks(HashScheme::Blake3, &[&self.0, message], &mut digest)
@@ -208,7 +71,7 @@ fn test_cfg(leaf_cap: usize) -> RetainedStoreConfig {
 
 #[test]
 fn signed_watermark_merge_rejects_unsigned_forgery_foreign_signer_and_unsigned_downgrade() {
-    let crypto = StubCrypto;
+    let crypto = TestAuthCrypto;
     let domain = 0x8000_0777u64;
     let trusted_key = StubSigner([0xA1u8; PUBLIC_KEY_BYTES]);
     let foreign_key = StubSigner([0xB2u8; PUBLIC_KEY_BYTES]);
@@ -374,7 +237,7 @@ fn signed_watermark_merge_rejects_unsigned_forgery_foreign_signer_and_unsigned_d
 
 #[test]
 fn duplicate_leaf_and_rollup_digests_fail_closed_before_wedging_frontier() {
-    let crypto = StubCrypto;
+    let crypto = TestAuthCrypto;
     let store = MemoryBlobStore::new();
     let domain = 0x8000_0888u64;
     let mut pub_store =
@@ -478,10 +341,9 @@ impl LocalBlobStore for FailFirstDeleteStore {
 
 #[test]
 fn confined_depth3_purge_erases_binding_and_blocks_zero_binding_sealing_and_reuse() {
-    let crypto = StubCrypto;
+    let crypto = TestAuthCrypto;
     let nonces = CounterNonceSource::new(0x5544_3322);
-    let mut raw_kek = [0x6Bu8; 32];
-    let kek = SlotKek::from_bytes_zeroizing(&mut raw_kek).expect("kek");
+    let kek = make_kek(0x6B);
     let cfg = test_cfg(1);
 
     // 1. Zero space_binding_blake3 is rejected at both store construction and raw LMSN seal entry.
@@ -603,10 +465,9 @@ fn confined_depth3_purge_erases_binding_and_blocks_zero_binding_sealing_and_reus
 #[test]
 fn confined_retained_store_rejects_tampered_blob_digest_with_digest_mismatch() {
     let store = MemoryBlobStore::new();
-    let crypto = StubCrypto;
+    let crypto = TestAuthCrypto;
     let nonces = CounterNonceSource::new(0xD16E_5700);
-    let mut raw_kek = [0xD1u8; 32];
-    let kek = SlotKek::from_bytes_zeroizing(&mut raw_kek).expect("kek");
+    let kek = make_kek(0xD1);
     let mut conf = ConfinedRetainedStore::new(0x8000_0000_0000_D16E, [0xD1u8; 32], test_cfg(1))
         .expect("confined store");
     let _ = conf
@@ -642,4 +503,517 @@ fn confined_retained_store_rejects_tampered_blob_digest_with_digest_mismatch() {
             .unwrap_err(),
         RetainedStoreError::DigestMismatch
     );
+}
+
+#[test]
+fn storage_blob_port_oversized_return_fails_closed_across_retained_and_replay() {
+    struct OversizedBlobStore {
+        extra_bytes: usize,
+        reads: AtomicUsize,
+    }
+
+    impl LocalBlobStore for OversizedBlobStore {
+        fn put_blob(
+            &self,
+            _key: &liminika_codec::ValidatedRelKey,
+            _bytes: &[u8],
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn get_blob(
+            &self,
+            _key: &liminika_codec::ValidatedRelKey,
+            max_bytes: u64,
+        ) -> Result<Option<Vec<u8>>, StorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let len = (max_bytes as usize).saturating_add(self.extra_bytes);
+            Ok(Some(vec![0xABu8; len]))
+        }
+
+        fn delete_blob(&self, _key: &liminika_codec::ValidatedRelKey) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    struct CountingDigest {
+        calls: AtomicUsize,
+    }
+
+    impl DigestPort for CountingDigest {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            TestAuthCrypto.digest_chunks(scheme, chunks, out)
+        }
+    }
+
+    let crypto = TestAuthCrypto;
+    let kek = make_kek(0x71);
+    let oversized = OversizedBlobStore {
+        extra_bytes: 64,
+        reads: AtomicUsize::new(0),
+    };
+    const {
+        assert!(PUBLIC_RETAINED_LEAF_MAX_BYTES < LMSN_MAX_SEAL_BYTES as usize);
+        assert!(LMSR_MAX_FRAME_BYTES >= LMSN_MAX_SEAL_BYTES);
+    }
+
+    // 1. PublicRetainedStore expand & watermark checkpoint fail closed on oversized LocalBlobStore.
+    let mut pub_store =
+        PublicRetainedStore::new(0x8000_9911, 0x1234, "MIT", "oversized-pub", test_cfg(1))
+            .expect("pub store");
+    let fake_digest = [0x44u8; 32];
+    assert_eq!(
+        pub_store
+            .expand_nodes(
+                &[fake_digest],
+                false,
+                &oversized,
+                &BaseArtifactPolicy::RequireContentHash,
+                &crypto,
+                &crypto,
+            )
+            .unwrap_err(),
+        RetainedStoreError::LimitExceeded
+    );
+    assert_eq!(
+        pub_store
+            .load_watermarks_checkpoint(
+                &oversized,
+                &BaseArtifactPolicy::RequireContentHash,
+                &crypto,
+                &crypto,
+            )
+            .unwrap_err(),
+        RetainedStoreError::LimitExceeded
+    );
+
+    // 2. ConfinedRetainedStore expand_nodes & inspect_node_children MUST reject oversized blobs
+    //    with LimitExceeded BEFORE invoking DigestPort (0 wasted hashing).
+    let conf = ConfinedRetainedStore::new(0x8000_9912, [0x55u8; 32], test_cfg(1)).expect("conf");
+    let counting_digest = CountingDigest {
+        calls: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        conf.inspect_node_children(&fake_digest, &oversized, &kek, &crypto, &counting_digest)
+            .unwrap_err(),
+        RetainedStoreError::LimitExceeded
+    );
+    assert_eq!(
+        conf.expand_nodes(&[fake_digest], &oversized, &kek, &crypto, &counting_digest)
+            .unwrap_err(),
+        RetainedStoreError::LimitExceeded
+    );
+    assert_eq!(
+        counting_digest.calls.load(Ordering::SeqCst),
+        0,
+        "oversized LMSN blobs must fail closed before hashing"
+    );
+
+    // 3. Level-2 LMSR replay loader fails closed with TraceCodecError::LimitExceeded.
+    assert_eq!(
+        load_level2_replay_blob(
+            &oversized,
+            "replay/oversized.lmsr",
+            0x1234,
+            [0x66u8; 32],
+            &kek,
+            &crypto,
+        )
+        .unwrap_err(),
+        TraceCodecError::LimitExceeded
+    );
+    assert!(oversized.reads.load(Ordering::SeqCst) >= 5);
+}
+
+#[test]
+fn crypto_ports_dishonest_lengths_aead_error_scrub_and_zero_nonce_contracts() {
+    struct DishonestDigest {
+        reported_len: usize,
+        scribble_byte: u8,
+        fail: bool,
+        calls: AtomicUsize,
+    }
+
+    impl DigestPort for DishonestDigest {
+        fn digest_chunks(
+            &self,
+            _scheme: HashScheme,
+            _chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            out.fill(self.scribble_byte);
+            if self.fail {
+                return Err(CoreCryptoError::UnsupportedScheme);
+            }
+            Ok(self.reported_len)
+        }
+    }
+
+    struct DishonestSigner {
+        pk: Vec<u8>,
+        sig: Vec<u8>,
+        calls: AtomicUsize,
+    }
+
+    impl SigningKeyPort for DishonestSigner {
+        fn scheme(&self) -> SigScheme {
+            SigScheme::Ed25519
+        }
+
+        fn verifying_key_bytes(&self) -> &[u8] {
+            &self.pk
+        }
+
+        fn sign_message(&self, _message: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.sig.clone())
+        }
+    }
+
+    struct DishonestAead {
+        tag_len_override: Option<usize>,
+        fail_seal: bool,
+        fail_open: bool,
+        calls: AtomicUsize,
+    }
+
+    impl AeadCipherPort for DishonestAead {
+        fn seal_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            _nonce: &[u8],
+            _aad: &[u8],
+            buffer: &mut [u8],
+            tag_out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b = b"CANARY_AEAD_LEAK"[i % 16];
+            }
+            tag_out.fill(0xEE);
+            if self.fail_seal {
+                return Err(CoreCryptoError::AuthenticationFailed);
+            }
+            Ok(self.tag_len_override.unwrap_or(16))
+        }
+
+        fn open_in_place(
+            &self,
+            _scheme: AeadScheme,
+            _key: &[u8],
+            _nonce: &[u8],
+            _aad: &[u8],
+            buffer: &mut [u8],
+            _tag: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b = b"CANARY_AEAD_LEAK"[i % 16];
+            }
+            if self.fail_open {
+                return Err(CoreCryptoError::AuthenticationFailed);
+            }
+            Ok(())
+        }
+    }
+
+    struct FaultyNonceSource {
+        mode: u8, // 0 = Err, 1 = zero_32, 2 = zero_24_first, 3 = zero_24_second
+        nonce24_calls: AtomicUsize,
+    }
+
+    impl TempNonceSource for FaultyNonceSource {
+        fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
+            if self.mode == 0 {
+                Err(CryptoError::RngFailed)
+            } else {
+                Ok([0x11u8; 16])
+            }
+        }
+
+        fn next_nonce_24(&self) -> Result<[u8; 24], CryptoError> {
+            let n = self.nonce24_calls.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                0 => Err(CryptoError::RngFailed),
+                2 => Ok([0u8; 24]),
+                3 if n >= 1 => Ok([0u8; 24]),
+                _ => Ok([(n as u8).wrapping_add(1); 24]),
+            }
+        }
+
+        fn next_random_32(&self) -> Result<[u8; 32], CryptoError> {
+            match self.mode {
+                0 => Err(CryptoError::RngFailed),
+                1 => Ok([0u8; 32]),
+                _ => Ok([0x42u8; 32]),
+            }
+        }
+    }
+
+    let crypto = TestAuthCrypto;
+    let nonces = CounterNonceSource::new(0x7000);
+    let ring = SlotKeyRing::new(make_kek(0x31), Some(make_kek(0x32))).expect("ring");
+    let bind = [0x77u8; 32];
+    let starter = "lmnk 1.0\nspace root { cadence = 1h }\n";
+
+    // 1. Dishonest DigestPort returning 0, 16, usize::MAX, or Err -> 0 panics, fail-closed,
+    //    and compute_space_binding_blake3 scrubs partial bytes to [0u8; 32].
+    let valid_sec = [SectionInput {
+        kind: 0x0101,
+        flags: 0,
+        payload: b"hello-sec",
+    }];
+    let good_container = seal_container_sections_with_port(
+        CONTAINER_PROFILE_STATE,
+        0,
+        0,
+        0,
+        &valid_sec,
+        &crypto,
+        None,
+    )
+    .expect("valid container");
+    for &(reported_len, fail) in &[
+        (0usize, false),
+        (16, false),
+        (usize::MAX, false),
+        (32, true),
+    ] {
+        let bad_dig = DishonestDigest {
+            reported_len,
+            scribble_byte: 0xCC,
+            fail,
+            calls: AtomicUsize::new(0),
+        };
+        assert!(compute_opaque_payload_digest(&bad_dig, b"abc").is_err());
+        assert!(
+            seal_container_sections_with_port(
+                CONTAINER_PROFILE_STATE,
+                0,
+                0,
+                0,
+                &valid_sec,
+                &bad_dig,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_container_integrity_with_port(
+                Unclassified::new(good_container.as_slice()),
+                &liminika_codec::IntegrityPolicy::RequireContentHash,
+                &bad_dig,
+                &crypto,
+            )
+            .is_err()
+        );
+        assert!(
+            pack_lmnk_bytes_to_lmnkp_with_port(
+                starter,
+                &[],
+                false,
+                HashScheme::Blake3,
+                &bad_dig,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            compute_space_binding_blake3(&bad_dig, "bp", "sp", RootDomain::State, true),
+            [0u8; 32],
+            "dishonest DigestPort must not leave partial scribbled bytes in space_binding_blake3"
+        );
+        assert!(bad_dig.calls.load(Ordering::SeqCst) >= 5);
+    }
+    let bad_dig_lmnkb = DishonestDigest {
+        reported_len: usize::MAX,
+        scribble_byte: 0xDD,
+        fail: false,
+        calls: AtomicUsize::new(0),
+    };
+    let pub_store_tmp = MemoryBlobStore::new();
+    let mut ps = PublicRetainedStore::new(0x8000_7777, 1, "MIT", "dig-test", test_cfg(1)).unwrap();
+    ps.append_record(
+        RetainedRecordInput {
+            span_id: 1,
+            epoch: 1,
+            scope_key: 0,
+            generation: 1,
+            kind: RetainedRecordKind::Fact,
+            payload: b"v",
+        },
+        &pub_store_tmp,
+        &crypto,
+        None,
+    )
+    .expect("append");
+    let leaf0 = ps.frontier_at_depth(0)[0].node_blake3;
+    let lmnkb_bytes = pub_store_tmp
+        .get_blob(&public_retained_blob_key(&leaf0), 65_536)
+        .unwrap()
+        .unwrap();
+    assert!(
+        verify_lmnkb_with_port(
+            Unclassified::new(lmnkb_bytes.as_slice()),
+            &BaseArtifactPolicy::RequireContentHash,
+            None,
+            &bad_dig_lmnkb,
+            &crypto,
+        )
+        .is_err()
+    );
+    assert!(bad_dig_lmnkb.calls.load(Ordering::SeqCst) >= 1);
+
+    // 2. Dishonest SigningKeyPort returning invalid sig_len or pk_len -> 0 panics, fail-closed.
+    for (pk_len, sig_len) in [
+        (32usize, 0usize),
+        (32, 32),
+        (32, 65),
+        (32, 10_000),
+        (16, 64),
+        (64, 64),
+    ] {
+        let bad_signer = DishonestSigner {
+            pk: vec![0x55u8; pk_len],
+            sig: vec![0x66u8; sig_len],
+            calls: AtomicUsize::new(0),
+        };
+        assert!(
+            seal_container_sections_with_port(
+                CONTAINER_PROFILE_STATE,
+                0,
+                0,
+                0,
+                &valid_sec,
+                &crypto,
+                Some(&bad_signer as &dyn SigningKeyPort),
+            )
+            .is_err()
+        );
+        assert!(
+            pack_lmnk_bytes_to_lmnkp_with_port(
+                starter,
+                &[],
+                false,
+                HashScheme::Blake3,
+                &crypto,
+                Some(&bad_signer as &dyn SigningKeyPort),
+            )
+            .is_err()
+        );
+    }
+
+    // 3. Dishonest AeadCipherPort: bad tag_len (0, 8, 17, usize::MAX) AND sentinel-scribble Err
+    //    on seal_in_place & open_in_place across LMSL, LMSR, LMSN (0 panics, 0 canary leaks).
+    let l2_payload = Level2ReplayPayload {
+        public_base_crc32: 0x11,
+        level1_blake3: [0x22u8; 32],
+        confined_records: &[],
+        opaque_payload: b"replay-secret",
+    };
+    let rec_dig = compute_opaque_payload_digest(&crypto, b"secret-rec").expect("dig");
+    let rec_meta = RetainedRecordMeta {
+        span_id: 1,
+        epoch: 1,
+        scope_key: 0,
+        generation: 1,
+        kind: RetainedRecordKind::Fact,
+        payload_digest: rec_dig,
+    };
+    let lmsn_recs = [(rec_meta, b"secret-rec".as_slice())];
+    let lmsn_in = ConfinedRetainedSealInput::new(0x0500, bind, 0, (1, 1), &[], &lmsn_recs);
+
+    for bad_tag in [0usize, 8, 17, usize::MAX] {
+        let aead = DishonestAead {
+            tag_len_override: Some(bad_tag),
+            fail_seal: false,
+            fail_open: false,
+            calls: AtomicUsize::new(0),
+        };
+        assert!(seal_slot_bytes(b"LMNK", SlotId::SlotA, 1, bind, &ring, &aead, &nonces).is_err());
+        assert!(seal_level2_replay_snapshot(&l2_payload, &ring, &aead, &nonces).is_err());
+        assert!(seal_confined_retained_node(&lmsn_in, &ring, &aead, &nonces).is_err());
+        assert!(aead.calls.load(Ordering::SeqCst) >= 3);
+    }
+
+    let valid_lmsl =
+        seal_slot_bytes(b"LMNK", SlotId::SlotA, 1, bind, &ring, &crypto, &nonces).expect("lmsl");
+    let valid_lmsr =
+        seal_level2_replay_snapshot(&l2_payload, &ring, &crypto, &nonces).expect("lmsr");
+    let valid_lmsn = seal_confined_retained_node(&lmsn_in, &ring, &crypto, &nonces).expect("lmsn");
+
+    let scribble_err_aead = DishonestAead {
+        tag_len_override: None,
+        fail_seal: true,
+        fail_open: true,
+        calls: AtomicUsize::new(0),
+    };
+    let e1 = seal_slot_bytes(
+        b"LMNK",
+        SlotId::SlotA,
+        1,
+        bind,
+        &ring,
+        &scribble_err_aead,
+        &nonces,
+    )
+    .unwrap_err();
+    let e2 = unseal_slot_bytes(
+        &valid_lmsl,
+        SlotId::SlotA,
+        bind,
+        1,
+        &ring,
+        &scribble_err_aead,
+    )
+    .err()
+    .expect("open lmsl must fail");
+    let e3 = unseal_level2_replay_snapshot(&valid_lmsr, 1, &ring, &scribble_err_aead).unwrap_err();
+    let e4 = unseal_confined_retained_node(
+        &valid_lmsn,
+        1,
+        0x0500,
+        &bind,
+        &ring,
+        &scribble_err_aead,
+        &crypto,
+    )
+    .unwrap_err();
+    for msg in [
+        format!("{e1} {e1:?}"),
+        format!("{e2} {e2:?}"),
+        format!("{e3} {e3:?}"),
+        format!("{e4} {e4:?}"),
+    ] {
+        assert!(!msg.contains("CANARY_AEAD_LEAK"));
+    }
+    assert!(scribble_err_aead.calls.load(Ordering::SeqCst) >= 4);
+
+    // 4. TempNonceSource returning Err, all-zero 32 B DEK, or all-zero 24 B wrap/payload nonce
+    //    fails closed across LMSL, LMSR, and LMSN.
+    for mode in [0u8, 1, 2, 3] {
+        let bad_n1 = FaultyNonceSource {
+            mode,
+            nonce24_calls: AtomicUsize::new(0),
+        };
+        let bad_n2 = FaultyNonceSource {
+            mode,
+            nonce24_calls: AtomicUsize::new(0),
+        };
+        let bad_n3 = FaultyNonceSource {
+            mode,
+            nonce24_calls: AtomicUsize::new(0),
+        };
+        assert!(seal_slot_bytes(b"LMNK", SlotId::SlotA, 1, bind, &ring, &crypto, &bad_n1).is_err());
+        assert!(seal_level2_replay_snapshot(&l2_payload, &ring, &crypto, &bad_n2).is_err());
+        assert!(seal_confined_retained_node(&lmsn_in, &ring, &crypto, &bad_n3).is_err());
+    }
 }

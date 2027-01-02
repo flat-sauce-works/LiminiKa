@@ -874,7 +874,12 @@ fn write_all_mapped<W: Write>(writer: &mut W, mut buf: &[u8]) -> Result<(), Gate
     while !buf.is_empty() {
         match writer.write(buf) {
             Ok(0) => return Err(GatewayError::Io(io::ErrorKind::WriteZero)),
-            Ok(n) => buf = &buf[n..],
+            Ok(n) => {
+                let Some(rest) = buf.get(n..) else {
+                    return Err(GatewayError::Io(io::ErrorKind::InvalidData));
+                };
+                buf = rest;
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(

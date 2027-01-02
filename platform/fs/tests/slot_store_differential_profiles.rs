@@ -432,3 +432,122 @@ fn memory_equals_fs_blob_store_differential_across_seeded_runs() {
         assert_blob_store_differential_contract(&mem, &fs, seed, 60);
     }
 }
+
+#[test]
+fn temp_nonce_source_error_and_all_zero_nonce_fail_closed_with_zero_disk_residue() {
+    use std::sync::atomic::AtomicUsize;
+
+    use liminika_codec::{CryptoError, IntegrityFailureKind, TempNonceSource};
+    use liminika_platform_fs::{write_atomic_local_file, write_atomic_secret_seed_checked};
+
+    struct FaultyTempNonce {
+        return_zero: bool,
+        calls: AtomicUsize,
+    }
+
+    impl TempNonceSource for FaultyTempNonce {
+        fn next_nonce_16(&self) -> Result<[u8; 16], CryptoError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.return_zero {
+                Ok([0u8; 16])
+            } else {
+                Err(CryptoError::RngFailed)
+            }
+        }
+
+        fn next_nonce_24(&self) -> Result<[u8; 24], CryptoError> {
+            Err(CryptoError::RngFailed)
+        }
+
+        fn next_random_32(&self) -> Result<[u8; 32], CryptoError> {
+            Err(CryptoError::RngFailed)
+        }
+    }
+
+    let expected = StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed);
+
+    for return_zero in [false, true] {
+        let dir = TempDirGuard::new(if return_zero {
+            "nonce_zero"
+        } else {
+            "nonce_err"
+        });
+        let nonce_src = FaultyTempNonce {
+            return_zero,
+            calls: AtomicUsize::new(0),
+        };
+
+        let local_target = dir.path().join("local_out.bin");
+        assert_eq!(
+            write_atomic_local_file(&local_target, b"payload", true, &nonce_src).unwrap_err(),
+            expected
+        );
+
+        let seed_target = dir.path().join("seed_out.key");
+        #[cfg(windows)]
+        let seed_err = write_atomic_secret_seed_checked(
+            &seed_target,
+            &[0x42u8; 32],
+            true,
+            &nonce_src,
+            &TestAllowAclEnforcer,
+        )
+        .unwrap_err();
+        #[cfg(not(windows))]
+        let seed_err =
+            write_atomic_secret_seed_checked(&seed_target, &[0x42u8; 32], true, &nonce_src)
+                .unwrap_err();
+        assert_eq!(seed_err, expected);
+        assert_eq!(nonce_src.calls.load(Ordering::SeqCst), 2);
+
+        let store_root = dir.path().join("slot_root");
+        #[cfg(windows)]
+        let store = FsSlotStore::new(
+            store_root.clone(),
+            Box::new(FaultyTempNonce {
+                return_zero,
+                calls: AtomicUsize::new(0),
+            }),
+            Box::new(TestAllowAclEnforcer),
+        );
+        #[cfg(not(windows))]
+        let store = FsSlotStore::new(
+            store_root.clone(),
+            Box::new(FaultyTempNonce {
+                return_zero,
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        let key = rk("spaces/slot.a.lmnkl");
+        assert_eq!(
+            store
+                .write_confined_slot_atomic(&key, b"slot-bytes")
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            store
+                .write_confined_slot_create_new(&key, b"slot-bytes")
+                .unwrap_err(),
+            expected
+        );
+
+        // Strictly zero files or temp artifacts written on disk.
+        assert!(!local_target.exists());
+        assert!(!seed_target.exists());
+        for entry in std::fs::read_dir(dir.path()).expect("read dir") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            assert!(!s.contains(".tmp."), "unexpected temp residue: {s}");
+        }
+        if store_root.join("spaces").exists() {
+            assert_eq!(
+                std::fs::read_dir(store_root.join("spaces"))
+                    .expect("read spaces")
+                    .count(),
+                0
+            );
+        }
+    }
+}

@@ -677,3 +677,529 @@ fn cross_slot_confined_erase_cannot_clear_prior_unerased_slot_taint_and_blocks_s
     );
     assert_eq!(client.transport().captured_raw_frames.len(), frames_before);
 }
+
+#[test]
+fn stream_transport_rare_edge_timing_scrub_saturation_taint_drift_and_permit_contracts() {
+    use liminika_llama::{
+        ArbiterConfig, EgressPermit, PublicArbiterSession, PublicArbitratedTurnInput,
+        PublicStreamArbiter, default_stream_arbiter_policy, default_stream_arbiter_topology,
+    };
+    use liminika_llm::packer::BudgetHint;
+
+    enum ScriptedAttempt {
+        Sse {
+            raw: Vec<u8>,
+            elapsed_ms: u32,
+        },
+        Err {
+            err: LlamaClientError,
+            elapsed_ms: u32,
+        },
+    }
+
+    struct InstrumentedTransport {
+        attempts: VecDeque<ScriptedAttempt>,
+        erase_results: VecDeque<Result<u16, LlamaClientError>>,
+        erase_slots: Vec<u32>,
+        public_erase_calls: usize,
+        sse_calls: usize,
+        last_elapsed_ms: u32,
+        clear_calls: usize,
+    }
+
+    impl InstrumentedTransport {
+        fn new() -> Self {
+            Self {
+                attempts: VecDeque::new(),
+                erase_results: VecDeque::new(),
+                erase_slots: Vec::new(),
+                public_erase_calls: 0,
+                sse_calls: 0,
+                last_elapsed_ms: 0,
+                clear_calls: 0,
+            }
+        }
+    }
+
+    impl StreamTransport for InstrumentedTransport {
+        fn last_attempt_elapsed_ms(&self) -> u32 {
+            self.last_elapsed_ms
+        }
+
+        fn clear_last_attempt_elapsed_ms(&mut self) {
+            self.clear_calls += 1;
+            self.last_elapsed_ms = 0;
+        }
+
+        fn execute_sse_post(
+            &mut self,
+            params: SsePostParams<'_>,
+            on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+        ) -> Result<TransportTurnTiming, LlamaClientError> {
+            self.sse_calls += 1;
+            let step = self
+                .attempts
+                .pop_front()
+                .ok_or(LlamaClientError::ReadTimeout)?;
+            match step {
+                ScriptedAttempt::Err { err, elapsed_ms } => {
+                    self.last_elapsed_ms = elapsed_ms;
+                    Err(err)
+                }
+                ScriptedAttempt::Sse { raw, elapsed_ms } => {
+                    self.last_elapsed_ms = elapsed_ms;
+                    let mut cursor = Cursor::new(raw);
+                    let summary = stream_http_sse(
+                        &mut cursor,
+                        params.dialect,
+                        params.max_response_bytes,
+                        on_event,
+                    )?;
+                    Ok(TransportTurnTiming {
+                        stream: summary,
+                        ttft_ms: Some(elapsed_ms),
+                        mean_itl_ms: Some(1),
+                        elapsed_ms,
+                    })
+                }
+            }
+        }
+
+        fn post_slot_erase(
+            &mut self,
+            _endpoint: LoopbackEndpoint,
+            slot_id: u32,
+            _auth: Option<&ConfinedOutboundBearerToken>,
+            _permit: liminika_runtime::LoopbackCleanupPermit,
+        ) -> Result<u16, LlamaClientError> {
+            self.erase_slots.push(slot_id);
+            self.erase_results.pop_front().unwrap_or(Ok(200))
+        }
+
+        fn post_public_slot_erase(
+            &mut self,
+            _endpoint: LoopbackEndpoint,
+            _slot_id: u32,
+            _auth: Option<&ConfinedOutboundBearerToken>,
+            _permit: EgressPermit,
+        ) -> Result<u16, LlamaClientError> {
+            self.public_erase_calls += 1;
+            Ok(200)
+        }
+    }
+
+    let mint_non_public_permit = || {
+        let action = common::step_for_action_clearance(liminika_liminal::PolicyTag::NONE, 0)
+            .expect("action clearance");
+        EgressPermit::from_action_clearance(action, common::TEST_TOPOLOGY_CRC32, false)
+            .expect("non-public egress permit")
+    };
+
+    let target = LoopbackTarget::ipv4_loopback(8080).expect("target");
+    let axis = AxisId::new(0).expect("axis");
+
+    // 1. clear_last_attempt_elapsed_ms fires on EVERY run_confined_turn exit: Ok, transport Err,
+    //    and pre-I/O ConfinedDialectUnsupported (0 bits of confined timing remain readable).
+    {
+        let mut t = InstrumentedTransport::new();
+        t.attempts.push_back(ScriptedAttempt::Sse {
+            raw: concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                "data: {\"content\":\"ok\",\"stop\":true,\"id_slot\":2}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            elapsed_ms: 777,
+        });
+        t.erase_results.push_back(Ok(200));
+        t.attempts.push_back(ScriptedAttempt::Err {
+            err: LlamaClientError::ReadTimeout,
+            elapsed_ms: 888,
+        });
+        t.erase_results.push_back(Ok(200));
+        let mut client = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut sink = CoalescingEventRing::<16>::new();
+
+        let mut conf_ok = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("secret-ok"),
+        );
+        conf_ok.dedicated_slot_id = Some(2);
+        let ok_res = client
+            .run_confined_turn(&conf_ok, mint_test_confined_permit(), &mut sink)
+            .expect("confined ok");
+        assert_eq!(ok_res.elapsed_ms, 777);
+        assert_eq!(client.transport().clear_calls, 1);
+        assert_eq!(client.transport().last_attempt_elapsed_ms(), 0);
+
+        let err_res = client
+            .run_confined_turn(&conf_ok, mint_test_confined_permit(), &mut sink)
+            .unwrap_err();
+        assert_eq!(err_res, LlamaClientError::ReadTimeout);
+        assert_eq!(client.transport().clear_calls, 2);
+        assert_eq!(client.transport().last_attempt_elapsed_ms(), 0);
+
+        let bad_openai = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            ConfinedText::new("secret-openai"),
+        );
+        assert_eq!(
+            client
+                .run_confined_turn(&bad_openai, mint_test_confined_permit(), &mut sink)
+                .unwrap_err(),
+            LlamaClientError::ConfinedDialectUnsupported
+        );
+        assert_eq!(client.transport().clear_calls, 3);
+        assert_eq!(client.transport().last_attempt_elapsed_ms(), 0);
+    }
+
+    // 2. u32::MAX saturation across retry + completion timing (both Ok and failure telemetry).
+    {
+        let mut t = InstrumentedTransport::new();
+        t.attempts.push_back(ScriptedAttempt::Err {
+            err: LlamaClientError::Http(HttpError::HttpStatus { status: 503 }),
+            elapsed_ms: u32::MAX - 5,
+        });
+        t.attempts.push_back(ScriptedAttempt::Sse {
+            raw: concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                "data: {\"content\":\"sat-ok\",\"stop\":true,\"id_slot\":0}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            elapsed_ms: 100,
+        });
+        t.attempts.push_back(ScriptedAttempt::Err {
+            err: LlamaClientError::Http(HttpError::HttpStatus { status: 503 }),
+            elapsed_ms: u32::MAX - 3,
+        });
+        t.attempts.push_back(ScriptedAttempt::Err {
+            err: LlamaClientError::ReadTimeout,
+            elapsed_ms: 50,
+        });
+        let mut client = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut sink = CoalescingEventRing::<16>::new();
+        let req = PublicCompletionRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            PublicText::new("hi"),
+        );
+        let ok = client
+            .run_public_turn(&req, mint_test_public_permit(), &mut sink)
+            .expect("saturated ok");
+        assert_eq!(ok.total_elapsed_ms, u32::MAX);
+        assert_eq!(ok.transient_retry_count, 1);
+
+        assert_eq!(
+            client
+                .run_public_turn(&req, mint_test_public_permit(), &mut sink)
+                .unwrap_err(),
+            LlamaClientError::ReadTimeout
+        );
+        let fail_tel = client
+            .last_public_failure_telemetry()
+            .expect("failure telemetry recorded");
+        assert_eq!(fail_tel.total_elapsed_ms, u32::MAX);
+    }
+
+    // 3. Mismatched slot secondary erase failure (Err(Io) and Ok(500)) -> KvTaintLatch::Permanent.
+    for sec_res in [
+        Err(LlamaClientError::Io {
+            kind: std::io::ErrorKind::BrokenPipe,
+        }),
+        Ok(500),
+    ] {
+        let mut t = InstrumentedTransport::new();
+        t.attempts.push_back(ScriptedAttempt::Sse {
+            raw: concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                "data: {\"content\":\"m\",\"stop\":true,\"id_slot\":7}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            elapsed_ms: 10,
+        });
+        t.erase_results.push_back(Ok(200));
+        t.erase_results.push_back(sec_res);
+        // Follow-up clean turn on slot 4 with matching id_slot=4 + 200 erase must NOT clear.
+        t.attempts.push_back(ScriptedAttempt::Sse {
+            raw: concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                "data: {\"content\":\"c\",\"stop\":true,\"id_slot\":4}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            elapsed_ms: 10,
+        });
+        t.erase_results.push_back(Ok(200));
+
+        let mut client = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut sink = CoalescingEventRing::<16>::new();
+        let mut req = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("secret"),
+        );
+        req.dedicated_slot_id = Some(4);
+        let r1 = client
+            .run_confined_turn(&req, mint_test_confined_permit(), &mut sink)
+            .expect("turn 1");
+        assert!(
+            r1.kv_tainted_by_confined && client.is_kv_tainted() && client.is_kv_taint_permanent()
+        );
+        assert_eq!(client.transport().erase_slots, vec![4, 7]);
+
+        let r2 = client
+            .run_confined_turn(&req, mint_test_confined_permit(), &mut sink)
+            .expect("turn 2");
+        assert!(r2.kv_tainted_by_confined && client.is_kv_taint_permanent());
+    }
+
+    // 4. Confinement regressions: drift back to pinned slot (9 -> 7), omitted id_slot, id_slot=-1,
+    //    and cross-retry drift (9 then 503 -> 7) MUST all escalate KvTaintLatch::Permanent and
+    //    cannot be cleared by a subsequent verified turn on slot 7.
+    let drift_cases: &[(&str, Vec<ScriptedAttempt>, Vec<u32>)] = &[
+        (
+            "mid-stream drift back to pinned slot (9 -> 7)",
+            vec![ScriptedAttempt::Sse {
+                raw: concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"content\":\"a\",\"stop\":false,\"id_slot\":9}\n\n",
+                    "data: {\"content\":\"b\",\"stop\":true,\"id_slot\":7}\n\n",
+                )
+                .as_bytes()
+                .to_vec(),
+                elapsed_ms: 12,
+            }],
+            vec![7, 9],
+        ),
+        (
+            "completed turn omits id_slot",
+            vec![ScriptedAttempt::Sse {
+                raw: concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"content\":\"a\",\"stop\":true}\n\n",
+                )
+                .as_bytes()
+                .to_vec(),
+                elapsed_ms: 12,
+            }],
+            vec![7],
+        ),
+        (
+            "completed turn reports id_slot = -1",
+            vec![ScriptedAttempt::Sse {
+                raw: concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    "data: {\"content\":\"a\",\"stop\":true,\"id_slot\":-1}\n\n",
+                )
+                .as_bytes()
+                .to_vec(),
+                elapsed_ms: 12,
+            }],
+            vec![7],
+        ),
+    ];
+    for (label, first_turn_attempts, expected_erases) in drift_cases {
+        let mut t = InstrumentedTransport::new();
+        for a in first_turn_attempts {
+            match a {
+                ScriptedAttempt::Sse { raw, elapsed_ms } => {
+                    t.attempts.push_back(ScriptedAttempt::Sse {
+                        raw: raw.clone(),
+                        elapsed_ms: *elapsed_ms,
+                    })
+                }
+                ScriptedAttempt::Err { err, elapsed_ms } => {
+                    t.attempts.push_back(ScriptedAttempt::Err {
+                        err: *err,
+                        elapsed_ms: *elapsed_ms,
+                    })
+                }
+            }
+        }
+        // Clean follow-up turn on pinned slot 7 with matching id_slot=7 and 200 erase.
+        t.attempts.push_back(ScriptedAttempt::Sse {
+            raw: concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                "data: {\"content\":\"ok\",\"stop\":true,\"id_slot\":7}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            elapsed_ms: 10,
+        });
+        let mut client = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut sink = CoalescingEventRing::<16>::new();
+        let mut req = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("secret"),
+        );
+        req.dedicated_slot_id = Some(7);
+        let r1 = client
+            .run_confined_turn(&req, mint_test_confined_permit(), &mut sink)
+            .expect(label);
+        assert!(
+            r1.kv_tainted_by_confined && client.is_kv_taint_permanent(),
+            "case `{label}` must latch KvTaintLatch::Permanent"
+        );
+        assert_eq!(client.transport().erase_slots, *expected_erases, "{label}");
+        let r2 = client
+            .run_confined_turn(&req, mint_test_confined_permit(), &mut sink)
+            .expect("follow-up clean turn");
+        assert!(
+            r2.kv_tainted_by_confined && client.is_kv_taint_permanent(),
+            "case `{label}` must not clear permanent taint on follow-up turn"
+        );
+    }
+
+    // Cross-retry drift: custom transport emits id_slot=9 then returns retryable 503, then retry 2
+    // succeeds with consistent id_slot=7 -> slot 9 MUST be secondary-erased & permanent latched.
+    {
+        struct CrossRetryDriftTransport {
+            attempt: usize,
+            erase_slots: Vec<u32>,
+        }
+
+        impl StreamTransport for CrossRetryDriftTransport {
+            fn execute_sse_post(
+                &mut self,
+                _params: SsePostParams<'_>,
+                on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, LlamaClientError>,
+            ) -> Result<TransportTurnTiming, LlamaClientError> {
+                self.attempt += 1;
+                if self.attempt == 1 {
+                    let mut ev = TokenEvent::default();
+                    ev.text = "partial".to_string();
+                    ev.id_slot = Some(9);
+                    let _ = on_event(ev)?;
+                    return Err(LlamaClientError::Http(HttpError::HttpStatus {
+                        status: 503,
+                    }));
+                }
+                let mut ev = TokenEvent::default();
+                ev.text = "ok".to_string();
+                ev.id_slot = Some(7);
+                let _ = on_event(ev)?;
+                Ok(TransportTurnTiming {
+                    stream: liminika_llama::StreamCompletionSummary {
+                        status: 200,
+                        events_emitted: 1,
+                        body_bytes: 2,
+                        aborted_early: false,
+                        saw_terminal_marker: true,
+                        observed_id_slot: Some(7),
+                        id_slot_consistent: true,
+                    },
+                    ttft_ms: Some(5),
+                    mean_itl_ms: Some(1),
+                    elapsed_ms: 8,
+                })
+            }
+
+            fn post_slot_erase(
+                &mut self,
+                _endpoint: LoopbackEndpoint,
+                slot_id: u32,
+                _auth: Option<&ConfinedOutboundBearerToken>,
+                _permit: liminika_runtime::LoopbackCleanupPermit,
+            ) -> Result<u16, LlamaClientError> {
+                self.erase_slots.push(slot_id);
+                Ok(200)
+            }
+
+            fn post_public_slot_erase(
+                &mut self,
+                _endpoint: LoopbackEndpoint,
+                _slot_id: u32,
+                _auth: Option<&ConfinedOutboundBearerToken>,
+                _permit: EgressPermit,
+            ) -> Result<u16, LlamaClientError> {
+                Ok(200)
+            }
+        }
+
+        let mut client = LlamaSidecarClient::new(
+            CrossRetryDriftTransport {
+                attempt: 0,
+                erase_slots: Vec::new(),
+            },
+            SidecarClientConfig::new(axis),
+        );
+        let mut sink = CoalescingEventRing::<16>::new();
+        let mut req = LoopbackConfinedRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("secret"),
+        );
+        req.dedicated_slot_id = Some(7);
+        let res = client
+            .run_confined_turn(&req, mint_test_confined_permit(), &mut sink)
+            .expect("cross-retry drift turn");
+        assert!(res.kv_tainted_by_confined && client.is_kv_taint_permanent());
+        assert_eq!(client.transport().erase_slots, vec![7, 9]);
+    }
+
+    // 5. Non-public_only EgressPermit fails closed pre-I/O across erase_public_kv_slot,
+    //    run_public_turn, and run_public_arbitrated_turn (0 transport calls).
+    {
+        let mut client =
+            LlamaSidecarClient::new(InstrumentedTransport::new(), SidecarClientConfig::new(axis));
+        let mut sink = CoalescingEventRing::<16>::new();
+        assert_eq!(
+            client
+                .erase_public_kv_slot(target, 0, mint_non_public_permit(), &mut sink)
+                .unwrap_err(),
+            LlamaClientError::FailClosedAborted
+        );
+        let pub_req = PublicCompletionRequest::new(
+            target,
+            WireDialect::NativeCompletion,
+            PublicText::new("local"),
+            PublicText::new("hi"),
+        );
+        assert_eq!(
+            client
+                .run_public_turn(&pub_req, mint_non_public_permit(), &mut sink)
+                .unwrap_err(),
+            LlamaClientError::FailClosedAborted
+        );
+        let mut arbiter = PublicStreamArbiter::new(
+            default_stream_arbiter_topology().expect("topo"),
+            default_stream_arbiter_policy(),
+            PublicArbiterSession {
+                config: ArbiterConfig::conservative(),
+                base_budget: BudgetHint::nominal(128, 128, 32),
+                anchor_locality_sig: 0,
+                requests_egress: true,
+            },
+        )
+        .expect("arbiter");
+        assert_eq!(
+            client
+                .run_public_arbitrated_turn_with_prefix(
+                    PublicArbitratedTurnInput {
+                        request: &pub_req,
+                        prefix_hint: None,
+                        candidates: &[],
+                    },
+                    &mut arbiter,
+                    mint_non_public_permit(),
+                    |_| 1,
+                    &mut sink,
+                )
+                .unwrap_err(),
+            LlamaClientError::FailClosedAborted
+        );
+        assert_eq!(client.transport().public_erase_calls, 0);
+        assert_eq!(client.transport().sse_calls, 0);
+    }
+}

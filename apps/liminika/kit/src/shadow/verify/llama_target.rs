@@ -811,6 +811,7 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
         let mut saw_confined = false;
         let mut saw_public = false;
         let mut confined_since_last_public = false;
+        let mut permanent_taint_latched = false;
         let before_confined = hits.shared_confined_interventions;
         let before_replays = hits.non_empty_level1_replays;
         let mut confined_seq = 0u64;
@@ -876,7 +877,10 @@ impl VerifyTargetPort for ShadowLlamaBridgeTarget {
                         return Err(conf_err(step, 2, 370));
                     }
                     if unresolved_probe {
-                        if !conf_res.kv_tainted_by_confined {
+                        permanent_taint_latched = true;
+                    }
+                    if unresolved_probe || permanent_taint_latched {
+                        if !conf_res.kv_tainted_by_confined || !client_b.is_kv_taint_permanent() {
                             return Err(conf_err(step, 2, 369));
                         }
                         hits.fail_closed_veto_checks =
