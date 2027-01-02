@@ -1149,4 +1149,86 @@ mod tests {
         assert_eq!(link_buf[0], 0xCC);
         assert_ne!(node_buf[0], link_buf[0]);
     }
+
+    #[test]
+    fn portable_under_local_parent_rejected_at_spec_and_blueprint_layers() {
+        use liminika_kernel::{
+            LANE_FLAG_BYPASS_OK, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
+            TOPOLOGY_FLAG_ALLOW_BYPASS,
+        };
+        use liminika_liminal::{POLICY_TAG_PINNED_GUARD, RESTRICT_PINNED, TagClause};
+        use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
+
+        let bad_spec = "lmnk 1.0\nspace local_parent {\n    zone = confined\n}\n\
+                        space portable_child {\n    parents = local_parent:1\n}\n";
+        let err = parse_and_validate_lmnk(bad_spec).unwrap_err();
+        assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
+
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            RESTRICT_PINNED,
+            PORT_ROLE_ANCHOR,
+        );
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+        topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+        let bp = GraphBlueprint {
+            spaces: vec![
+                SpaceBlueprint {
+                    name: "local_p".to_string(),
+                    parents: Vec::new(),
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: true,
+                    locality_sig_hint: 0,
+                    space_tag: 0,
+                    topology: topo,
+                    bound_specs: crate::spec_compiler::default_runtime_bounds(),
+                    residual: crate::spec_compiler::default_runtime_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "local.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: None,
+                },
+                SpaceBlueprint {
+                    name: "portable_c".to_string(),
+                    parents: vec![ParentBinding { parent: 0, port: 1 }],
+                    required_parent_mask: 0,
+                    role_flags: PORT_ROLE_SUBSPACE,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0,
+                    space_tag: 0,
+                    topology: topo,
+                    bound_specs: crate::spec_compiler::default_runtime_bounds(),
+                    residual: crate::spec_compiler::default_runtime_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "portable.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                    root_domain: None,
+                },
+            ],
+            cross_links: Vec::new(),
+        };
+        assert_eq!(
+            audit_blueprint(&bp).unwrap_err(),
+            GraphError::PortableUnderLocalParent {
+                space_index: 1,
+                parent_index: 0,
+            }
+        );
+    }
 }

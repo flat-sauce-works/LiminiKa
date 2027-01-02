@@ -3,7 +3,7 @@
 
 //! Cryptographic port backends for [`crate::shadow::verify::IntegrityVerifyTarget`]
 //! (WASM-compatible deterministic integer backend under `--no-default-features` plus real
-//! `AuditedCryptoProvider` backend under `feature = "native"`).
+//! `AuditedCryptoProvider` backend under `feature = "crypto"`).
 
 use liminika_runtime::{
     AeadCipherPort, AeadScheme, BLAKE3_DIGEST_BYTES, CoreCryptoError, CounterNonceSource,

@@ -896,7 +896,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnk",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnk_spec.rs",
         corruption_tests: &[(
-            "apps/liminika/cli/tests/spec_and_package.rs",
+            "substrate/interpretation/codec/src/spec_compiler.rs",
             "lmnk_metamorphic_canonical_and_local_order_invariance",
         )],
     },
@@ -904,7 +904,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnkp",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnkp_package.rs",
         corruption_tests: &[(
-            "apps/liminika/cli/tests/state_fault_injection.rs",
+            "substrate/interpretation/codec/src/package_tests.rs",
             "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed",
         )],
     },
@@ -920,7 +920,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnkl",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnkl_state.rs",
         corruption_tests: &[(
-            "apps/liminika/cli/tests/state_fault_injection.rs",
+            "substrate/interpretation/codec/tests/slot_seal_e2e.rs",
             "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
         )],
     },

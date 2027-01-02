@@ -24,7 +24,6 @@ use liminika_liminal::{BoundaryPulse, LogicalEpoch};
 
 use SlotId as S;
 use SlotRecoveryAction as RA;
-use SlotSealError as E;
 
 #[derive(Clone, Copy)]
 struct TestAuthCipher;
@@ -279,10 +278,10 @@ fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recov
         .unwrap();
     assert_eq!(
         pipe.save(rel, bind, &make_state(0x5555, 3)),
-        Err(E::PrimaryKekRequired)
+        Err(SlotSealError::PrimaryKekRequired)
     );
     assert_eq!(
-        E::PrimaryKekRequired.recovery_action(),
+        SlotSealError::PrimaryKekRequired.recovery_action(),
         RA::RecoveryKeyRequired
     );
 
@@ -298,7 +297,7 @@ fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recov
     );
     assert_eq!(
         pipe.heal_degraded_slot(rel, exp),
-        Err(E::PrimaryKekRequired)
+        Err(SlotSealError::PrimaryKekRequired)
     );
 
     let old_rec = SlotKeyRing::recovery_only(make_kek(0x22));
@@ -317,7 +316,7 @@ fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recov
     let rb = pipe.load_with_health(rel, exp).unwrap_err();
     assert_eq!(
         rb,
-        E::RollbackDetected {
+        SlotSealError::RollbackDetected {
             high_water: 4,
             observed: 2
         }
@@ -331,24 +330,27 @@ fn replace_keys_preserves_high_water_enforces_recovery_only_and_classifies_recov
     assert!(!a3.is_empty());
 
     assert_eq!(
-        E::TransientIo(std::io::ErrorKind::Interrupted)
+        SlotSealError::TransientIo(std::io::ErrorKind::Interrupted)
             .recovery_action()
             .to_string(),
         "retry_transient_io"
     );
     assert_eq!(
-        E::KeyUnwrapFailed.recovery_action(),
+        SlotSealError::KeyUnwrapFailed.recovery_action(),
         RA::RecoveryKeyRequired
     );
     assert_eq!(
-        E::UnsupportedSealScheme(99).recovery_action(),
+        SlotSealError::UnsupportedSealScheme(99).recovery_action(),
         RA::UnsupportedFutureScheme
     );
     assert_eq!(
-        E::StateIo(StateIoError::UnsupportedSchema(9)).recovery_action(),
+        SlotSealError::StateIo(StateIoError::UnsupportedSchema(9)).recovery_action(),
         RA::UnsupportedFutureScheme
     );
-    assert_eq!(E::NotFound.recovery_action(), RA::InvalidInputOrConfig);
+    assert_eq!(
+        SlotSealError::NotFound.recovery_action(),
+        RA::InvalidInputOrConfig
+    );
 }
 
 #[test]
@@ -394,13 +396,17 @@ fn high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
     );
     assert!(matches!(
         probe.load_with_health(rel, exp1),
-        Err(E::StateIo(StateIoError::TopologyCrcMismatch { .. }))
+        Err(SlotSealError::StateIo(
+            StateIoError::TopologyCrcMismatch { .. }
+        ))
     ));
     let mut exp_pub = mk_exp(0x9999_8888, bind);
     exp_pub.is_local_only = false;
     assert!(matches!(
         probe.load_with_health(rel, exp_pub),
-        Err(E::StateIo(StateIoError::ConfidentialDowngradeDenied))
+        Err(SlotSealError::StateIo(
+            StateIoError::ConfidentialDowngradeDenied
+        ))
     ));
     store.delete_slot(&rk(fb)).unwrap();
     assert_eq!(
@@ -438,7 +444,7 @@ fn high_water_not_poisoned_on_semantic_reject_and_save_import_monotonic() {
     assert_eq!(
         pipe.import_sealed_export(rel, lease1.as_bytes(), exp1)
             .unwrap_err(),
-        E::RollbackDetected {
+        SlotSealError::RollbackDetected {
             high_water: 3,
             observed: 1
         }
@@ -574,7 +580,9 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     assert!(!unsealed.unwrap().inner_lmnk.is_empty());
     assert!(matches!(
         pipe.load_with_health(rel, mk_exp(0xDEAD_0001, bind)),
-        Err(E::StateIo(StateIoError::TopologyCrcMismatch { .. }))
+        Err(SlotSealError::StateIo(
+            StateIoError::TopologyCrcMismatch { .. }
+        ))
     ));
 
     // 4. Payload ciphertext 1-bit flip returns SlotSealError::AuthenticationFailed, and
@@ -590,7 +598,7 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     wr(pipe.raw_store(), fb, &a_bytes);
     assert_eq!(
         pipe.load_with_health(rel, exp).unwrap_err(),
-        E::IntegrityUndefined
+        SlotSealError::IntegrityUndefined
     );
     wr(pipe.raw_store(), fa, &a_bytes);
     wr(pipe.raw_store(), fb, &b_bytes);
@@ -608,13 +616,13 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     let lb = lease.as_bytes();
     assert_eq!(
         pipe.import_sealed_export(rel, lb, exp).unwrap_err(),
-        E::AlreadyExists
+        SlotSealError::AlreadyExists
     );
     wr(pipe.raw_store(), "local/mixed_slot.b.lmnkl", &b_bytes);
     assert_eq!(
         pipe.import_sealed_export("local/mixed_slot.lmnkl", lb, exp)
             .unwrap_err(),
-        E::AlreadyExists
+        SlotSealError::AlreadyExists
     );
     let imp_r = pipe
         .import_sealed_export("local/imported.lmnkl", lb, exp)
@@ -634,4 +642,245 @@ fn slot_seal_lifecycle_heal_swap_topology_change_export_import_and_release() {
     pipe.persistent_release_space(rel).unwrap();
     assert!(pipe.load_with_health(rel, exp).unwrap().is_none());
     assert_eq!(pipe.raw_store().quarantined_count(), 0);
+}
+
+#[test]
+fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
+    use liminika_codec::{StateStoreError, decode_lmnkl_for_space_with_port};
+    use liminika_core::ContainerError;
+
+    #[derive(Debug, Default)]
+    struct LmnklFaultHits {
+        zero_trunc: usize,
+        torn_write: usize,
+        bitrot_all_bytes: usize,
+        atomic_tmp_recovery: usize,
+    }
+    impl LmnklFaultHits {
+        fn assert_all_hit(&self) -> Result<(), &'static str> {
+            if self.zero_trunc == 0
+                || self.torn_write == 0
+                || self.bitrot_all_bytes == 0
+                || self.atomic_tmp_recovery == 0
+            {
+                return Err("lmnkl fault Hit-Count Guard failed");
+            }
+            Ok(())
+        }
+    }
+
+    let topo_crc = 0x51A7_E042;
+    let bind = compute_space_binding_blake3(
+        &TestAuthCipher,
+        "fault.lmnk",
+        "space_a",
+        RootDomain::State,
+        true,
+    );
+    let exp = mk_exp(topo_crc, bind);
+    let rel = "state/space_a.lmnkl";
+    let fa = "state/space_a.a.lmnkl";
+    let pipe = mk_pipe(
+        MemorySlotStore::new(),
+        0x71,
+        Box::new(mk_ring(0xA1, Some(0xB2))),
+    );
+    let state = make_state(topo_crc, 42);
+    pipe.save_state(rel, bind, &state)
+        .expect("save healthy epoch 42");
+    let loaded = pipe
+        .load_state(rel, exp)
+        .expect("reload healthy epoch 42")
+        .expect("state present");
+    assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(42));
+
+    let mut hits = LmnklFaultHits::default();
+
+    // 1. Orphaned partial `.tmp.*` sibling must not corrupt already-committed `.a.lmnkl`.
+    wr(
+        pipe.raw_store(),
+        "state/.space_a.a.lmnkl.tmp.99999.0000000000000001",
+        b"PARTIAL_TORN_WRITE_BYTES",
+    );
+    let recovered = pipe
+        .load_state(rel, exp)
+        .expect("healthy target must survive sibling orphan tmp")
+        .expect("state present");
+    assert_eq!(recovered.meta.logical_epoch_id, LogicalEpoch::new(42));
+    hits.atomic_tmp_recovery += 1;
+
+    let valid_frame = rd(pipe.raw_store(), fa);
+    let ring = mk_ring(0xA1, Some(0xB2));
+    let unsealed = unseal_slot_bytes(&valid_frame, S::SlotA, bind, 1, &ring, &TestAuthCipher)
+        .expect("unseal valid LMSL frame");
+    let valid_inner = unsealed.inner_lmnk.clone();
+    assert!(
+        decode_lmnkl_for_space_with_port(
+            &valid_inner,
+            exp,
+            &IntegrityPolicy::RequireContentHash,
+            &TestAuthCipher,
+            &TestAuthCipher,
+        )
+        .is_ok()
+    );
+
+    // 2. 0-byte truncation (both outer LMSL and inner LMNK).
+    assert_eq!(
+        unseal_slot_bytes(&[], S::SlotA, bind, 1, &ring, &TestAuthCipher)
+            .err()
+            .unwrap(),
+        SlotSealError::MalformedFrame
+    );
+    assert!(matches!(
+        decode_lmnkl_for_space_with_port(
+            &[],
+            exp,
+            &IntegrityPolicy::RequireContentHash,
+            &TestAuthCipher,
+            &TestAuthCipher,
+        ),
+        Err(StateIoError::Integrity(
+            liminika_codec::IntegrityError::Container(ContainerError::BufferTooSmall)
+        ))
+    ));
+    hits.zero_trunc += 1;
+
+    // 3. Torn-Write across outer LMSL (header, KeyWrap[2], bucket, tag).
+    let step = (valid_frame.len() / 64).max(1);
+    let mut cut = 1usize;
+    while cut < valid_frame.len() {
+        assert!(
+            unseal_slot_bytes(
+                &valid_frame[..cut],
+                S::SlotA,
+                bind,
+                1,
+                &ring,
+                &TestAuthCipher
+            )
+            .is_err(),
+            "LMSL torn-write cut at {cut}/{} must fail closed",
+            valid_frame.len()
+        );
+        hits.torn_write += 1;
+        cut += step;
+    }
+
+    // 4. Silent Bitrot across EVERY byte of outer LMSL frame AND every byte of inner LMNK.
+    for off in 0..valid_frame.len() {
+        let mut flipped = valid_frame.clone();
+        flipped[off] ^= 1u8 << ((off % 8) as u8);
+        assert!(
+            unseal_slot_bytes(&flipped, S::SlotA, bind, 1, &ring, &TestAuthCipher).is_err(),
+            "1-bit bitrot at LMSL offset {off}/{} must be rejected",
+            valid_frame.len()
+        );
+        hits.bitrot_all_bytes += 1;
+    }
+    for off in 0..valid_inner.len() {
+        let mut flipped = valid_inner.clone();
+        flipped[off] ^= 1u8 << ((off % 8) as u8);
+        assert!(
+            decode_lmnkl_for_space_with_port(
+                &flipped,
+                exp,
+                &IntegrityPolicy::RequireContentHash,
+                &TestAuthCipher,
+                &TestAuthCipher,
+            )
+            .is_err(),
+            "1-bit bitrot at inner LMNK offset {off}/{} must be rejected",
+            valid_inner.len()
+        );
+        hits.bitrot_all_bytes += 1;
+    }
+
+    // 5. Corrupt frame in slot store fails closed through `SpaceStateStore::load_state`.
+    let mut corrupt = valid_frame;
+    corrupt[LMSL_HEADER_BYTES + 16] ^= 0x01;
+    wr(pipe.raw_store(), fa, &corrupt);
+    let err = pipe
+        .load_state(rel, exp)
+        .expect_err("corrupt .a.lmnkl must fail closed");
+    assert!(matches!(err, StateStoreError::VerificationFailed(_)));
+
+    hits.assert_all_hit().expect("lmnkl fault Hit-Count Guard");
+    assert!(LmnklFaultHits::default().assert_all_hit().is_err());
+}
+
+#[test]
+fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
+    use liminika_codec::{decode_lmnkl_for_space_with_port, encode_lmnkl_with_port};
+    use liminika_liminal::{POLICY_TAG_SECRET, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS};
+
+    let topo_crc = 0x51A7_E004;
+    let bind = compute_space_binding_blake3(
+        &TestAuthCipher,
+        "barrier.lmnk",
+        "confined",
+        RootDomain::State,
+        true,
+    );
+    let mut wrong_bind = bind;
+    wrong_bind[0] ^= 0xFF;
+
+    let mut state = make_state(topo_crc, 4);
+    state.meta.last_pulse.active_tag_mask = POLICY_TAG_SECRET;
+    state.meta.last_pulse.taint_restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    assert!(state.has_confidential_markers());
+
+    let expect_public = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_blake3: bind,
+        is_local_only: false,
+        parent_count: 0,
+    };
+    let expect_local = mk_exp(topo_crc, bind);
+    let expect_wrong_bind = mk_exp(topo_crc, wrong_bind);
+
+    let raw = encode_lmnkl_with_port(&state, &TestAuthCipher, None).expect("encode inner");
+    assert_eq!(
+        decode_lmnkl_for_space_with_port(
+            &raw,
+            expect_public,
+            &IntegrityPolicy::RequireContentHash,
+            &TestAuthCipher,
+            &TestAuthCipher,
+        )
+        .unwrap_err(),
+        StateIoError::ConfidentialDowngradeDenied
+    );
+    let ok = decode_lmnkl_for_space_with_port(
+        &raw,
+        expect_local,
+        &IntegrityPolicy::RequireContentHash,
+        &TestAuthCipher,
+        &TestAuthCipher,
+    )
+    .expect("local_only space accepts confidential state");
+    assert!(ok.has_confidential_markers());
+
+    let pipe = mk_pipe(
+        MemorySlotStore::new(),
+        0x72,
+        Box::new(mk_ring(0xA1, Some(0xB2))),
+    );
+    let rel = "local/confined.lmnkl";
+    pipe.save(rel, bind, &state)
+        .expect("save confidential slot");
+    assert_eq!(
+        pipe.load_with_health(rel, expect_public).unwrap_err(),
+        SlotSealError::StateIo(StateIoError::ConfidentialDowngradeDenied)
+    );
+    assert_eq!(
+        pipe.load_with_health(rel, expect_wrong_bind).unwrap_err(),
+        SlotSealError::SpaceBindingMismatch
+    );
+    assert_eq!(pipe.raw_store().quarantined_count(), 0);
+    let (loaded, _) = pipe
+        .load_with_health(rel, expect_local)
+        .expect("local_only reload succeeds")
+        .expect("saved state exists");
+    assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(4));
 }

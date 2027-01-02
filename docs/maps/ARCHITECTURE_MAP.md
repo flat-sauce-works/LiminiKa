@@ -25,7 +25,7 @@ flowchart TD
     AdapterShadow["Adapter Shadow liminika-shadow<br/>(std, 0 unsafe, 0 float, 0 fs, WASM, 0 ext deps, 7380 prod LOC)"]
   end
   subgraph Platform["platform/ (Environment-Isolation Capability Realization)"]
-    PlatformFs["Platform FS liminika-platform-fs<br/>(std, 0 unsafe, 0 float, 0 ext deps, 2726 prod LOC)"]
+    PlatformFs["Platform FS liminika-platform-fs<br/>(std, 0 unsafe, 0 float, 0 ext deps, 2734 prod LOC)"]
     PlatformCrypto["Platform Crypto liminika-platform-crypto<br/>(std, 0 unsafe, 0 float, 0 fs, 6 audited ext deps, 404 prod LOC)"]
     PlatformNet["Platform Net liminika-platform-net<br/>(std, 0 unsafe, 0 float, 0 fs, 0 ext deps, 1196 prod LOC)"]
     PlatformProcess["Platform Process liminika-platform-process<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1679 prod LOC)"]
@@ -36,7 +36,7 @@ flowchart TD
     AppLlama["App Llama liminika-llama<br/>(std, 0 unsafe, 0 float, 0 fs, WASM, 0 ext deps, 3417 prod LOC)"]
   end
   ToolsBench["Envelope Tool liminika-bench<br/>(std, 0 unsafe, 0 ext deps, 13021 prod LOC)"]
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 32490 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 32489 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -67,11 +67,7 @@ flowchart TD
   PlatformProcess --> Codec
   AppCli --> AppKit
   AppCli --> Runtime
-  AppCli -.->|dev| Lv2
-  AppCli -.->|dev| Lv1
-  AppCli -.->|dev| Lv0
   AppCli -.->|dev| PlatformCrypto
-  AppCli -.->|dev| PlatformFs
   AppCli -.->|dev| PlatformProcess
   AppCli -.->|dev| Spec
   AppKit --> AppLlama
@@ -112,7 +108,7 @@ flowchart TD
 | Pure Adapter (`adapters/`) | `Abstraction` | Adapter Projection | `liminika-projection` | `adapters/projection` | 1823 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Pure Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 17018 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Pure Adapter (`adapters/`) | `Interpretation` | Adapter Shadow | `liminika-shadow` | `adapters/shadow` | 7380 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Platform Layer (`platform/`) | `Realization` | Platform FS | `liminika-platform-fs` | `platform/fs` | 2726 | 0 | `std`, `0 unsafe`, `0 float` |
+| Platform Layer (`platform/`) | `Realization` | Platform FS | `liminika-platform-fs` | `platform/fs` | 2734 | 0 | `std`, `0 unsafe`, `0 float` |
 | Platform Layer (`platform/`) | `Realization` | Platform Crypto | `liminika-platform-crypto` | `platform/crypto` | 404 | 6 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Net | `liminika-platform-net` | `platform/net` | 1196 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs` |
 | Platform Layer (`platform/`) | `Realization` | Platform Process | `liminika-platform-process` | `platform/process` | 1679 | 0 | `std`, `0 unsafe`, `0 float` |
@@ -120,8 +116,8 @@ flowchart TD
 | Official App (`apps/liminika/`) | `Realization` | App Kit | `liminika-kit` | `apps/liminika/kit` | 23360 | 0 | `std`, `0 unsafe`, `0 float`, `WASM` |
 | Official App (`apps/liminika/`) | `Realization` | App Llama | `liminika-llama` | `apps/liminika/llama` | 3417 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Tooling (`xtask/`, `tools/`) | `Envelope` | Envelope Tool | `liminika-bench` | `tools/bench` | 13021 | 0 | `std`, `0 unsafe` |
-| Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 32490 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **19 crates** | — | **167449** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
+| Tooling (`xtask/`, `tools/`) | `Envelope` | Tooling | `xtask` | `xtask` | 32489 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **19 crates** | — | **167456** | — | Unidirectional 5-tier (R0/R1/R2) DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
@@ -175,13 +171,13 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R0 (Abstraction)` | `r0/liminal` | 11 |
 | `System R0 (Abstraction)` | `r0/projection` | 8 |
 | `System R1 (Interpretation)` | `ffi` | 15 |
-| `System R1 (Interpretation)` | `r1/codec` | 33 |
+| `System R1 (Interpretation)` | `r1/codec` | 34 |
 | `System R1 (Interpretation)` | `r1/ffi` | 13 |
 | `System R1 (Interpretation)` | `r1/llm` | 34 |
 | `System R1 (Interpretation)` | `r1/runtime` | 47 |
 | `System R1 (Interpretation)` | `r1/shadow` | 18 |
 | `System R1 (Interpretation)` | `r1/spec` | 6 |
-| `System R2 (Realization)` | `app/cli` | 19 |
+| `System R2 (Realization)` | `app/cli` | 13 |
 | `System R2 (Realization)` | `app/kit` | 62 |
 | `System R2 (Realization)` | `app/llama` | 18 |
 | `System R2 (Realization)` | `app/models` | 1 |
@@ -189,7 +185,7 @@ Every tracked repository file belongs deterministically to one circular path (fl
 | `System R2 (Realization)` | `r2/fs` | 8 |
 | `System R2 (Realization)` | `r2/net` | 4 |
 | `System R2 (Realization)` | `r2/process` | 5 |
-| **Total** | **32 circular paths** | **518** |
+| **Total** | **32 circular paths** | **513** |
 
 ## Polyglot Terminal Inventory (`ffi/` Only)
 
@@ -212,8 +208,8 @@ Auto-extracted directly from primary source parsers (`apps/liminika/kit/src/envi
 | `LMNK_HOME` | Layer 1 (Base) | `home_dir` | `apps/liminika/kit/src/environment_parse.rs` |
 | `LMNK_DATA_DIR` | Layer 1 (Base) | `data_dir` | `apps/liminika/kit/src/environment_parse.rs` |
 | `LMNK_STATE_DIR` | Layer 1 (Base) | `state_dir` | `apps/liminika/kit/src/environment_parse.rs` |
-| `LMNK_MODELS_DIR` | Layer 2 (`llama`) | `models_dir` | `apps/liminika/kit/src/environment_parse.rs` |
-| `LMNK_MODEL_PATH` | Layer 2 (`llama`) | `model_path` | `apps/liminika/kit/src/environment_parse.rs` |
-| `LMNK_INFERENCE_BIN` | Layer 2 (`llama`) | `inference_bin` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_MODELS_DIR` | Layer 2 (Inference) | `models_dir` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_MODEL_PATH` | Layer 2 (Inference) | `model_path` | `apps/liminika/kit/src/environment_parse.rs` |
+| `LMNK_INFERENCE_BIN` | Layer 2 (Inference) | `inference_bin` | `apps/liminika/kit/src/environment_parse.rs` |
 | `LMNK_ABI_MANIFEST` | FFI Binding / CTest | — (outside `lmnk.conf`) | `ffi/tests/CMakeLists.txt` |
 | `LMNK_FFI_LIB` | FFI Binding / CTest | — (outside `lmnk.conf`) | `ffi/bindings/python/liminika_ffi/_abi.py` |

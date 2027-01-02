@@ -324,6 +324,9 @@ const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
 const WIN_ERROR_LOCK_VIOLATION: i32 = 33;
 
 #[cfg(windows)]
+const WIN_ERROR_USER_MAPPED_FILE: i32 = 1224;
+
+#[cfg(windows)]
 fn next_unpredictable_sddl_dir_name(pid: u32, seq: u64) -> String {
     let tid = std::thread::current().id();
     let hi = RandomState::new().hash_one((pid, tid, seq, 0xA5A5_5A5A_1357_2468u64));
@@ -334,9 +337,9 @@ fn next_unpredictable_sddl_dir_name(pid: u32, seq: u64) -> String {
 #[cfg(windows)]
 fn yield_retry_backoff(attempt: usize) {
     // Bounded millisecond backoff (< 1 s cumulative across retries) using `core::time::Duration`
-    // so `platform/process` never imports `std::time` clocks while letting `icacls`/Defender
+    // so `platform/process` never imports `std::time` clocks while letting `icacls`/minifilter
     // handle drains settle under heavy parallel NTFS load.
-    const BACKOFF_MS: [u64; 5] = [10, 25, 50, 100, 150];
+    const BACKOFF_MS: [u64; 6] = [10, 25, 50, 100, 150, 250];
     let ms = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
     std::thread::sleep(core::time::Duration::from_millis(ms));
 }
@@ -915,6 +918,18 @@ fn absolutize_and_check_reparse(path: &Path) -> Result<PathBuf, AclEnforceError>
 }
 
 #[cfg(windows)]
+fn is_transient_windows_sddl_err(err: &std::io::Error, allow_not_found: bool) -> bool {
+    (allow_not_found && err.kind() == std::io::ErrorKind::NotFound)
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(
+                WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION | WIN_ERROR_USER_MAPPED_FILE
+            )
+        )
+}
+
+#[cfg(windows)]
 fn read_icacls_save_sddl(
     abs_path: &Path,
     icacls_exe: &Path,
@@ -935,7 +950,7 @@ fn read_icacls_save_sddl(
 
     let tmp_guard = SddlTempDirGuard::create()?;
     let mut saved_ok = false;
-    for attempt in 0..4usize {
+    for attempt in 0..6usize {
         let save_status = std::process::Command::new(icacls_exe)
             .arg(abs_path)
             .arg("/save")
@@ -948,7 +963,7 @@ fn read_icacls_save_sddl(
             saved_ok = true;
             break;
         }
-        if attempt < 3 {
+        if attempt < 5 {
             let _ = std::fs::remove_file(&tmp_guard.sddl_file);
             yield_retry_backoff(attempt);
         }
@@ -958,21 +973,13 @@ fn read_icacls_save_sddl(
     }
 
     let mut sddl_meta = None;
-    for attempt in 0..5usize {
+    for attempt in 0..7usize {
         match std::fs::symlink_metadata(&tmp_guard.sddl_file) {
             Ok(meta) => {
                 sddl_meta = Some(meta);
                 break;
             }
-            Err(e)
-                if (matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) || matches!(
-                    e.raw_os_error(),
-                    Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
-                )) && attempt < 4 =>
-            {
+            Err(e) if is_transient_windows_sddl_err(&e, true) && attempt < 6 => {
                 yield_retry_backoff(attempt);
             }
             Err(_) => return Err(AclEnforceError::VerificationFailed),
@@ -983,20 +990,13 @@ fn read_icacls_save_sddl(
         return Err(AclEnforceError::VerificationFailed);
     }
     let mut opened = None;
-    for attempt in 0..5usize {
+    for attempt in 0..7usize {
         match std::fs::File::open(&tmp_guard.sddl_file) {
             Ok(f) => {
                 opened = Some(f);
                 break;
             }
-            Err(e)
-                if (e.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(
-                        e.raw_os_error(),
-                        Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
-                    ))
-                    && attempt < 4 =>
-            {
+            Err(e) if is_transient_windows_sddl_err(&e, false) && attempt < 6 => {
                 yield_retry_backoff(attempt);
             }
             Err(_) => return Err(AclEnforceError::VerificationFailed),
@@ -1031,7 +1031,7 @@ fn apply_icacls_owner_only(
     owner_sid: &str,
     remove_sids: &[&str],
 ) -> Result<(), AclEnforceError> {
-    for attempt in 0..4usize {
+    for attempt in 0..6usize {
         let mut cmd = std::process::Command::new(icacls_exe);
         cmd.arg(abs_path).arg("/inheritance:r");
         for sid in remove_sids {
@@ -1049,7 +1049,7 @@ fn apply_icacls_owner_only(
         if status.success() {
             return Ok(());
         }
-        if attempt < 3 {
+        if attempt < 5 {
             yield_retry_backoff(attempt);
         }
     }

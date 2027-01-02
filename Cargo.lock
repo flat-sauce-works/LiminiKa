@@ -258,12 +258,8 @@ dependencies = [
 name = "liminika-cli"
 version = "0.10.0"
 dependencies = [
- "liminika-core",
- "liminika-kernel",
  "liminika-kit",
- "liminika-liminal",
  "liminika-platform-crypto",
- "liminika-platform-fs",
  "liminika-platform-process",
  "liminika-runtime",
  "liminika-spec",

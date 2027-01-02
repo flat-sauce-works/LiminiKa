@@ -581,6 +581,7 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const ERROR_SHARING_VIOLATION: i32 = 32;
         const ERROR_LOCK_VIOLATION: i32 = 33;
+        const ERROR_USER_MAPPED_FILE: i32 = 1224;
         const RETRY_DELAYS_MS: [u64; 4] = [5, 10, 20, 40];
 
         let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
@@ -606,7 +607,7 @@ pub fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
         let is_sharing_or_lock = |e: &std::io::Error| {
             matches!(
                 e.raw_os_error(),
-                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_USER_MAPPED_FILE)
             )
         };
         let open_exclusive_with_retry = |p: &Path| -> std::io::Result<fs::File> {
@@ -1595,5 +1596,26 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_local_output_path_rejects_invalid_utf8_os_string() {
+        use std::ffi::OsString;
+
+        #[cfg(windows)]
+        let bad_os: OsString = {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[0x0061, 0xD800, 0x0062])
+        };
+        #[cfg(unix)]
+        let bad_os: OsString = {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(vec![b'a', 0xFF, b'b'])
+        };
+        let bad_utf8_path = PathBuf::from(bad_os);
+        assert_eq!(
+            validate_local_output_path(&bad_utf8_path),
+            Err(PathGuardError::InvalidUtf8)
+        );
     }
 }

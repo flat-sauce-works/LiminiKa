@@ -334,12 +334,14 @@ const F_LLM_SC: &str = "adapters/llm/tests/secret_confinement.rs";
 const F_LLM_CT: &str = "adapters/llm/src/contour.rs";
 const F_LLM_DG: &str = "adapters/llm/src/diagnostics.rs";
 const F_LLM_SK: &str = "adapters/llm/src/sketcher.rs";
+const F_CDC_SC: &str = "substrate/interpretation/codec/src/spec_compiler.rs";
+const F_CDC_PK: &str = "substrate/interpretation/codec/src/package_tests.rs";
+const F_CDC_SS: &str = "substrate/interpretation/codec/tests/slot_seal_e2e.rs";
+const F_FS_SL: &str = "platform/fs/src/slot_store.rs";
+const F_CRY_LB: &str = "platform/crypto/src/lib.rs";
 const F_NET_EP: &str = "platform/net/src/endpoint.rs";
-const F_CLI_SP: &str = "apps/liminika/cli/tests/spec_and_package.rs";
-const F_CLI_PE: &str = "apps/liminika/cli/tests/state_persistence_e2e.rs";
-const F_CLI_FI: &str = "apps/liminika/cli/tests/state_fault_injection.rs";
 const F_CLI_E2E: &str = "apps/liminika/cli/tests/cli_e2e.rs";
-const F_CLI_OV: &str = "apps/liminika/cli/tests/overlay_package_isolation.rs";
+const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_facades_e2e.rs";
 const F_KIT_VC: &str = "apps/liminika/kit/tests/verify_conformance_controls.rs";
 const F_LLA_FI: &str = "apps/liminika/llama/tests/fault_injection_and_confinement.rs";
 const F_LLA_E2E: &str = "apps/liminika/llama/tests/e2e_adversarial_confinement.rs";
@@ -483,7 +485,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(F_RT_LC, "flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity"),
             t(F_RT_DST, "dst_parity_verifier"),
             t(F_RT_DST, "dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard"),
-            t(F_CLI_SP, "real_disk_lmnkl_v1_epoch_reload_matches_ram_lru_hit_bit_exact"),
+            t(F_KIT_E2E, "real_disk_lmnkl_v1_epoch_reload_matches_ram_lru_hit_bit_exact"),
             gpu(F_GPU_E2E, "Proof 1 Paged vs Unpaged 0.000000 parity"),
         ]
     },
@@ -530,8 +532,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         Gate / HumanEnvelope, CiAndFuzz, [C, NA, C, NA, NA, C],
         "Canonical re-render changes AST/CRC32 or detach_local leaks local_only nodes into portable blueprint.",
         [
-            t(F_CLI_SP, "test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources"),
-            t(F_CLI_SP, "lmnk_metamorphic_canonical_and_local_order_invariance"),
+            t(F_CRY_LB, "test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources"),
+            t(F_CDC_SC, "lmnk_metamorphic_canonical_and_local_order_invariance"),
             fz("fuzz/fuzz_targets/lmnk_spec.rs"), ci("spec-validation"),
         ]
     },
@@ -544,11 +546,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             "corrupt .lmnkl/.lmnkc loads without failing closed."
         ),
         [
-            t(F_CLI_PE, "local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error"),
-            t(F_CLI_PE, "corrupt_quarantine_refuses_symlink_reparse_or_directory_destination"),
+            t(F_FS_SL, "local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error"),
+            t(F_FS_SL, "corrupt_quarantine_refuses_symlink_reparse_or_directory_destination"),
             t(F_COR_FI, "lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed"),
-            t(F_CLI_FI, "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery"),
-            t(F_CLI_PE, "confidential_lmnkl_downgrade_barrier_integration_roundtrip"),
+            t(F_CDC_SS, "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery"),
+            t(F_CDC_SS, "confidential_lmnkl_downgrade_barrier_integration_roundtrip"),
             fz("fuzz/fuzz_targets/lmnkl_state.rs"), fz("fuzz/fuzz_targets/lmnkc_container.rs"),
         ]
     },
@@ -558,8 +560,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         Gate / R1R2, CiAndFuzz, [C, NA, C, NA, NA, C],
         "Local-only state smuggles into .lmnkp, ZIP flags mismatch, or tampered payload passes BLAKE3/Ed25519 verify.",
         [
-            t(F_CLI_SP, "test_lmnkp_three_stage_hard_reject_and_path_guard"),
-            t(F_CLI_FI, "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed"),
+            t(F_CDC_PK, "test_lmnkp_three_stage_hard_reject_and_path_guard"),
+            t(F_CDC_PK, "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed"),
             t(F_CLI_E2E, "cli_check_inspect_pack_verify_across_all_example_blueprints"),
             t(F_CLI_E2E, "cli_init_pack_and_verify_simulate_e2e_text_and_json"),
             t(F_CLI_E2E, "cli_verify_simulate_ddmin_shrinks_real_unfold_fault_to_minimal_counterexample"),
@@ -703,7 +705,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             t(F_RT_OV, "ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotion"),
             t(F_RT_OV, "ephemeral_overlay_paged_vs_unpaged_deterministic_parity"),
             t(F_RT_DST, "dst_non_interference_check"),
-            t(F_CLI_OV, "unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package"),
+            t(F_RT_OV, "unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package"),
             g("boundary_coverage", G_BC), ci("rust-check-matrix"),
         ]
     },

@@ -63,6 +63,8 @@ pub mod key_wrap;
 pub mod loopback;
 /// Pure `R1` PKZIP Store-only `.lmnkp` package builder and three-stage verifier.
 pub mod package;
+#[cfg(test)]
+mod package_tests;
 /// OS-independent pure-string POSIX relative path sanitizer (zero `std::fs`).
 pub mod path_policy;
 /// Pure `R1` abstract capability ports, affine permits, and `Copy` zero-`String` error types.

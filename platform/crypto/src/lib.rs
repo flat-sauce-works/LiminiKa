@@ -863,4 +863,230 @@ mod tests {
         assert_ne!(r32_1, r32_2);
         let _kek = generate_slot_kek().expect("generate_slot_kek");
     }
+
+    #[test]
+    fn test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources() {
+        use liminika_codec::{
+            IntegrityError, IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE,
+            LmnkPackageError, compile_lmnk_source_to_audited_blueprint, default_runtime_bounds,
+            default_runtime_residual, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
+            verify_lmnkp_with_port,
+        };
+
+        let anchor_payload = b"immutable-anchor-table-v1-blake3-bytes";
+        let blake_payload = b"immutable-projection-table-v1-blake3-bytes";
+        let anchor_hex = digest_to_hex(&compute_blake3_bytes(anchor_payload));
+        let blake_hex = digest_to_hex(&compute_blake3_bytes(blake_payload));
+
+        // Deliberately place the `local_only` sibling BEFORE the portable sibling so index
+        // shifting would break `public_base_crc32` if public digests depended on mixed SpaceIds.
+        let src = format!(
+            "lmnk 1.0\n\
+             resource anchor_tbl {{\n\
+             \x20   path = \"assets/anchor_tbl.bin\"\n\
+             \x20   blake3 = \"{anchor_hex}\"\n\
+             }}\n\
+             resource proj_tbl {{\n\
+             \x20   path = \"assets/proj_blake.bin\"\n\
+             \x20   blake3 = \"{blake_hex}\"\n\
+             }}\n\
+             space hub_root {{\n\
+             \x20   role = anchor\n\
+             \x20   state = \"state/hub_root.lmnkl\"\n\
+             \x20   cadence = 1h\n\
+             \x20   uses = anchor_tbl\n\
+             }}\n\
+             space private_before_portable {{\n\
+             \x20   parents = hub_root:1\n\
+             \x20   zone = confined\n\
+             \x20   role = subspace | temporal\n\
+             \x20   state = \"state/private.lmnkl\"\n\
+             \x20   sig_hint = 0xDEADBEEF\n\
+             }}\n\
+             space portable_branch {{\n\
+             \x20   parents = hub_root:2\n\
+             \x20   role = subspace\n\
+             \x20   sig_hint = 0x11223344\n\
+             \x20   cadence = 10m\n\
+             \x20   uses = proj_tbl\n\
+             }}\n"
+        );
+        let resources: &[(&str, &[u8])] = &[
+            ("assets/anchor_tbl.bin", anchor_payload),
+            ("assets/proj_blake.bin", blake_payload),
+        ];
+
+        let (_doc_full, _bp_full, audited_full) = compile_lmnk_source_to_audited_blueprint(
+            &src,
+            LMNKP_ENTRY_SOURCE,
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("compile full audited blueprint");
+        assert_eq!(audited_full.len(), 3);
+        let full_public_crc = audited_full.public_base_crc32();
+        let full_map_crc = audited_full.into_parts().full_map_crc32;
+
+        let kp = SigningKeyPair::generate().expect("keygen");
+        let wrong_kp = SigningKeyPair::generate().expect("wrong keygen");
+        let provider = AuditedCryptoProvider::new();
+
+        // 1. Packing with `detach_local = false` hard-rejects local contamination.
+        assert_eq!(
+            pack_lmnk_bytes_to_lmnkp_with_port(
+                &src,
+                resources,
+                false,
+                HashScheme::Blake3,
+                &provider,
+                Some(&kp),
+            ),
+            Err(LmnkPackageError::LocalContamination)
+        );
+
+        // 2. Packing with `detach_local = true` seals BLAKE3 + Ed25519 cleanly.
+        let pkg_bytes = pack_lmnk_bytes_to_lmnkp_with_port(
+            &src,
+            resources,
+            true,
+            HashScheme::Blake3,
+            &provider,
+            Some(&kp),
+        )
+        .expect("pack detached .lmnkp");
+        let policy = IntegrityPolicy::RequireSignature(kp.verifying_key());
+        let verified = verify_lmnkp_with_port(pkg_bytes.clone(), &policy, &provider, &provider)
+            .expect("verify .lmnkp");
+        assert_eq!(verified.integrity.scheme, HashScheme::Blake3);
+        assert_eq!(
+            verified.integrity.trust_level,
+            IntegrityTrustLevel::SignatureVerified
+        );
+
+        // Wrong Ed25519 verifying key fails closed.
+        let wrong_policy = IntegrityPolicy::RequireSignature(wrong_kp.verifying_key());
+        assert!(matches!(
+            verify_lmnkp_with_port(pkg_bytes.clone(), &wrong_policy, &provider, &provider),
+            Err(LmnkPackageError::Integrity(
+                IntegrityError::SignatureVerificationFailed
+            ))
+        ));
+
+        // Rebuilt portable blueprint preserves `public_base_crc32` bit-for-bit while diverging
+        // from the local-inclusive `full_map_crc32`.
+        let (_bp_portable, audited_portable) = verified
+            .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+            .expect("rebuild portable blueprint");
+        assert_eq!(audited_portable.len(), 2);
+        assert_eq!(audited_portable.public_base_crc32(), full_public_crc);
+        assert_ne!(audited_portable.into_parts().full_map_crc32, full_map_crc);
+
+        assert_eq!(
+            verified.extract_resource("anchor_tbl").expect("anchor_tbl"),
+            anchor_payload
+        );
+        assert_eq!(
+            verified.extract_resource("proj_tbl").expect("proj_tbl"),
+            blake_payload
+        );
+
+        // 1-bit tamper in the middle of the archive fails closed.
+        let mut tampered = pkg_bytes.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        assert!(matches!(
+            verify_lmnkp_with_port(tampered, &policy, &provider, &provider),
+            Err(LmnkPackageError::ChecksumMismatch { .. }
+                | LmnkPackageError::Integrity(_)
+                | LmnkPackageError::MalformedArchive)
+        ));
+
+        // Trailing polyglot bytes after EOCD fail closed.
+        let mut polyglot = pkg_bytes;
+        polyglot.extend_from_slice(b"POLYGLOT");
+        assert_eq!(
+            verify_lmnkp_with_port(polyglot, &policy, &provider, &provider).unwrap_err(),
+            LmnkPackageError::MalformedArchive
+        );
+
+        // 3. Mismatched immutable resource digest fails closed during pack.
+        let bad_resources: &[(&str, &[u8])] = &[
+            ("assets/anchor_tbl.bin", b"corrupted-asset-bytes"),
+            ("assets/proj_blake.bin", blake_payload),
+        ];
+        assert_eq!(
+            pack_lmnk_bytes_to_lmnkp_with_port(
+                &src,
+                bad_resources,
+                true,
+                HashScheme::Blake3,
+                &provider,
+                Some(&kp),
+            ),
+            Err(LmnkPackageError::ResourceDigestMismatch)
+        );
+    }
+
+    #[test]
+    fn lmnkp_3os_deterministic_reference_blake3_and_privacy_invariants() {
+        use liminika_codec::{LmnkPackageOwned, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port};
+
+        let spec = concat!(
+            "lmnk 1.0\n",
+            "space root {\n",
+            "    role = anchor\n",
+            "}\n",
+            "space leaf {\n",
+            "    parents = root\n",
+            "    role = temporal\n",
+            "}\n",
+        );
+
+        let provider = AuditedCryptoProvider::new();
+        let pkg_blake3 = pack_lmnk_bytes_to_lmnkp_with_port(
+            spec,
+            &[],
+            false,
+            HashScheme::Blake3,
+            &provider,
+            None,
+        )
+        .expect("deterministic blake3 pack");
+
+        assert_eq!(
+            pkg_blake3,
+            pack_lmnk_bytes_to_lmnkp_with_port(
+                spec,
+                &[],
+                false,
+                HashScheme::Blake3,
+                &provider,
+                None,
+            )
+            .expect("second blake3 pack")
+        );
+
+        let owned_b3 = LmnkPackageOwned::from_bytes(pkg_blake3.clone()).expect("parse b3");
+        let names_b3: Vec<&str> = owned_b3.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names_b3, vec!["integrity.lmnkhash", "source.lmnk"]);
+        assert_eq!(&pkg_blake3[10..12], &0x0000u16.to_le_bytes());
+        assert_eq!(&pkg_blake3[12..14], &0x0021u16.to_le_bytes());
+        let eocd = pkg_blake3.len() - 22;
+        assert_eq!(&pkg_blake3[eocd..eocd + 4], &0x0605_4B50u32.to_le_bytes());
+        assert_eq!(&pkg_blake3[eocd + 20..eocd + 22], &0u16.to_le_bytes());
+
+        let mut b3_out = [0u8; 32];
+        provider
+            .digest_chunks(HashScheme::Blake3, &[&pkg_blake3], &mut b3_out)
+            .expect("digest pkg");
+        let b3_hex = digest_to_hex(&b3_out);
+        assert_eq!(
+            (pkg_blake3.len(), b3_hex.as_str()),
+            (
+                371,
+                "a1884d31e93274e45a81e0514996163f81c9e750993ddf69ccef6f7f5478e8f5",
+            ),
+            "3-OS deterministic reference blake3 .lmnkp length & BLAKE3 diverged"
+        );
+    }
 }

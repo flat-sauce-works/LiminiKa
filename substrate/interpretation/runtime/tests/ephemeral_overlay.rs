@@ -1059,3 +1059,275 @@ fn ephemeral_overlay_paged_vs_unpaged_deterministic_parity() {
         }
     }
 }
+
+#[test]
+fn unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package() {
+    use liminika_core::compute_crc32_ieee;
+    use liminika_runtime::{
+        CoreCryptoError, CryptoError, DigestPort, HashScheme, IntegrityPolicy, LMNKP_ENTRY_SOURCE,
+        NoopStateStore, SigScheme, SignatureVerifierPort, SigningKeyPort, TopologyGraph,
+        VerifyingPublicKey, compile_lmnk_source_to_graph, default_runtime_bounds,
+        default_runtime_residual, pack_lmnk_bytes_to_lmnkp_with_port, verify_lmnkp_with_port,
+    };
+
+    const OVERLAY_SECRET_CANARY_SIG: u32 = 0x5EC0_4A99;
+
+    #[derive(Clone, Copy)]
+    struct OverlayPkgCrypto;
+
+    impl OverlayPkgCrypto {
+        fn sig_for_msg(seed: u8, msg: &[u8]) -> [u8; 64] {
+            let mut sig = [0u8; 64];
+            let mut acc = Vec::with_capacity(msg.len() + 2);
+            acc.push(seed);
+            acc.extend_from_slice(msg);
+            for i in 0..16usize {
+                acc.push(i as u8);
+                let crc = compute_crc32_ieee(&acc);
+                sig[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
+            }
+            sig
+        }
+    }
+
+    impl DigestPort for OverlayPkgCrypto {
+        fn digest_chunks(
+            &self,
+            scheme: HashScheme,
+            chunks: &[&[u8]],
+            out: &mut [u8],
+        ) -> Result<usize, CoreCryptoError> {
+            let need = scheme.digest_len();
+            if out.len() < need {
+                return Err(CoreCryptoError::BufferTooSmall);
+            }
+            let mut acc = Vec::new();
+            acc.extend_from_slice(&scheme.code_u16().to_le_bytes());
+            for c in chunks {
+                acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
+                acc.extend_from_slice(c);
+            }
+            for i in 0..8usize {
+                acc.push(i as u8);
+                let crc = compute_crc32_ieee(&acc);
+                out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
+            }
+            Ok(need)
+        }
+    }
+
+    impl SignatureVerifierPort for OverlayPkgCrypto {
+        fn validate_public_key(&self, scheme: SigScheme, pk: &[u8]) -> Result<(), CoreCryptoError> {
+            if pk.len() != scheme.public_key_len() || pk.iter().all(|&b| b == 0) {
+                return Err(CoreCryptoError::InvalidKey);
+            }
+            Ok(())
+        }
+
+        fn verify_strict(
+            &self,
+            scheme: SigScheme,
+            pk: &[u8],
+            msg: &[u8],
+            sig: &[u8],
+        ) -> Result<(), CoreCryptoError> {
+            self.validate_public_key(scheme, pk)?;
+            if sig.len() != scheme.signature_len()
+                || sig != Self::sig_for_msg(pk[0], msg).as_slice()
+            {
+                return Err(CoreCryptoError::SignatureVerificationFailed);
+            }
+            Ok(())
+        }
+    }
+
+    struct OverlayPkgSigner([u8; 32]);
+    impl SigningKeyPort for OverlayPkgSigner {
+        fn scheme(&self) -> SigScheme {
+            SigScheme::Ed25519
+        }
+        fn verifying_key_bytes(&self) -> &[u8] {
+            &self.0
+        }
+        fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            Ok(OverlayPkgCrypto::sig_for_msg(self.0[0], message).to_vec())
+        }
+    }
+
+    let src = "\
+lmnk 1.0
+space hub_root {
+    role = anchor
+    sig_hint = 0x11223300
+}
+
+space local_confined {
+    parents = hub_root:1
+    zone = confined
+    role = subspace | temporal
+    state = \"state/local_confined.lmnkl\"
+    sig_hint = 0x5EC04A99
+}
+
+space portable_branch {
+    parents = hub_root:2
+    role = subspace
+    sig_hint = 0x22334455
+}
+";
+    let (_doc, bp, _graph) = compile_lmnk_source_to_graph(
+        src,
+        LMNKP_ENTRY_SOURCE,
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .expect("compile blueprint");
+
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+    let rt_world_a = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("world A");
+    let mut rt_world_b = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("world B");
+
+    let local_id = (0..rt_world_b.graph().len())
+        .map(|i| SpaceId(i as u32))
+        .find(|&id| rt_world_b.graph().node(id).is_some_and(|n| n.is_local_only))
+        .expect("compiled local_only space");
+
+    let mut sec_inp = KernelInput::empty();
+    sec_inp.scope = ScopeFrame::from_masks(ScopeMasks {
+        focal: 0b011,
+        read: 0b011,
+        write: 0,
+    });
+    sec_inp.observations[0].locality_sig = OVERLAY_SECRET_CANARY_SIG;
+    sec_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    sec_inp.observations[0].confidence_q7 = 100;
+    sec_inp.observations[1].locality_sig = OVERLAY_SECRET_CANARY_SIG;
+    sec_inp.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    sec_inp.observations[1].conflict_q7 = 110;
+    sec_inp.observations[1].confidence_q7 = 100;
+    sec_inp.observations[1].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    sec_inp.observations[1].restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+
+    let mut overlay_steps_fired = 0usize;
+    for t in 1..=4u64 {
+        let mut budget = StepBudget::new(4);
+        let _ = rt_world_b
+            .step_space(
+                StepRequest {
+                    focus_id: local_id,
+                    base_input: &sec_inp,
+                    query_sig: OVERLAY_SECRET_CANARY_SIG,
+                    telemetry: &telemetry,
+                    hop_budget: &mut budget,
+                    now_unix_sec: origin.saturating_add_sec(t),
+                },
+                None,
+            )
+            .expect("world B confined step");
+    }
+    let handle = rt_world_b
+        .spawn_ephemeral_overlay(OverlaySpawnRequest::for_local_space(
+            local_id,
+            OVERLAY_SECRET_CANARY_SIG,
+        ))
+        .expect("spawn active unpromoted overlay in world B");
+    let step_out = rt_world_b
+        .step_ephemeral_overlay(handle, &sec_inp, &telemetry)
+        .expect("step active unpromoted overlay");
+    assert!(!step_out.expired);
+    overlay_steps_fired += 1;
+
+    assert_eq!(
+        rt_world_b
+            .whole_view(TelemetryScope::LocalInclusive)
+            .overlay_summary()
+            .expect("world B summary")
+            .active_count,
+        1
+    );
+    assert_eq!(
+        rt_world_a
+            .whole_view(TelemetryScope::LocalInclusive)
+            .overlay_summary()
+            .expect("world A summary")
+            .active_count,
+        0
+    );
+    assert_eq!(
+        rt_world_a.graph().public_base_crc32(),
+        rt_world_b.graph().public_base_crc32()
+    );
+
+    let signer = OverlayPkgSigner([0x6Du8; 32]);
+    let vk = VerifyingPublicKey::from_bytes_with_port(signer.0, &OverlayPkgCrypto).expect("vk");
+    let policy = IntegrityPolicy::RequireSignature(vk);
+    let bytes_a = pack_lmnk_bytes_to_lmnkp_with_port(
+        src,
+        &[],
+        true,
+        HashScheme::Blake3,
+        &OverlayPkgCrypto,
+        Some(&signer),
+    )
+    .expect("pack world A");
+    let bytes_b = pack_lmnk_bytes_to_lmnkp_with_port(
+        src,
+        &[],
+        true,
+        HashScheme::Blake3,
+        &OverlayPkgCrypto,
+        Some(&signer),
+    )
+    .expect("pack world B");
+
+    let loaded_a = verify_lmnkp_with_port(
+        bytes_a.clone(),
+        &policy,
+        &OverlayPkgCrypto,
+        &OverlayPkgCrypto,
+    )
+    .expect("verify world A .lmnkp");
+    let loaded_b = verify_lmnkp_with_port(
+        bytes_b.clone(),
+        &policy,
+        &OverlayPkgCrypto,
+        &OverlayPkgCrypto,
+    )
+    .expect("verify world B .lmnkp");
+    let (_bp_a, audited_a) = loaded_a
+        .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+        .expect("rebuild blueprint A");
+    let (_bp_b, audited_b) = loaded_b
+        .rebuild_audited_blueprint(default_runtime_bounds(), default_runtime_residual())
+        .expect("rebuild blueprint B");
+    let graph_a = TopologyGraph::from_audited_blueprint(audited_a);
+    let graph_b = TopologyGraph::from_audited_blueprint(audited_b);
+
+    assert_eq!(bytes_a, bytes_b);
+    assert_eq!(graph_a.public_base_crc32(), graph_b.public_base_crc32());
+    assert_eq!(
+        graph_a.public_base_crc32(),
+        rt_world_b.graph().public_base_crc32()
+    );
+    assert_eq!(loaded_a.document.spaces.len(), 2);
+    assert_eq!(loaded_b.document.spaces.len(), 2);
+    assert!(!bytes_b.windows(14).any(|w| w == b"local_confined"));
+    assert!(!bytes_b.windows(8).any(|w| w == b"5EC04A99"));
+    assert!(!bytes_b.windows(8).any(|w| w == b"5ec04a99"));
+    assert!(overlay_steps_fired > 0);
+}

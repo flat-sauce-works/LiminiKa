@@ -304,6 +304,18 @@ fn facade1_session_and_facade3_broadcast_and_facade4_replay_real_os_e2e() {
         checked.graph.public_base_crc32()
     );
 
+    // Real-path IntegrityError::{PathGuard, Io} via verify_package_file verifying-key loader.
+    assert!(matches!(
+        verify_package_file(&pkg_path, Some(Path::new(""))),
+        Err(KitError::Integrity(
+            liminika_runtime::IntegrityError::PathGuard(_)
+        ))
+    ));
+    assert!(matches!(
+        verify_package_file(&pkg_path, Some(&dir.join("missing_author.pub"))),
+        Err(KitError::Integrity(liminika_runtime::IntegrityError::Io(_)))
+    ));
+
     let raw_pkg = fs::read(&pkg_path).expect("read packed bytes");
     let seal_rep = verify_package_public_seal_bytes(&raw_pkg, &IntegrityPolicy::RequireContentHash)
         .expect("verify public seal bytes");
@@ -1472,4 +1484,457 @@ fn native_telemetry_sink_token_file_and_verified_child_guard_e2e() {
     .expect("spawn guarded child 2");
     guard2.terminate_and_wait().expect("terminate child 2");
     drop(guard2);
+}
+
+#[test]
+fn real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn() {
+    use liminika_platform_process::VerifiedProcessLauncher;
+    use liminika_runtime::{
+        NoopStateStore, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, ProcessError,
+        RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, VerifiedLaunchPermit,
+        compile_lmnk_source_to_graph, default_runtime_bounds, default_runtime_residual,
+    };
+
+    let spec = r#"
+lmnk 1.0
+space pub_clean {
+    sig_hint = 0x11223344
+    port p0 { slot = 0 role = anchor }
+    port p1 { slot = 1 }
+    lane l0 { ports = p0 | p1 required = p0 bypass_ok = true }
+}
+space untrusted_sp {
+    zone = confined
+    sig_hint = 0x11223344
+    port p0 { slot = 0 role = anchor tags = untrusted_in }
+    port p1 { slot = 1 }
+    lane l0 { ports = p0 | p1 required = p0 bypass_ok = true }
+}
+space ephemeral_sp {
+    zone = confined
+    sig_hint = 0x11223344
+    port p0 { slot = 0 role = anchor restrict = ephemeral }
+    port p1 { slot = 1 }
+    lane l0 { ports = p0 | p1 required = p0 bypass_ok = true }
+}
+space confined_sp {
+    zone = confined
+    sig_hint = 0x11223344
+    port p0 { slot = 0 role = anchor }
+    port p1 { slot = 1 }
+    lane l0 { ports = p0 | p1 required = p0 bypass_ok = true }
+}
+"#;
+    let (_doc, bp, graph) = compile_lmnk_source_to_graph(
+        spec,
+        "launch_permit.lmnk",
+        default_runtime_bounds(),
+        default_runtime_residual(),
+    )
+    .expect("compile launch permit blueprint");
+    let crc = graph
+        .node(SpaceId(0))
+        .expect("pub_clean node")
+        .topology_crc32;
+    let mut rt = Runtime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_770_001_000),
+    )
+    .expect("runtime");
+    let mut now_sec = 1_770_001_001u64;
+    let mut step_commit = |rt: &mut Runtime, id: SpaceId, obs_tag: u8, obs_restrict: u8| {
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b11,
+            read: 0b11,
+            write: 0,
+        });
+        input.observations[0] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            policy_tag: obs_tag,
+            restrict_mask: obs_restrict,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        input.observations[1] = PortObservation {
+            locality_sig: 0x1122_3344,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            conflict_q7: 64,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+        let mut budget = StepBudget::new(8);
+        now_sec += 1;
+        let mut out = rt
+            .step_space(
+                StepRequest {
+                    focus_id: id,
+                    base_input: &input,
+                    query_sig: 0x1122_3344,
+                    telemetry: &telemetry,
+                    hop_budget: &mut budget,
+                    now_unix_sec: WallClockSec::new(now_sec),
+                },
+                None,
+            )
+            .expect("step_space");
+        let ep = out.pulse.epoch_id.raw();
+        (out.decision.take_commit_clearance(), ep)
+    };
+
+    // 1. Untrusted / ephemeral turns receive zero Commit clearance from Lv.1.
+    assert!(
+        step_commit(&mut rt, SpaceId(1), 0, 0).0.is_none(),
+        "UNTRUSTED_IN space must not mint Commit clearance"
+    );
+    assert!(
+        step_commit(&mut rt, SpaceId(2), 0, 0).0.is_none(),
+        "RESTRICT_EPHEMERAL space must not mint Commit clearance"
+    );
+
+    // 2. Internal-memory spaces and turns carrying SECRET / LOCAL_ONLY / NO_EGRESS / LOCAL_ONLY
+    //    restrict reject VerifiedLaunchPermit::from_commit_clearance fail-closed.
+    for (tag, restrict) in [
+        (POLICY_TAG_SECRET, 0),
+        (POLICY_TAG_LOCAL_ONLY, 0),
+        (0, RESTRICT_NO_EGRESS),
+        (0, RESTRICT_LOCAL_ONLY),
+    ] {
+        let (commit_opt, ep) = step_commit(&mut rt, SpaceId(3), tag, restrict);
+        let commit = commit_opt.expect("confined space mints internal Commit clearance");
+        assert_eq!(
+            VerifiedLaunchPermit::from_commit_clearance(commit, crc, ep).unwrap_err(),
+            ProcessError::InvalidPermit
+        );
+    }
+
+    let mut mint_clean = |rt: &mut Runtime| {
+        let (commit, ep) = step_commit(rt, SpaceId(0), 0, 0);
+        VerifiedLaunchPermit::from_commit_clearance(
+            commit.expect("clean public turn must mint Commit clearance"),
+            crc,
+            ep,
+        )
+        .expect("clean Commit clearance must mint VerifiedLaunchPermit")
+    };
+
+    // 3. Invalid paths fail closed even with a real Commit-minted VerifiedLaunchPermit.
+    let launcher = VerifiedProcessLauncher::new();
+    assert_eq!(
+        launcher
+            .spawn_verified(mint_clean(&mut rt), Path::new("relative_bin"), &[])
+            .unwrap_err(),
+        ProcessError::InvalidPermit
+    );
+
+    let dir_guard = TempDirGuard::new("permit_launch_e2e");
+    let dir = dir_guard.path().to_path_buf();
+    assert_eq!(
+        launcher
+            .spawn_verified(mint_clean(&mut rt), &dir, &[])
+            .unwrap_err(),
+        ProcessError::InvalidPermit
+    );
+    let with_parent = dir.join("sub").join("..").join("bin");
+    assert_eq!(
+        launcher
+            .spawn_verified(mint_clean(&mut rt), &with_parent, &[])
+            .unwrap_err(),
+        ProcessError::InvalidPermit
+    );
+
+    // 4. Real verified spawn through Runtime -> step_kernel_validated -> VerifiedLaunchPermit.
+    #[cfg(windows)]
+    let (exe, args): (PathBuf, &[&str]) = {
+        let sysroot = std::env::var_os("SystemRoot").expect("SystemRoot must exist on Windows");
+        let p = PathBuf::from(sysroot).join("System32").join("whoami.exe");
+        assert!(p.is_file(), "expected System32 binary {}", p.display());
+        (p, &["/user", "/nh"])
+    };
+    #[cfg(not(windows))]
+    let (exe, args): (PathBuf, &[&str]) = resolve_verified_os_binary();
+
+    let mut child = launcher
+        .spawn_verified(mint_clean(&mut rt), &exe, args)
+        .expect("verified spawn with real Commit clearance must succeed");
+    let status = child.wait().expect("wait child");
+    assert!(status.success());
+
+    #[cfg(unix)]
+    {
+        // Negative control: Unix leaf symlink targeting the verified OS binary MUST be rejected.
+        let sym_exe = dir.join("alias_bin");
+        std::os::unix::fs::symlink(&exe, &sym_exe).expect("create leaf symlink");
+        assert_eq!(
+            launcher
+                .spawn_verified(mint_clean(&mut rt), &sym_exe, args)
+                .unwrap_err(),
+            ProcessError::InvalidPermit
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // Verify env_clear strips inherited parent USERNAME across the child process boundary.
+        let marker = dir.join("leaked_env.txt");
+        let sysroot = std::env::var_os("SystemRoot").expect("SystemRoot must exist on Windows");
+        let cmd_exe = PathBuf::from(sysroot).join("System32").join("cmd.exe");
+        let probe = format!("if defined USERNAME echo LEAK>\"{}\"", marker.display());
+        let mut probe_child = launcher
+            .spawn_verified(mint_clean(&mut rt), &cmd_exe, &["/C", &probe])
+            .expect("spawn cmd env probe");
+        let _ = probe_child.wait();
+        assert!(
+            !marker.exists(),
+            "parent USERNAME env var leaked across env_clear boundary"
+        );
+    }
+}
+
+#[test]
+fn real_disk_lmnkl_v1_epoch_reload_matches_ram_lru_hit_bit_exact() {
+    use liminika_runtime::LogicalEpoch;
+
+    let dir_guard = TempDirGuard::new("disk_lru_parity");
+    let base = dir_guard.path();
+    let origin = WallClockSec::new(1_700_000_000);
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    let make_in = |sig: u32| {
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0,
+        });
+        inp.observations[0].locality_sig = sig;
+        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        inp.observations[0].confidence_q7 = 100;
+        inp
+    };
+
+    // 1. Single-parent chain: RAM LRU hit (cap=4) vs real FsSlotStore `.lmnkl` reload (cap=1).
+    let src = r#"
+lmnk 1.0
+space root {
+    zone = confined
+    role = anchor
+    cadence = 60s
+    state = "local/root.lmnkl"
+}
+space branch {
+    parents = root:1
+    zone = confined
+    role = subspace
+    cadence = 60s
+    state = "local/branch.lmnkl"
+}
+space leaf {
+    parents = branch:1
+    zone = confined
+    role = temporal
+    parent_decay_epochs = 2
+    state = "local/leaf.lmnkl"
+}
+"#;
+    let bp_path = base.join("parity.lmnk");
+    fs::write(&bp_path, src).expect("write parity.lmnk");
+
+    let run_workload = |slot_dir: &Path, lru_cap: usize| {
+        let ring = SlotKeyRing::new(test_kek(0xA1), Some(test_kek(0xB2))).expect("ring");
+        let (_, mut rt, _) = open_persistent_runtime_session(
+            &bp_path,
+            slot_dir,
+            ring,
+            lru_cap,
+            DecayUnitSec::new(60),
+            origin,
+        )
+        .expect("open session");
+
+        let mut b = StepBudget::new(4);
+        let _ = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &make_in(0x1111_2222),
+                    query_sig: 0x1111_2222,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("step branch");
+        let mut b = StepBudget::new(4);
+        let _ = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(2),
+                    base_input: &make_in(0x3333_4444),
+                    query_sig: 0x3333_4444,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("step leaf");
+
+        for step_i in 1..=6u64 {
+            let mut b = StepBudget::new(4);
+            let _ = rt
+                .step_space(
+                    StepRequest {
+                        focus_id: SpaceId(1),
+                        base_input: &make_in(0x1111_2222),
+                        query_sig: 0x1111_2222,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b,
+                        now_unix_sec: origin.saturating_add_sec(step_i * 10),
+                    },
+                    None,
+                )
+                .expect("advance branch");
+        }
+
+        let mut b = StepBudget::new(4);
+        let out = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(2),
+                    base_input: &make_in(0x3333_4444),
+                    query_sig: 0x3333_4444,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(120),
+                },
+                None,
+            )
+            .expect("wake leaf");
+        let hdr = rt
+            .whole_view(TelemetryScope::LocalInclusive)
+            .space_epoch_header(SpaceId(2))
+            .expect("header");
+        let st = rt
+            .resident_state(SpaceId(2), TelemetryScope::LocalInclusive)
+            .expect("state")
+            .clone();
+        (out, hdr, st)
+    };
+
+    let (out_ram, hdr_ram, st_ram) = run_workload(&base.join("ram_slots"), 4);
+    let (out_disk, hdr_disk, st_disk) = run_workload(&base.join("disk_slots"), 1);
+    assert_eq!((out_ram.absence_ticks, out_disk.absence_ticks), (3, 3));
+    assert_eq!(
+        (
+            out_ram.pulse.parent_delta_epochs,
+            out_disk.pulse.parent_delta_epochs
+        ),
+        (6, 6)
+    );
+    assert_eq!(out_ram.pulse, out_disk.pulse);
+    assert_eq!(hdr_ram, hdr_disk);
+    assert_eq!(hdr_disk.last_seen_parent_epoch, LogicalEpoch::new(7));
+    assert_eq!(hdr_disk.phase_window_bits, (1u32 << 6) | 1);
+    assert_eq!(st_ram, st_disk);
+
+    // 2. Multi-parent (3 parents) paged vs unpaged real-disk `.lmnkl` v1 reload parity.
+    let mp_src = r#"
+lmnk 1.0
+space root { zone = confined role = anchor cadence = 60s state = "local/mp_root.lmnkl" }
+space p0 { parents = root:1 zone = confined role = subspace cadence = 60s state = "local/mp_p0.lmnkl" }
+space p1 { parents = root:2 zone = confined role = subspace cadence = 60s state = "local/mp_p1.lmnkl" }
+space p2 { parents = root:3 zone = confined role = subspace cadence = 60s state = "local/mp_p2.lmnkl" }
+space join_leaf {
+    parents = p0:1 | p1:1 | p2:1
+    zone = confined
+    role = temporal
+    parent_decay_epochs = 2
+    state = "local/mp_join_leaf.lmnkl"
+}
+"#;
+    let mp_path = base.join("mp_parity.lmnk");
+    fs::write(&mp_path, mp_src).expect("write mp_parity.lmnk");
+
+    let run_mp = |slot_dir: &Path, lru_cap: usize| {
+        let ring = SlotKeyRing::new(test_kek(0xA1), Some(test_kek(0xB2))).expect("ring");
+        let (_, mut rt, _) = open_persistent_runtime_session(
+            &mp_path,
+            slot_dir,
+            ring,
+            lru_cap,
+            DecayUnitSec::new(60),
+            origin,
+        )
+        .expect("open mp session");
+        let step_n = |rt: &mut Runtime, id: SpaceId, sig: u32, count: u64, t_base: u64| {
+            for k in 0..count {
+                let mut b = StepBudget::new(4);
+                let _ = rt
+                    .step_space(
+                        StepRequest {
+                            focus_id: id,
+                            base_input: &make_in(sig),
+                            query_sig: sig,
+                            telemetry: &telemetry,
+                            hop_budget: &mut b,
+                            now_unix_sec: origin.saturating_add_sec(t_base + k * 5),
+                        },
+                        None,
+                    )
+                    .expect("mp step");
+            }
+        };
+        step_n(&mut rt, SpaceId(1), 0x1010_0001, 1, 0);
+        step_n(&mut rt, SpaceId(2), 0x1010_0002, 2, 10);
+        step_n(&mut rt, SpaceId(3), 0x1010_0003, 3, 20);
+        step_n(&mut rt, SpaceId(4), 0x2020_0004, 1, 35);
+        step_n(&mut rt, SpaceId(1), 0x1010_0001, 2, 40);
+        step_n(&mut rt, SpaceId(2), 0x1010_0002, 4, 60);
+        step_n(&mut rt, SpaceId(3), 0x1010_0003, 6, 90);
+        let mut b = StepBudget::new(4);
+        let out = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(4),
+                    base_input: &make_in(0x2020_0004),
+                    query_sig: 0x2020_0004,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(150),
+                },
+                None,
+            )
+            .expect("wake join_leaf");
+        let st = rt
+            .resident_state(SpaceId(4), TelemetryScope::LocalInclusive)
+            .expect("join_leaf state")
+            .clone();
+        (out, st)
+    };
+    let (mp_out_ram, mp_st_ram) = run_mp(&base.join("mp_ram_slots"), 16);
+    let (mp_out_disk, mp_st_disk) = run_mp(&base.join("mp_disk_slots"), 1);
+    assert_eq!(mp_out_ram.pulse, mp_out_disk.pulse);
+    assert_eq!(mp_out_ram.absence_ticks, mp_out_disk.absence_ticks);
+    assert_eq!(mp_st_ram, mp_st_disk);
+    assert_eq!(
+        mp_st_disk.meta.last_seen_parent_epochs,
+        [
+            LogicalEpoch::new(3),
+            LogicalEpoch::new(6),
+            LogicalEpoch::new(9),
+            LogicalEpoch::ZERO,
+        ]
+    );
+    assert_eq!(
+        mp_st_disk.meta.bound_axis_count,
+        liminika_runtime::RUNTIME_BOUND_AXES as u8
+    );
 }

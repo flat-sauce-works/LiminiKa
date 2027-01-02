@@ -166,7 +166,7 @@ pub const SEMANTIC_EXCEPTIONS: &[SemanticExceptionSpec] = &[
             "runtime dirs, leaf executable symlinks (such as Ubuntu rust-coreutils leaf symlinks), ",
             "and user-controlled ancestor links."
         ),
-        pos: ("apps/liminika/cli/tests/permit_enforcement_e2e.rs",
+        pos: ("apps/liminika/kit/tests/kit_facades_e2e.rs",
               "real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn"),
         veto: ("platform/process/src/acl.rs",
                "validate_executable_path_rejects_relative_dir_traversal_and_unix_leaf_symlink"),
@@ -180,14 +180,15 @@ pub const SEMANTIC_EXCEPTIONS: &[SemanticExceptionSpec] = &[
     sem_ex! {
         "EX-04", "liminika-platform-fs", "platform/fs/src/fs_io.rs" :: "retry_windows_sharing_io",
         rationale: concat!(
-            "Applies bounded 5-attempt backoff ([10, 20, 40, 80, 150] ms) strictly on Windows ",
-            "ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), and transient post-icacls ",
-            "PermissionDenied during atomic publish and share_mode(0) reads; non-retryable I/O ",
-            "and ACL verification errors fail immediately."
+            "Applies bounded 8-attempt backoff ([10, 20, 40, 80, 150, 250, 400, 600] ms) strictly ",
+            "on Windows ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ",
+            "ERROR_USER_MAPPED_FILE (1224), and transient post-icacls PermissionDenied during ",
+            "atomic publish, cleanup, temp/dir creation, and share_mode(0) reads; non-retryable ",
+            "I/O and ACL verification errors fail immediately."
         ),
         pos: ("platform/fs/src/slot_store.rs",
               "memory_and_fs_slot_stores_satisfy_identical_raw_slot_store_contract"),
-        veto: ("apps/liminika/cli/tests/state_persistence_e2e.rs",
+        veto: ("platform/fs/src/slot_store.rs",
                "local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error"),
         verified: ("platform/fs/src/fs_io.rs",
                    "ex04_windows_sharing_retry_ablation_proves_bounded_recovery_and_fail_closed"),
@@ -203,11 +204,11 @@ pub const SEMANTIC_EXCEPTIONS: &[SemanticExceptionSpec] = &[
             "forwards strictly control-char-free SystemRoot and WINDIR on Windows so System32 DLL ",
             "loading succeeds without leaking parent user or secret environment variables."
         ),
-        pos: ("apps/liminika/cli/tests/permit_enforcement_e2e.rs",
+        pos: ("apps/liminika/kit/tests/kit_facades_e2e.rs",
               "real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn"),
         veto: ("platform/process/src/acl.rs",
                "validate_executable_path_rejects_relative_dir_traversal_and_unix_leaf_symlink"),
-        verified: ("apps/liminika/cli/tests/permit_enforcement_e2e.rs",
+        verified: ("apps/liminika/kit/tests/kit_facades_e2e.rs",
                    "real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn"),
         remove: concat!(
             "Eliminate only if Windows System32 process bootstrap ceases requiring ",
