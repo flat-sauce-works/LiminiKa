@@ -1202,4 +1202,206 @@ space public_diamond_join {
             SpecCompileFailure::Graph(GraphError::InvalidParentPort { .. })
         ));
     }
+
+    #[test]
+    fn spec_compile_error_covers_all_four_variants_directly() {
+        let bad_spec_err = compile_lmnk_source_to_audited_blueprint(
+            "lmnk 1.0\nspace bad { role = anchor",
+            "bad.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect_err("syntax error maps to SpecCompileError::Spec");
+        assert!(matches!(bad_spec_err, SpecCompileError::Spec(_)));
+
+        let bad_res = ResidualPolicy::new(KernelMode::Strict, 0, 8, 0);
+        let graph_err = compile_lmnk_source_to_audited_blueprint(
+            "lmnk 1.0\nspace root { role = anchor }\n",
+            "bad_pol.lmnk",
+            default_runtime_bounds(),
+            bad_res,
+        )
+        .expect_err("invalid residual policy maps to SpecCompileError::Graph");
+        assert!(matches!(graph_err, SpecCompileError::Graph(_)));
+
+        let mut bad_parent_doc = parse_and_validate_lmnk(
+            "lmnk 1.0\nspace root {\n    role = anchor\n    port p0 { slot = 0 role = anchor }\n}\n\
+             space child { parents = root:p0 role = subspace }\n",
+        )
+        .expect("parse parent doc");
+        bad_parent_doc.spaces[1].parents = vec![liminika_spec::ParentDecl {
+            space: "ghost_parent".to_string(),
+            port: None,
+        }];
+        let pp_err = compile_spec_to_blueprint(
+            &bad_parent_doc,
+            "pp.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect_err("unknown parent maps to SpecCompileError::InvalidParentPortBinding");
+        assert!(matches!(
+            pp_err,
+            SpecCompileError::InvalidParentPortBinding { .. }
+        ));
+
+        let mut full_ports_src = String::from("lmnk 1.0\nspace root {\n    role = anchor\n");
+        for i in 0..16 {
+            full_ports_src.push_str(&format!("    port p{i} {{ slot = {i} role = temporal }}\n"));
+        }
+        full_ports_src.push_str("}\n");
+        let mut full_doc = parse_and_validate_lmnk(&full_ports_src).expect("parse 16-port doc");
+        let extra_port = full_doc.spaces[0].ports[0].clone();
+        full_doc.spaces[0].ports.push(extra_port);
+        let lim_err = compile_spec_to_blueprint(
+            &full_doc,
+            "limit.lmnk",
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect_err("17 ports must trigger SpecCompileError::TopologyLimit");
+        assert!(matches!(lim_err, SpecCompileError::TopologyLimit { .. }));
+    }
+
+    #[test]
+    fn lmnk_metamorphic_canonical_and_local_order_invariance() {
+        use liminika_spec::SpecErrorKind;
+
+        struct SplitMix(u64);
+        impl SplitMix {
+            fn next_u32(&mut self) -> u32 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) >> 32) as u32
+            }
+        }
+
+        let mut rng = SplitMix(0x14_CAFE_BABE_0001);
+        for seed_idx in 0..48usize {
+            let local_count = ((rng.next_u32() % 3) + 2) as usize;
+            let mut local_blocks: Vec<String> = Vec::with_capacity(local_count);
+            for i in 0..local_count {
+                let slot = 3 + i;
+                let sig = 0x4000_0000u32 ^ rng.next_u32();
+                local_blocks.push(format!(
+                    "space local_child_{i} {{\n\
+                     \x20   parents = root_{seed_idx}:{slot}\n\
+                     \x20   zone = confined\n\
+                     \x20   role = subspace | temporal\n\
+                     \x20   state = \"state/local_{seed_idx}_{i}.lmnkl\"\n\
+                     \x20   sig_hint = 0x{sig:08X}\n\
+                     }}\n"
+                ));
+            }
+
+            let build_doc = |blocks: &[String]| -> String {
+                let mut s = format!(
+                    "lmnk 1.0\n\
+                     space root_{seed_idx} {{\n\
+                     \x20   role = anchor\n\
+                     \x20   sig_hint = 0x10203040\n\
+                     \x20   port p_anchor {{ slot = 0 role = anchor tags = pinned_guard restrict = pinned }}\n\
+                     \x20   port p_pub {{ slot = 1 role = subspace }}\n\
+                     \x20   port p_sub2 {{ slot = 2 role = subspace }}\n"
+                );
+                for i in 0..blocks.len() {
+                    let slot = 3 + i;
+                    s.push_str(&format!(
+                        "    port p_loc_{i} {{ slot = {slot} role = subspace }}\n"
+                    ));
+                }
+                s.push_str(&format!(
+                    "    lane main_lane {{ ports = p_anchor | p_pub required = p_anchor bypass_ok = true }}\n\
+                     }}\n\
+                     space portable_child {{\n\
+                     \x20   parents = root_{seed_idx}:p_pub\n\
+                     \x20   role = subspace\n\
+                     \x20   sig_hint = 0x20304050\n\
+                     }}\n"
+                ));
+                for blk in blocks {
+                    s.push_str(blk);
+                }
+                s
+            };
+
+            let src_a = build_doc(&local_blocks);
+            let doc_a = parse_and_validate_lmnk(&src_a).expect("parse original .lmnk");
+            let canon_a = doc_a.render_canonical();
+            let reparsed_a = parse_and_validate_lmnk(&canon_a).expect("reparse canonical");
+            assert_eq!(reparsed_a.render_canonical(), canon_a);
+
+            let mut shuffled = local_blocks.clone();
+            shuffled.reverse();
+            if shuffled.len() > 2 {
+                shuffled.swap(0, 1);
+            }
+            let src_b = build_doc(&shuffled);
+            let doc_b = parse_and_validate_lmnk(&src_b).expect("parse shuffled .lmnk");
+
+            let det_a = doc_a.detach_local();
+            let det_b = doc_b.detach_local();
+            assert_eq!(
+                det_a.render_canonical(),
+                det_b.render_canonical(),
+                "seed={seed_idx}: detach_local canonical render must be invariant to local_only order"
+            );
+
+            let bp_a = compile_spec_to_blueprint(
+                &doc_a,
+                "a.lmnk",
+                default_runtime_bounds(),
+                default_runtime_residual(),
+            )
+            .expect("compile a");
+            let bp_b = compile_spec_to_blueprint(
+                &doc_b,
+                "b.lmnk",
+                default_runtime_bounds(),
+                default_runtime_residual(),
+            )
+            .expect("compile b");
+            let bp_det = compile_spec_to_blueprint(
+                &det_a,
+                "det.lmnk",
+                default_runtime_bounds(),
+                default_runtime_residual(),
+            )
+            .expect("compile detached");
+
+            let crc_a = audit_blueprint(&bp_a).unwrap().public_base_crc32();
+            let crc_b = audit_blueprint(&bp_b).unwrap().public_base_crc32();
+            let crc_det = audit_blueprint(&bp_det).unwrap().public_base_crc32();
+            assert_eq!(
+                crc_a, crc_b,
+                "seed={seed_idx}: public_base_crc32 changed under local shuffle"
+            );
+            assert_eq!(
+                crc_a, crc_det,
+                "seed={seed_idx}: public_base_crc32 changed after detach_local"
+            );
+        }
+
+        let corrupted_cases = [
+            ("", SpecErrorKind::UnsupportedVersion),
+            ("lmnk 1.0\nspace broken {", SpecErrorKind::SyntaxError),
+            (
+                "lmnk 1.0\nspace root { role = anchor } trailing_junk",
+                SpecErrorKind::SyntaxError,
+            ),
+            (
+                "lmnk 1.0\nspace root { role = anchor sig_hint = 0xZZZZ }",
+                SpecErrorKind::LexError,
+            ),
+        ];
+        for (bad, expected_kind) in corrupted_cases {
+            assert_eq!(
+                parse_and_validate_lmnk(bad).unwrap_err().kind,
+                expected_kind,
+                "corrupted input: {bad:?}"
+            );
+        }
+    }
 }

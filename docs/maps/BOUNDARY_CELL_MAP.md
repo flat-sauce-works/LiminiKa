@@ -234,7 +234,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **RuleMask**: `Unpromoted => 0 B in .lmnkp, Promote requires Commit`
 - **Boundary Duality**: Admits isolated tentative overlays and authorized commit promotions; rejects leakage into portable packages or stale handles
 - **Positive Witness**: [`ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotion`](../../substrate/interpretation/runtime/tests/ephemeral_overlay.rs)
-- **Veto Witness**: [`unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package`](../../apps/liminika/cli/tests/overlay_package_isolation.rs)
+- **Veto Witness**: [`unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package`](../../substrate/interpretation/runtime/tests/ephemeral_overlay.rs)
 
 ### <a id="cell-r1-shadow-cas-zero-alloc"></a>`CELL-22` — Runtime Tree-Borrows CAS, Nominal Zero-Alloc InlineList & Width-4 Shadow
 
@@ -337,7 +337,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **Position**: MacroCell `MC-R2-0` (`3.0.1`) | Ring `4. R1 <-> R2` | Branch `PhysicalEnvelope` | Axis `Realize (R2)` | Domain `Verify` | Crate `liminika-platform-crypto`
 - **RuleMask**: `BLAKE3 + Ed25519 verify_strict, OS CSPRNG`
 - **Boundary Duality**: Admits authenticated package seals and nonzero OS entropy; rejects weak Ed25519 keys, zero seeds, and tampered payloads
-- **Positive Witness**: [`test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources`](../../apps/liminika/cli/tests/spec_and_package.rs)
+- **Positive Witness**: [`test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources`](../../platform/crypto/src/lib.rs)
 - **Veto Witness**: [`os_nonce_and_ed25519_verify_strict_reject_weak_keys_and_zero_seeds`](../../platform/crypto/src/lib.rs)
 
 ### <a id="cell-platform-net-loopback"></a>`CELL-34` — Platform Net Strict Numeric Loopback & Mandatory Permit-Gated Connect
@@ -354,7 +354,7 @@ Summary: **40 / 256** curated architectural boundary cells across **10** `MacroC
 - **RuleMask**: `System32 absolute path, strict SID, Clearance<Commit> + clean JunctionMatchInfo`
 - **Boundary Duality**: Admits validated owner SIDs and Lv.1 Commit-minted verified spawns; rejects malformed SIDs, relative/symlink paths, and tainted clearances
 - **Positive Witness**: [`whoami_csv_sid_parser_handles_cp932_commas_and_rejects_malformed_sids`](../../platform/process/src/acl.rs)
-- **Veto Witness**: [`real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn`](../../apps/liminika/cli/tests/permit_enforcement_e2e.rs)
+- **Veto Witness**: [`real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn`](../../apps/liminika/kit/tests/kit_facades_e2e.rs)
 
 ### <a id="cell-app-kit-facades-and-llm-wire-split"></a>`CELL-36` — App Kit R2 Facade Wiring, Zero-Forgery Clearance & Pure LLM Wire Split
 

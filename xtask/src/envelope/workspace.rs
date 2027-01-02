@@ -730,8 +730,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     crate_entry! {
         "apps/liminika/cli", "liminika-cli", "liminika_cli", "AppCli", "App CLI", AppCli,
         allowed_internal_deps: &[
-            "liminika-liminal", "liminika-kernel", "liminika-core", "liminika-spec",
-            "liminika-runtime", "liminika-platform-fs", "liminika-platform-crypto",
+            "liminika-spec", "liminika-runtime", "liminika-platform-crypto",
             "liminika-platform-process", "liminika-kit",
         ],
         zero_external_deps_transitive: false, zero_fs: false,

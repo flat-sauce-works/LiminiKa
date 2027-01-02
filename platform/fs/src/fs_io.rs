@@ -131,7 +131,7 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            let _ = remove_file_with_retry(&self.path);
         }
     }
 }
@@ -211,17 +211,18 @@ fn sync_parent_dir(_dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Bounded retry for transient Windows sharing/lock contention (`ERROR_SHARING_VIOLATION` /
-/// `ERROR_LOCK_VIOLATION` / optional `PermissionDenied` during antivirus or post-`icacls` handle
-/// drain).
+/// Bounded retry for transient Windows sharing/lock contention (`ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`, `ERROR_USER_MAPPED_FILE`, and optional `PermissionDenied` during
+/// antivirus minifilter or post-`icacls` handle drain).
 #[cfg(windows)]
 fn retry_windows_sharing_io<T, F>(retry_permission_denied: bool, mut op: F) -> std::io::Result<T>
 where
     F: FnMut() -> std::io::Result<T>,
 {
-    const BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 150];
+    const BACKOFF_MS: [u64; 8] = [10, 20, 40, 80, 150, 250, 400, 600];
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_USER_MAPPED_FILE: i32 = 1224;
 
     for &delay_ms in &BACKOFF_MS {
         match op() {
@@ -231,7 +232,9 @@ where
                     && e.kind() == std::io::ErrorKind::PermissionDenied)
                     || matches!(
                         e.raw_os_error(),
-                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        Some(
+                            ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_USER_MAPPED_FILE
+                        )
                     ) =>
             {
                 std::thread::sleep(core::time::Duration::from_millis(delay_ms));
@@ -265,6 +268,28 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         fs::rename(from, to)
+    }
+}
+
+fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_windows_sharing_io(true, || fs::remove_file(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
+fn create_dir_with_retry(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_windows_sharing_io(true, || fs::create_dir(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir(path)
     }
 }
 
@@ -313,7 +338,7 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), StorageError> {
     for (idx, seg) in missing_tail.into_iter().rev().enumerate() {
         cur.push(&seg);
         let parent_of_cur = parent_dir_for_save(&cur).to_path_buf();
-        match fs::create_dir(&cur) {
+        match create_dir_with_retry(&cur) {
             Ok(()) => {
                 sync_parent_dir(&parent_of_cur)?;
             }
@@ -553,7 +578,12 @@ fn create_nonce_temp_file(
         #[cfg(not(unix))]
         let _ = owner_only_unix;
 
-        match opts.open(&candidate) {
+        #[cfg(windows)]
+        let open_res = retry_windows_sharing_io(true, || opts.open(&candidate));
+        #[cfg(not(windows))]
+        let open_res = opts.open(&candidate);
+
+        match open_res {
             Ok(file) => {
                 #[cfg(unix)]
                 if owner_only_unix {
@@ -591,10 +621,7 @@ fn write_temp_and_publish(
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
         hard_link_create_new(&tmp_path, path)?;
-        #[cfg(windows)]
-        let _ = retry_windows_sharing_io(true, || fs::remove_file(&tmp_path));
-        #[cfg(not(windows))]
-        let _ = fs::remove_file(&tmp_path);
+        let _ = remove_file_with_retry(&tmp_path);
     } else {
         rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     }
@@ -615,10 +642,7 @@ pub fn write_atomic_local_file(
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<(), StorageError> {
-    validate_local_output_path(path)?;
-    reject_symlink_or_reparse_at(path, 0)?;
-    let parent_dir = parent_dir_for_save(path);
-    ensure_safe_dir_all(parent_dir)?;
+    let parent_dir = prepare_local_write_target(path, overwrite)?;
     write_temp_and_publish(parent_dir, path, bytes, false, overwrite, nonce_source)
 }
 
@@ -659,7 +683,7 @@ pub fn quarantine_corrupt_file(target: &Path) {
             if is_symlink_or_reparse_point(&meta) || meta.is_dir() {
                 return;
             }
-            let _ = fs::remove_file(&corrupt_path);
+            let _ = remove_file_with_retry(&corrupt_path);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return,
@@ -678,26 +702,11 @@ pub(crate) fn quarantine_corrupt_confined_key(root_dir: &Path, rel_key: &Validat
     }
 }
 
-fn prepare_secret_seed_target(path: &Path, overwrite: bool) -> Result<&Path, StorageError> {
+fn prepare_local_write_target(path: &Path, overwrite: bool) -> Result<&Path, StorageError> {
     validate_local_output_path(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_symlink_or_reparse_point(&meta) {
-                return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-                    depth: 0,
-                }));
-            }
-            if meta.is_dir() {
-                return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
-            }
-            if !overwrite {
-                return Err(StorageError::AlreadyExists);
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(StorageError::TransientIo(e.kind())),
-    }
     let parent_dir = parent_dir_for_save(path);
+    reject_deepest_existing_ancestor_reparse(parent_dir)?;
+    ensure_local_output_creatable(path, overwrite)?;
     ensure_safe_dir_all(parent_dir)?;
     Ok(parent_dir)
 }
@@ -721,7 +730,7 @@ pub fn write_atomic_secret_seed_checked(
     nonce_source: &dyn TempNonceSource,
     acl_enforcer: &dyn FileAclEnforcer,
 ) -> Result<(), StorageError> {
-    let parent_dir = prepare_secret_seed_target(path, overwrite)?;
+    let parent_dir = prepare_local_write_target(path, overwrite)?;
     write_secret_seed_windows(
         parent_dir,
         path,
@@ -744,7 +753,7 @@ pub fn write_atomic_secret_seed_checked(
     overwrite: bool,
     nonce_source: &dyn TempNonceSource,
 ) -> Result<(), StorageError> {
-    let parent_dir = prepare_secret_seed_target(path, overwrite)?;
+    let parent_dir = prepare_local_write_target(path, overwrite)?;
     write_temp_and_publish(parent_dir, path, seed, true, overwrite, nonce_source)
 }
 
@@ -797,10 +806,7 @@ fn write_secret_seed_windows(
     reject_symlink_or_reparse_at(path, 0)?;
     if !overwrite {
         hard_link_create_new(&tmp_path, path)?;
-        #[cfg(windows)]
-        let _ = retry_windows_sharing_io(true, || fs::remove_file(&tmp_path));
-        #[cfg(not(windows))]
-        let _ = fs::remove_file(&tmp_path);
+        let _ = remove_file_with_retry(&tmp_path);
     } else {
         rename_with_retry(&tmp_path, path).map_err(|e| StorageError::TransientIo(e.kind()))?;
     }
@@ -898,7 +904,7 @@ impl OwnerOnlyAppendFile {
                 acl_enforcer.enforce_owner_only(&tmp_path)?;
                 reject_symlink_or_reparse_at(&tmp_path, 0)?;
                 hard_link_create_new(&tmp_path, path)?;
-                let _ = retry_windows_sharing_io(true, || fs::remove_file(&tmp_path));
+                let _ = remove_file_with_retry(&tmp_path);
                 guard.disarm();
                 acl_enforcer.verify_owner_only(path)?;
             }
@@ -1168,7 +1174,8 @@ pub(crate) fn write_confined_slot_file(
                 if meta.is_dir() {
                     return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
                 }
-                fs::remove_file(&legacy_tmp).map_err(|e| StorageError::TransientIo(e.kind()))?;
+                remove_file_with_retry(&legacy_tmp)
+                    .map_err(|e| StorageError::TransientIo(e.kind()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::TransientIo(e.kind())),
@@ -1206,7 +1213,7 @@ pub(crate) fn delete_confined_slot_file(
     if !checked.target_exists {
         return Ok(());
     }
-    match fs::remove_file(&checked.path) {
+    match remove_file_with_retry(&checked.path) {
         Ok(()) => {
             sync_parent_dir(parent_dir_for_save(&checked.path))?;
             Ok(())
@@ -1254,7 +1261,7 @@ pub(crate) fn sweep_orphan_temps_in_confined_dir(
         if meta.is_dir() {
             return Err(StorageError::TransientIo(std::io::ErrorKind::IsADirectory));
         }
-        match fs::remove_file(&candidate) {
+        match remove_file_with_retry(&candidate) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StorageError::TransientIo(e.kind())),
@@ -1517,8 +1524,22 @@ mod tests {
                 "bounded retry_windows_sharing_io must recover once transient lock drains: {recovered:?}"
             );
 
-            // 2. Negative controls: non-retryable errors fail in 1 attempt (0 retries), and
-            //    permanent sharing conflict exhausts strictly after 6 attempts (1 + 5 backoffs).
+            // 2. Transient ERROR_USER_MAPPED_FILE (1224) recovers cleanly without exhausting.
+            let mut mapped_calls = 0usize;
+            let mapped_ok = retry_windows_sharing_io(false, || -> std::io::Result<usize> {
+                mapped_calls += 1;
+                if mapped_calls < 3 {
+                    Err(std::io::Error::from_raw_os_error(1224))
+                } else {
+                    Ok(mapped_calls)
+                }
+            })
+            .expect("transient ERROR_USER_MAPPED_FILE (1224) must retry and recover");
+            assert_eq!(mapped_ok, 3);
+
+            // 3. Negative controls: non-retryable errors (NotFound, AlreadyExists) fail in
+            //    strictly 1 attempt (0 retries), and permanent sharing conflict exhausts strictly
+            //    after 9 attempts (1 + 8 backoffs).
             let mut non_retry_calls = 0usize;
             let nr_err = retry_windows_sharing_io(true, || -> std::io::Result<()> {
                 non_retry_calls += 1;
@@ -1528,6 +1549,18 @@ mod tests {
             assert_eq!(nr_err.kind(), std::io::ErrorKind::NotFound);
             assert_eq!(non_retry_calls, 1);
 
+            let mut exists_calls = 0usize;
+            let exists_err = retry_windows_sharing_io(true, || -> std::io::Result<()> {
+                exists_calls += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "exists",
+                ))
+            })
+            .expect_err("AlreadyExists must not retry");
+            assert_eq!(exists_err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(exists_calls, 1);
+
             let mut perm_calls = 0usize;
             let perm_err = retry_windows_sharing_io(false, || -> std::io::Result<()> {
                 perm_calls += 1;
@@ -1535,7 +1568,7 @@ mod tests {
             })
             .expect_err("permanent sharing violation must fail closed after bounded attempts");
             assert_eq!(perm_err.raw_os_error(), Some(32));
-            assert_eq!(perm_calls, 6);
+            assert_eq!(perm_calls, 9);
 
             let _ = fs::remove_dir_all(&dir);
         }
@@ -1547,6 +1580,85 @@ mod tests {
                 StorageError::TransientIo(std::io::ErrorKind::NotFound)
             );
         }
+    }
+
+    #[test]
+    fn write_atomic_local_file_fast_fails_without_temp_churn_on_no_overwrite_and_dir() {
+        struct CountingNonceSource {
+            inner: CounterNonceSource,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl TempNonceSource for CountingNonceSource {
+            fn next_nonce_16(&self) -> Result<[u8; 16], liminika_codec::CryptoError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.next_nonce_16()
+            }
+            fn next_nonce_24(&self) -> Result<[u8; 24], liminika_codec::CryptoError> {
+                self.inner.next_nonce_24()
+            }
+            fn next_random_32(&self) -> Result<[u8; 32], liminika_codec::CryptoError> {
+                self.inner.next_random_32()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("liminika_fs_no_churn_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let target = dir.join("existing.lmnk");
+        let nonce = CountingNonceSource {
+            inner: CounterNonceSource::new(101),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        write_atomic_local_file(&target, b"initial", false, &nonce).expect("initial create");
+        assert_eq!(nonce.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // `!overwrite` against an existing target must fail closed BEFORE allocating a temp nonce.
+        assert_eq!(
+            write_atomic_local_file(&target, b"clobber", false, &nonce).unwrap_err(),
+            StorageError::AlreadyExists
+        );
+        assert_eq!(
+            nonce.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "!overwrite fast-fail must not create or churn sibling temp files"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"initial");
+
+        // Directory target fails closed with IsADirectory BEFORE allocating a temp nonce.
+        let sub_dir = dir.join("dir_target");
+        fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
+        assert_eq!(
+            write_atomic_local_file(&sub_dir, b"bytes", true, &nonce).unwrap_err(),
+            StorageError::TransientIo(std::io::ErrorKind::IsADirectory)
+        );
+        assert_eq!(nonce.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // `overwrite = true` cleanly replaces target using one new temp nonce.
+        write_atomic_local_file(&target, b"updated", true, &nonce).expect("overwrite");
+        assert_eq!(nonce.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fs::read(&target).unwrap(), b"updated");
+
+        // Failing TempNonceSource maps deterministically to IntegrityUndefined(RngFailed).
+        struct FailingNonceSource;
+        impl TempNonceSource for FailingNonceSource {
+            fn next_nonce_16(&self) -> Result<[u8; 16], liminika_codec::CryptoError> {
+                Err(liminika_codec::CryptoError::RngFailed)
+            }
+            fn next_nonce_24(&self) -> Result<[u8; 24], liminika_codec::CryptoError> {
+                Err(liminika_codec::CryptoError::RngFailed)
+            }
+            fn next_random_32(&self) -> Result<[u8; 32], liminika_codec::CryptoError> {
+                Err(liminika_codec::CryptoError::RngFailed)
+            }
+        }
+        assert_eq!(
+            write_atomic_local_file(&dir.join("rng_fail.lmnk"), b"x", false, &FailingNonceSource)
+                .unwrap_err(),
+            StorageError::IntegrityUndefined(IntegrityFailureKind::RngFailed)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

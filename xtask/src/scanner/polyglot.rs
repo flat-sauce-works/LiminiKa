@@ -78,7 +78,7 @@ pub struct PolyglotScanReport {
 pub struct PublicEnvVarEntry {
     /// Exact environment variable identifier (e.g., `"LMNK_HOME"`, `"LMNK_FFI_LIB"`).
     pub env_var: String,
-    /// Surface category (`"Layer 1 (Base)"`, `"Layer 2 (llama)"`, or `"FFI Binding / CTest"`).
+    /// Surface category (`"Layer 1 (Base)"`, `"Layer 2 (Inference)"`, or `"FFI Binding / CTest"`).
     pub surface: String,
     /// Corresponding `lmnk.conf` key or `"— (not in lmnk.conf)"`.
     pub config_key: String,
@@ -487,9 +487,9 @@ pub fn scan_public_env_var_surface(repo_root: &Path) -> Vec<PublicEnvVarEntry> {
                 "LMNK_HOME" => ("Layer 1 (Base)", Some("home_dir")),
                 "LMNK_DATA_DIR" => ("Layer 1 (Base)", Some("data_dir")),
                 "LMNK_STATE_DIR" => ("Layer 1 (Base)", Some("state_dir")),
-                "LMNK_MODELS_DIR" => ("Layer 2 (`llama`)", Some("models_dir")),
-                "LMNK_MODEL_PATH" => ("Layer 2 (`llama`)", Some("model_path")),
-                "LMNK_INFERENCE_BIN" => ("Layer 2 (`llama`)", Some("inference_bin")),
+                "LMNK_MODELS_DIR" => ("Layer 2 (Inference)", Some("models_dir")),
+                "LMNK_MODEL_PATH" => ("Layer 2 (Inference)", Some("model_path")),
+                "LMNK_INFERENCE_BIN" => ("Layer 2 (Inference)", Some("inference_bin")),
                 _ => ("Layer 1/2 (Resolver)", None),
             };
             let config_key = match cfg_candidate {

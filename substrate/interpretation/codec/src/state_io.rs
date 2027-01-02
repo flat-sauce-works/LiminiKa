@@ -1138,4 +1138,132 @@ mod tests {
             StateIoError::InvalidSectionPayload(StateSectionFailure::EpochMismatch)
         );
     }
+
+    #[test]
+    fn lmnkl_rejects_missing_local_flags_unsigned_policy_bad_domain_tag_and_wrong_profile() {
+        use crate::integrity_codec::VerifyingPublicKey;
+        use liminika_core::{CONTAINER_PROFILE_CACHE, encode_container, required_container_len};
+
+        let crypto = StubCrypto;
+        let unsigned_sec = [SectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            payload: &[1u8; 20],
+        }];
+        let missing_flags_len = required_container_len(&unsigned_sec).expect("len");
+        let mut missing_flags_buf = vec![0u8; missing_flags_len];
+        let n = encode_container(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_SNAPSHOT, // missing CONTAINER_FLAG_LOCAL
+            0,
+            0,
+            &unsigned_sec,
+            &mut missing_flags_buf,
+        )
+        .expect("encode");
+        missing_flags_buf.truncate(n);
+        assert_eq!(
+            decode_lmnkl_for_space_with_port(
+                &missing_flags_buf,
+                StateLoadExpectation {
+                    topology_crc32: 0,
+                    space_binding_blake3: [0u8; 32],
+                    is_local_only: true,
+                    parent_count: 0,
+                },
+                &IntegrityPolicy::AllowUnsigned,
+                &crypto,
+                &crypto,
+            ),
+            Err(StateIoError::MissingLocalSnapshotFlags)
+        );
+
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.epoch_id = LogicalEpoch::new(7);
+        let mut kstate = KernelState::new(4_000, 0);
+        kstate.epoch_id = LogicalEpoch::new(7);
+        let bounds = [
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+            PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
+        ];
+        let state = DormantSpaceState {
+            meta: SpaceStateMeta {
+                schema_version: LMNKL_SCHEMA_VERSION,
+                logical_epoch_id: LogicalEpoch::new(7),
+                last_active_unix_sec: WallClockSec::new(1_700_000_000),
+                decay_unit_sec: DecayUnitSec::DISABLED,
+                topology_crc32: 0xDEAD_BEEF,
+                phase_window_bits: 0,
+                origin_flags: STATE_META_FLAG_LOCAL_ONLY,
+                last_seen_parent_epochs: [LogicalEpoch::ZERO; 4],
+                bound_axis_count: RUNTIME_BOUND_AXES as u8,
+                last_pulse: pulse,
+            },
+            kernel_state: kstate,
+            trace_bank: TraceBank::empty(),
+            bound_bank: BoundBank::new(bounds, [4_000, 4_000]).expect("bounds"),
+        };
+        let expect_local = StateLoadExpectation {
+            topology_crc32: 0xDEAD_BEEF,
+            space_binding_blake3: [0x11u8; 32],
+            is_local_only: true,
+            parent_count: 0,
+        };
+        let unsigned_lmnkl = encode_lmnkl_with_port(&state, &crypto, None).expect("encode");
+        let vk = VerifyingPublicKey::from_bytes_with_port([0x77u8; 32], &crypto).expect("vk");
+        assert!(matches!(
+            decode_lmnkl_for_space_with_port(
+                &unsigned_lmnkl,
+                expect_local,
+                &IntegrityPolicy::RequireSignature(vk),
+                &crypto,
+                &crypto,
+            ),
+            Err(StateIoError::Integrity(
+                IntegrityError::PolicyRequirementUnmet
+            ))
+        ));
+
+        let bad_ts_lmnkl = seal_container_sections_with_port(
+            CONTAINER_PROFILE_STATE,
+            CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+            0xDEAD_BEEF,
+            1_760_000_000,
+            &[],
+            &crypto,
+            None,
+        )
+        .expect("seal non-zero domain_tag");
+        assert_eq!(
+            decode_lmnkl_for_space_with_port(
+                &bad_ts_lmnkl,
+                expect_local,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto,
+            ),
+            Err(StateIoError::Container(ContainerError::Corrupted))
+        );
+
+        let bad_prof_lmnkl = seal_container_sections_with_port(
+            CONTAINER_PROFILE_CACHE,
+            CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+            0xDEAD_BEEF,
+            0,
+            &[],
+            &crypto,
+            None,
+        )
+        .expect("seal wrong-profile");
+        assert_eq!(
+            decode_lmnkl_for_space_with_port(
+                &bad_prof_lmnkl,
+                expect_local,
+                &IntegrityPolicy::RequireContentHash,
+                &crypto,
+                &crypto,
+            ),
+            Err(StateIoError::Container(ContainerError::Corrupted))
+        );
+    }
 }

@@ -1132,3 +1132,154 @@ space narrow_child {\n\
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn all_example_lmnk_specs_execute_inside_runtime_and_verify_hierarchy_timescale() {
+    use liminika_runtime::{
+        AbsenceClockMode, DecayUnitSec, KernelInput, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
+        LogicalEpoch, MapFilter, NoopStateStore, Runtime, ScopeFrame, ScopeMasks, SpaceId,
+        StaticTelemetrySource, StepBudget, StepRequest, TelemetryScope, WallClockSec,
+        compile_lmnk_source_to_graph, default_runtime_bounds, default_runtime_residual,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let origin = WallClockSec::new(1_700_000_000);
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    let mut saw_hierarchy_timescale = false;
+    for rel in [
+        "examples/spec/composite_demo.lmnk",
+        "examples/spec/dialogue_space.lmnk",
+        "examples/spec/hierarchy_timescale.lmnk",
+    ] {
+        let src = fs::read_to_string(root.join(rel)).expect("read example .lmnk");
+        let (_doc, bp, _graph) = compile_lmnk_source_to_graph(
+            &src,
+            rel,
+            default_runtime_bounds(),
+            default_runtime_residual(),
+        )
+        .expect("compile example .lmnk");
+
+        let mut rt = Runtime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            8,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("build Runtime from example .lmnk");
+
+        let mut nominal_in = KernelInput::empty();
+        nominal_in.scope = ScopeFrame::from_masks(ScopeMasks {
+            focal: 0b01,
+            read: 0b01,
+            write: 0,
+        });
+        nominal_in.observations[0].locality_sig = 0x0A0B_0C0D;
+        nominal_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        nominal_in.observations[0].confidence_q7 = 100;
+        let mut budget = StepBudget::new(4);
+        let out = rt
+            .step_space(
+                StepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &nominal_in,
+                    query_sig: 0x0A0B_0C0D,
+                    telemetry: &telemetry,
+                    hop_budget: &mut budget,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("step root in Runtime");
+        assert_eq!(out.pulse.epoch_id, LogicalEpoch::new(1));
+
+        if rel.ends_with("hierarchy_timescale.lmnk") {
+            saw_hierarchy_timescale = true;
+            let graph = rt.graph();
+            assert_eq!(graph.len(), 4);
+            assert_eq!(graph.node(SpaceId(0)).unwrap().depth, 0);
+            assert_eq!(graph.node(SpaceId(1)).unwrap().depth, 1);
+            assert_eq!(graph.node(SpaceId(2)).unwrap().depth, 2);
+            assert_eq!(
+                graph.node(SpaceId(2)).unwrap().absence_mode,
+                AbsenceClockMode::ParentTurns(4)
+            );
+            assert_eq!(
+                format!("{:?}", graph.node(SpaceId(3)).unwrap().temporal_kind),
+                "Timeless"
+            );
+            assert_eq!(
+                graph.node(SpaceId(3)).unwrap().absence_mode,
+                AbsenceClockMode::DISABLED
+            );
+            assert_eq!(graph.cross_links(SpaceId(2)).len(), 1);
+            assert_eq!(graph.cross_links(SpaceId(2))[0].target, SpaceId(3));
+
+            let mut b_nominal = StepBudget::new(4);
+            let fm_nominal = rt
+                .step_space(
+                    StepRequest {
+                        focus_id: SpaceId(2),
+                        base_input: &nominal_in,
+                        query_sig: 0x2A2B_2C2D,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b_nominal,
+                        now_unix_sec: origin.saturating_add_sec(1),
+                    },
+                    None,
+                )
+                .expect("fast_monitor nominal");
+            assert_eq!(fm_nominal.timeless_links_consulted, 0);
+            assert_eq!(fm_nominal.pulse.epoch_id, LogicalEpoch::new(1));
+
+            let mut prob_in = nominal_in;
+            prob_in.scope = ScopeFrame::from_masks(ScopeMasks {
+                focal: 0b11,
+                read: 0b11,
+                write: 0,
+            });
+            prob_in.observations[1].locality_sig = 0x3A3B_3C3D;
+            prob_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+            prob_in.observations[1].conflict_q7 = 48;
+            prob_in.observations[1].confidence_q7 = 96;
+            let mut b_prob = StepBudget::new(4);
+            let fm_prob = rt
+                .step_space(
+                    StepRequest {
+                        focus_id: SpaceId(2),
+                        base_input: &prob_in,
+                        query_sig: 0x3A3B_3C3D,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b_prob,
+                        now_unix_sec: origin.saturating_add_sec(2),
+                    },
+                    None,
+                )
+                .expect("fast_monitor problem");
+            assert_eq!(fm_prob.timeless_links_consulted, 1);
+            assert_eq!(fm_prob.pulse.epoch_id, LogicalEpoch::new(2));
+            let local_view = rt.whole_view(TelemetryScope::LocalInclusive);
+            assert_eq!(
+                local_view
+                    .space_epoch_header(SpaceId(3))
+                    .unwrap()
+                    .local_epoch,
+                LogicalEpoch::ZERO
+            );
+
+            let live_mmd = local_view.render_live_mermaid(MapFilter::All);
+            assert!(live_mmd.contains("-.->"));
+            assert!(live_mmd.contains("TIMELESS"));
+        }
+    }
+    assert!(
+        saw_hierarchy_timescale,
+        "expected examples/spec/hierarchy_timescale.lmnk to be exercised"
+    );
+}

@@ -1457,4 +1457,78 @@ mod tests {
             IntegrityError::Acl(AclEnforceError::VerificationFailed)
         );
     }
+
+    #[test]
+    fn container_and_archive_security_section_framing_fails_closed() {
+        use liminika_core::{SECTION_KIND_CONTENT_HASH, encode_container};
+
+        let stub = StubDigestAndSig;
+        let payload = [0x11u8; 16];
+        let mut digest = [0u8; 32];
+        stub.digest_chunks(HashScheme::Blake3, &[&payload], &mut digest)
+            .expect("digest");
+
+        // Security section (`0xFF01`) with `flags != 0` fails closed at Lv.2 encode.
+        let mut bad_sec_flags = vec![0u8; 512];
+        assert_eq!(
+            encode_container(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_SNAPSHOT,
+                0x1234_5678,
+                0,
+                &[
+                    SectionInput {
+                        kind: SECTION_KIND_KERNEL_STATE,
+                        flags: 0,
+                        payload: &payload,
+                    },
+                    SectionInput {
+                        kind: SECTION_KIND_CONTENT_HASH,
+                        flags: 1,
+                        payload: &digest,
+                    },
+                ],
+                &mut bad_sec_flags,
+            ),
+            Err(ContainerError::InvalidArgument)
+        );
+
+        // Non-security sections placed after security sections fail closed under ascending order.
+        let mut bad_order = vec![0u8; 512];
+        assert_eq!(
+            encode_container(
+                CONTAINER_PROFILE_STATE,
+                CONTAINER_FLAG_SNAPSHOT,
+                0x1234_5678,
+                0,
+                &[
+                    SectionInput {
+                        kind: SECTION_KIND_CONTENT_HASH,
+                        flags: 0,
+                        payload: &digest,
+                    },
+                    SectionInput {
+                        kind: SECTION_KIND_KERNEL_STATE,
+                        flags: 0,
+                        payload: &payload,
+                    },
+                ],
+                &mut bad_order,
+            ),
+            Err(ContainerError::InvalidArgument)
+        );
+
+        // Non-canonical case variant of reserved integrity entry (`INTEGRITY.BLAKE3`) rejected.
+        let case_entries: [(&str, &[u8]); 1] = [("INTEGRITY.BLAKE3", &[0u8; 32])];
+        assert_eq!(
+            verify_archive_entries_integrity_with_port(
+                &case_entries,
+                &IntegrityPolicy::RequireContentHash,
+                &stub,
+                &stub,
+            )
+            .unwrap_err(),
+            IntegrityError::MalformedPayload
+        );
+    }
 }

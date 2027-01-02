@@ -383,7 +383,6 @@ fn wr(s: &impl RawSlotStore, rel: &str, bytes: &[u8]) {
 type Pipe<S> = SealedSlotPipeline<S, TestAuthCipher, CounterNonceSource>;
 use SlotId as S;
 use SlotRecoveryAction as RA;
-use SlotSealError as E;
 const ACL_E: AclEnforceError = AclEnforceError::VerificationFailed;
 const IO_INT: std::io::ErrorKind = std::io::ErrorKind::Interrupted;
 const IO_WB: std::io::ErrorKind = std::io::ErrorKind::WouldBlock;
@@ -398,10 +397,10 @@ fn ld<St: RawSlotStore>(
 ) -> (DormantSpaceState, SlotHealth) {
     p.load_with_health(r, e).unwrap().unwrap()
 }
-fn lde<St: RawSlotStore>(p: &Pipe<St>, r: &str, e: StateLoadExpectation) -> E {
+fn lde<St: RawSlotStore>(p: &Pipe<St>, r: &str, e: StateLoadExpectation) -> SlotSealError {
     p.load_with_health(r, e).unwrap_err()
 }
-fn uns_e(raw: &[u8], slot: S, bind: [u8; 32], min: u16, ring: &SlotKeyRing) -> E {
+fn uns_e(raw: &[u8], slot: S, bind: [u8; 32], min: u16, ring: &SlotKeyRing) -> SlotSealError {
     unseal_slot_bytes(raw, slot, bind, min, ring, &TestAuthCipher)
         .err()
         .unwrap()
@@ -438,7 +437,7 @@ fn exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense
             save_seq: seq,
             used_recovery_only: false,
         })),
-        PK::Corrupt => SlotProbe::Corrupt(E::MalformedFrame),
+        PK::Corrupt => SlotProbe::Corrupt(SlotSealError::MalformedFrame),
         PK::KeyUnwrap => SlotProbe::KeyUnwrapFailed,
         PK::Acl => SlotProbe::Acl(ACL_E),
         PK::Io => SlotProbe::TransientIo(IO_INT),
@@ -450,12 +449,14 @@ fn exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense
             cells += 1;
             let res = resolve_slot_pair(mk_p(a, 10, &s1), mk_p(b, 11, &s2));
             match (a, b) {
-                (PK::Acl, _) | (_, PK::Acl) => assert_eq!(res.unwrap_err(), E::Acl(ACL_E)),
+                (PK::Acl, _) | (_, PK::Acl) => {
+                    assert_eq!(res.unwrap_err(), SlotSealError::Acl(ACL_E))
+                }
                 (PK::Io, _) | (_, PK::Io) => {
-                    assert_eq!(res.unwrap_err(), E::TransientIo(IO_INT))
+                    assert_eq!(res.unwrap_err(), SlotSealError::TransientIo(IO_INT))
                 }
                 (PK::KeyUnwrap, _) | (_, PK::KeyUnwrap) => {
-                    assert_eq!(res.unwrap_err(), E::KeyUnwrapFailed)
+                    assert_eq!(res.unwrap_err(), SlotSealError::KeyUnwrapFailed)
                 }
                 (PK::Absent, PK::Absent) => assert!(res.unwrap().is_none()),
                 (PK::Valid, PK::Absent) => {
@@ -471,18 +472,18 @@ fn exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense
                 (PK::Corrupt, PK::Valid) => {
                     assert_eq!(res.unwrap().unwrap().1, deg(S::SlotB, S::SlotA, 11, false))
                 }
-                _ => assert_eq!(res.unwrap_err(), E::MalformedFrame),
+                _ => assert_eq!(res.unwrap_err(), SlotSealError::MalformedFrame),
             }
         }
     }
     assert_eq!(cells, 36);
     let dup = resolve_slot_pair(mk_p(PK::Valid, 10, &s1), mk_p(PK::Valid, 10, &s2));
-    assert_eq!(dup.unwrap_err(), E::IntegrityUndefined);
+    assert_eq!(dup.unwrap_err(), SlotSealError::IntegrityUndefined);
     let diff_corrupt = resolve_slot_pair(
-        SlotProbe::Corrupt(E::MalformedFrame),
-        SlotProbe::Corrupt(E::SpaceBindingMismatch),
+        SlotProbe::Corrupt(SlotSealError::MalformedFrame),
+        SlotProbe::Corrupt(SlotSealError::SpaceBindingMismatch),
     );
-    assert_eq!(diff_corrupt.unwrap_err(), E::IntegrityUndefined);
+    assert_eq!(diff_corrupt.unwrap_err(), SlotSealError::IntegrityUndefined);
 
     let pipe = mk_pipe(MemorySlotStore::new(), 1, make_ring(0x11, Some(0x22)));
     let bind = mk_bind("bp.lmnk", "confined_space");
@@ -493,7 +494,10 @@ fn exhaustive_36_state_slot_matrix_and_unauthenticated_save_seq_rollback_defense
     let mut b_bytes = rd(pipe.raw_store(), "spaces/s.b.lmnkl");
     b_bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
     wr(pipe.raw_store(), "spaces/s.b.lmnkl", &b_bytes);
-    assert_eq!(lde(&pipe, "spaces/s.lmnkl", exp), E::KeyUnwrapFailed);
+    assert_eq!(
+        lde(&pipe, "spaces/s.lmnkl", exp),
+        SlotSealError::KeyUnwrapFailed
+    );
 }
 
 #[test]
@@ -508,7 +512,7 @@ fn crash_resumable_two_slot_kek_rotation_recovers_after_mid_write_fault() {
 
     pipe.raw_store().fail_on_write.store(3, Ordering::SeqCst);
     let e1 = pipe.rotate_kek(rel, exp, &old_r, &new_r).unwrap_err();
-    assert_eq!(e1, E::TransientIo(IO_INT));
+    assert_eq!(e1, SlotSealError::TransientIo(IO_INT));
     pipe.raw_store().fail_on_write.store(0, Ordering::SeqCst);
     let r2 = pipe.rotate_kek(rel, exp, &old_r, &new_r).unwrap();
     assert_eq!(r2, rc(S::SlotB, 4));
@@ -536,7 +540,7 @@ fn slot_seal_error_matrix_fires_every_monitored_variant_and_enforces_high_water_
         IntegrityPolicy::RequireContentHash,
     );
     let e_eph = eph.save("s.lmnkl", bind, &st).unwrap_err();
-    assert_eq!(e_eph, E::EphemeralPersistDenied);
+    assert_eq!(e_eph, SlotSealError::EphemeralPersistDenied);
     assert_eq!(
         HumanExportWitness::for_human_export([0u8; 32]).unwrap_err(),
         SlotSealError::SpaceBindingMismatch
@@ -548,7 +552,7 @@ fn slot_seal_error_matrix_fires_every_monitored_variant_and_enforces_high_water_
     let pipe = mk_pipe(MemorySlotStore::new(), 10, make_ring(0x11, Some(0x22)));
     assert!(matches!(
         pipe.save("bad.a.lmnkl", bind, &st),
-        Err(E::PathGuard(_))
+        Err(SlotSealError::PathGuard(_))
     ));
     let mut wrong_hw_bind = bind;
     wrong_hw_bind[0] ^= 0x55;
@@ -590,16 +594,16 @@ fn slot_seal_error_matrix_fires_every_monitored_variant_and_enforces_high_water_
     tamper_hb[8] ^= 0x08;
     assert_eq!(
         uns_e(&tamper_hb, S::SlotA, bind, 1, &ring),
-        E::MalformedFrame
+        SlotSealError::MalformedFrame
     );
     let mut tamper_tag = a_raw.clone();
     *tamper_tag.last_mut().unwrap() ^= 0x01;
     assert_eq!(
         uns_e(&tamper_tag, S::SlotA, bind, 1, &ring),
-        E::AuthenticationFailed
+        SlotSealError::AuthenticationFailed
     );
     assert_eq!(
-        E::AuthenticationFailed.recovery_action(),
+        SlotSealError::AuthenticationFailed.recovery_action(),
         SlotRecoveryAction::TamperOrCorrupt
     );
     let e_dg = uns_e(&a_raw, S::SlotA, bind, 2, &ring);
@@ -621,14 +625,14 @@ fn slot_seal_error_matrix_fires_every_monitored_variant_and_enforces_high_water_
     let mut wrong_bind = bind;
     wrong_bind[0] ^= 1;
     let e_sb = uns_e(&a_raw, S::SlotA, wrong_bind, 1, &ring);
-    assert_eq!(e_sb, E::SpaceBindingMismatch);
+    assert_eq!(e_sb, SlotSealError::SpaceBindingMismatch);
 
     sv(&pipe, "x.lmnkl", bind, &st);
     del(pipe.raw_store(), "x.b.lmnkl");
     let e_rb = lde(&pipe, "x.lmnkl", exp);
     assert_eq!(
         e_rb,
-        E::RollbackDetected {
+        SlotSealError::RollbackDetected {
             high_water: 2,
             observed: 1
         }
@@ -652,7 +656,7 @@ fn slot_seal_error_matrix_fires_every_monitored_variant_and_enforces_high_water_
     let e_ovf = ovf_pipe.save("ovf.lmnkl", bind, &st).unwrap_err();
     assert_eq!(e_ovf, SlotSealError::SaveSeqOverflow);
 
-    let ce: E = CryptoError::RngFailed.into();
+    let ce: SlotSealError = CryptoError::RngFailed.into();
     assert!(ce == SlotSealError::Crypto(CryptoError::RngFailed) && !ce.to_string().is_empty());
     assert!(!format!("{pipe:?}").is_empty());
 }
@@ -684,7 +688,7 @@ fn persistent_release_deletes_older_slot_first_defeating_crash_resurrection_and_
 
     pipe.raw_store().fail_on_delete.store(2, Ordering::SeqCst);
     let e_del = pipe.persistent_release_space(rel).unwrap_err();
-    assert_eq!(e_del, E::TransientIo(IO_INT));
+    assert_eq!(e_del, SlotSealError::TransientIo(IO_INT));
     let log = pipe.raw_store().delete_log.lock().unwrap();
     assert_eq!(log.as_slice(), &["spaces/alpha.b.lmnkl".to_string()]);
     drop(log);
@@ -772,12 +776,15 @@ fn poisoned_pipeline_fails_closed_without_panicking_via_mock_store() {
 
     pipe.raw_store().arm_panic.store(false, Ordering::SeqCst);
     assert!(format!("{pipe:?}").contains("<poisoned>"));
-    assert_eq!(lde(&pipe, rel, exp), E::IntegrityUndefined);
+    assert_eq!(lde(&pipe, rel, exp), SlotSealError::IntegrityUndefined);
     let e_sv = pipe.save(rel, [0x75; 32], &make_state(0x1234, 1, true));
     let e_rk = pipe.replace_keys(mk_ring(0x76, None));
     assert_eq!(
         (e_sv, e_rk),
-        (Err(E::IntegrityUndefined), Err(E::IntegrityUndefined))
+        (
+            Err(SlotSealError::IntegrityUndefined),
+            Err(SlotSealError::IntegrityUndefined)
+        )
     );
 }
 
@@ -797,7 +804,7 @@ fn acl_tamper_fails_closed_without_peer_fallback_and_classifies_tamper() {
     pipe.raw_store().acl_armed.store(true, Ordering::SeqCst);
 
     let err = lde(&pipe, rel, exp);
-    assert_eq!(err, E::Acl(ACL_E));
+    assert_eq!(err, SlotSealError::Acl(ACL_E));
     assert_eq!(err.recovery_action(), RA::TamperOrCorrupt);
     assert_eq!(err.recovery_action().as_str(), "tamper_or_corrupt");
 
@@ -808,19 +815,35 @@ fn acl_tamper_fails_closed_without_peer_fallback_and_classifies_tamper() {
     // Full severity precedence: PathGuard > Acl > TransientIo > AlreadyExists.
     assert_eq!(
         resolve_import_slot_pair(pg(), acl()),
-        Err(E::PathGuard(crate::path_policy::PathGuardError::EmptyPath))
+        Err(SlotSealError::PathGuard(
+            crate::path_policy::PathGuardError::EmptyPath
+        ))
     );
     assert_eq!(
         resolve_import_slot_pair(acl(), pg()),
-        Err(E::PathGuard(crate::path_policy::PathGuardError::EmptyPath))
+        Err(SlotSealError::PathGuard(
+            crate::path_policy::PathGuardError::EmptyPath
+        ))
     );
-    assert_eq!(resolve_import_slot_pair(acl(), wb()), Err(E::Acl(ACL_E)));
-    assert_eq!(resolve_import_slot_pair(wb(), acl()), Err(E::Acl(ACL_E)));
-    assert_eq!(resolve_import_slot_pair(ex(), acl()), Err(E::Acl(ACL_E)));
-    assert_eq!(resolve_import_slot_pair(acl(), ex()), Err(E::Acl(ACL_E)));
+    assert_eq!(
+        resolve_import_slot_pair(acl(), wb()),
+        Err(SlotSealError::Acl(ACL_E))
+    );
+    assert_eq!(
+        resolve_import_slot_pair(wb(), acl()),
+        Err(SlotSealError::Acl(ACL_E))
+    );
+    assert_eq!(
+        resolve_import_slot_pair(ex(), acl()),
+        Err(SlotSealError::Acl(ACL_E))
+    );
+    assert_eq!(
+        resolve_import_slot_pair(acl(), ex()),
+        Err(SlotSealError::Acl(ACL_E))
+    );
     assert_eq!(
         resolve_import_slot_pair(ex(), wb()),
-        Err(E::TransientIo(IO_WB))
+        Err(SlotSealError::TransientIo(IO_WB))
     );
 
     pipe.persistent_release_space(rel).unwrap();
@@ -841,7 +864,7 @@ fn persistent_release_fails_closed_on_transient_io_without_deleting_newer_slot()
         .fail_slot_b_io
         .store(true, Ordering::SeqCst);
     let err = pipe.persistent_release_space(rel).unwrap_err();
-    assert_eq!(err, E::TransientIo(IO_WB));
+    assert_eq!(err, SlotSealError::TransientIo(IO_WB));
     pipe.raw_store()
         .fail_slot_b_io
         .store(false, Ordering::SeqCst);

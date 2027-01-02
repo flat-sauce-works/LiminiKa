@@ -9,7 +9,7 @@
 //! Level-1 `Trace` signed containers, `.lmnkp` packages, `LMSL` slot seals, `LMSR` replay
 //! snapshots, `LMSN` confined retained nodes, PQ framing (`Lacuna::Exterior` vs
 //! `Lacuna::Undefined`), weak key rejection, and paired-world `Confined` tamper `Public` 0-bit
-//! non-interference. Under `feature = "native"`, `IntegrityVerifyTarget::native` wires real
+//! non-interference. Under `feature = "crypto"`, `IntegrityVerifyTarget::native` wires real
 //! `AuditedCryptoProvider` primitives.
 
 use liminika_runtime::{

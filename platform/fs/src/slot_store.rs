@@ -434,4 +434,185 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn make_test_fs_store(dir: PathBuf, seed: u64) -> FsSlotStore {
+        #[cfg(windows)]
+        {
+            FsSlotStore::new(
+                dir,
+                Box::new(CounterNonceSource::new(seed)),
+                Box::new(CountingAclEnforcer {
+                    calls: std::sync::Arc::new(AtomicUsize::new(0)),
+                }),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            FsSlotStore::new(dir, Box::new(CounterNonceSource::new(seed)))
+        }
+    }
+
+    #[test]
+    fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "liminika_fs_stale_tmp_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = make_test_fs_store(dir.clone(), 201);
+
+        let key_a = rk("local/space.a.lmnkl");
+        let key_b = rk("local/space.b.lmnkl");
+        let target_a = dir.join("local").join("space.a.lmnkl");
+        fs::create_dir_all(target_a.parent().unwrap()).expect("mkdir local");
+
+        // 1. Pre-existing regular stale `.a.lmnkl.tmp` is cleaned and replaced cleanly.
+        let tmp_path_a = dir.join("local").join("space.a.lmnkl.tmp");
+        fs::write(&tmp_path_a, b"stale-temp-bytes").expect("write stale tmp");
+        store
+            .write_confined_slot_atomic(&key_a, b"slot-a-v1")
+            .expect("atomic write over stale tmp");
+        assert!(target_a.is_file());
+        assert!(!tmp_path_a.exists());
+        assert_eq!(
+            store.read_confined_slot(&key_a, 128).unwrap(),
+            Some(b"slot-a-v1".to_vec())
+        );
+
+        // 2. Alternating write to slot B leaves no orphan `.tmp` and preserves slot A.
+        store
+            .write_confined_slot_atomic(&key_b, b"slot-b-v2")
+            .expect("atomic write to slot B");
+        assert!(dir.join("local").join("space.b.lmnkl").is_file());
+        assert_eq!(
+            store.read_confined_slot(&key_b, 128).unwrap(),
+            Some(b"slot-b-v2".to_vec())
+        );
+
+        // 3. Directory collision at legacy `.tmp` fails closed without disturbing committed target.
+        fs::create_dir_all(&tmp_path_a).expect("mkdir colliding .tmp");
+        assert_eq!(
+            store
+                .write_confined_slot_atomic(&key_a, b"should-fail")
+                .unwrap_err(),
+            StorageError::TransientIo(std::io::ErrorKind::IsADirectory)
+        );
+        assert_eq!(
+            store.read_confined_slot(&key_a, 128).unwrap(),
+            Some(b"slot-a-v1".to_vec())
+        );
+        let _ = fs::remove_dir(&tmp_path_a);
+
+        // 4. Unix symlink at `.a.lmnkl.tmp` fails closed without following or modifying victim.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("local").join("victim.bin");
+            fs::write(&outside, b"untouched").expect("write victim");
+            std::os::unix::fs::symlink(&outside, &tmp_path_a).expect("symlink .tmp");
+            let err = store
+                .write_confined_slot_atomic(&key_a, b"should-not-follow")
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                StorageError::PathGuard(liminika_codec::PathGuardError::SymlinkComponent { .. })
+            ));
+            assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+            assert_eq!(
+                store.read_confined_slot(&key_a, 128).unwrap(),
+                Some(b"slot-a-v1".to_vec())
+            );
+            let _ = fs::remove_file(&tmp_path_a);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
+        let dir =
+            std::env::temp_dir().join(format!("liminika_fs_corrupt_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = make_test_fs_store(dir.clone(), 202);
+
+        // 1. Pre-existing directory at `.a.lmnkl.corrupt` is never removed or overwritten.
+        let dir_key = rk("local/dir_case.a.lmnkl");
+        store
+            .write_confined_slot_atomic(&dir_key, b"dir-slot-bytes")
+            .expect("write dir_case");
+        let dir_target = dir.join("local").join("dir_case.a.lmnkl");
+        let dir_corrupt = dir.join("local").join("dir_case.a.lmnkl.corrupt");
+        fs::create_dir_all(&dir_corrupt).expect("mkdir .corrupt");
+        let marker = dir_corrupt.join("keep.txt");
+        fs::write(&marker, b"keep").expect("write marker");
+        store.quarantine_corrupt(&dir_key);
+        assert!(
+            dir_target.exists(),
+            "target must stay intact when .corrupt is a dir"
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+
+        // 2. Unix symlink at `.a.lmnkl.corrupt` is refused without overwriting victim.
+        #[cfg(unix)]
+        {
+            let sym_key = rk("local/sym_case.a.lmnkl");
+            store
+                .write_confined_slot_atomic(&sym_key, b"sym-slot-bytes")
+                .expect("write sym_case");
+            let sym_target = dir.join("local").join("sym_case.a.lmnkl");
+            let victim = dir.join("local").join("corrupt_victim.bin");
+            fs::write(&victim, b"victim-untouched").expect("write victim");
+            let sym_corrupt = dir.join("local").join("sym_case.a.lmnkl.corrupt");
+            std::os::unix::fs::symlink(&victim, &sym_corrupt).expect("symlink .corrupt");
+            store.quarantine_corrupt(&sym_key);
+            assert_eq!(fs::read(&victim).unwrap(), b"victim-untouched");
+            assert!(
+                sym_target.exists(),
+                "quarantine must refuse to rename over a .corrupt symlink"
+            );
+            assert!(
+                fs::symlink_metadata(&sym_corrupt)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let _ = fs::remove_file(&sym_corrupt);
+        }
+
+        // 3. Windows NTFS junction at `.a.lmnkl.corrupt` (when permitted) is refused fail-closed.
+        #[cfg(windows)]
+        {
+            let junc_key = rk("local/junc_case.a.lmnkl");
+            store
+                .write_confined_slot_atomic(&junc_key, b"junc-slot-bytes")
+                .expect("write junc_case");
+            let junc_target = dir.join("local").join("junc_case.a.lmnkl");
+            let victim_dir = dir.join("local").join("junc_victim_dir");
+            fs::create_dir_all(&victim_dir).expect("mkdir victim_dir");
+            let victim_file = victim_dir.join("sentinel.txt");
+            fs::write(&victim_file, b"junction-untouched").expect("write sentinel");
+            let junc_corrupt = dir.join("local").join("junc_case.a.lmnkl.corrupt");
+            let mklink = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_corrupt.to_string_lossy(),
+                    &victim_dir.to_string_lossy(),
+                ])
+                .output();
+            if mklink.is_ok_and(|o| o.status.success()) {
+                store.quarantine_corrupt(&junc_key);
+                assert_eq!(fs::read(&victim_file).unwrap(), b"junction-untouched");
+                assert!(
+                    junc_target.exists(),
+                    "quarantine must refuse to rename over a .corrupt junction"
+                );
+                let _ = fs::remove_dir(&junc_corrupt);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

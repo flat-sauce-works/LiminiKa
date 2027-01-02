@@ -277,9 +277,6 @@ const F_FS_PG: &str = "platform/fs/src/path_guard.rs";
 const F_CRYPTO: &str = "platform/crypto/src/lib.rs";
 const F_NET_EP: &str = "platform/net/src/endpoint.rs";
 const F_PROC_ACL: &str = "platform/process/src/acl.rs";
-const F_CLI_OV: &str = "apps/liminika/cli/tests/overlay_package_isolation.rs";
-const F_CLI_SP: &str = "apps/liminika/cli/tests/spec_and_package.rs";
-const F_CLI_PERM: &str = "apps/liminika/cli/tests/permit_enforcement_e2e.rs";
 const F_KIT_E2E: &str = "apps/liminika/kit/tests/kit_facades_e2e.rs";
 const F_KIT_GW: &str = "apps/liminika/kit/tests/gateway_contract_and_tcp_e2e.rs";
 const F_KIT_VC: &str = "apps/liminika/kit/tests/verify_conformance_controls.rs";
@@ -526,7 +523,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "rejects leakage into portable packages or stale handles"
         ),
         + (F_RT_OV, "ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotion"),
-        - (F_CLI_OV, "unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package"),
+        - (F_RT_OV, "unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package"),
     ),
     cell!(
         "CELL-22", "cell-r1-shadow-cas-zero-alloc",
@@ -670,7 +667,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "Admits authenticated package seals and nonzero OS entropy; ",
             "rejects weak Ed25519 keys, zero seeds, and tampered payloads"
         ),
-        + (F_CLI_SP, "test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources"),
+        + (F_CRYPTO, "test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources"),
         - (F_CRYPTO, "os_nonce_and_ed25519_verify_strict_reject_weak_keys_and_zero_seeds"),
     ),
     cell!(
@@ -695,7 +692,7 @@ pub const BOUNDARY_CELLS: &[BoundaryCellSpec] = &[
             "rejects malformed SIDs, relative/symlink paths, and tainted clearances"
         ),
         + (F_PROC_ACL, "whoami_csv_sid_parser_handles_cp932_commas_and_rejects_malformed_sids"),
-        - (F_CLI_PERM, "real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn"),
+        - (F_KIT_E2E, "real_kernel_commit_clearance_enforces_taint_rejection_and_verified_spawn"),
     ),
     cell!(
         "CELL-36", "cell-app-kit-facades-and-llm-wire-split",
