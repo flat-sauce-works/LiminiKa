@@ -219,15 +219,23 @@ fn validate_remainder_segments(
     allow_trailing: bool,
     slot: EnvironmentSlot,
 ) -> Result<(), EnvironmentError> {
+    if rem.starts_with('/') || (win && rem.starts_with('\\')) {
+        return Err(invalid_path(
+            slot,
+            PathGuardError::DisallowedPathSyntax(PathSyntaxReason::EmptyOrTraversalSegment),
+        ));
+    }
     let ends_sep = rem.ends_with('/') || (win && rem.ends_with('\\'));
     if !allow_trailing && (rem.is_empty() || ends_sep) {
         return Err(invalid_path(slot, PathGuardError::MissingFileName));
     }
     let trimmed = if allow_trailing {
         if win {
-            rem.trim_end_matches(['/', '\\'])
+            rem.strip_suffix('\\')
+                .or_else(|| rem.strip_suffix('/'))
+                .unwrap_or(rem)
         } else {
-            rem.trim_end_matches('/')
+            rem.strip_suffix('/').unwrap_or(rem)
         }
     } else {
         rem
@@ -322,11 +330,13 @@ pub fn absolutize_cli_path(
     }
     let sep = platform.sep();
     let mut joined = trim_trailing_seps_preserve_root(base, platform);
-    let mut pushed = false;
+    let mut last_was_normal = false;
     let raw_trimmed = if win {
-        raw.trim_end_matches(['/', '\\'])
+        raw.strip_suffix('\\')
+            .or_else(|| raw.strip_suffix('/'))
+            .unwrap_or(raw)
     } else {
-        raw.trim_end_matches('/')
+        raw.strip_suffix('/').unwrap_or(raw)
     };
     let parts: Vec<&str> = if win {
         raw_trimmed.split(['/', '\\']).collect()
@@ -335,6 +345,7 @@ pub fn absolutize_cli_path(
     };
     for seg in parts {
         if seg == "." {
+            last_was_normal = false;
             continue;
         }
         if seg.is_empty() {
@@ -348,9 +359,9 @@ pub fn absolutize_cli_path(
             joined.push(sep);
         }
         joined.push_str(seg);
-        pushed = true;
+        last_was_normal = true;
     }
-    if !slot.is_directory() && !pushed {
+    if !slot.is_directory() && !last_was_normal {
         return Err(invalid_path(slot, PathGuardError::MissingFileName));
     }
     validate_host_path(&joined, platform, slot)?;
@@ -548,6 +559,7 @@ pub(crate) fn os_default_path(
         HostPlatform::Windows => {
             let base = non_empty(snapshot.os_local_app_data.as_ref())
                 .ok_or(EnvironmentError::MissingOsBaseDir(slot))?;
+            validate_host_path_with_dir_policy(base, platform, slot, true)?;
             let tail: &[&str] = match slot {
                 EnvironmentSlot::ConfigPath => &["LiminiKa", ENVIRONMENT_CONFIG_FILENAME],
                 EnvironmentSlot::DataDir => &["LiminiKa", "data"],
@@ -582,16 +594,19 @@ pub(crate) fn os_default_path(
                 _ => return Err(EnvironmentError::MissingOsBaseDir(slot)),
             };
             if let Some(base) = xdg {
+                validate_host_path_with_dir_policy(base, platform, slot, true)?;
                 join_platform_subpath(base, xdg_tail, platform)
             } else {
                 let home = non_empty(snapshot.os_home.as_ref())
                     .ok_or(EnvironmentError::MissingOsBaseDir(slot))?;
+                validate_host_path_with_dir_policy(home, platform, slot, true)?;
                 join_platform_subpath(home, home_tail, platform)
             }
         }
         HostPlatform::MacOs => {
             let home = non_empty(snapshot.os_home.as_ref())
                 .ok_or(EnvironmentError::MissingOsBaseDir(slot))?;
+            validate_host_path_with_dir_policy(home, platform, slot, true)?;
             let leaf = match slot {
                 EnvironmentSlot::ConfigPath => ENVIRONMENT_CONFIG_FILENAME,
                 EnvironmentSlot::DataDir => "data",
@@ -686,6 +701,9 @@ mod tests {
         for (bad_raw, bad_cwd, plat) in [
             (".", Some("/"), HostPlatform::Linux),
             ("./", Some("/"), HostPlatform::Linux),
+            ("dir/.", Some("/work"), HostPlatform::Linux),
+            ("a/b/./.", Some("/work"), HostPlatform::MacOs),
+            (r"dir\.", Some(r"C:\work"), HostPlatform::Windows),
             (".", Some(r"C:\"), HostPlatform::Windows),
             ("..", Some("/"), HostPlatform::Linux),
             ("../escape.conf", Some("/work"), HostPlatform::Linux),
@@ -694,6 +712,10 @@ mod tests {
             ("lmnk.conf", Some(r"C:\work:ads"), HostPlatform::Windows),
             ("lmnk.conf", Some(r"\\server\share"), HostPlatform::Windows),
             ("lmnk.conf", Some("relative/cwd"), HostPlatform::Linux),
+            ("lmnk.conf", Some("/work//"), HostPlatform::Linux),
+            ("lmnk.conf", Some(r"C:\\"), HostPlatform::Windows),
+            ("lmnk.conf", Some(r"\\?\C:\\"), HostPlatform::Windows),
+            ("lmnk.conf", Some(r"\\?\C:\work\\"), HostPlatform::Windows),
             ("dir/", Some("/"), HostPlatform::Linux),
         ] {
             assert!(
@@ -701,5 +723,22 @@ mod tests {
                 "must fail closed for raw={bad_raw:?}, cwd={bad_cwd:?}, plat={plat:?}"
             );
         }
+
+        // Duplicate trailing separators fail closed on directory slots and OS base dirs too.
+        for (bad_dir, plat) in [
+            ("/work//", HostPlatform::Linux),
+            ("/work///", HostPlatform::MacOs),
+            (r"C:\\", HostPlatform::Windows),
+            (r"\\?\C:\\", HostPlatform::Windows),
+            (r"\\?\C:\work\\", HostPlatform::Windows),
+        ] {
+            assert!(
+                validate_host_path(bad_dir, plat, EnvironmentSlot::DataDir).is_err(),
+                "duplicate trailing separator must fail closed: {bad_dir:?}"
+            );
+        }
+        let mut bad_home_snap = EnvironmentSnapshot::empty(HostPlatform::Linux);
+        bad_home_snap.os_home = Some("//".to_string());
+        assert!(os_default_path(&bad_home_snap, EnvironmentSlot::ConfigPath).is_err());
     }
 }

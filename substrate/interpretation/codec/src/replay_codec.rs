@@ -441,6 +441,9 @@ pub fn unseal_level2_replay_snapshot(
     keys: &dyn DekWrapPort,
     aead: &dyn AeadCipherPort,
 ) -> Result<ConfinedReplaySnapshot, TraceCodecError> {
+    if min_seal_scheme == 0 {
+        return Err(TraceCodecError::UnsupportedSealScheme(0));
+    }
     if (frame_bytes.len() as u64) > LMSR_MAX_FRAME_BYTES {
         return Err(TraceCodecError::LimitExceeded);
     }
@@ -1129,7 +1132,18 @@ mod tests {
         store_level2_replay_blob(&blobs, "replay/s2.lmsr", &payload, &wrap2, &cipher, &nonces)
             .expect("store scheme 2");
 
-        // 1. min_seal_scheme == 0 fails closed before storage access.
+        // 1. min_seal_scheme == 0 fails closed on both direct unseal and blob load paths.
+        let raw_s1 = blobs
+            .get_blob(
+                &crate::path_policy::ValidatedRelKey::parse("replay/s1.lmsr").expect("key"),
+                LMSR_MAX_FRAME_BYTES,
+            )
+            .expect("get s1")
+            .expect("s1 present");
+        assert_eq!(
+            unseal_level2_replay_snapshot(&raw_s1, 0, &kek1, &cipher).unwrap_err(),
+            TraceCodecError::UnsupportedSealScheme(0)
+        );
         assert_eq!(
             load_level2_replay_blob_with_min_scheme(
                 &blobs,

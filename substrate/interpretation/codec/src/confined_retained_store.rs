@@ -291,6 +291,19 @@ impl ConfinedRetainedStore {
     }
 
     #[inline]
+    fn ensure_operational_write(&self, keys: &dyn DekWrapPort) -> Result<(), RetainedStoreError> {
+        self.ensure_operational()?;
+        let found = keys.seal_scheme_id();
+        if found < self.min_seal_scheme {
+            return Err(RetainedStoreError::SealSchemeDowngrade {
+                min_required: self.min_seal_scheme,
+                found,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn ensure_operational(&self) -> Result<(), RetainedStoreError> {
         if self.broadcast_locked {
             return Err(RetainedStoreError::BroadcastLockoutActive);
@@ -404,7 +417,7 @@ impl ConfinedRetainedStore {
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<usize, RetainedStoreError> {
-        self.ensure_operational()?;
+        self.ensure_operational_write(keys)?;
         let max_stream_bytes = LMSN_MAX_BUCKET_BYTES.saturating_sub(4 + LMSN_INNER_HEADER_BYTES);
         let next_frame_bytes = encoded_record_frame_bytes(input.payload.len())
             .ok_or(RetainedStoreError::LimitExceeded)?;
@@ -490,7 +503,7 @@ impl ConfinedRetainedStore {
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<usize, RetainedStoreError> {
-        self.ensure_operational()?;
+        self.ensure_operational_write(keys)?;
         if self.active_leaf.is_empty() {
             return Ok(0);
         }
@@ -506,6 +519,7 @@ impl ConfinedRetainedStore {
         digest_port: &dyn DigestPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<usize, RetainedStoreError> {
+        self.ensure_operational_write(keys)?;
         struct BorrowedMetaGuard<'a>(Vec<(RetainedRecordMeta, &'a [u8])>);
         impl Drop for BorrowedMetaGuard<'_> {
             fn drop(&mut self) {
@@ -671,8 +685,18 @@ impl ConfinedRetainedStore {
         }
 
         let mut newly_created_keys: Vec<&ValidatedRelKey> = Vec::with_capacity(staging.blobs.len());
-        for (key, bytes, _) in &staging.blobs {
-            let absent_before = is_blob_absent(store, key);
+        let all_writes = staging
+            .blobs
+            .iter()
+            .map(|(k, b, _)| (k, b.as_slice(), true))
+            .chain(
+                staging
+                    .wm_blob
+                    .iter()
+                    .map(|(k, b)| (k, b.as_slice(), false)),
+            );
+        for (key, bytes, track_rollback) in all_writes {
+            let absent_before = track_rollback && is_blob_absent(store, key);
             if let Err(err) = store.put_blob(key, bytes) {
                 for created in newly_created_keys.iter().rev() {
                     let _ = store.delete_blob(created);
@@ -682,14 +706,6 @@ impl ConfinedRetainedStore {
             if absent_before {
                 newly_created_keys.push(key);
             }
-        }
-        if let Some((ref wm_key, ref wm_bytes)) = staging.wm_blob
-            && let Err(err) = store.put_blob(wm_key, wm_bytes)
-        {
-            for created in newly_created_keys.iter().rev() {
-                let _ = store.delete_blob(created);
-            }
-            return Err(RetainedStoreError::from(err));
         }
 
         let created = staging.blobs.len();
@@ -800,16 +816,8 @@ impl ConfinedRetainedStore {
         }
         let (min_epoch, max_epoch) = node.epoch_bounds();
         let child_count = node.child_count();
-        let mut child_digests = [[0u8; 32]; RETAINED_STORE_WIDTH];
-        for (i, dst) in child_digests
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(child_count))
-        {
-            if let Some(d) = node.child_digest_at(i) {
-                *dst = d.0;
-            }
-        }
+        let child_digests =
+            core::array::from_fn(|i| node.child_digest_at(i).map_or([0u8; 32], |d| d.0));
         Ok(ConfinedRollupInspection {
             depth: node.depth(),
             min_epoch,
@@ -1070,7 +1078,7 @@ impl ConfinedRetainedStore {
         aead: &dyn AeadCipherPort,
         nonce_source: &dyn TempNonceSource,
     ) -> Result<(), RetainedStoreError> {
-        self.ensure_operational()?;
+        self.ensure_operational_write(keys)?;
         let wm_key = confined_retained_watermark_key(self.domain_tag, &self.space_binding_blake3);
         let mut merged = ScrubWatermarkMapGuard(self.scope_watermarks.clone());
         if let Some(existing_wm) = self.load_persisted_watermarks(&wm_key, store, keys, aead)? {

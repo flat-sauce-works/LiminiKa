@@ -53,6 +53,8 @@ pub mod blueprint;
 pub mod clock;
 /// Pure `R1` confined `4^d` folded retained store over orthogonal `LMSN` AEAD frames.
 pub mod confined_retained_store;
+#[cfg(test)]
+mod confined_retained_store_tests;
 /// Axiom-subordinate single cryptographic framing gate (`Unclassified x Lacuna`).
 pub mod framing;
 /// Pure `R1` canonical cryptographic integrity transcript framing and verification over ports.

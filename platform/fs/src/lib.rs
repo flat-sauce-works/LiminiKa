@@ -24,6 +24,8 @@ mod fs_io_tests;
 pub mod host_memory;
 /// Local OS path guard and confined-directory symlink/reparse sanitizer.
 pub mod path_guard;
+#[cfg(test)]
+mod path_guard_tests;
 /// Physical [`FsSlotStore`] realization of `RawSlotStore` and `LocalBlobStore`.
 pub mod slot_store;
 

@@ -207,6 +207,19 @@ fn secret_read_concurrent_growth_uses_scrubbing_growth_and_bounds_fail_closed() 
         StorageError::LimitExceeded
     );
     assert!(out_zero.is_empty());
+
+    // 8. Oversized capacity ceilings (`>= isize::MAX`) fail closed without panicking or reading.
+    for (hint, ceiling) in [(isize::MAX as u64, u64::MAX), (u64::MAX, u64::MAX)] {
+        let mut huge_reader = RecordingPtrReader::new(vec![0x99; 8], 4);
+        let mut out_huge = vec![0xAAu8; 8];
+        assert_eq!(
+            read_bounded_from_reader(&mut huge_reader, hint, ceiling, &mut out_huge, true)
+                .unwrap_err(),
+            StorageError::LimitExceeded
+        );
+        assert_eq!(huge_reader.calls, 0);
+        assert!(out_huge.is_empty());
+    }
 }
 
 #[test]
