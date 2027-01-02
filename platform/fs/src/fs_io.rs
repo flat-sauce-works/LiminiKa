@@ -23,26 +23,39 @@ use liminika_codec::{
 };
 
 use crate::path_guard::{
-    is_symlink_or_reparse_point, reject_deepest_existing_ancestor_reparse,
-    reject_symlink_or_reparse_at, validate_confined_rel_key_checked,
-    validate_confined_relative_path_checked, validate_local_output_path,
+    is_known_os_system_ancestor_symlink, is_symlink_or_reparse_point,
+    reject_deepest_existing_ancestor_reparse, reject_symlink_or_reparse_at,
+    validate_confined_rel_key_checked, validate_confined_relative_path_checked,
+    validate_local_output_path,
 };
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_CREATE_ATTEMPTS: usize = 16;
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const UNIX_O_NOFOLLOW: i32 = 0x0001_0000;
+// Positive-only architecture allowlist for Unix `O_NOFOLLOW` so unlisted architectures fall back
+// cleanly to `0` instead of risking bit collisions (e.g. Linux `aarch64`/`arm` `0x0001_0000` is
+// `O_DIRECT`, while `O_NOFOLLOW` is `0o100000 = 0x0000_8000`).
 #[cfg(all(
     target_os = "linux",
-    not(any(
+    any(
         target_arch = "aarch64",
         target_arch = "arm",
         target_arch = "powerpc",
         target_arch = "powerpc64",
-        target_arch = "sparc",
-        target_arch = "sparc64"
-    ))
+        target_arch = "m68k"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0000_8000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0x0002_0000;
 #[cfg(any(
@@ -63,24 +76,50 @@ const UNIX_O_NOFOLLOW: i32 = 0x0100;
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly",
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
         all(
             target_os = "linux",
-            not(any(
+            any(
                 target_arch = "aarch64",
                 target_arch = "arm",
                 target_arch = "powerpc",
                 target_arch = "powerpc64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            ))
+                target_arch = "m68k",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
         )
     ))
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "m68k"
+    )
+))]
 const UNIX_ELOOP: i32 = 40;
+#[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+const UNIX_ELOOP: i32 = 90;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_ELOOP: i32 = 62;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -93,21 +132,51 @@ const UNIX_ELOOP: i32 = 62;
 #[cfg(all(
     unix,
     not(any(
-        target_os = "linux",
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "m68k",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        )
     ))
 ))]
 const UNIX_ELOOP: i32 = 0;
 
+#[cfg(target_os = "freebsd")]
+const UNIX_NOFOLLOW_ALT_ERRNO: i32 = 31; // EMLINK on O_NOFOLLOW leaf symlink
+#[cfg(target_os = "netbsd")]
+const UNIX_NOFOLLOW_ALT_ERRNO: i32 = 79; // EFTYPE on O_NOFOLLOW leaf symlink
+#[cfg(all(unix, not(any(target_os = "freebsd", target_os = "netbsd"))))]
+const UNIX_NOFOLLOW_ALT_ERRNO: i32 = 0;
+
 #[cfg(unix)]
 #[inline]
 fn map_unix_open_err(e: std::io::Error) -> StorageError {
-    if UNIX_O_NOFOLLOW != 0 && UNIX_ELOOP != 0 && e.raw_os_error() == Some(UNIX_ELOOP) {
+    if UNIX_O_NOFOLLOW != 0
+        && let Some(code) = e.raw_os_error()
+        && ((UNIX_ELOOP != 0 && code == UNIX_ELOOP)
+            || (UNIX_NOFOLLOW_ALT_ERRNO != 0 && code == UNIX_NOFOLLOW_ALT_ERRNO))
+    {
         return StorageError::PathGuard(PathGuardError::SymlinkComponent { depth: 0 });
     }
     StorageError::TransientIo(e.kind())
@@ -186,18 +255,17 @@ fn sync_parent_dir(dir: &Path) -> Result<(), StorageError> {
     } else {
         dir
     };
+    let exempt_os_ancestor = is_known_os_system_ancestor_symlink(target);
     let mut opts = OpenOptions::new();
     opts.read(true);
-    if UNIX_O_NOFOLLOW != 0 {
+    if !exempt_os_ancestor && UNIX_O_NOFOLLOW != 0 {
         opts.custom_flags(UNIX_O_NOFOLLOW);
     }
-    let dir_file = opts
-        .open(target)
-        .map_err(|e| StorageError::TransientIo(e.kind()))?;
+    let dir_file = opts.open(target).map_err(map_unix_open_err)?;
     let meta = dir_file
         .metadata()
         .map_err(|e| StorageError::TransientIo(e.kind()))?;
-    if is_symlink_or_reparse_point(&meta) {
+    if !exempt_os_ancestor && is_symlink_or_reparse_point(&meta) {
         return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
             depth: 0,
         }));
@@ -298,6 +366,34 @@ fn create_dir_with_retry(path: &Path) -> std::io::Result<()> {
     }
 }
 
+fn verify_safe_existing_dir(
+    path: &Path,
+    meta: &fs::Metadata,
+    nondir_kind: std::io::ErrorKind,
+) -> Result<(), StorageError> {
+    if is_symlink_or_reparse_point(meta) {
+        if !is_known_os_system_ancestor_symlink(path) {
+            return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                depth: 0,
+            }));
+        }
+        return match fs::metadata(path) {
+            Ok(target_meta) if target_meta.is_dir() => Ok(()),
+            Ok(_) => Err(StorageError::TransientIo(nondir_kind)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
+                    depth: 0,
+                }))
+            }
+            Err(e) => Err(StorageError::TransientIo(e.kind())),
+        };
+    }
+    if !meta.is_dir() {
+        return Err(StorageError::TransientIo(nondir_kind));
+    }
+    Ok(())
+}
+
 fn ensure_safe_dir_all(dir: &Path) -> Result<(), StorageError> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
@@ -312,14 +408,7 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), StorageError> {
         }
         match fs::symlink_metadata(base) {
             Ok(meta) => {
-                if is_symlink_or_reparse_point(&meta) {
-                    return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-                        depth: 0,
-                    }));
-                }
-                if !meta.is_dir() {
-                    return Err(StorageError::TransientIo(std::io::ErrorKind::AlreadyExists));
-                }
+                verify_safe_existing_dir(base, &meta, std::io::ErrorKind::AlreadyExists)?;
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -354,15 +443,7 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), StorageError> {
     }
 
     let final_meta = fs::symlink_metadata(dir).map_err(|e| StorageError::TransientIo(e.kind()))?;
-    if is_symlink_or_reparse_point(&final_meta) {
-        return Err(StorageError::PathGuard(PathGuardError::SymlinkComponent {
-            depth: 0,
-        }));
-    }
-    if !final_meta.is_dir() {
-        return Err(StorageError::TransientIo(std::io::ErrorKind::InvalidInput));
-    }
-    Ok(())
+    verify_safe_existing_dir(dir, &final_meta, std::io::ErrorKind::InvalidInput)
 }
 
 fn verify_regular_fd_meta(
@@ -463,17 +544,20 @@ pub(crate) fn read_bounded_from_reader<R: Read>(
     out: &mut Vec<u8>,
     scrub: bool,
 ) -> Result<(), StorageError> {
+    const MAX_ALLOC_CAP: usize = isize::MAX as usize;
+
     if scrub {
         scrub_vec_capacity(out);
     } else {
         out.clear();
     }
-    if hinted_len > max_bytes {
+    if hinted_len > max_bytes || hinted_len >= (MAX_ALLOC_CAP as u64) {
         return Err(StorageError::LimitExceeded);
     }
-    let max_cap = usize::try_from(max_bytes.saturating_add(1)).unwrap_or(usize::MAX);
+    let max_cap = usize::try_from(max_bytes.saturating_add(1))
+        .map_or(MAX_ALLOC_CAP, |v| v.min(MAX_ALLOC_CAP));
     let hint_cap = usize::try_from(hinted_len.saturating_add(1))
-        .unwrap_or(usize::MAX)
+        .map_or(MAX_ALLOC_CAP, |v| v.min(MAX_ALLOC_CAP))
         .min(max_cap);
     if out.capacity() < hint_cap {
         let mut old = core::mem::replace(out, Vec::with_capacity(hint_cap));

@@ -483,7 +483,14 @@ pub(crate) fn decode_watermark_checkpoint(
     if bytes.len() != expected_len {
         return Err(RetainedStoreError::MalformedPayload);
     }
-    let mut out = BTreeMap::new();
+    struct ScrubDecodedMapGuard(BTreeMap<u64, ScopeWatermark>);
+    impl Drop for ScrubDecodedMapGuard {
+        fn drop(&mut self) {
+            scrub_watermark_map(&mut self.0);
+        }
+    }
+
+    let mut out = ScrubDecodedMapGuard(BTreeMap::new());
     let mut prev_scope = 0u64;
     let mut cursor = WATERMARK_CHECKPOINT_HEADER_BYTES;
     for _ in 0..count {
@@ -496,7 +503,7 @@ pub(crate) fn decode_watermark_checkpoint(
             return Err(RetainedStoreError::MalformedPayload);
         }
         prev_scope = scope_key;
-        out.insert(
+        out.0.insert(
             scope_key,
             ScopeWatermark {
                 latest_generation,
@@ -505,7 +512,7 @@ pub(crate) fn decode_watermark_checkpoint(
         );
         cursor += WATERMARK_CHECKPOINT_ENTRY_BYTES;
     }
-    Ok(out)
+    Ok(core::mem::take(&mut out.0))
 }
 
 /// Encodes a public `.lmnkb` (`CONTAINER_PROFILE_BASE = 4`, `0x0502`) watermark checkpoint
@@ -1148,5 +1155,21 @@ mod tests {
         let raw = encode_watermark_checkpoint(&good).expect("encode valid watermarks");
         let decoded = decode_watermark_checkpoint(&raw).expect("decode valid watermarks");
         assert_eq!(decoded, good);
+
+        // Malformed second entry after a valid first entry must fail closed (and scrub map).
+        let mut bad_second_reserved = raw.clone();
+        bad_second_reserved
+            [WATERMARK_CHECKPOINT_HEADER_BYTES + WATERMARK_CHECKPOINT_ENTRY_BYTES + 23] = 0x01;
+        assert_eq!(
+            decode_watermark_checkpoint(&bad_second_reserved),
+            Err(RetainedStoreError::MalformedPayload)
+        );
+        let mut bad_second_unsorted = raw;
+        let second_off = WATERMARK_CHECKPOINT_HEADER_BYTES + WATERMARK_CHECKPOINT_ENTRY_BYTES;
+        bad_second_unsorted[second_off..second_off + 8].copy_from_slice(&7u64.to_le_bytes());
+        assert_eq!(
+            decode_watermark_checkpoint(&bad_second_unsorted),
+            Err(RetainedStoreError::MalformedPayload)
+        );
     }
 }

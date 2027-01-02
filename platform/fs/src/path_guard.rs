@@ -112,23 +112,44 @@ pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 /// `/run`, `/var/lock` -> `/run/lock` on Linux) so traversing system temp/runtime roots does not
 /// false-positive while every user-controlled ancestor beneath them remains strictly fail-closed.
 #[cfg(target_os = "macos")]
-fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
+pub(crate) fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
     matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
 }
 
 #[cfg(target_os = "linux")]
-fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
+pub(crate) fn is_known_os_system_ancestor_symlink(path: &Path) -> bool {
     matches!(path.to_str(), Some("/var/run" | "/var/lock"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-const fn is_known_os_system_ancestor_symlink(_path: &Path) -> bool {
+pub(crate) const fn is_known_os_system_ancestor_symlink(_path: &Path) -> bool {
     false
 }
 
-fn walk_ancestor_reparse_pass(dir: &Path) -> Result<(bool, bool), PathGuardError> {
+fn verify_exempt_os_ancestor_dir(cur: &Path, depth: usize) -> Result<(), PathGuardError> {
+    match fs::metadata(cur) {
+        Ok(target_meta) if target_meta.is_dir() => Ok(()),
+        Ok(_) => Err(PathGuardError::SymlinkComponent { depth }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(PathGuardError::SymlinkComponent { depth })
+        }
+        Err(_) => Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::MetadataInspectionFailed,
+        )),
+    }
+}
+
+fn walk_ancestor_reparse_pass_with<F>(
+    dir: &Path,
+    is_exempt_os_ancestor: &F,
+) -> Result<(bool, bool), PathGuardError>
+where
+    F: Fn(&Path) -> bool,
+{
     let mut cur = PathBuf::new();
     let mut depth = 0usize;
+    let mut saw_disk_prefix = false;
+    let mut saw_root_after_disk = false;
     let mut saw_parent_dir = false;
     let mut missing_or_nondir = false;
     let mut parent_after_missing = false;
@@ -141,9 +162,15 @@ fn walk_ancestor_reparse_pass(dir: &Path) -> Result<(bool, bool), PathGuardError
                         PathSyntaxReason::DisallowedNamespacePrefix,
                     ));
                 }
+                saw_disk_prefix = true;
                 cur.push(prefix_comp.as_os_str());
             }
-            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::RootDir => {
+                if saw_disk_prefix {
+                    saw_root_after_disk = true;
+                }
+                cur.push(comp.as_os_str());
+            }
             Component::CurDir => {
                 if cur.as_os_str().is_empty() {
                     cur.push(comp.as_os_str());
@@ -165,12 +192,12 @@ fn walk_ancestor_reparse_pass(dir: &Path) -> Result<(bool, bool), PathGuardError
                 }
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        if is_symlink_or_reparse_point(&meta)
-                            && !is_known_os_system_ancestor_symlink(&cur)
-                        {
-                            return Err(PathGuardError::SymlinkComponent { depth });
-                        }
-                        if !meta.is_dir() {
+                        if is_symlink_or_reparse_point(&meta) {
+                            if !is_exempt_os_ancestor(&cur) {
+                                return Err(PathGuardError::SymlinkComponent { depth });
+                            }
+                            verify_exempt_os_ancestor_dir(&cur, depth)?;
+                        } else if !meta.is_dir() {
                             missing_or_nondir = true;
                         }
                     }
@@ -186,7 +213,43 @@ fn walk_ancestor_reparse_pass(dir: &Path) -> Result<(bool, bool), PathGuardError
             }
         }
     }
+    if saw_disk_prefix && !saw_root_after_disk {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::DriveRelativePath,
+        ));
+    }
     Ok((saw_parent_dir, parent_after_missing))
+}
+
+pub(crate) fn reject_deepest_existing_ancestor_reparse_with<F>(
+    dir: &Path,
+    is_exempt_os_ancestor: &F,
+) -> Result<(), PathGuardError>
+where
+    F: Fn(&Path) -> bool,
+{
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let (saw_parent_dir, parent_after_missing) =
+        walk_ancestor_reparse_pass_with(dir, is_exempt_os_ancestor)?;
+    if saw_parent_dir {
+        let resolved = if dir.is_absolute() {
+            lexical_normalize_path(dir)
+        } else {
+            let abs = std::path::absolute(dir).map_err(|_| {
+                PathGuardError::DisallowedPathSyntax(PathSyntaxReason::MetadataInspectionFailed)
+            })?;
+            lexical_normalize_path(&abs)
+        };
+        let _ = walk_ancestor_reparse_pass_with(&resolved, is_exempt_os_ancestor)?;
+        if parent_after_missing {
+            return Err(PathGuardError::DisallowedPathSyntax(
+                PathSyntaxReason::ParentTraversalInRoot,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Walks every existing ancestor component of `dir` top-down from root to leaf (covering both the
@@ -199,27 +262,7 @@ fn walk_ancestor_reparse_pass(dir: &Path) -> Result<(bool, bool), PathGuardError
 /// Returns [`PathGuardError`] if any existing ancestor is a symlink/reparse point, if `..`
 /// traverses across a missing or non-directory segment, or if metadata cannot be inspected.
 pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGuardError> {
-    if dir.as_os_str().is_empty() || dir == Path::new(".") {
-        return Ok(());
-    }
-    let (saw_parent_dir, parent_after_missing) = walk_ancestor_reparse_pass(dir)?;
-    if saw_parent_dir {
-        let resolved = if dir.is_absolute() {
-            lexical_normalize_path(dir)
-        } else {
-            let abs = std::path::absolute(dir).map_err(|_| {
-                PathGuardError::DisallowedPathSyntax(PathSyntaxReason::MetadataInspectionFailed)
-            })?;
-            lexical_normalize_path(&abs)
-        };
-        let _ = walk_ancestor_reparse_pass(&resolved)?;
-        if parent_after_missing {
-            return Err(PathGuardError::DisallowedPathSyntax(
-                PathSyntaxReason::ParentTraversalInRoot,
-            ));
-        }
-    }
-    Ok(())
+    reject_deepest_existing_ancestor_reparse_with(dir, &is_known_os_system_ancestor_symlink)
 }
 
 /// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink or Windows NTFS
@@ -342,12 +385,18 @@ fn validate_and_probe_confined_root(
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
                         let is_final_root = depth == normal_count;
-                        if is_symlink_or_reparse_point(&meta)
-                            && (is_final_root || !is_known_os_system_ancestor_symlink(&cur))
-                        {
-                            return Err(PathGuardError::SymlinkComponent {
-                                depth: if is_final_root { 0 } else { depth },
-                            });
+                        let is_reparse = is_symlink_or_reparse_point(&meta);
+                        if is_reparse {
+                            if is_final_root || !is_known_os_system_ancestor_symlink(&cur) {
+                                return Err(PathGuardError::SymlinkComponent {
+                                    depth: if is_final_root { 0 } else { depth },
+                                });
+                            }
+                            verify_exempt_os_ancestor_dir(&cur, depth)?;
+                        } else if !is_final_root && !meta.file_type().is_dir() {
+                            return Err(PathGuardError::DisallowedPathSyntax(
+                                PathSyntaxReason::FileDirectoryCollision,
+                            ));
                         }
                         if is_final_root {
                             root_meta = Some(meta);
